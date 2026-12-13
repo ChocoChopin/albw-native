@@ -24,7 +24,7 @@ PACKAGE = WORK / "package"
 CAP = 48 * 1024 * 1024
 NAMES = ("ALBW.exe", "albw", "albw.ssmap", "SDL3.dll")
 
-def verify_package(source):
+def verify_package(source, experiment="ownership"):
     # Prefer the installed, manifest-verified build; shared staging may be
     # rewritten by the compilation thread during a compatibility run.
     src_dir = ROOT / "native-vr-active" if source=="active" else SOURCE
@@ -48,6 +48,9 @@ def verify_package(source):
            marker in guest for marker in
            (b"DVR_SWEEP_VISIBILITY:",b"DVR_VIEW_VISIBILITY:")):
         raise RuntimeError("Compiled tree/camera hooks not present")
+    if experiment=="orphan" and any(marker not in guest for marker in
+            (b"DVR_TREE_ORPHAN_RESTORE:",b"ALBW_DVR_TREE_ORPHAN_LEGACY")):
+        raise RuntimeError("Package lacks the Dark26 restoration and its A/B control")
     PACKAGE.mkdir(exist_ok=True)
     for name in NAMES:
         src,dst=src_dir/name,PACKAGE/name
@@ -148,6 +151,38 @@ def ownership_audit(lines):
                 source_degenerate_triangles=ignored,mismatches=bad,
                 candidate_sha256=sweep.digest(path))
 
+ORPHAN_EXPECTED = {
+    ("FieldDark18","fld_u_1B",16):18,
+    ("FieldDark27","fld_u_2C",3):360,
+}
+
+def orphan_audit(lines, enabled):
+    """Validate each restoration receipt, including repeated resource loads."""
+    pattern = re.compile(
+        r"DVR_TREE_ORPHAN_RESTORE: area=(\S+) model=(\S+) "
+        r"mesh=(\d+) restored=(\d+) expected=(\d+)")
+    observed = collections.defaultdict(list)
+    bad = []
+    for line in lines:
+        m = pattern.fullmatch(line.strip())
+        if not m:
+            bad.append(line)
+            continue
+        area,model,mesh,restored,expected=m.groups()
+        key=(area,model,int(mesh))
+        observed[key].append((int(restored),int(expected)))
+        n=ORPHAN_EXPECTED.get(key)
+        if not enabled or n is None or (int(restored),int(expected))!=(n,n):
+            bad.append(line)
+    missing = sorted(set(ORPHAN_EXPECTED)-set(observed)) if enabled else []
+    return dict(enabled=enabled,passed=not bad and not missing,
+                receipts=[dict(area=k[0],model=k[1],mesh=k[2],
+                               counts=v) for k,v in sorted(observed.items())],
+                missing=missing,invalid=bad,
+                restored_unique_faces=sum(ORPHAN_EXPECTED[k] for k,v in observed.items()
+                    if enabled and k in ORPHAN_EXPECTED
+                    and all(x==(ORPHAN_EXPECTED[k],)*2 for x in v)))
+
 def capture_quality(r):
     eyes=[r["images"].get("dvr-native-"+eye+".pam") for eye in ("left","right")]
     fractions=[(im["alpha_occupied"]/(im["width"]*im["height"])
@@ -162,13 +197,16 @@ def capture_quality(r):
 
 def run():
     ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--scenes", nargs="+", default=["FieldLight25","FieldLight26","FieldLight27"])
+    ap.add_argument("--experiment", choices=("ownership","orphan"), default="ownership")
+    ap.add_argument("--scenes", nargs="+")
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
     ap.add_argument("--limit", type=int, default=3, help="Maximum A/B pairs, 1..6")
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--fixture-source", type=Path, default=sweep.PROFILE)
     ap.add_argument("--source", choices=("active","staged"), default="active")
     args=ap.parse_args()
+    if args.scenes is None:
+        args.scenes=["FieldDark26","FieldDark18","FieldDark27"] if args.experiment=="orphan" else ["FieldLight25","FieldLight26","FieldLight27"]
     assert 1<=args.limit<=6 and args.offset>=0
     session=ctypes.c_ulong()
     if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session)) or session.value!=0:
@@ -182,7 +220,7 @@ def run():
         # Do not inherit experimental overrides from another thread.
         for k in list(os.environ):
             if k.startswith(("ALBW_","DVR_SWEEP_")): os.environ.pop(k)
-        build=verify_package(args.source)
+        build=verify_package(args.source,args.experiment)
         inventory=sweep.catalog(sweep.ROM)
         by_scene={s["scene"]:s for s in inventory["scenes"] if s["debug_warpable"]}
         pairs=[]
@@ -197,21 +235,40 @@ def run():
                 if sum(p.stat().st_size for p in (WORK/"evidence").rglob("*") if p.is_file())>CAP:
                     raise RuntimeError("Tree evidence budget reached")
                 point=scene["entries"][0]["point"] if scene["entries"] else 0
+                modes=("orphan-legacy","orphan-restored") if args.experiment=="orphan" else ("tree-legacy","neighbours")
                 a,b=(sweep.run_case(scene,point,mode,view,sweep.ROM,build,hashes,fixture,None)
-                     for mode in ("tree-legacy","neighbours"))
+                     for mode in modes)
                 # An A/B test must actually reach the corrected loader, not
                 # merely report a camera trace or load the title screen.
                 checks={"both_smoke_pass":a["status"]==b["status"]=="smoke_pass",
                         "same_actors":actor_inventory(a)==actor_inventory(b),
-                        "legacy_no_new_rule":not a["tree_ownership"],
                         "new_rule_executed":bool(b["tree_ownership"]),
                         "no_unsupported_tree":not any("unsupported" in x for x in b["tree_ownership"]),
                         "same_pose":a["camera_trace"]==b["camera_trace"],
                         "same_visibility":a["visibility_trace"]==b["visibility_trace"]}
-                options=lambda r:{k:v for k,v in r["render_options"].items() if k!="ALBW_DVR_TREE_LEGACY"}
+                control="ALBW_DVR_TREE_ORPHAN_LEGACY" if args.experiment=="orphan" else "ALBW_DVR_TREE_LEGACY"
+                checks["correct_control_values"]=(a["render_options"].get(control)=="1" and b["render_options"].get(control)=="0")
+                options=lambda r:{k:v for k,v in r["render_options"].items() if k!=control}
                 checks["same_other_options"]=options(a)==options(b)
                 audit=ownership_audit(b["tree_ownership"])
                 checks["runtime_counts_match_candidate"]=audit["available"] and audit["matched"]>0 and not audit["mismatches"]
+                orphan = None
+                if args.experiment=="orphan":
+                    before=orphan_audit(a["tree_orphan_restore"],False)
+                    after=orphan_audit(b["tree_orphan_restore"],True)
+                    base_audit=ownership_audit(a["tree_ownership"])
+                    checks["same_base_tree_ownership"]=(
+                        base_audit["available"] and base_audit["matched"]>0
+                        and not base_audit["mismatches"]
+                        and collections.Counter(a["tree_ownership"])==collections.Counter(b["tree_ownership"]))
+                    checks["orphan_disabled_control"]=before["passed"]
+                    checks["orphan_restoration_verified"]=after["passed"] and after["restored_unique_faces"]==378
+                    # Load-time receipts alone are not evidence of submission.
+                    required={key[1] for key in ORPHAN_EXPECTED}
+                    checks["both_sources_submitted"]=all(required<=set(r["terrain_draw_models"]) for r in (a,b))
+                    orphan=dict(control=before,restored=after,base_ownership=base_audit)
+                else:
+                    checks["legacy_no_new_rule"]=not a["tree_ownership"]
                 quality=[capture_quality(r) for r in (a,b)]
                 checks["capture_eligible_for_tree_review"]=all(q["adequate_tree_review"] for q in quality)
                 images={}
@@ -219,12 +276,12 @@ def run():
                     name=Path(key).stem+".png"
                     images[key]=compare_image(WORK/"evidence"/a["key"]/name,
                                               WORK/"evidence"/b["key"]/name)
-                pair=dict(scene=scene["scene"],point=point,view=view,build=build,
+                pair=dict(experiment=args.experiment,scene=scene["scene"],point=point,view=view,build=build,
                           save_fixture=hashes,case_keys=[a["key"],b["key"]],checks=checks,
                           images=images,visual_review="pending",
                           legacy_failures=a["failures"],corrected_failures=b["failures"],
                           corrected_ownership=b["tree_ownership"],
-                          ownership_audit=audit,capture_quality=quality)
+                          ownership_audit=audit,capture_quality=quality,orphan_audit=orphan)
                 sweep.atomic_json(WORK/"evidence"/b["key"]/"pair.json",pair)
                 pairs.append(pair)
                 sweep.atomic_json(WORK/"latest-pairs.json",pairs)
