@@ -40,6 +40,9 @@ BENCHMARK_CONFIGS={"mono-local":("reference","authored"),
 BENCHMARK = bool(BENCHMARK_MODE)
 if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
     raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
+BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
+if BENCHMARK_PROFILE and BENCHMARK_MODE!="stereo-full-side":
+    raise SystemExit("The sampled CPU diagnostic requires stereo-full-side")
 # The existing isolated smoke worker can opt into a separate, explicitly
 # benchmark-only case without replacing the ordinary acceptance evidence.
 WORK = ROOT / ("native-scene-sweep" if BENCHMARK else "native-dev-builds/acceptance-smoke" if os.environ.get("DVR_SWEEP_ACCEPTANCE")=="1" else "native-fog-regression/scene-evidence" if os.environ.get("DVR_SWEEP_WORLD_PROBE")=="1" else "native-scene-sweep")
@@ -304,6 +307,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if camera is not None:
         key+="-inspect-"+hashlib.sha256(json.dumps(camera,sort_keys=True).encode()).hexdigest()[:12]
     if benchmark_repeat:key+="-bench-"+build["albw"][:12]+"-v"+str(BENCHMARK_VERSION)+"-"+BENCHMARK_MODE+"-r"+str(benchmark_repeat)
+    if BENCHMARK_PROFILE and benchmark_repeat:key+="-cpu-profile"
     # Replace only artifacts owned by this harness under this case key.
     evidence=WORK/"evidence"/key;evidence.mkdir(parents=True,exist_ok=True)
     scratch=WORK/"scratch";scratch.mkdir(exist_ok=True)
@@ -336,6 +340,13 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         env["ALBW_PERF_INTERVAL"]="1"
         env["ALBW_FRAME_MS"]="25"
         env["ALBW_DVR_FOG_TIMING"]="1"
+        if BENCHMARK_PROFILE:
+            # Existing loader-owned CPU sampler; this is a separate run,
+            # not a timing-equivalent member of the repeated benchmark.
+            env.pop("ALBW_FRAME_MS",None)
+            env.pop("ALBW_DVR_FOG_TIMING",None)
+            env["ALBW_PROFILE"]=str(evidence/"profile-current.txt")
+            env["ALBW_PROFILE_HZ"]="100"
         # Exact route frame markers are available even with native stereo off.
         markers=";".join(f"at {f};log" for f in range(MEASURE_START,MEASURE_END+1,120))
         env["ALBW_ROUTE"]=f"at {BOOT};scene {scene['course_id']} {scene['room']} {point} 0;{markers};at {CAPTURE-4};log;actors;at {END};quit"
@@ -397,11 +408,29 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if os.environ.get("DVR_SWEEP_ISOLATED_DRIVER"):
         env["SDL_VIDEO_DRIVER"]=os.environ["DVR_SWEEP_ISOLATED_DRIVER"]
     start=time.monotonic(); started_ns=time.time_ns()
+    profile_snapshots={}
     with (scratch/"launch.log").open("wb") as out:
         proc=subprocess.Popen([str(STAGE/"ALBW.exe"),"--system-gl","--rom",str(rom)],cwd=scratch,env=env,stdout=out,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,"BELOW_NORMAL_PRIORITY_CLASS",0))
         # Two dense repeats must fit within the enclosing 180s isolated worker.
         # The initial 75s/5340-frame attempt timed out at approximately 4740.
-        try:rc=proc.wait(timeout=82 if benchmark_repeat else 75)
+        try:
+            if BENCHMARK_PROFILE and benchmark_repeat:
+                deadline=start+100
+                while proc.poll() is None:
+                    if time.monotonic()>=deadline:raise subprocess.TimeoutExpired(proc.args,100)
+                    try:
+                        data_bytes=(evidence/"profile-current.txt").read_bytes()
+                        m=re.search(rb"\bframes (\d+)\b",data_bytes.split(b"\n",1)[0])
+                        if m:
+                            f=int(m[1])
+                            for bound in (3600,4200):
+                                if bound<=f<bound+120 and bound not in profile_snapshots:
+                                    (evidence/f"profile-{bound}.txt").write_bytes(data_bytes)
+                                    profile_snapshots[bound]=f
+                    except OSError:pass # the sampler atomically replaces its file
+                    time.sleep(.35)
+                rc=proc.returncode
+            else:rc=proc.wait(timeout=82 if benchmark_repeat else 75)
         except subprocess.TimeoutExpired:
             subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=out,stderr=subprocess.STDOUT,check=False)
             rc=124
@@ -437,6 +466,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         res["benchmark"]["repeat"]=benchmark_repeat
         res["benchmark"]["layout_sha256"]=digest(fixture_source/"config/albw-port/layout.cfg")
         res["benchmark"]["configuration_env"]={k:env.get(k) for k in ("ALBW_DVR_NATIVE_STEREO","ALBW_DVR_VR","ALBW_DVR_CAMERA","ALBW_DVR_FULL_COURSE","ALBW_DVR_NEIGHBOUR","ALBW_NEIGHBOURS","ALBW_DVR_FOG_WORLD","ALBW_DVR_HUD_OFFLINE_PROBE","ALBW_RENDER_SCALE","ALBW_SPEED","ALBW_INTERP")}
+        if BENCHMARK_PROFILE:
+            res["benchmark"]["cpu_profile"]={"hz":100,"timing_equivalent":False,"snapshots":profile_snapshots}
+            if set(profile_snapshots)!={3600,4200}:res["failures"].append("cpu_profile_interval_missing")
         res["failures"].extend(res["benchmark"]["failures"])
         if res["failures"]:res["status"]="fail"
     res["render_options"]={k:v for k,v in env.items() if k in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH","ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE")}
@@ -604,17 +636,17 @@ def main():
         for point,mode,view in itertools.product(points,args.modes,args.views):cases.append((scene,point,mode,view))
     print("Selected",len(cases),"cases, batch",args.offset,"to",min(len(cases),args.offset+args.limit),flush=True)
     results=[]
-    run_cases=[(scene,point,mode,view,r) for scene,point,mode,view in cases[args.offset:args.offset+args.limit] for r in ((1,2) if BENCHMARK else (0,))]
+    run_cases=[(scene,point,mode,view,r) for scene,point,mode,view in cases[args.offset:args.offset+args.limit] for r in ((1,) if BENCHMARK_PROFILE else (1,2) if BENCHMARK else (0,))]
     for scene,point,mode,view,repeat in run_cases:
         if sum(p.stat().st_size for p in (WORK/"evidence").rglob("*") if p.is_file())>EVIDENCE_CAP:
             raise SystemExit("Evidence budget reached; archive selected results before continuing.")
         camera=inspection_camera(view,(-11.,.4,55.),1.5) if repeat and view=="side" else None
         results.append(run_case(scene,point,mode,view,args.rom,build,fixture_id,snapshot,args.story,camera,repeat))
-        atomic_json(WORK/"latest-batch.json",{"total_cases":len(run_cases) if BENCHMARK else len(cases),"offset":args.offset,"completed":len(results),"results":results})
+        atomic_json(WORK/("latest-profile-batch.json" if BENCHMARK_PROFILE else "latest-batch.json"),{"total_cases":len(run_cases) if BENCHMARK else len(cases),"offset":args.offset,"completed":len(results),"results":results})
     snapshot_owner.cleanup()
     print("Batch",len(results),"cases",sum(x["status"]=="smoke_pass" for x in results),"smoke passes; visual review not certified",flush=True)
 
-    report(inventory)
+    if not BENCHMARK_PROFILE:report(inventory)
     return 0 if all(r["status"]=="smoke_pass" for r in results) else 1
 
 if __name__=="__main__":sys.exit(main())
