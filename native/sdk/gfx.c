@@ -94,6 +94,7 @@
 #include "../render/interp.h"
 #include "../render/dvr_projection.h"
 #include "../render/dvr_adapt.h"
+#include "../render/dvr_camera.h"
 #include "../../windows/diorama/spatial.h"
 #include "../../windows/diorama/gl_ring.h"
 #include "../render/dvr_visibility.h"
@@ -1937,6 +1938,67 @@ static void dvr_update_incline(const float *vl,const float *vr,float pitch){
     }
     dvr_store_incline(dvr_incline_ratio(vl,vr,pitch,strength));
 }
+extern int albw_dvr_dialogue_camera(DvrDialogueCamera *out);
+extern void plat_dvr_pan_snapshot(float*,float*);
+/* Snapshot once per native frame, before modifying either eye. Ancillary
+ * camera constructors see the same player position and dialogue lifetime. */
+static long g_dvr_camera_input_frame=-1;
+static DvrDialogueState g_dvr_dialogue_state;
+static DvrDialogueCamera g_dvr_dialogue_camera;
+static float g_dvr_player[3];
+static int g_dvr_player_valid,g_dvr_dialogue_active;
+static void dvr_camera_inputs(void){
+    extern long g_plat_frames;
+    if(g_dvr_camera_input_frame==g_plat_frames)return;
+    g_dvr_camera_input_frame=g_plat_frames;
+    const float *p=albw_debug_player_pos();
+    g_dvr_player_valid=dvr_camera_player_valid(p);
+    if(g_dvr_player_valid)memcpy(g_dvr_player,p,sizeof g_dvr_player);
+    int valid=g_dvr_player_valid && albw_dvr_dialogue_camera(&g_dvr_dialogue_camera);
+    if(!valid)memset(&g_dvr_dialogue_camera,0,sizeof g_dvr_dialogue_camera);
+    g_dvr_dialogue_active=dvr_dialogue_active(&g_dvr_dialogue_state,
+        valid?&g_dvr_dialogue_camera:NULL,g_plat_frames);
+}
+static float dvr_camera_effective_pitch(const float base[12],float user){
+    return dvr_dialogue_pitch(base,user,g_dvr_dialogue_camera.follow_elevation,
+                              g_dvr_dialogue_active);
+}
+static void dvr_camera_trace(const float base[12],const float stage[12],float scale,
+                             float pan_x,float pan_y,float distance,float user,float applied,int force){
+    extern long g_plat_frames;
+    static int enabled=-1,last_dialogue=-1;
+    static long frame=-1;
+    static unsigned lines;
+    if(enabled<0){const char *e=getenv("ALBW_DVR_CAMERA_TRACE");enabled=e&&strcmp(e,"0");}
+    if((!enabled&&!force)||frame==g_plat_frames||lines>=4096)return;
+    frame=g_plat_frames;
+    if(!force && !g_dvr_dialogue_active && last_dialogue==g_dvr_dialogue_active &&
+       g_plat_frames%120!=0)return;
+    last_dialogue=g_dvr_dialogue_active;++lines;
+    double inv[12];float anchor_y=NAN,pivot_error=NAN;
+    if(dvr_inv34(base,inv)){
+        anchor_y=(float)inv[7];
+        if(g_dvr_player_valid){
+            double p[3]={inv[3],g_dvr_player[1],inv[11]};
+            double offsets[3]={pan_x,pan_y,-distance},err=0;
+            for(int r=0;r<3;++r){
+                double before=base[4*r+3],after=stage[4*r+3];
+                for(int j=0;j<3;++j){
+                    before+=base[4*r+j]*p[j];
+                    after+=stage[4*r+j]*p[j];
+                }
+                err=fmax(err,fabs(after-(scale*before+offsets[r])));
+            }
+            pivot_error=(float)err;
+        }
+    }
+    fprintf(stderr,"DVR_CAMERA_ADAPT: f=%ld player=%d y=%.6f anchor_y=%.6f action=%d follow=%u active=%u blend=%d dialogue=%d authored=%.6f field=%.6f user=%.6f applied=%.6f roll=%.6f pivot_error_m=%.8f\n",
+        g_plat_frames,g_dvr_player_valid,g_dvr_player_valid?g_dvr_player[1]:0.f,anchor_y,
+        g_dvr_dialogue_camera.controller?g_dvr_dialogue_camera.action:-1,
+        g_dvr_dialogue_camera.follow_id,g_dvr_dialogue_camera.active_id,
+        g_dvr_dialogue_camera.blending,g_dvr_dialogue_active,
+        atan2f(base[9],base[5]),g_dvr_dialogue_camera.follow_elevation,user,applied,base[1],pivot_error);
+}
 static DvrGlRing *g_dvr_ring;
 static DvrGlRingFrame g_dvr_frame;
 static int g_dvr_attempted, g_dvr_active, g_dvr_camera_count, g_dvr_ring_fault;
@@ -2006,7 +2068,7 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
     extern long g_plat_frames;
     static int initialized,enabled;
     static float pitch,yaw,distance,target[3];
-    static int targeted;
+    static int targeted,player_camera;
     static long from;
     if(!initialized){
         const char *e=getenv("ALBW_DVR_SWEEP_CAMERA"),*f=getenv("ALBW_DVR_SWEEP_FROM");
@@ -2031,6 +2093,12 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
                     enabled=0;
                 }else targeted=1;
             }
+            const char *pc=getenv("ALBW_DVR_SWEEP_PLAYER_CAMERA");
+            player_camera=pc&&strcmp(pc,"0");
+            if(player_camera&&(targeted||yaw!=0.f)){
+                fprintf(stderr,"DVR_SWEEP_PLAYER_CAMERA_INVALID: requires yaw=0 and no fixed target\n");
+                enabled=0;
+            }
         }
     }
     if(!enabled||g_plat_frames<from||!isfinite(convergence)||convergence<=.01f||
@@ -2040,35 +2108,54 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
     float base[12],rot[12],stage[12],view[2][12],proj[2][16];
     for(int i=0;i<12;i++)base[i]=.5f*(vl[i]+vr[i]);
     base[11]+=convergence;
-    double anchor[3];
-    if(targeted){
-        for(int i=0;i<3;i++)anchor[i]=target[i];
+    float applied=pitch;
+    float pan_x=0,pan_y=0;
+    if(player_camera){
+        /* Exercise the same placement as tracked VR with fixed symmetric
+         * synthetic eyes. The legacy sweep (including matched performance
+         * and target inspection poses) keeps its original camera exactly. */
+        dvr_camera_inputs();
+        applied=dvr_camera_effective_pitch(base,pitch);
+        if(!dvr_camera_stage(base,applied,scale,g_dvr_player_valid?g_dvr_player:NULL,stage))return 0;
+        plat_dvr_pan_snapshot(&pan_x,&pan_y);
+        stage[3]+=pan_x;stage[7]+=pan_y;stage[11]-=distance;
     }else{
-        double inv[12];
-        if(!dvr_inv34(base,inv))return 0;
-        anchor[0]=inv[3];anchor[1]=inv[7];anchor[2]=inv[11];
+        double anchor[3];
+        if(targeted){
+            for(int i=0;i<3;i++)anchor[i]=target[i];
+        }else{
+            double inv[12];
+            if(!dvr_inv34(base,inv))return 0;
+            anchor[0]=inv[3];anchor[1]=inv[7];anchor[2]=inv[11];
+        }
+        float cy=cosf(yaw),sy=sinf(yaw),cp=cosf(pitch),sp=sinf(pitch);
+        for(int row=0;row<3;row++){
+            float *a=base+4*row,*b=rot+4*row;
+            b[0]=a[0]*cy-a[2]*sy;b[1]=a[1];b[2]=a[0]*sy+a[2]*cy;
+            b[3]=(float)-(b[0]*anchor[0]+b[1]*anchor[1]+b[2]*anchor[2]);
+        }
+        for(int j=0;j<4;j++){
+            stage[j]=rot[j];
+            stage[4+j]=cp*rot[4+j]-sp*rot[8+j];
+            stage[8+j]=sp*rot[4+j]+cp*rot[8+j];
+        }
+        stage[11]-=distance/scale;
     }
-    float cy=cosf(yaw),sy=sinf(yaw),cp=cosf(pitch),sp=sinf(pitch);
-    for(int row=0;row<3;row++){
-        float *a=base+4*row,*b=rot+4*row;
-        b[0]=a[0]*cy-a[2]*sy;b[1]=a[1];b[2]=a[0]*sy+a[2]*cy;
-        b[3]=(float)-(b[0]*anchor[0]+b[1]*anchor[1]+b[2]*anchor[2]);
-    }
-    for(int j=0;j<4;j++){
-        stage[j]=rot[j];
-        stage[4+j]=cp*rot[4+j]-sp*rot[8+j];
-        stage[8+j]=sp*rot[4+j]+cp*rot[8+j];
-    }
-    stage[11]-=distance/scale;
     float n=.025f/scale,f=50.f/scale;
     for(int e=0;e<2;e++){
-        memcpy(view[e],stage,sizeof stage);
-        view[e][3]+=(e?-.032f:.032f)/scale;
+        if(player_camera){
+            const float eye[16]={1,0,0,0, 0,1,0,0, 0,0,1,0, e?-.032f:.032f,0,0,1};
+            dvr_camera_eye(stage,eye,scale,view[e]);
+        }else{
+            memcpy(view[e],stage,sizeof stage);
+            view[e][3]+=(e?-.032f:.032f)/scale;
+        }
         func_003E1E9C(proj[e],-n,n,n,-n,n,f);
         if(!dvr_finite_floats(view[e],12)||!dvr_finite_floats(proj[e],16))return 0;
     }
     if(g_dvr_sweep_frame!=g_plat_frames){
-        dvr_update_incline(vl,vr,pitch);
+        dvr_update_incline(vl,vr,applied);
+        if(player_camera)dvr_camera_trace(base,stage,scale,pan_x,pan_y,distance,pitch,applied,1);
         g_dvr_sweep_frame=g_plat_frames;g_dvr_sweep_valid=1;
         g_dvr_visibility_n=n;g_dvr_visibility_f=f;g_dvr_visibility_pad=.15f/scale;
         for(int e=0;e<2;e++){g_dvr_sweep_tan[e][0]=-1;g_dvr_sweep_tan[e][1]=1;g_dvr_sweep_tan[e][2]=-1;g_dvr_sweep_tan[e][3]=1;}
@@ -2088,8 +2175,9 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
 }
 
 /* The original camera routine constructs both eyes at once. We retain
- * its orientation and convergence anchor and replace only the camera
- * matrices, using the same native frustum builder and downstream setters.
+ * the authored default framing and replace only the camera matrices.
+ * User pitch rotates at Link's height and dialogue pitch is relative to
+ * the underlying follow-camera elevation. Use the native frustum builder.
  * Initial scale preserves the original convergence distance at 1.35 m.
  * No extra simulation or replay pass. */
 void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float convergence) {
@@ -2134,29 +2222,19 @@ void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float converge
     float pitch=sp.world_pitch_rad;
     float dist=sp.world_distance_m;
     if (!isfinite(pitch) || !isfinite(dist) || dist<=0) return;
-    float c=cosf(pitch), sn=sinf(pitch);
-    float base[3][4], stage[3][4], view[2][12], proj[2][16];
-    for (int row=0;row<3;++row) for(int j=0;j<4;++j)
-        base[row][j]=.5f*(vl[row*4+j]+vr[row*4+j]);
-    base[2][3]+=convergence;
-    for (int j=0;j<4;++j) {
-        stage[0][j]=scale*base[0][j];
-        stage[1][j]=scale*(c*base[1][j]-sn*base[2][j]);
-        stage[2][j]=scale*(sn*base[1][j]+c*base[2][j]);
-    }
-    extern void plat_dvr_pan_snapshot(float*,float*);
+    float base[12],stage[12],view[2][12],proj[2][16];
+    for(int j=0;j<12;++j)base[j]=.5f*(vl[j]+vr[j]);
+    base[11]+=convergence;
+    dvr_camera_inputs();
+    float applied=dvr_camera_effective_pitch(base,pitch);
+    if(!dvr_camera_stage(base,applied,scale,g_dvr_player_valid?g_dvr_player:NULL,stage))return;
     float pan_x=0,pan_y=0;
     plat_dvr_pan_snapshot(&pan_x,&pan_y);
-    stage[0][3]+=pan_x;stage[1][3]+=pan_y;
-    stage[2][3]-=dist;
+    stage[3]+=pan_x;stage[7]+=pan_y;
+    stage[11]-=dist;
     for (int eye=0;eye<2;++eye) {
         if (!dvr_finite_floats(q->view[eye],16) || !dvr_finite_floats(q->fov[eye],4)) return;
-        for(int row=0;row<3;++row)for(int j=0;j<4;++j){
-            float x=0;
-            for(int k=0;k<3;++k)x+=q->view[eye][4*k+row]*stage[k][j];
-            if(j==3)x+=q->view[eye][12+row];
-            view[eye][4*row+j]=x/scale;
-        }
+        dvr_camera_eye(stage,q->view[eye],scale,view[eye]);
         /* Use the host's exact asymmetric FOV with physical near/far
            converted to native view units. The native caller applies its
            original Z sign and LCD rotation after this boundary. */
@@ -2165,7 +2243,10 @@ void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float converge
         func_003E1E9C(proj[eye],n*tanf(f[0]),n*tanf(f[1]),n*tanf(f[2]),n*tanf(f[3]),n,far_z);
         if (!dvr_finite_floats(proj[eye],16)||!dvr_finite_floats(view[eye],12))return;
     }
-    if(!g_dvr_camera_count)dvr_update_incline(vl,vr,pitch);
+    if(!g_dvr_camera_count){
+        dvr_update_incline(vl,vr,applied);
+        dvr_camera_trace(base,stage,scale,pan_x,pan_y,dist,pitch,applied,0);
+    }
     memcpy(pl,proj[0],sizeof proj[0]);memcpy(pr,proj[1],sizeof proj[1]);
     memcpy(vl,view[0],sizeof view[0]);memcpy(vr,view[1],sizeof view[1]);
     if(!g_dvr_camera_count){

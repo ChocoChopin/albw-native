@@ -449,6 +449,10 @@ suite_render_standalone() {
     local m
     local -a SDL_CFLAGS=()
     for m in "${ARCHES[@]}"; do
+        # Match link.sh's VFP-compatible float model for exact matrix identity.
+        clang -m"$m" -std=gnu11 -O2 -Wall -Wextra -Werror -fno-strict-aliasing -msse2 -mfpmath=sse -ffp-contract=off \
+            native/render/test/dvr_camera_test.c -lm -o "$TMP/dvr_camera_test$m" || return 1
+        "$TMP/dvr_camera_test$m" || return 1
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -fno-strict-aliasing \
             native/render/spec_key.c native/render/test/spec_key_test.c -lm -o "$TMP/spec_key_test$m" || return 1
         "$TMP/spec_key_test$m" || return 1

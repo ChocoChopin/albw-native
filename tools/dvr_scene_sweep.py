@@ -28,6 +28,7 @@ import time
 import zlib
 
 from event_catalog import romfs_files, byaml
+from dvr_camera_receipt import camera_receipt
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO.parent
@@ -42,6 +43,9 @@ if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
     raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
 BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
 FRAME_TRACE = os.environ.get("DVR_SWEEP_FRAME_TRACE")=="1"
+PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
+if PLAYER_CAMERA and BENCHMARK:
+    raise SystemExit("Player-height camera diagnosis is separate from matched performance runs")
 if BENCHMARK_PROFILE and BENCHMARK_MODE!="stereo-full-side":
     raise SystemExit("The sampled CPU diagnostic requires stereo-full-side")
 # The existing isolated smoke worker can opt into a separate, explicitly
@@ -310,6 +314,11 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if benchmark_repeat:key+="-bench-"+build["albw"][:12]+"-v"+str(BENCHMARK_VERSION)+"-"+BENCHMARK_MODE+"-r"+str(benchmark_repeat)
     if BENCHMARK_PROFILE and benchmark_repeat:key+="-cpu-profile"
     if FRAME_TRACE:key+="-frame-trace"
+    if PLAYER_CAMERA:
+        key+="-player-camera-"+build["albw"][:12]
+        if not story and os.environ.get("DVR_SWEEP_CAMERA_REQUIRE_DIALOGUE")=="1":key+="-talk"
+        if os.environ.get("DVR_SWEEP_TRANSITION_ROUTE"):
+            key+="-route-"+hashlib.sha256(os.environ["DVR_SWEEP_TRANSITION_ROUTE"].encode()).hexdigest()[:12]
     # Replace only artifacts owned by this harness under this case key.
     evidence=WORK/"evidence"/key;evidence.mkdir(parents=True,exist_ok=True)
     scratch=WORK/"scratch";scratch.mkdir(exist_ok=True)
@@ -393,6 +402,15 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         env["ALBW_DVR_AUTHORED_SCENERY"]="0"
     if camera is not None and camera["target"] is not None:
         env["ALBW_DVR_SWEEP_TARGET"]=",".join(map(str,camera["target"]))
+    if PLAYER_CAMERA:
+        # Keep the old inspection poses untouched. This diagnostic follows
+        # the tracked-camera transform, including physical pan and distance.
+        pose=VIEWS[view] or (0,0,1.35)
+        if camera is not None or pose[1]!=0:
+            raise ValueError("Player camera requires no fixed target and yaw=0")
+        env["ALBW_DVR_SWEEP_PLAYER_CAMERA"]="1"
+        env["ALBW_DVR_SWEEP_CAMERA"]=",".join(map(str,pose))
+        env["ALBW_DVR_SWEEP_FROM"]=str(BOOT+60)
     if benchmark_repeat:
         # Pin all comparison cells. These are diagnostic modes on the same
         # modified guest, never proposed live visual reductions.
@@ -450,6 +468,13 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             candidate=p.read_text(errors="replace")
             if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
     res=parse_log(log,scene,view,rc)
+    if PLAYER_CAMERA:
+        res["player_camera"]=camera_receipt(log,pose[0],BOOT+60,CAPTURE,
+            bool(story) or os.environ.get("DVR_SWEEP_CAMERA_REQUIRE_DIALOGUE")=="1")
+        res["failures"].extend(res["player_camera"]["failures"])
+        if res["failures"]:res["status"]="fail"
+        (evidence/"camera-adapt.txt").write_text("\n".join(
+            l for l in log.splitlines() if l.startswith("DVR_CAMERA_ADAPT:")),encoding="utf-8")
     if benchmark_repeat and BENCHMARK_MODE=="mono-local":
         # Mono intentionally has no stereo pair records. Preserve all other
         # process, scene and image checks.
@@ -477,7 +502,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         res["failures"].extend(res["benchmark"]["failures"])
         if res["failures"]:res["status"]="fail"
     res["render_options"]={k:v for k,v in env.items() if k in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH","ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE")}
-    for name in ("ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM","ALBW_DVR_SWEEP_TARGET",
+    for name in ("ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM","ALBW_DVR_SWEEP_TARGET","ALBW_DVR_SWEEP_PLAYER_CAMERA",
                  "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY",
                  "ALBW_DVR_AUTHORED_SCENERY","ALBW_DVR_SCENERY_BATCH","ALBW_DVR_TREE_BIND_TRACE"):
         if name in env:res["render_options"][name]=env[name]
@@ -593,6 +618,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
 
 def report(inventory):
     cases=[json.loads(p.read_text()) for p in sorted((WORK/"evidence").glob("*/result.json"))]
+    cases=[r for r in cases if "player_camera" not in r]
     passed={r["scene"] for r in cases if r["status"]=="smoke_pass" and not r.get("story")}
     groups=collections.defaultdict(dict)
     for r in cases:
@@ -640,6 +666,8 @@ def main():
     ap.add_argument("--limit",type=int,default=4)
     ap.add_argument("--offset",type=int,default=0)
     args=ap.parse_args()
+    if PLAYER_CAMERA and any(VIEWS[v] and VIEWS[v][1]!=0 for v in args.views):
+        raise SystemExit("Player camera diagnostic supports authored, low, high or wide views")
     if BENCHMARK:
         if args.catalog or args.report or args.story or args.all or args.all_entries or args.offset:
             raise SystemExit("Benchmark uses only the fixed FieldLight26 fixture/side view")
@@ -682,11 +710,11 @@ def main():
             raise SystemExit("Evidence budget reached; archive selected results before continuing.")
         camera=inspection_camera(view,(-11.,.4,55.),1.5) if repeat and view=="side" else None
         results.append(run_case(scene,point,mode,view,args.rom,build,fixture_id,snapshot,args.story,camera,repeat))
-        atomic_json(WORK/("latest-profile-batch.json" if BENCHMARK_PROFILE else "latest-batch.json"),{"total_cases":len(run_cases) if BENCHMARK else len(cases),"offset":args.offset,"completed":len(results),"results":results})
+        atomic_json(WORK/("latest-camera-batch.json" if PLAYER_CAMERA else "latest-profile-batch.json" if BENCHMARK_PROFILE else "latest-batch.json"),{"total_cases":len(run_cases) if BENCHMARK else len(cases),"offset":args.offset,"completed":len(results),"results":results})
     snapshot_owner.cleanup()
     print("Batch",len(results),"cases",sum(x["status"]=="smoke_pass" for x in results),"smoke passes; visual review not certified",flush=True)
 
-    if not BENCHMARK_PROFILE:report(inventory)
+    if not BENCHMARK_PROFILE and not PLAYER_CAMERA:report(inventory)
     return 0 if all(r["status"]=="smoke_pass" for r in results) else 1
 
 if __name__=="__main__":sys.exit(main())
