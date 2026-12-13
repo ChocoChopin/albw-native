@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""DioramaVR regression inventory and bounded native scene runner.
+
+Run from Exarig: python tools/dvr_scene_sweep.py --catalog
+Pilot: python tools/dvr_scene_sweep.py --scenes FieldLight26 FieldLight27 --modes reference neighbours
+All debug-table scenes: --all --limit 12 --offset N (resume by explicit offset)
+All declared entry points: add --all-entries
+Optional --views authored low high wide side (requires camera sweep hook for non-authored).
+Never runs the live profile; serial processes, fixed binary package, no candidate accumulation.
+"""
+import argparse
+import collections
+import hashlib
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+from event_catalog import romfs_files, byaml
+
+REPO = Path(__file__).resolve().parents[1]
+ROOT = REPO.parent
+WORK = ROOT / ("native-dev-builds/acceptance-smoke" if os.environ.get("DVR_SWEEP_ACCEPTANCE")=="1" else "native-fog-regression/scene-evidence" if os.environ.get("DVR_SWEEP_WORLD_PROBE")=="1" else "native-scene-sweep")
+STAGE = ROOT / "native-dev-builds/staged"
+PROFILE = ROOT / "native-viewport-test-data"
+ROM = Path(r"C:\Emulation\ROMs\3DS\00040000000EC400 The Legend of Zelda - A Link Between Worlds (Europe).cci")
+# pitch delta, azimuth delta, distance in metres; authored means no replacement.
+VIEWS = {"authored": None, "low": (-30,0,1.35), "high": (30,0,1.35),
+         "wide": (0,0,2.6), "side": (-20,60,1.5), "reverse": (0,180,1.5)}
+MODES = {"reference": False, "neighbours": True, "tree-legacy": True}
+RUN_MAX = 24
+EVIDENCE_CAP = 96 * 1024 * 1024
+BOOT = 3300
+CAMERA_START = 3900
+CAPTURE = 4200
+END = 4260
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for b in iter(lambda:f.read(1024*1024), b""): h.update(b)
+    return h.hexdigest()
+
+def atomic_json(path, data):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=True), encoding="utf-8")
+    os.replace(tmp,path)
+
+def catalog(rom):
+    files = dict(romfs_files(str(rom)))
+    src = (REPO/"native/platform/debugtools.c").read_text()
+    part = src.split("static const DbgCourse dbg_courses[] = {",1)[1].split("#define DBG_COURSES",1)[0]
+    courses = [(name,int(n)) for name,n in re.findall(r'\{"([A-Za-z0-9]+)",\s*(?:"[^"]*"|NULL),\s*(\d+)\}',part)]
+    cids = {name:(i,n) for i,(name,n) in enumerate(courses)}
+    result=[]
+    for path in sorted(files):
+        m = re.fullmatch(r"World/Byaml/([A-Za-z]+)(\d+)_stage\.byaml",path)
+        if not m: continue
+        course, room = m.group(1),int(m.group(2))
+        cid,count=cids.get(course,(-1,0))
+        data=byaml(files[path]())
+        points=[]
+        for e in data.get("System",[]):
+            if e.get("ID")!=7 or not e.get("ARG") or len(e.get("SRT",[]))<9: continue
+            points.append({"point":int(e["ARG"][0]),"position":e["SRT"][6:9],"flags":e.get("FLG",[])})
+        points.sort(key=lambda x:(any(x["flags"]),x["point"]!=0,x["point"]))
+        objs=data.get("Objs",[])
+        entry={"scene":course+str(room),"course":course,"course_id":cid,"room":room,
+            "stage":path,"debug_warpable":cid>=0 and 1<=room<=count,
+            "entries":points,"object_count":len(objs),"rail_count":len(data.get("Rails",[])),
+            "archive_present":"Archive/"+course+str(room)+".szs" in files,
+            "script_objects":[{"name":o.get("NME"),"id":o.get("ID"),"flags":o.get("FLG"),"position":o.get("SRT",[])[6:9]}
+                for o in objs if re.search("BlacksmithKid|BlackSmithKid|Gulley|Gully",str(o.get("NME","")),re.I)]}
+        result.append(entry)
+    return {"rom":str(rom),"stage_assets":len(result),"debug_warpable":sum(x["debug_warpable"] for x in result),
+            "entry_points":sum(len(x["entries"]) for x in result if x["debug_warpable"]),
+            "course_counts":dict(courses),"scenes":result}
+
+def stage_package():
+    rows={}
+    for line in (STAGE/"SHA256SUMS").read_text().splitlines():
+        h,n=line.split();rows[n]=h
+    assert set(rows)=={"ALBW.exe","albw","albw.ssmap","SDL3.dll"}
+    for n,h in rows.items(): assert digest(STAGE/n)==h,n
+    return rows
+
+def fixture(case_dir, source):
+    # Complete independent archive. No game process ever opens the live data directory.
+    data=case_dir/"profile"
+    p=data/"config/albw-port/layout.cfg";p.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copy2(source/"config/albw-port/layout.cfg",p)
+    # Preserve owner volume in fixture; test process is also explicitly muted.
+    assert re.search(r"(?m)^volume\s+\d+",p.read_text())
+    shutil.copytree(source/"share/albw-port/save",data/"share/albw-port/save",dirs_exist_ok=True)
+    assert (data/"share/albw-port/save/savedata.format").is_file()
+    assert (data/"share/albw-port/save/savedata/SaveCommon.bin").is_file()
+    return data
+
+def read_image(path):
+    # Native raw P7 PAM / P6 PPM, no Pillow dependency.
+    with path.open("rb") as f:
+        magic=f.readline().strip()
+        if magic==b"P7":
+            fields={}
+            while True:
+                line=f.readline()
+                if line.strip()==b"ENDHDR":break
+                if not line:raise ValueError("bad PAM")
+                k,v=line.split(None,1);fields[k]=v
+            w,h,d=(int(fields[k]) for k in (b"WIDTH",b"HEIGHT",b"DEPTH"))
+        elif magic==b"P6":
+            w,h=map(int,f.readline().split());assert f.readline().strip()==b"255";d=3
+        else:raise ValueError("bad image magic")
+        if not (1<=w<=8192 and 1<=h<=8192 and d in (3,4)):raise ValueError("bad dimensions")
+        raw=f.read();assert len(raw)==w*h*d
+        return w,h,d,raw
+
+def png(path,w,h,d,raw):
+    def chunk(tag,b):
+        return struct.pack(">I",len(b))+tag+b+struct.pack(">I",zlib.crc32(tag+b)&0xffffffff)
+    scan=b"".join(b"\0"+raw[y*w*d:(y+1)*w*d] for y in range(h))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">2I5B",w,h,8,2 if d==3 else 6,0,0,0))
+                     +chunk(b"IDAT",zlib.compress(scan,6))+chunk(b"IEND",b""))
+
+def image_metrics(raw,d,w,h):
+    rgb=collections.Counter(raw[i:i+3] for i in range(0,len(raw),d))
+    color,count=rgb.most_common(1)[0]
+    return {"width":w,"height":h,"unique_rgb":len(rgb),"dominant_rgb":list(color),
+        "dominant_fraction":round(count/(w*h),6),"sha256":hashlib.sha256(raw).hexdigest(),
+        "alpha_occupied":sum(raw[i]!=0 for i in range(3,len(raw),4)) if d==4 else None}
+
+def parse_log(log, scene, view, rc):
+    expected=(scene["course_id"],scene["room"]-1)
+    route = list(re.finditer(r"route: f=(\d+) course (-?\d+) scene (-?\d+) \(file (\d+)\)",log))
+    last=route[-1] if route else None
+    actual=(int(last[2]),int(last[3])) if last else None
+    # Use the last actor dump, not a static spawn list or actor pointer identities.
+    actors=[{"name":m[1],"position":[float(m[i]) for i in (2,3,4)]}
+        for m in re.finditer(r"(?m)^actor 0x[0-9a-f]+\s+(\S+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)",log,re.I)]
+    models=sorted(set(re.findall(r'h3d-models-bt:.*? name "([^"]+)"',log)))
+    stereo=list(re.finditer(r"DVR_NATIVE_STEREO: frame=(\d+) pairs=(\d+) missing=(\d+)",log))
+    hud=list(re.finditer(r"DVR_HUD_OFFLINE: frame=(\d+) ok=(\d+) layouts=(\d+)/(\d+) rejected=(\d+)",log))
+    last_hud=hud[-1] if hud else None
+    camera=list(re.finditer(r"DVR_SWEEP_CAMERA: f=(\d+).*",log))
+    vis=re.findall(r"DVR_SWEEP_VISIBILITY: .*",log)
+    # Newer draw-only visibility snapshots include their actual frame.
+    # Require a snapshot after the requested sweep camera starts.
+    modern_vis=re.findall(r"DVR_VIEW_VISIBILITY: f=(\d+).*",log)
+    if modern_vis:
+        vis=[m[0] for m in re.finditer(r"DVR_VIEW_VISIBILITY: f=(\d+).*",log)
+             if int(m[1])>=CAMERA_START]
+    draws=re.findall(r"DVR_SWEEP_DRAW: .*",log)
+    requested=bool(re.search(r"route: scene: course .*: requested",log))
+    failures=[]
+    if rc!=0:failures.append("process_exit")
+    if actual!=expected or not requested:failures.append("scene_not_confirmed")
+    if not stereo or int(stereo[-1][3]):failures.append("stereo_missing")
+    if view!="authored" and (not camera or int(camera[-1][1])<CAMERA_START):failures.append("camera_hook_unverified")
+    if view!="authored" and not vis:failures.append("visibility_hook_unverified")
+    if view!="authored" and not draws:failures.append("draw_inventory_missing")
+    if re.search(r"(?im)^.*(?:SIGSEGV|access violation|fatal error|route: FAILED)",log):failures.append("runtime_error")
+    # Empty HUD can be correct (cutscene). Keep it an explicit review, not a blanket failure.
+    return {"actual":actual,"expected":expected,"scene_confirmed":actual==expected,
+        "last_scene_frame":int(last[1]) if last else None,"exit":rc,"actors":actors,
+        "named_models_seen":models,"fog_models_seen":[m for m in models if "fog" in m.lower()],
+        "camera_trace":camera[-3:] and [m[0] for m in camera[-3:]] or [],
+        "visibility_trace":vis[-3:],"draw_inventory_count":len(draws),
+        "stereo":list(map(int,stereo[-1].groups())) if stereo else None,
+        "hud":list(map(int,last_hud.groups())) if last_hud else None,
+        "failures":failures,"status":"fail" if failures else "smoke_pass",
+        "visual_review":{"actor_occlusion":"pending","material_seams":"pending","depth":"pending","fog_coverage":"pending","hud_readability":"pending"}}
+
+def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story):
+    key=scene["scene"]+"-p"+str(point)+"-"+mode+"-"+view+("-"+story if story else "")
+    # Replace only artifacts owned by this harness under this case key.
+    evidence=WORK/"evidence"/key;evidence.mkdir(parents=True,exist_ok=True)
+    scratch=WORK/"scratch";scratch.mkdir(exist_ok=True)
+    for n in ("albw.log","albw.log.1","dvr-native-left.pam","dvr-native-right.pam","dvr-hud-probe-0.pam","dvr-hud-probe-1.pam","dvr-hud-probe-2.pam","dvr-hud-probe-3.pam","shot_"+str(CAPTURE)+"_top.ppm","shot_"+str(CAPTURE)+"_bottom.ppm"):
+        (scratch/n).unlink(missing_ok=True)
+    temp_profile=tempfile.TemporaryDirectory(prefix="case-",dir=scratch)
+    data=fixture(Path(temp_profile.name),fixture_source)
+    env={k:v for k,v in os.environ.items() if not k.startswith(("ALBW_","DVR_"))}
+    env.update(ALBW_DATA_DIR=str(data),ALBW_NO_UPDATE_CHECK="1",ALBW_AUDIO="0",
+        ALBW_INTERP="0",ALBW_SPEED="0",ALBW_RENDER_SCALE="1",ALBW_DVR_NATIVE_STEREO="1",
+        ALBW_DVR_VR="1",ALBW_DVR_CAMERA="1",ALBW_DVR_HUD_OFFLINE_PROBE="1",
+        ALBW_DVR_HUD_TRACE="1",ALBW_DVR_FOG_PROBE="1",ALBW_H3D_MODELS="1",ALBW_H3D_MODELS_BT="1",
+        ALBW_DVR_FOG_COVERAGE="0",
+        ALBW_DVR_FOG_WORLD="1",ALBW_DVR_FULL_COURSE="1",
+        ALBW_DVR_NEIGHBOUR="1" if MODES[mode] else "0",
+        ALBW_NEIGHBOURS="1" if MODES[mode] else "0",ALBW_NEIGHBOUR_LOG="0",
+        ALBW_DVR_NEIGHBOUR_REACH="128",ALBW_NEIGHBOUR_MAX="12",
+        ALBW_PRESS="1800:A,2200:A,2700:A",
+        ALBW_ROUTE=f"at {BOOT};scene {scene['course_id']} {scene['room']} {point} 0;at {CAMERA_START-60};log;at {CAPTURE-4};log;actors;at {END};quit",
+        ALBW_DVR_SWEEP_DRAW_AT=str(CAPTURE-1),
+        ALBW_DVR_FOG_COLOR_AT=str(CAPTURE-1),
+        ALBW_DVR_NATIVE_DUMP_AT=str(CAPTURE),ALBW_SHOT=str(CAPTURE),
+        ALBW_SHOT_DIR=str(scratch),ALBW_PERF="2",ALBW_PERF_INTERVAL="2")
+    # Tree A/B control: both cases enable the same terrain system.
+    env["ALBW_DVR_TREE_LEGACY"]="1" if mode=="tree-legacy" else "0"
+    # Experiments have an explicit allowlist and per-case evidence, never
+    # implicitly inherit the owner's runtime environment.
+    for name in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH",
+                 "ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE"):
+        value=os.environ.get("DVR_SWEEP_"+name)
+        if value is not None:env[name]=value
+    if os.environ.get("DVR_SWEEP_TRANSITION_ROUTE"):
+        env["ALBW_ROUTE"]=os.environ["DVR_SWEEP_TRANSITION_ROUTE"]
+        env["ALBW_DVR_SWEEP_DRAW_AT"]=os.environ["DVR_SWEEP_TRANSITION_FRAMES"]
+    if story=="gulley-lead":
+        event="FieldLight_2B_BlackSmithKid_Lead_00"
+        env["ALBW_ROUTE"]=f"at {BOOT};scene {scene['course_id']} {scene['room']} {point} 0;at {CAMERA_START-60};log;event {event};at {CAPTURE-4};log;actors;at {END};quit"
+    if VIEWS[view] is not None:
+        env["ALBW_DVR_SWEEP_CAMERA"]=",".join(map(str,VIEWS[view]))
+        env["ALBW_DVR_SWEEP_FROM"]=str(CAMERA_START)
+    # Regression processes must not acquire the owner's physical gamepad.
+    for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
+                 "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
+                 "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"):
+        env[hint]="0"
+    # Keep driver selection explicit when running on a separate desktop.
+    if os.environ.get("DVR_SWEEP_ISOLATED_DRIVER"):
+        env["SDL_VIDEO_DRIVER"]=os.environ["DVR_SWEEP_ISOLATED_DRIVER"]
+    start=time.monotonic(); started_ns=time.time_ns()
+    with (scratch/"launch.log").open("wb") as out:
+        proc=subprocess.Popen([str(STAGE/"ALBW.exe"),"--system-gl","--rom",str(rom)],cwd=scratch,env=env,stdout=out,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,"BELOW_NORMAL_PRIORITY_CLASS",0))
+        try:rc=proc.wait(timeout=75)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=out,stderr=subprocess.STDOUT,check=False)
+            rc=124
+            proc.wait(timeout=10)
+    # The Windows GUI loader can log beside its executable; always use the most
+    # recent log from this run. The runner owns the staged launch, not active.
+    logs=[p for p in (scratch/"albw.log",data/"albw.log",STAGE/"albw.log",scratch/"launch.log") if p.exists() and p.stat().st_mtime_ns>=started_ns-2000000000]
+    logpath=max(logs,key=lambda p:p.stat().st_mtime) if logs else None
+    log=logpath.read_text(errors="replace") if logpath else ""
+    if "DVR_NATIVE_STEREO" not in log:
+        for p in logs:
+            candidate=p.read_text(errors="replace")
+            if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
+    res=parse_log(log,scene,view,rc)
+    if story:
+        res["story"]=story
+        res["story_actor_present"]=any(re.search(r"BlacksmithKid|Gulley|Gully",a["name"],re.I) for a in res["actors"])
+        if not res["story_actor_present"]:
+            res["failures"].append("story_actor_not_observed");res["status"]="fail"
+    res.update(key=key,scene=scene["scene"],point=point,mode=mode,view=view,build=build,save_fixture=save_hash,seconds=round(time.monotonic()-start,3),images={})
+    res["render_options"]={k:v for k,v in env.items() if k in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH","ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE")}
+    res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
+    res["render_options"]["ALBW_DVR_TREE_LEGACY"]=env["ALBW_DVR_TREE_LEGACY"]
+    res["terrain_draw_models"]=dict(collections.Counter(re.findall(r"DVR_SWEEP_DRAW: .*?model=(fld_\S+) ",log)))
+    draw_frames={}
+    for f,name,mesh,material,instance in re.findall(r"DVR_SWEEP_DRAW: f=(\d+) model=(\S+) mesh=(\d+) material=(\d+) instance=(0x[0-9a-fA-F]+)",log):
+        draw_frames.setdefault(f,{}).setdefault(name,set()).add((mesh,material,instance))
+    res["draw_models_by_frame"]={f:{n:len(v) for n,v in names.items()} for f,names in draw_frames.items()}
+
+    res["terrain_load_events"]=[l for l in log.splitlines() if l.startswith("neighbours:") and (" load " in l or " unload " in l)]
+    res["world_residency"]=[dict(frame=int(f),course=int(c),scene=int(sc),resident=int(n),wanted=int(w),visible=int(v),arena_mib=float(m)) for f,c,sc,n,w,v,m in re.findall(r"DVR_WORLD_RESIDENCY: f=(\d+) course=(\d+) scene=(-?\d+) resident=(\d+) wanted=(\d+) visible_candidates=(\d+) arena_mib=([\d.]+)",log)][-40:]
+    res["fog_world"]=[l for l in log.splitlines() if l.startswith("DVR_FOG_WORLD:")]
+    res["fog_raster"]=[l for l in log.splitlines() if l.startswith("DVR_FOG_RASTER:")]
+    res["fog_contribution"]=[l for l in log.splitlines() if l.startswith(("DVR_FOG_COLOR:","DVR_FOG_EXTENSION_COLOR:"))]
+    res["world_submit"]=[l for l in log.splitlines() if l.startswith("DVR_WORLD_SUBMIT:")][-20:]
+    res["draw_capacity"]=[l for l in log.splitlines() if l.startswith("DVR_DRAW_CAPACITY:")][-20:]
+    res["world_assets"]=[l for l in log.splitlines() if l.startswith("DVR_WORLD_ASSET:")]
+    res["view_visibility"]=[l for l in log.splitlines() if l.startswith("DVR_VIEW_VISIBILITY:")][-20:]
+
+
+    # Save compact evidence; raw captures and logs are overwritten, not accumulated.
+    for name in ("dvr-native-left.pam","dvr-native-right.pam",f"shot_{CAPTURE}_top.ppm"):
+        src=scratch/name
+        if not src.exists():continue
+        w,h,d,raw=read_image(src)
+        dst=evidence/(Path(name).stem+".png")
+        png(dst,w,h,d,raw)
+        res["images"][name]=image_metrics(raw,d,w,h)
+    if len(res["images"])<2:
+        res["failures"].append("capture_missing");res["status"]="fail"
+    if any(x["unique_rgb"]<8 for x in res["images"].values()):
+        res["failures"].append("nearly_blank_capture");res["status"]="fail"
+    # Bounded log slice, with exact scene/actor/fog/camera evidence.
+    relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_SWEEP_CAMERA:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
+    if res["failures"]:
+        relevant+=["--- final log tail ---"]+log.splitlines()[-40:]
+    (evidence/"trace.txt").write_text("\n".join(relevant[-5000:]),encoding="utf-8")
+    atomic_json(evidence/"result.json",res)
+    print(key,res["status"],"actors",len(res["actors"]),"images",len(res["images"]),"failures",res["failures"],flush=True)
+    temp_profile.cleanup()
+    return res
+
+def report(inventory):
+    cases=[json.loads(p.read_text()) for p in sorted((WORK/"evidence").glob("*/result.json"))]
+    passed={r["scene"] for r in cases if r["status"]=="smoke_pass" and not r.get("story")}
+    groups=collections.defaultdict(dict)
+    for r in cases:
+        identity=(r["scene"],r["point"],r["view"],r.get("story"),
+                  json.dumps(r["build"],sort_keys=True),json.dumps(r["save_fixture"],sort_keys=True))
+        groups[identity][r["mode"]]=r
+    pairs=[]
+    for key,modes in groups.items():
+        if not {"reference","neighbours"}<=set(modes):continue
+        a,b=modes["reference"],modes["neighbours"]
+        actors=lambda r:collections.Counter((v["name"],tuple(v["position"])) for v in r["actors"])
+        aa,bb=actors(a),actors(b)
+        im=lambda r:{k:v["sha256"] for k,v in r["images"].items()}
+        pairs.append(dict(scene=key[0],point=key[1],view=key[2],story=key[3],
+            case_keys=[a["key"],b["key"]],same_actors=aa==bb,same_images=im(a)==im(b),
+            actor_only_reference=[dict(name=n,pos=p,count=c) for (n,p),c in (aa-bb).items()],
+            actor_only_neighbours=[dict(name=n,pos=p,count=c) for (n,p),c in (bb-aa).items()],
+            both_smoke_pass=a["status"]==b["status"]=="smoke_pass",visual_compatibility="not_certified"))
+    summary=dict(stage_assets=inventory["stage_assets"],debug_warpable=inventory["debug_warpable"],
+        declared_entry_points=inventory["entry_points"],historical_evidence=len(cases),
+        smoke_passes=sum(r["status"]=="smoke_pass" for r in cases),
+        failed_or_blocked_cases=[dict(key=r["key"],failures=r["failures"]) for r in cases if r["status"]!="smoke_pass"],
+        scenes_with_any_smoke_pass=len(passed),
+        unexercised_debug_scenes=[x["scene"] for x in inventory["scenes"] if x["debug_warpable"] and x["scene"] not in passed],
+        paired_comparisons=pairs,visual_acceptance="pending for every case until reviewed",
+        scope="Historical evidence, not a current-build certification. Pairs require identical build and fixture.")
+    atomic_json(WORK/"compatibility-matrix.json",summary)
+    print("Evidence:",len(cases),"cases;",len(passed),"of",inventory["debug_warpable"],"rooms have a smoke pass;",len(pairs),"paired comparisons")
+    for p in pairs:print(p["scene"],p["point"],p["view"],p["story"] or "", "same actors",p["same_actors"],"same images",p["same_images"],"both smoke",p["both_smoke_pass"])
+    return summary
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--rom",type=Path,default=ROM)
+    ap.add_argument("--fixture-source",type=Path,default=PROFILE)
+    ap.add_argument("--story",choices=["gulley-lead"])
+    ap.add_argument("--catalog",action="store_true")
+    ap.add_argument("--report",action="store_true")
+    ap.add_argument("--scenes",nargs="+",default=["FieldLight26","FieldLight27"])
+    ap.add_argument("--all",action="store_true")
+    ap.add_argument("--all-entries",action="store_true")
+    ap.add_argument("--modes",nargs="+",choices=MODES,default=["reference","neighbours"])
+    ap.add_argument("--views",nargs="+",choices=VIEWS,default=["authored"])
+    ap.add_argument("--limit",type=int,default=4)
+    ap.add_argument("--offset",type=int,default=0)
+    args=ap.parse_args()
+    WORK.mkdir(exist_ok=True)
+    inventory=catalog(args.rom);atomic_json(WORK/"catalog.json",inventory)
+    print("Inventory",inventory["stage_assets"],"stage assets",inventory["debug_warpable"],"debug-table rooms",inventory["entry_points"],"declared entry points",flush=True)
+    if args.catalog:return 0
+    if args.report:report(inventory);return 0
+    if not 1<=args.limit<=RUN_MAX or args.offset<0:raise SystemExit("Bounded batch: 1..24 cases; offset >=0")
+    build=stage_package()
+    # Capture the identity of the actual input save archive for reproducibility.
+    save=args.fixture_source/"share/albw-port/save"
+    fixture_id={str(p.relative_to(save)):digest(p) for p in sorted(save.rglob("*")) if p.is_file()}
+    fixture_snapshot=WORK/"fixture-snapshot"
+    fixture_snapshot.mkdir(exist_ok=True)
+    # The run loop uses a private immutable snapshot, not repeated reads of
+    # the owner's save as the batch executes.
+    snapshot_owner=tempfile.TemporaryDirectory(prefix="batch-",dir=fixture_snapshot)
+    snapshot=fixture(Path(snapshot_owner.name),args.fixture_source)
+    copied={str(p.relative_to(snapshot/"share/albw-port/save")):digest(p)
+            for p in sorted((snapshot/"share/albw-port/save").rglob("*")) if p.is_file()}
+    if copied!=fixture_id:raise SystemExit("Fixture changed during snapshot; rerun with a stable copied profile.")
+    chosen=[x for x in inventory["scenes"] if x["debug_warpable"] and (args.all or x["scene"] in args.scenes)]
+    if not chosen:raise SystemExit("No debug-warpable scenes matched")
+    if args.story and any(x["scene"]!="FieldLight26" for x in chosen):
+        raise SystemExit("gulley-lead is a FieldLight26 event case, not a generic scene test.")
+    chosen.sort(key=lambda s:(s["course_id"],s["room"]))
+    cases=[]
+    for scene in chosen:
+        points=list(dict.fromkeys(x["point"] for x in scene["entries"])) or [0]
+        if not args.all_entries:points=points[:1]
+        for point,mode,view in itertools.product(points,args.modes,args.views):cases.append((scene,point,mode,view))
+    print("Selected",len(cases),"cases, batch",args.offset,"to",min(len(cases),args.offset+args.limit),flush=True)
+    results=[]
+    for scene,point,mode,view in cases[args.offset:args.offset+args.limit]:
+        if sum(p.stat().st_size for p in (WORK/"evidence").rglob("*") if p.is_file())>EVIDENCE_CAP:
+            raise SystemExit("Evidence budget reached; archive selected results before continuing.")
+        results.append(run_case(scene,point,mode,view,args.rom,build,fixture_id,snapshot,args.story))
+        atomic_json(WORK/"latest-batch.json",{"total_cases":len(cases),"offset":args.offset,"completed":len(results),"results":results})
+    snapshot_owner.cleanup()
+    print("Batch",len(results),"cases",sum(x["status"]=="smoke_pass" for x in results),"smoke passes; visual review not certified",flush=True)
+
+    report(inventory)
+    return 0 if all(r["status"]=="smoke_pass" for r in results) else 1
+
+if __name__=="__main__":sys.exit(main())

@@ -1,0 +1,84 @@
+# DioramaVR scene/material compatibility suite
+
+Checkpoint: 2026-12-13. This is a regression harness, not a certification of all scenes.
+
+## Inputs and commands
+
+On Exarig, from B:\DioramaVR\albw-native:
+
+```powershell
+python tools/dvr_scene_sweep.py --catalog
+python tools/dvr_scene_sweep.py --report
+python tools/dvr_scene_sweep.py --scenes FieldLight26 FieldLight27 --modes reference neighbours
+python tools/dvr_scene_sweep.py --all --limit 24 --offset 0
+python tools/dvr_scene_sweep.py --all --all-entries --limit 24 --offset 0
+```
+
+Once the source-only camera hook has been compiled, packaged and validated:
+
+```powershell
+python tools/dvr_scene_sweep.py --scenes FieldLight26 FieldLight27 --modes reference neighbours --views authored low high wide side reverse --limit 24
+python tools/dvr_scene_sweep.py --scenes FieldLight26 --story gulley-lead --fixture-source B:/DioramaVR/native-stock-data
+```
+
+The second story command is currently a known fixture-blocked case, not a working reproduction. Use an earlier clean opening/lead-sequence fixture, preferably a deterministic native event route before flags change. The existing tools/overnight/route_press.txt, tools/route_vane.sh, tools/event_sweep.py and native/SCRIPTED_EVENTS.md are the original test machinery. FieldLight26 has the scripted entries FieldLight_2B_BlackSmithKid_Lead_00, Lead_E, Lead_S, Lead_SE. FieldLight27 has the preceding lead sequence. FieldLight25 contains the blacksmith-child object and workshop-area event.
+
+The script uses the verified fixed native-dev-builds/staged package and a frozen copy of the owner's complete save archive. Each case starts from an independent temporary profile, with audio disabled. It never launches the active profile. All tests are serial, at most 24 cases per invocation, with a 75-second timeout per process and a fixed scratch directory. Evidence is capped at 96 MiB; retain selected failing evidence and archive prior batches before crossing that budget. No versioned executable directories.
+
+Reference means the SAME staged revision with neighbouring terrain disabled; it is not the stock 3DS renderer, an original emulator capture, or the accepted v2 rollback. Build and fixture hashes are recorded and paired comparisons require both to match. The currently installed build was not changed in this task.
+
+## Inventory and evidence
+
+B:\DioramaVR\native-scene-sweep\catalog.json: 295 stage assets, 222 room numbers exposed by the native debug table, 1,276 declared entry points (including conditional points). The remaining 73 assets include EnemyAttackL/M/S challenge layouts and FieldDark41-43; require explicit native entry routes, not invented course IDs. Catalogue is not proof of reachability. Test all point IDs, story branches, vertical floors and natural transitions; one warp per room is only the first smoke layer.
+
+B:\DioramaVR\native-scene-sweep\compatibility-matrix.json: latest evidence per case key, historical build/fixture hashes, unexercised scenes and paired actor/image comparisons.
+B:\DioramaVR\native-scene-sweep\evidence\: individual result.json, bounded trace, left/right native image and top-screen image. Never treat screenshot hash inequality alone as a seam error.
+B:\DioramaVR\native-scene-sweep\material-audit.tsv: static model/material inventory plus boundary-risk measurements.
+
+## Acceptance checklist
+
+* Simulation: requested room/entry verified from actual scene manager; settled player position; no crash/hang, all native stereo pairs present; natural transitions and story state tested separately.
+* Camera: authored view and deterministic low/high/wide/side/reverse views; exact pose parameters logged; matching union-of-eye visibility. Offline 90-degree symmetric optical frustum is a reproducible geometry test, not an exact CV1 optics or latency test.
+* Geometry: preserve native indexed/list traversal; no missing faces, clear-colour cracks, repeated LODs, disconnected tree parts, warped ground, incorrect overlap, clipping at map seams or floor loss.
+* Actors: live profile and world-position inventory, including scripted NPCs; distinguish actual placement from a render-only occluder. Compare reference/neighbour variants with identical fixture and camera. Story actor absent means fixture failure, NOT compatibility success.
+* Materials: identify actual model/mesh/material and instance matrix at capture. Respect alpha-test, transparency, winding, culling, texture coordinates, skinning, depth comparisons and writes. Check sides and undersides; authored one-sided surfaces may need new geometry or specific material treatment, not indiscriminate double-sided rendering.
+* Fog: exact named fog draw, raster coverage, texture motion and blend; PICA depth fog unaffected. Full eye viewport, no original LCD-shaped rectangle.
+* HUD: nontransparent export pixels, valid stereo compositor payload, controls and legibility; layout counts alone insufficient.
+* Depth/latency: real depth and stable stereo, no extra game simulation or queues; no synchronous per-frame probes. Physical headset acceptance and latency measurements separate.
+
+Automated smoke gates currently cover verified scene ID, process exit, stereo pairs, capture presence and basic nonblank content. Visual seam/actor occlusion/fog/HUD/depth review remains explicitly pending. New angle cases also require camera/visibility/draw-inventory traces. Add GPU coverage/depth metrics and geometry-intersection checks before claiming automatic visual acceptance.
+
+## Executed results
+
+The existing staged package (same native build as active) passed 4 ordinary authored-camera smoke cases: FieldLight26 point 0 and FieldLight27 point 1, each with reference and neighbours modes. Each had 4,200/4,200 native stereo pairs, 5/5 HUD layouts in the final sample, no rejected layouts, and 3 captures. Actor inventories were exactly identical (27 actors in FieldLight26, 41 in FieldLight27) and the captured image hashes matched exactly within each reference/neighbour pair. This does not show the widened/orbited VR view.
+
+Both explicit gulley-lead attempts using native-stock-data reached FieldLight26 and finished, but neither had the required named story actor. Recorded as failures, not visual passes. Reproduce the real lead sequence or capture an appropriately timed independent fixture. Current smoke coverage 2/222 room IDs, 6 total cases, 4 passes and 2 missing-story-actor failures. No assertion of complete coverage.
+
+## Read-only material audit
+
+Build the audit in WSL (one temporary executable, no ROM extraction or writes):
+
+```bash
+cd /mnt/b/DioramaVR/albw-native
+cc -O2 -Wall -Wextra -Inative/assets -Inative/runtime tools/dvr_material_audit.c native/assets/romfs.c native/assets/yaz0.c native/assets/sarc.c native/assets/bch.c native/assets/texture.c -lm -o /tmp/dvr-material-audit
+/tmp/dvr-material-audit '/mnt/c/Emulation/ROMs/3DS/00040000000EC400 The Legend of Zelda - A Link Between Worlds (Europe).cci' /mnt/b/DioramaVR/native-scene-sweep/material-audit.tsv
+```
+
+Executed: 3,144 BCHs inspected, 4,009 models, 16,516 material records, 17,061 meshes. Seven unsupported older BCH versions (4 in DungeonWind4 archive and 3 lighting assets); not a claim of exhaustive decoding of every ROM asset. Every one of the 73 registered standalone neighbour terrain models was inspected (849,575 triangle-list triangles). 4,426 small components cross a tile boundary, 2,506 selected by the existing per-mesh centre rule. 3,967 large retained triangles undergo vertex clamping; 428 nondegenerate triangles collapse to zero area in the idealized clamp model (prior to the runtime vertex encoding rounding). These are geometry hazards, not measured in-headset seam counts. 453 terrain meshes contain at least one flagged condition.
+
+FieldLight26: 52 boundary-crossing small components, 50 in m_o_TreeLight, 2 in m_shadow. FieldLight27: 79, 77 in m_o_TreeLight, 2 in m_shadow. FieldLight25: 215, 212 in m_o_TreeLight, 3 in m_shadow. No large-clamped triangles in those three terrain models. FieldLight28 m_o_groundA has 1 collapsed triangle. Worst concentrated collapse candidates: FieldLight18 m_o_water (72) and m_o_cliffA (27), FieldLight16 m_o_cliffA (27), m_o_grassA (20), m_o_water (15). Audit is static, not proof that Gulley's particular tree is a duplicated neighbour.
+
+## Next repair boundaries (not yet implemented)
+
+1. Replace destructive coordinate clamping of large terrain triangles with exact clipping that interpolates all vertex attributes (UVs, normals, colors, skinning as appropriate). Prefer scoped GPU clip distances or correct polygon clipping rather than resizing raw game index lists blindly.
+2. Classify small-object ownership across material/UV splits and reconcile overlapping native high/low terrain models; don't slice tree crowns from trunks/shadows. Preserve normal scene collision and actor scripts. Compare source model transforms before editing material flags.
+3. Investigate m_o_TreeLight foliage and m_shadow independently and inspect actual material/mesh draws at multiple angles. Avoid a blanket cull/depth override: preserve world depth, and repair missing geometry or correct only affected material families.
+4. Use deterministic story fixtures and exact actor position/geometry intersection evidence for Gulley's tree before moving any actor.
+
+## Source-only changes from this task
+
+native/sdk/gfx.c: offline, opt-in pitch/yaw/distance camera using native convergence anchor, stereo eye offset and native projection builder; same visibility packet calculation. Only active with ALBW_DVR_SWEEP_CAMERA and ALBW_DVR_NATIVE_STEREO, without an XR ring. ALBW_DVR_SWEEP_FROM controls activation. Emits DVR_SWEEP_CAMERA and DVR_SWEEP_VISIBILITY. Synthetic FOV is +/-45 degrees; not a live optical calibration.
+
+native/sdk/h3d.c: bounded DVR_SWEEP_DRAW trace at ALBW_DVR_SWEEP_DRAW_AT for exact model/mesh/material and original instance pose at capture; records producers, not proof of rasterization. The existing prior fog and inclination patches remain uncompiled on the Windows source tree. The Windows/WSL source trees are not yet synchronized for those or the new camera hook. Do not claim these changes are built, tested or deployed. Earlier combined remote sync/test and loader-edit calls were blocked by tool safety checks; do not use fallback to circumvent them. The prior math-test claim has no successful tool result recorded; rerun actual standalone unit tests before certifying it.
+
+No live executable or owner save changed. Build the next revision through the established bounded staging workflow, verify all imports, run targeted angle tests and compare evidence before deployment. Maintain existing accepted rollback, volume and f.lux behavior.

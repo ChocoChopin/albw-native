@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Bounded, same-build tree ownership A/B tests. No compilation/deployment."""
+import argparse
+import collections
+import ctypes
+import hashlib
+import json
+import msvcrt
+import os
+import re
+from pathlib import Path
+import shutil
+import struct
+import sys
+import tempfile
+import zlib
+
+import dvr_scene_sweep as sweep
+
+ROOT = sweep.ROOT
+WORK = ROOT / "native-tree-sweep"
+SOURCE = ROOT / "native-dev-builds/staged"
+PACKAGE = WORK / "package"
+CAP = 48 * 1024 * 1024
+NAMES = ("ALBW.exe", "albw", "albw.ssmap", "SDL3.dll")
+
+def verify_package(source):
+    # Prefer the installed, manifest-verified build; shared staging may be
+    # rewritten by the compilation thread during a compatibility run.
+    src_dir = ROOT / "native-vr-active" if source=="active" else SOURCE
+    if source=="active":
+        manifest=json.loads((src_dir/"installed-sha256.json").read_text())
+        build={name:manifest[name] for name in NAMES}
+        for name,h in build.items():
+            if sweep.digest(src_dir/name)!=h:
+                raise RuntimeError("Installed package changed during read: "+name)
+    else:
+        sweep.STAGE=src_dir
+        build=sweep.stage_package()
+    # Validate source identity and diagnostic support BEFORE replacing our
+    # single test snapshot. Both visibility trace generations are supported.
+    guest=(src_dir/"albw").read_bytes()
+    if hashlib.sha256(guest).hexdigest()!=build["albw"]:
+        raise RuntimeError("Source changed during marker check")
+    if any(marker not in guest for marker in
+           (b"DVR_TREE_OWNERSHIP:", b"ALBW_DVR_TREE_LEGACY",
+            b"DVR_SWEEP_CAMERA:", b"DVR_SWEEP_DRAW:")) or not any(
+           marker in guest for marker in
+           (b"DVR_SWEEP_VISIBILITY:",b"DVR_VIEW_VISIBILITY:")):
+        raise RuntimeError("Compiled tree/camera hooks not present")
+    PACKAGE.mkdir(exist_ok=True)
+    for name in NAMES:
+        src,dst=src_dir/name,PACKAGE/name
+        if not dst.exists() or sweep.digest(dst)!=build[name]:
+            tmp=dst.with_suffix(dst.suffix+".new")
+            shutil.copy2(src,tmp)
+            if sweep.digest(tmp)!=build[name]:
+                tmp.unlink()
+                raise RuntimeError("Source changed during package snapshot")
+            os.replace(tmp,dst)
+    sweep.STAGE=PACKAGE
+    for name,expected in build.items():
+        if sweep.digest(PACKAGE/name)!=expected:
+            raise RuntimeError("Package verification failed: "+name)
+    (PACKAGE/"SHA256SUMS").write_text("".join(
+        f"{build[name]}  {name}\n" for name in NAMES))
+    return build
+
+def decode_png(path):
+    # Runner writes only 8-bit RGB/RGBA, filter zero, non-interlaced PNG.
+    b = path.read_bytes()
+    assert b[:8] == b"\x89PNG\r\n\x1a\n"
+    chunks, i = [], 8
+    while i < len(b):
+        n, tag = struct.unpack_from(">I4s", b, i)
+        data = b[i+8:i+8+n]
+        if tag == b"IHDR":
+            w,h,depth,kind,comp,filt,inter = struct.unpack(">2I5B",data)
+            assert depth == 8 and kind in (2,6) and comp == filt == inter == 0
+        elif tag == b"IDAT":
+            chunks.append(data)
+        i += 12+n
+    d = 3 if kind == 2 else 4
+    rows = zlib.decompress(b"".join(chunks))
+    stride = w*d+1
+    assert len(rows) == stride*h
+    assert all(rows[y*stride] == 0 for y in range(h))
+    return w,h,d,b"".join(rows[y*stride+1:(y+1)*stride] for y in range(h))
+
+def compare_image(a,b):
+    w,h,d,p = decode_png(a)
+    w2,h2,d2,q = decode_png(b)
+    assert (w,h,d)==(w2,h2,d2)
+    n=0; delta=0; x0=w; y0=h; x1=y1=-1
+    for i in range(0,len(p),d):
+        if p[i:i+3]==q[i:i+3]:
+            continue
+        n+=1
+        delta+=sum(abs(p[i+j]-q[i+j]) for j in range(3))
+        x,y=(i//d)%w,(i//d)//w
+        x0=min(x,x0);y0=min(y,y0);x1=max(x,x1);y1=max(y,y1)
+    return dict(width=w,height=h,changed_pixels=n,fraction=n/(w*h),
+                mean_rgb_abs_delta=delta/(3*w*h),
+                changed_bbox=[x0,y0,x1,y1] if n else None)
+
+def actor_inventory(r):
+    return collections.Counter((a["name"],tuple(a["position"])) for a in r["actors"])
+
+def fixture_hashes(profile):
+    save = profile / "share/albw-port/save"
+    hashes = {str(p.relative_to(save)):sweep.digest(p)
+              for p in sorted(save.rglob("*")) if p.is_file()}
+    hashes["layout.cfg"] = sweep.digest(profile/"config/albw-port/layout.cfg")
+    return hashes
+
+def ownership_audit(lines):
+    path = ROOT/"native-scene-sweep/tree-topology-candidate.tsv"
+    if not path.is_file():
+        return dict(available=False, matched=0, mismatches=["candidate table unavailable"])
+    expected, degenerate = {}, {}
+    for line in path.read_text().splitlines():
+        t=line.split("\t")
+        if t[0]=="candidate":
+            k=(Path(t[1]).stem,t[2],t[3],t[4])
+            expected[k]=(int(t[7]),int(t[8]))
+        elif t[0]=="mesh" and t[6]=="1":
+            k=(Path(t[1]).stem,t[3],t[4],t[5])
+            degenerate[k]=int(t[10])
+    seen=set();bad=[];ignored=0
+    for line in lines:
+        m=re.search(r"area=(\S+) model=(\S+) mesh=(\d+) material=(\S+) kept=(\d+) dropped=(\d+)",line)
+        if not m:
+            bad.append(line);continue
+        k=tuple(m.groups()[:4]);a,b=map(int,m.groups()[4:])
+        if k in seen:continue
+        seen.add(k)
+        if k not in expected or k not in degenerate:
+            bad.append(dict(key=k,observed=[a,b],reason="missing candidate row"))
+            continue
+        c,d=expected[k];g=degenerate[k]
+        # The candidate edge audit excludes preexisting degenerate source
+        # triangles; the runtime counts all triangles, even zero-area ones.
+        if a<c or b<d or a+b!=c+d+g:
+            bad.append(dict(key=k,observed=[a,b],expected=[c,d],degenerate=g))
+        else:
+            ignored+=g
+    return dict(available=True,matched=len(seen)-len(bad),unique=len(seen),
+                source_degenerate_triangles=ignored,mismatches=bad,
+                candidate_sha256=sweep.digest(path))
+
+def capture_quality(r):
+    eyes=[r["images"].get("dvr-native-"+eye+".pam") for eye in ("left","right")]
+    fractions=[(im["alpha_occupied"]/(im["width"]*im["height"])
+                 if im and im["alpha_occupied"] is not None else 0) for im in eyes]
+    # This is a tree visual-review eligibility gate, not a universal
+    # rendering requirement. A legitimate sky view may have little coverage.
+    # It cannot be used to certify tree geometry.
+    return dict(eye_alpha_fractions=fractions,
+                adequate_tree_review=all(f>=.5 for f in fractions)
+                    and all(im and not (im["dominant_rgb"]==[0,0,0] and im["dominant_fraction"]>.5)
+                            for im in eyes))
+
+def run():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--scenes", nargs="+", default=["FieldLight25","FieldLight26","FieldLight27"])
+    ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
+    ap.add_argument("--limit", type=int, default=3, help="Maximum A/B pairs, 1..6")
+    ap.add_argument("--offset", type=int, default=0)
+    ap.add_argument("--fixture-source", type=Path, default=sweep.PROFILE)
+    ap.add_argument("--source", choices=("active","staged"), default="active")
+    args=ap.parse_args()
+    assert 1<=args.limit<=6 and args.offset>=0
+    session=ctypes.c_ulong()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session)) or session.value!=0:
+        raise RuntimeError("Tree tests require noninteractive Windows session 0")
+    WORK.mkdir(exist_ok=True)
+    with (WORK/"tree-sweep.lock").open("a+b") as lock:
+        lock.seek(0)
+        try: msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError: raise RuntimeError("Another tree sweep is active")
+        sweep.WORK=WORK
+        # Do not inherit experimental overrides from another thread.
+        for k in list(os.environ):
+            if k.startswith(("ALBW_","DVR_SWEEP_")): os.environ.pop(k)
+        build=verify_package(args.source)
+        inventory=sweep.catalog(sweep.ROM)
+        by_scene={s["scene"]:s for s in inventory["scenes"] if s["debug_warpable"]}
+        pairs=[]
+        jobs=[(by_scene[n],v) for n in args.scenes for v in args.views]
+        with tempfile.TemporaryDirectory(prefix="fixture-",dir=WORK) as tmp:
+            before=fixture_hashes(args.fixture_source)
+            fixture=sweep.fixture(Path(tmp),args.fixture_source)
+            hashes=fixture_hashes(fixture)
+            if before!=hashes or fixture_hashes(args.fixture_source)!=hashes:
+                raise RuntimeError("Save or layout changed during fixture snapshot")
+            for scene,view in jobs[args.offset:args.offset+args.limit]:
+                if sum(p.stat().st_size for p in (WORK/"evidence").rglob("*") if p.is_file())>CAP:
+                    raise RuntimeError("Tree evidence budget reached")
+                point=scene["entries"][0]["point"] if scene["entries"] else 0
+                a,b=(sweep.run_case(scene,point,mode,view,sweep.ROM,build,hashes,fixture,None)
+                     for mode in ("tree-legacy","neighbours"))
+                # An A/B test must actually reach the corrected loader, not
+                # merely report a camera trace or load the title screen.
+                checks={"both_smoke_pass":a["status"]==b["status"]=="smoke_pass",
+                        "same_actors":actor_inventory(a)==actor_inventory(b),
+                        "legacy_no_new_rule":not a["tree_ownership"],
+                        "new_rule_executed":bool(b["tree_ownership"]),
+                        "no_unsupported_tree":not any("unsupported" in x for x in b["tree_ownership"]),
+                        "same_pose":a["camera_trace"]==b["camera_trace"],
+                        "same_visibility":a["visibility_trace"]==b["visibility_trace"]}
+                options=lambda r:{k:v for k,v in r["render_options"].items() if k!="ALBW_DVR_TREE_LEGACY"}
+                checks["same_other_options"]=options(a)==options(b)
+                audit=ownership_audit(b["tree_ownership"])
+                checks["runtime_counts_match_candidate"]=audit["available"] and audit["matched"]>0 and not audit["mismatches"]
+                quality=[capture_quality(r) for r in (a,b)]
+                checks["capture_eligible_for_tree_review"]=all(q["adequate_tree_review"] for q in quality)
+                images={}
+                for key in set(a["images"])&set(b["images"]):
+                    name=Path(key).stem+".png"
+                    images[key]=compare_image(WORK/"evidence"/a["key"]/name,
+                                              WORK/"evidence"/b["key"]/name)
+                pair=dict(scene=scene["scene"],point=point,view=view,build=build,
+                          save_fixture=hashes,case_keys=[a["key"],b["key"]],checks=checks,
+                          images=images,visual_review="pending",
+                          legacy_failures=a["failures"],corrected_failures=b["failures"],
+                          corrected_ownership=b["tree_ownership"],
+                          ownership_audit=audit,capture_quality=quality)
+                sweep.atomic_json(WORK/"evidence"/b["key"]/"pair.json",pair)
+                pairs.append(pair)
+                sweep.atomic_json(WORK/"latest-pairs.json",pairs)
+                print(scene["scene"],view,json.dumps(checks),
+                      "changed_pixels",{n:v["changed_pixels"] for n,v in images.items()},flush=True)
+        return 0 if pairs and all(all(p["checks"].values()) for p in pairs) else 1
+
+if __name__=="__main__":
+    sys.exit(run())
