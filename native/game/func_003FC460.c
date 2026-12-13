@@ -2,6 +2,29 @@
  * one fix: the call to 003FC354 lost r3 and its 4 stack arguments (EU 003FC71C..003FC744).
  * Rest unchanged. Confidence: high. */
 #include "ghidra_types.h"
+#include <stdio.h>
+#include <string.h>
+extern char *getenv(const char *);
+
+extern long g_plat_frames;
+extern int dvr_tree_texture_payload(uintptr_t addr, uint32_t words, unsigned unit, uint32_t out[3], int *kind);
+
+/* Only exact standalone models with external textures. Report the actual
+ * successful dictionary lookup while its resource and texture are alive. */
+static void tree_bind_trace(int model, int file, unsigned material, unsigned unit,
+                            const char *wanted, uint32_t tex) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ALBW_DVR_TREE_BIND_TRACE"); on = e && !strcmp(e, "1"); }
+    if (!on || !tex) return;
+    const char *name = *(const char **)(model + 0x84);
+    if (!name || (strcmp(name,"TreeLight") && strcmp(name,"TreeDark") && strcmp(name,"TreeApple"))) return;
+    const char *actual = *(const char **)(tex + 0x1c);
+    uint32_t blob = *(uint32_t *)(tex + unit * 8), data[3];
+    int kind, count = dvr_tree_texture_payload(blob,*(uint32_t *)(tex+unit*8+4),unit,data,&kind);
+    fprintf(stderr,"DVR_TREE_TEX_BIND: f=%ld model=%s res=%#x material=%u unit=%u wanted=%s actual=%s tex=%#x file=%#x hdr=%#x blob=%#x payload=%d ops=%d addr=%#x size=%#x fmt=%#x\n",
+            g_plat_frames,name,(unsigned)model,material,unit,wanted,actual?actual:"?",tex,
+            (unsigned)file,*(uint32_t *)(file+0x2c),blob,kind,count,data[0],data[1],data[2]);
+}
 
 extern int func_00103CBC(char *param_1);
 extern int func_0010FBAC(uint *param_1,uint *param_2);
@@ -119,6 +142,8 @@ LAB_003fc5b0:
           else {
             iVar11 = iVar11 + 1;
             *piVar8 = *(int *)(*(int *)(*(int *)(param_2 + 0x30) + 0x24) + uVar3 * 4);
+            tree_bind_trace(param_1,param_2,(unsigned)(piVar9-*(int **)(param_1+0x34))/0xb,
+                            uVar2,(const char *)puVar6,(uint32_t)*piVar8);
           }
         }
         iVar1 = *piVar8;

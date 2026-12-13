@@ -356,7 +356,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                  "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY",
                  "ALBW_DVR_AUTHORED_SCENERY","ALBW_DVR_SHADOW_LEGACY","ALBW_DVR_SCENERY_BATCH",
                  "ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM",
-                 "ALBW_DVR_SHADOW_RECEIVER","ALBW_DVR_SHADOW_PROBE_AT"):
+                 "ALBW_DVR_SHADOW_RECEIVER","ALBW_DVR_SHADOW_PROBE_AT","ALBW_DVR_TREE_BIND_TRACE"):
         value=os.environ.get("DVR_SWEEP_"+name)
         if value is not None:env[name]=value
     if os.environ.get("DVR_SWEEP_TRANSITION_ROUTE"):
@@ -442,7 +442,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["render_options"]={k:v for k,v in env.items() if k in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH","ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE")}
     for name in ("ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM","ALBW_DVR_SWEEP_TARGET",
                  "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY",
-                 "ALBW_DVR_AUTHORED_SCENERY","ALBW_DVR_SCENERY_BATCH"):
+                 "ALBW_DVR_AUTHORED_SCENERY","ALBW_DVR_SCENERY_BATCH","ALBW_DVR_TREE_BIND_TRACE"):
         if name in env:res["render_options"][name]=env[name]
     res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
     res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
@@ -452,6 +452,10 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["tree_instance_receipts"]=[l for l in log.splitlines() if l.startswith("DVR_SCENERY_TREE_INSTANCE:")]
     # Preserve early tree draws even when the bounded text trace drops them.
     res["tree_draw_receipts"]=[l for l in log.splitlines() if re.match(r"^DVR_SWEEP_DRAW: f=\d+ model=Tree\S+ ",l)]
+    res["tree_texture_receipts"]=[l for l in log.splitlines() if l.startswith(("DVR_TREE_COMMON:","DVR_TREE_TEX_BIND:","DVR_TREE_TEX_DRAW:"))]
+    res["authored_stage_receipts"]=[l for l in log.splitlines() if l.startswith("DVR_AUTHORED_STAGE:")]
+    res["route_scene_receipts"]=[l for l in log.splitlines() if re.match(r"^route: f=\d+ course -?\d+ scene -?\d+ \(file \d+\)",l)]
+    res["tree_resource_failures"]=[l for l in log.splitlines() if l.startswith(("DVR_SCENERY_MISSING:","DVR_SCENERY_RESOURCE:"))]
     res["draw_probe_frames"]=env.get("ALBW_DVR_SWEEP_DRAW_AT","")
     res["tree_scenery"]=[dict(frame=int(f),course=int(c),scene=int(s),offscreen_records=int(n),total_offscreen_records=int(t),boundary_reuses=int(b))
         for f,c,s,n,t,b in re.findall(r"(?m)^DVR_SCENERY_TREE: f=(\d+) course=(\d+) scene=(\d+) area_offscreen_records=(\d+) total_offscreen_records=(\d+) boundary_reuses=(\d+)$",log)]

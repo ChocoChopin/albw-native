@@ -7,6 +7,10 @@
  * The ARM: every string pick is `add r0, pc, #..; b 004AC584` (store + exit of the switch).
  * Confidence: high (instruction-level). */
 #include "ghidra_types.h"
+#include <stdio.h>
+#include <string.h>
+extern char *getenv(const char *);
+extern long g_plat_frames;
 
 extern int func_00100118(int param_1,undefined *param_2,int param_3,int param_4);
 extern int func_0010CEE0(undefined4 param_1,int *param_2,undefined4 param_3);
@@ -412,6 +416,18 @@ LAB_004ac618:
       local_42 = 7;
       puVar9 = func_00504D48(*DAT_004ac7c0,(int)&iStack_78);
       *local_28 = puVar9;
+      /* Identify the actual common resource for this course lifetime. The
+       * binder consumes its ResFile at resource+0xc4, not the resource handle. */
+      if (puVar9) {
+        const char *trace = getenv("ALBW_DVR_TREE_BIND_TRACE");
+        if (trace && !strcmp(trace,"1") && local_8c &&
+                (!strcmp(local_8c,s_Course_fld_o_Common_bch_004ac4a4) ||
+                 !strcmp(local_8c,s_Course_fld_u_Common_bch_004ac4d8))) {
+          uint32_t file = *(uint32_t *)((char *)puVar9 + 0xc4);
+          fprintf(stderr,"DVR_TREE_COMMON: f=%ld path=%s file=%#x hdr=%#x\n",
+                  g_plat_frames,local_8c,file,file?*(uint32_t *)(file+0x2c):0);
+        }
+      }
     }
   }
   return puVar9;
