@@ -24,7 +24,7 @@ PACKAGE = WORK / "package"
 CAP = 48 * 1024 * 1024
 NAMES = ("ALBW.exe", "albw", "albw.ssmap", "SDL3.dll")
 
-def verify_package(source, experiment="ownership"):
+def verify_package(source, experiment="ownership", targeted=False):
     # Prefer the installed, manifest-verified build; shared staging may be
     # rewritten by the compilation thread during a compatibility run.
     src_dir = ROOT / "native-vr-active" if source=="active" else SOURCE
@@ -57,6 +57,9 @@ def verify_package(source, experiment="ownership"):
     if experiment=="gap" and any(marker not in guest for marker in
             (b"DVR_TREE_GAP_RESTORE:",b"ALBW_DVR_TREE_GAP_LEGACY")):
         raise RuntimeError("Package lacks isolated tree gap recovery")
+    if targeted and any(marker not in guest for marker in
+            (b"ALBW_DVR_SWEEP_TARGET",b"DVR_SWEEP_TARGET:")):
+        raise RuntimeError("Package lacks the explicit inspection camera")
     PACKAGE.mkdir(exist_ok=True)
     for name in NAMES:
         src,dst=src_dir/name,PACKAGE/name
@@ -236,7 +239,26 @@ def test_orphan_receipts():
     assert not check(gap,False)["passed"] and check([],False)["passed"]
     assert not check(gap+[gap[-1].replace("restored=192","restored=0")])["passed"]
     assert check(gap+gap)["restored_unique_faces"]==1776
-    print("PASS: nine orphan and six gap receipt cases; repeated loads do not inflate recovered geometry.")
+    # Camera provenance: test that a target cannot silently fall back to
+    # the ordinary camera and that different poses cannot share evidence.
+    c=sweep.inspection_camera("side",[-1,2.5,32.5],.5)
+    f=sweep.CAMERA_START
+    log=(f"DVR_SWEEP_CAMERA: f={f} pitch=-20.000 yaw=60.000 distance=0.500 convergence=15.5 ratio=1.0\n"
+         f"DVR_SWEEP_TARGET: f={f} xyz=-1.000000,2.500000,32.500000 distance=0.500000")
+    assert sweep.inspection_receipt(log,c)
+    assert not sweep.inspection_receipt(log.splitlines()[0],c)
+    assert not sweep.inspection_receipt(log.replace("32.500000","33.500000"),c)
+    assert not sweep.inspection_receipt(log.replace("distance=0.500 ","distance=1.500 "),c)
+    assert not sweep.inspection_receipt(log.replace(f"f={f}",f"f={f-1}"),c)
+    assert not sweep.inspection_receipt(log,sweep.inspection_camera("side",None,.5))
+    assert sweep.inspection_camera("side") is None
+    for view,target,distance in (("authored",[-1,2.5,32.5],.5),
+                                 ("side",[1,2],.5),("side",[1,2,float("nan")],.5),
+                                 ("side",[1,2,513],.5),("side",None,.34),("side",None,4.0)):
+        try:sweep.inspection_camera(view,target,distance)
+        except ValueError:pass
+        else:raise AssertionError("Invalid inspection camera accepted")
+    print("PASS: nine orphan and six gap receipt cases; explicit inspection camera validation and receipt checks.")
     return 0
 
 def capture_quality(r):
@@ -257,6 +279,8 @@ def run():
     ap.add_argument("--experiment", choices=("ownership","orphan","foliage","gap"), default="ownership")
     ap.add_argument("--scenes", nargs="+")
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
+    ap.add_argument("--target", type=float, nargs=3, metavar=("X","Y","Z"), help="Native world coordinates to inspect (one scene)")
+    ap.add_argument("--distance", type=float, help="Offline inspection distance in metres")
     ap.add_argument("--limit", type=int, default=3, help="Maximum A/B pairs, 1..6")
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--fixture-source", type=Path, default=sweep.PROFILE)
@@ -269,6 +293,10 @@ def run():
                      ["FieldLight25","FieldLight26","FieldLight27"])
     if args.experiment=="gap" and not set(args.scenes)<=GAP_SCENES.keys():
         ap.error("gap experiment requires one of the four verified owner scenes")
+    if args.target is not None and len(args.scenes)!=1:
+        ap.error("An explicit world-space target requires one scene")
+    try:cameras={v:sweep.inspection_camera(v,args.target,args.distance) for v in args.views}
+    except ValueError as e:ap.error(str(e))
     assert 1<=args.limit<=6 and args.offset>=0
     session=ctypes.c_ulong()
     if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session)) or session.value!=0:
@@ -282,7 +310,7 @@ def run():
         # Do not inherit experimental overrides from another thread.
         for k in list(os.environ):
             if k.startswith(("ALBW_","DVR_SWEEP_")): os.environ.pop(k)
-        build=verify_package(args.source,args.experiment)
+        build=verify_package(args.source,args.experiment,args.target is not None)
         inventory=sweep.catalog(sweep.ROM)
         by_scene={s["scene"]:s for s in inventory["scenes"] if s["debug_warpable"]}
         pairs=[]
@@ -301,7 +329,7 @@ def run():
                        "orphan":("orphan-legacy","orphan-restored"),
                        "foliage":("foliage-authored","foliage-twosided"),
                        "gap":("gap-legacy","gap-restored")}[args.experiment]
-                a,b=(sweep.run_case(scene,point,mode,view,sweep.ROM,build,hashes,fixture,None)
+                a,b=(sweep.run_case(scene,point,mode,view,sweep.ROM,build,hashes,fixture,None,cameras[view])
                      for mode in modes)
                 # An A/B test must actually reach the corrected loader, not
                 # merely report a camera trace or load the title screen.
@@ -310,6 +338,7 @@ def run():
                         "new_rule_executed":bool(b["tree_ownership"]),
                         "no_unsupported_tree":not any("unsupported" in x for x in b["tree_ownership"]),
                         "same_pose":a["camera_trace"]==b["camera_trace"],
+                        "inspection_camera_verified":all(r["inspection_camera_verified"] for r in (a,b)),
                         "same_visibility":a["visibility_trace"]==b["visibility_trace"]}
                 control={"ownership":"ALBW_DVR_TREE_LEGACY",
                          "orphan":"ALBW_DVR_TREE_ORPHAN_LEGACY",
@@ -376,6 +405,7 @@ def run():
                     images[key]=compare_image(WORK/"evidence"/a["key"]/name,
                                               WORK/"evidence"/b["key"]/name)
                 pair=dict(experiment=args.experiment,scene=scene["scene"],point=point,view=view,build=build,
+                          inspection_camera=cameras[view],
                           save_fixture=hashes,case_keys=[a["key"],b["key"]],checks=checks,
                           images=images,visual_review="pending",
                           legacy_failures=a["failures"],corrected_failures=b["failures"],
