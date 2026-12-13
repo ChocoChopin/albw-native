@@ -134,7 +134,7 @@ def bones(b,model):
             loc=tuple(tuple(sum(p[row][k]*loc[k][col] for k in range(3))+(p[row][3] if col==3 else 0) for col in range(4)) for row in range(3))
         world.append(loc)
     return world
-def decode(data,name,mesh_no,material):
+def decode(data,name,mesh_no,material,*,payload=None):
     b,cont,ver=relocated(data);tab,count=struct.unpack_from("<2I",b,cont)
     models=[u32(b,tab+4*i) for i in range(count)]
     model,=[o for o in models if cstr(b,u32(b,o+0x84))==name]
@@ -152,7 +152,7 @@ def decode(data,name,mesh_no,material):
     assert len(buffers)==1, "multiple vertex buffers unsupported"
     k=buffers[0];bh=r[0x205+3*k];comps=r[0x204+3*k]|(bh&65535)<<32
     base=r[0x203+3*k]&0xfffffff;stride=(bh>>16)&255
-    pos=None;o=0
+    pos=None;o=0;layout=[]
     for j in range(bh>>28):
         ci=(comps>>(4*j))&15
         if ci>=12:o+=4*(ci-11);continue
@@ -160,6 +160,7 @@ def decode(data,name,mesh_no,material):
         sem,typ,n,is_fixed=attrs[ci]
         if is_fixed:typ,n=3,4
         size=(1,1,2,4)[typ];o=(o+size-1)&~(size-1)
+        layout.append((sem,typ,n,is_fixed,o))
         if sem==0:
             assert not is_fixed and n>=3
             pos=(o,typ,n)
@@ -187,6 +188,22 @@ def decode(data,name,mesh_no,material):
             assert prim==0
             lists.append((regs[0x227],regs[0x228],bi))
     bone=bones(b,model);points={};tri=[];maxindex=-1
+    vertex_payload={}
+    if payload is not None:
+        # Only the audited static canonical tree path. Never silently use
+        # local normals for a skinned mesh or guess a fixed attribute.
+        assert not bone and all(bi==-1 for _,_,bi in lists)
+        assert not fixed and len(layout)==count
+        assert len({a[0] for a in layout})==count
+        s0=u.get(7,(0,0,0,0));s1=u.get(8,(0,0,0,0))
+        scales=(*s0,*s1[:3],1.,s1[3],1.,1.,1.,1.,1.,1.,1.)
+        payload["layout"]=[(sem,typ,n) for sem,typ,n,_,_ in layout]
+        payload["scales"]={str(sem):scales[sem] or 1. for sem,_,_,_,_ in layout}
+        payload["faces"]=[]
+        payload["mesh_flags"]=[b[off+2],b[off+6],b[off+7]]
+        payload["model_world"]=fp(b,model+4,12)
+        payload["layer"]=[i for i in range(4) if u32(b,model+0x48+8*i)<=off<u32(b,model+0x4c+8*i)]
+
     for addr,num,bi in lists:
         assert num%3==0 and bi<len(bone)
         idx=struct.unpack_from("<"+("H" if addr>>31 else "B")*num,b,addr&0xfffffff)
@@ -198,7 +215,19 @@ def decode(data,name,mesh_no,material):
                 if bi>=0:p=tuple(f32(dot(row[:3],p)+row[3]) for row in bone[bi])
                 assert all(math.isfinite(v) for v in p)
                 points[i,bi]=p
-        for k in range(0,num,3):tri.append(tuple(points[i,bi] for i in idx[k:k+3]))
+                if payload is not None:
+                    attrs={}
+                    for sem,ty,n,_,at in layout:
+                        if sem==0:continue
+                        raw=struct.unpack_from("<"+("b","B","h","f")[ty]*n,b,base+stride*i+at)
+                        decoded=tuple(f32(x*(scales[sem] or 1.)) for x in raw)
+                        assert all(math.isfinite(x) for x in decoded)
+                        attrs[sem]=(raw,decoded)
+                    vertex_payload[i,bi]=attrs
+        for k in range(0,num,3):
+            tri.append(tuple(points[i,bi] for i in idx[k:k+3]))
+            if payload is not None:payload["faces"].append(tuple(vertex_payload[i,bi] for i in idx[k:k+3]))
+
     return tri,maxindex+1
 
 def normal_stats(tri):
