@@ -7,3 +7,9 @@ func_0026EB74   scene fog writer -> sdk/eft.c (fog registers translated to ROP_F
 func_001708A0   model element draw -> sdk/h3d_fog.c (its per-material fog words translated to ROP_FOG)
 func_0040A7EC   nw::snd SoundArchivePlayer::detail_SetupSoundImpl -> sdk/rumble_sfx.c (Wave 3C rumble SFX observer)
 func_0032259C   frame vtbl+0x78 swap -> sdk/render_early.c (runs the bound list and swaps this tick's slot before the vblank wait)
+
+func_004EF004   DVR defer native field stage retirement
+func_004EF06C   DVR drain retired field slot before reuse
+func_004EF64C   DVR protect retained archive heap from preloading
+func_004EF418   DVR preserve authored full scene requests
+func_004EFCE8   DVR release retained stage at shutdown
