@@ -2745,6 +2745,9 @@ static DvrGlSpatial g_dvr_spatial = {
 static uint64_t g_dvr_input_last,g_dvr_panel_dirty_ns;
 static int g_dvr_bottom,g_dvr_panel_held,g_dvr_mouse_relative;
 static int g_dvr_mouse_needs_release;
+/* A one-shot request from a fresh physical L2 edge. Neither panel
+ * visibility nor restored focus confers permission to grab the mouse. */
+static int g_dvr_mouse_request,g_dvr_l2_ready;
 static int g_dvr_reset_held,g_dvr_modifier_held,g_dvr_title_phase=-1;
 static int g_dvr_panel_initialized,g_dvr_panel_dirty,g_dvr_pointer_active;
 static uint32_t g_dvr_recenter_serial;
@@ -2817,11 +2820,12 @@ static void dvr_panel_flush(void){
     g_dvr_panel_dirty=0;
     for(int i=0;i<2;i++)fprintf(stderr,"DVR_PANEL_PLACEMENT: saved %s width=%.3f x=%.3f y=%.3f\n",dvr_panel_name(i),g_dvr_placement[i].width,g_dvr_placement[i].x,g_dvr_placement[i].y);
 }
-/* The VR mirror owns relative capture only while the lower panel is
- * active AND the game has keyboard focus. Alt-tab, Escape, layout edit
- * and switching to HUD release it. Never grab another application's
- * mouse, and keep the controller virtual stylus independent. */
+/* Only a deliberate L2 toggle into the lower panel may initiate relative
+ * capture. Alt-tab, Escape, layout edit and switching to HUD release it;
+ * focus regain or automatic panel selection must never reacquire it.
+ * The controller virtual stylus remains independent. */
 static void dvr_mouse_release(void){
+    g_dvr_mouse_request=0;
     if(g_dvr_mouse_relative){
         SDL_SetWindowRelativeMouseMode(win,false);
         g_dvr_mouse_relative=0;g_dvr_mouse_needs_release=1;
@@ -2832,7 +2836,9 @@ static void dvr_mouse_sync(int active){
     int want=active&&getenv("ALBW_DVR_RING_PID")&&win&&SDL_GetKeyboardFocus()==win&&
         !g_menu_open&&!g_layout_editing&&g_layout_edit.mode==LAYOUT_EDIT_NONE;
     if(!want){dvr_mouse_release();return;}
-    if(!g_dvr_mouse_relative&&SDL_SetWindowRelativeMouseMode(win,true)){
+    int request=g_dvr_mouse_request;
+    g_dvr_mouse_request=0;
+    if(request&&!g_dvr_mouse_relative&&SDL_SetWindowRelativeMouseMode(win,true)){
         g_dvr_mouse_relative=1;g_dvr_mouse_needs_release=1;
         fprintf(stderr,"DVR_PANEL_MOUSE: f=%ld capture=1\n",g_plat_frames);
     }
@@ -2841,7 +2847,7 @@ static void dvr_panel_switch(int bottom,const char *why){
     if(bottom==g_dvr_bottom)return;
     dvr_panel_flush();
     g_dvr_bottom=bottom;
-    if(!bottom)dvr_mouse_release();
+    dvr_mouse_release();
     g_dvr_pointer_active=0;
     fprintf(stderr,"DVR_PANEL_SWITCH: f=%ld panel=%s reason=%s\n",g_plat_frames,dvr_panel_name(bottom),why);
 }
@@ -2868,7 +2874,7 @@ void plat_dvr_controls_snapshot(uint32_t *packed,uint32_t *reset) {
 void plat_dvr_spatial_snapshot(DvrGlSpatial *out) {
     if (out) *out = g_dvr_spatial;
 }
-static void plat_dvr_camera_input(int field,DvrPadControl *p){
+static void plat_dvr_camera_input(int field,DvrPadControl *p,int have_pad){
     static int enabled=-1;
     if(enabled<0){
         const char *e=getenv("ALBW_DVR_CAMERA");
@@ -2880,7 +2886,11 @@ static void plat_dvr_camera_input(int field,DvrPadControl *p){
     g_dvr_input_last=now;
     dt=dvr_control_clamp(dt,0,.1f);
     if(getenv("ALBW_DVR_CONTROL_PROBE")&&getenv("ALBW_DVR_PANEL_TEST"))dt=1.f/60.f;
-    if(!field){if(g_dvr_modifier_held)dvr_panel_flush();g_dvr_modifier_held=0;return;}
+    if(!field){g_dvr_l2_ready=0;if(g_dvr_modifier_held)dvr_panel_flush();g_dvr_modifier_held=0;return;}
+    /* Do not treat a trigger already held on launch, controller
+     * reconnect or return from a menu as an intentional new press. */
+    int l2_edge=have_pad&&p->toggle&&g_dvr_l2_ready;
+    g_dvr_l2_ready=have_pad&&!p->toggle;
     if(dvr_panel_enabled()){
         dvr_panel_load();
         /* Boot briefly constructs Link before parking him off-world.
@@ -2899,7 +2909,10 @@ static void plat_dvr_camera_input(int field,DvrPadControl *p){
         }
         const bool *keys=SDL_GetKeyboardState(NULL);
         int held=p->toggle||(keys&&(keys[SDL_SCANCODE_F8]||keys[SDL_SCANCODE_TAB]));
-        if(held&&!g_dvr_panel_held)dvr_panel_switch(!g_dvr_bottom,"toggle");
+        if(held&&!g_dvr_panel_held){
+            dvr_panel_switch(!g_dvr_bottom,"toggle");
+            if(g_dvr_bottom&&l2_edge)g_dvr_mouse_request=1;
+        }
         g_dvr_panel_held=held;
     }
     float x=dvr_control_axis(p->x),y=dvr_control_axis(p->y);
@@ -3043,7 +3056,7 @@ int plat_poll(void) {
             if(f>=3260&&f<3320){dvr_pad.modifier=1;dvr_pad.x=.3f;dvr_pad.y=-.5f;dvr_pad.scale_up=1;}
             if(f>=3350&&f<3380){dvr_pad.x=-.6f;dvr_pad.y=.6f;}
         }
-        plat_dvr_camera_input(!replaying&&!g_menu_open,&dvr_pad);
+        plat_dvr_camera_input(!replaying&&!g_menu_open,&dvr_pad,dvr_have_pad);
         dvr_modal=!replaying&&!g_menu_open&&(dvr_title||g_dvr_bottom);
         if(dvr_have_pad&&!replaying&&!g_menu_open){
             if(dvr_pad.toggle)gp&=~KEY_ZL;
@@ -3057,8 +3070,8 @@ int plat_poll(void) {
             if(g_dvr_bottom||dvr_pad.modifier){in.cstick_x=0;in.cstick_y=0;}
         }
     }else{
-        input_dvr_control(&dvr_pad);
-        plat_dvr_camera_input(!replaying&&!g_menu_open,&dvr_pad);
+        dvr_have_pad=input_dvr_control(&dvr_pad);
+        plat_dvr_camera_input(!replaying&&!g_menu_open,&dvr_pad,dvr_have_pad);
     }
 
     /* touch: left mouse button on the bottom screen, wherever the layout draws it (separate: in
@@ -3093,8 +3106,8 @@ int plat_poll(void) {
     /* Physical lower-screen panel is a virtual stylus surface.
      * Native title/file-select A remains A until the pointer is moved.
      * Once in the field, A on the lower panel taps the visible cursor.
-     * A focused lower panel also owns the relative mouse; its cursor
-     * lives in the 320x240 guest touch surface, not the mirror window. */
+     * Relative mouse capture is opt-in on an L2 toggle into the panel;
+     * its cursor lives in the 320x240 guest touch surface. */
     if(dvr_panel_enabled()){
         dvr_mouse_sync(g_dvr_bottom&&dvr_modal&&!dvr_pad.modifier);
         if(g_dvr_bottom&&dvr_modal){
