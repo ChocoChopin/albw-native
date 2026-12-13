@@ -100,3 +100,37 @@ The draw gate also requires full-course VR, the primary 240x400 world target, th
 Runtime source commits 61383617, c02bb381, 3684dd6d and e583f17c implement the gate, per-layout state, producer tag and capture receipt. The isolated sweep uses python tools/dvr_tree_sweep.py --experiment foliage --scenes FieldLight25 FieldLight26 --views authored side --limit 4. It compares the same geometry policy, requires the actual capture-frame receipt in treatment and none in the control, checks actor/pose/visibility/model inventory consistency and applies the existing visual-review gate. The new independent ROM audit is python tools/dvr_tree_foliage_gate_audit.py. The authored material and layout checks are separate from actual textured output and headset acceptance.
 
 Executed the independent foliage gate audit at 840aa454: PASS over all 174 prior tree-mesh records. The 41 canonical records and seven noncanonical full-detail records with the same exact material/model classification passed the authored material and vertex-layout gates; 126 records were excluded. Negative cases cover standalone, low-detail, stump, course-mismatched material, v0x20 and submesh-list models. The first audit exposed an optional logic-op register absent in blend mode; corrected in 840aa454 and rerun successfully. A subsequent sweep self-test launch was rejected by the tool; no new gameplay comparison or sweep self-test result is claimed for this checkpoint.
+
+## Tree-first pass: standalone foliage and isolated border recovery
+
+Hyrule Castle exterior completion is deferred until the tree pass is accepted. The central castle geometry was inspected read-only; no castle runtime changes were made.
+
+The foliage tag now covers six exact v0x21 standalone model/material pairs with one submesh: TreeLight/mtTreeLight, TreeLight_Yellow/mtTreeLight, TreeDark/mtTreeDark, TreeDark_Red/mtTreeDark_Red, TreeDark_Yellow/mtTreeDark_Yellow, TreeApple/mtTreeApple. The existing full-course VR draw-state gate applies unchanged. The apple tree's original rigid submesh and bone palette are preserved, not converted to static geometry. Stumps remain excluded. The updated ROM audit passed over all 174 records: 41 canonical field, seven matching noncanonical full-detail field, 26 standalone records (six distinct models), 100 excluded. Submesh commands were checked for triangle-list counts, original skinning and palette counts, and absence of a replacement vertex layout. The scenery persistence allowlist now also includes the three actual underscore-bearing BCH color variant names, appended without renumbering existing saved kind values. Commits e24dbc63, c673dbbc, 829dd70d.
+
+The complete retained-coverage scan (fb63dc1b) independently reconciled all 41 canonical meshes and 1,060 dropped nondegenerate components (41,806 source faces) against retained oriented position keys at 1e-3 and nearby retained component bounds at 0.25 native units. Baseline before orphan recovery:
+
+| Classification | Components | Source triangles | Unmatched triangles |
+| --- | ---: | ---: | ---: |
+| Fully position covered | 228 | 5429 | 0 |
+| Partial position coverage | 124 | 10933 | 4744 |
+| Near different retained geometry | 422 | 18281 | 18281 |
+| Isolated inside registered world | 213 | 4517 | 4517 |
+| Isolated outside registered world | 73 | 2646 | 2646 |
+
+An independent inventory of all 73 registered high-detail terrain assets found exactly the original 41 tree-material meshes and no additional tree/stump material meshes. The initial recovery subset is deliberately conservative: 70 isolated components in six source meshes whose nominal owners are FieldLight3/31 or FieldDark3/31, all four owner terrain assets verified to have no tree/stump material meshes and no tree records in the prior selected audit. Each selected component has no retained geometry within the audit's padded 3D bounds, no matched retained face, no nearby dropped component from another source area, and exactly one nominal owner. The source face selection is whole nondegenerate welded components, not a reconstructed mesh.
+
+| Source | Components | Restored original triangles |
+| --- | ---: | ---: |
+| FieldDark12 | 8 | 336 |
+| FieldDark24 | 29 | 1248 |
+| FieldDark32 | 10 | 192 |
+| FieldLight11 | 3 | 36 |
+| FieldLight24 | 14 | 326 |
+| FieldLight32 | 6 | 63 |
+| Total | 70 | 2201 |
+
+Runtime commit 7fe4593a restores these exact original index triplets after the base component cut, with original asset lengths/FNV guards, exact model/mesh/material identity and the existing transactional preflight. The default full-course correction is separately reversible with ALBW_DVR_TREE_GAP_LEGACY=1. Cache policy revision is now 0x200 and includes the new legacy switch. DVR_TREE_GAP_RESTORE receipts are independent of the earlier Dark26 recovery. The combined targeted repairs restore 2,579 source triangles in the audited selections.
+
+Executed python tools/dvr_tree_gap_recovery.py successfully: all six guards, original triangle ordinal sets and four tree-less owner terrain materials verified; simulated edits touch only 717/2515/392/72/652/136 index bytes respectively, with no vertex or material mutations. The full exact C helper regression now requires 41 base checks, two original orphan checks, six gap checks and 2201 gap faces; main thread can compile/run this in its normal build lane. Updated sweep receipt self-test passed all nine orphan and six gap cases.
+
+Reproduction: python tools/dvr_tree_retained_coverage.py; python tools/dvr_tree_gap_recovery.py; python tools/dvr_tree_sweep.py --self-test. Runtime acceptance: python tools/dvr_tree_sweep.py --experiment gap --scenes FieldDark31 FieldLight31 FieldDark3 FieldLight3 --views authored --limit 4. Site-specific receipts and source model submissions are required, with original ownership/orphan settings unchanged. The 0.25 bounds test is conservative positional evidence, not proof of authored semantic tree completeness, actor absence, ground contact or textured appearance. Unmatched triangles near other geometry must not be restored blindly. Remaining overlapping payloads and native/resident transition precedence should be judged against actual current draw submissions, especially now that stage lifetime and scenery persistence are evolving independently.
