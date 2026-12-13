@@ -342,6 +342,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["tree_resource_fallbacks"]=[l for l in log.splitlines() if l.startswith("DVR_SCENERY_TREE_RESOURCE:")]
     res["tree_resource_rejections"]=[l for l in log.splitlines() if l.startswith("DVR_SCENERY_TREE_RESOURCE_REJECT:")]
     res["tree_instance_receipts"]=[l for l in log.splitlines() if l.startswith("DVR_SCENERY_TREE_INSTANCE:")]
+    # Preserve early tree draws even when the bounded text trace drops them.
+    res["tree_draw_receipts"]=[l for l in log.splitlines() if re.match(r"^DVR_SWEEP_DRAW: f=\d+ model=Tree\S+ ",l)]
+    res["draw_probe_frames"]=env.get("ALBW_DVR_SWEEP_DRAW_AT","")
     res["tree_scenery"]=[dict(frame=int(f),course=int(c),scene=int(s),offscreen_records=int(n),total_offscreen_records=int(t),boundary_reuses=int(b))
         for f,c,s,n,t,b in re.findall(r"(?m)^DVR_SCENERY_TREE: f=(\d+) course=(\d+) scene=(\d+) area_offscreen_records=(\d+) total_offscreen_records=(\d+) boundary_reuses=(\d+)$",log)]
     res["render_options"]["ALBW_DVR_TREE_GAP_LEGACY"]=env["ALBW_DVR_TREE_GAP_LEGACY"]
