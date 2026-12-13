@@ -27,7 +27,7 @@ static inline int dvr_tree_scenery_seed(int enabled,int submitted,
      * that the optical frustum rejected, not for an arbitrary model
      * that happened to append no draw elements. */
     return enabled&&(submitted>0||
-        (tree_compat&&optical_rejected&&current_area&&node_enabled));
+        (submitted==0&&tree_compat&&optical_rejected&&current_area&&node_enabled));
 }
 
 #endif
