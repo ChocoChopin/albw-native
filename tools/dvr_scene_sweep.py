@@ -37,7 +37,8 @@ ROM = Path(r"C:\Emulation\ROMs\3DS\00040000000EC400 The Legend of Zelda - A Link
 VIEWS = {"authored": None, "low": (-30,0,1.35), "high": (30,0,1.35),
          "wide": (0,0,2.6), "side": (-20,60,1.5), "reverse": (0,180,1.5)}
 MODES = {"reference": False, "neighbours": True, "tree-legacy": True,
-         "orphan-legacy": True, "orphan-restored": True}
+         "orphan-legacy": True, "orphan-restored": True,
+         "foliage-authored": True, "foliage-twosided": True}
 RUN_MAX = 24
 EVIDENCE_CAP = 96 * 1024 * 1024
 BOOT = 3300
@@ -209,6 +210,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     env["ALBW_DVR_TREE_LEGACY"]="1" if mode=="tree-legacy" else "0"
     # Isolate orphan recovery from the original whole-component repair.
     env["ALBW_DVR_TREE_ORPHAN_LEGACY"]="1" if mode=="orphan-legacy" else "0"
+    env["ALBW_DVR_TREE_TWOSIDED"]="1" if mode=="foliage-twosided" else "0"
     # Experiments have an explicit allowlist and per-case evidence, never
     # implicitly inherit the owner's runtime environment.
     for name in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH",
@@ -261,6 +263,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
     res["render_options"]["ALBW_DVR_TREE_LEGACY"]=env["ALBW_DVR_TREE_LEGACY"]
     res["render_options"]["ALBW_DVR_TREE_ORPHAN_LEGACY"]=env["ALBW_DVR_TREE_ORPHAN_LEGACY"]
+    res["render_options"]["ALBW_DVR_TREE_TWOSIDED"]=env["ALBW_DVR_TREE_TWOSIDED"]
+    res["tree_twosided"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_TWOSIDED:")]
     res["terrain_draw_models"]=dict(collections.Counter(re.findall(r"DVR_SWEEP_DRAW: .*?model=(fld_\S+) ",log)))
     draw_frames={}
     for f,name,mesh,material,instance in re.findall(r"DVR_SWEEP_DRAW: f=(\d+) model=(\S+) mesh=(\d+) material=(\d+) instance=(0x[0-9a-fA-F]+)",log):
@@ -291,7 +295,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if any(x["unique_rgb"]<8 for x in res["images"].values()):
         res["failures"].append("nearly_blank_capture");res["status"]="fail"
     # Bounded log slice, with exact scene/actor/fog/camera evidence.
-    relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_SWEEP_CAMERA:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_TREE_ORPHAN_RESTORE:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
+    relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_SWEEP_CAMERA:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_TREE_ORPHAN_RESTORE:","DVR_TREE_TWOSIDED:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
     if res["failures"]:
         relevant+=["--- final log tail ---"]+log.splitlines()[-40:]
     (evidence/"trace.txt").write_text("\n".join(relevant[-5000:]),encoding="utf-8")
