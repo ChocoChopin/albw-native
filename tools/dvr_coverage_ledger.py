@@ -20,6 +20,7 @@ from dvr_tree_profile_audit import original_profiles, dark_assets, apple_asset
 from dvr_actor_native_audit import original_code, original_props
 from dvr_bch_exception_audit import audit as legacy_bch_audit
 from dvr_stage_factory_audit import factory_map, annotate_system
+from dvr_map_actor_audit import annotate as annotate_map_actors
 from dvr_tree_acceptance import exact_positions, placement_audit, records, close
 from dvr_tree_texture_cases import CASES, case_key, crossing_audit, authored_dark_audit
 
@@ -275,12 +276,15 @@ def build_ledger(rom,code,root):
     accepted,rejected=annotate_exact_runtime(root,index,placements,dark,light,cases)
     profiles=profiles_inventory(files,actor_names)
     resources=materials_inventory(root,files,model_names)
+    map_actor_evidence=annotate_map_actors(files,code.read_bytes(),stages,resources['material_rows'])
     rows=[r for s in stages.values() for records_ in s['records'].values() for r in records_]
     statuses=Counter(r['source_audit'] for r in rows)
     runtime=Counter(x['kind'] for r in rows for x in r['runtime'])
     summary=dict(stages=len(stages),debug_rooms=inv['debug_warpable'],debug_entries=inv['entry_points'],courses=len(courses),resident_tiles=len(tiles),
                  stage_records=len(rows),object_records=sum(len(s['records']['Objs']) for s in stages.values()),system_records=sum(len(s['records']['System']) for s in stages.values()),
                  object_factory_candidates=sum('factory_candidate' in r for s in stages.values() for r in s['records']['Objs']),
+                 named_map_actor_records=map_actor_evidence['counts']['records'],
+                 named_map_actor_unique_stage_members=map_actor_evidence['counts']['unique_same_stage_member'],
                  rails=sum(len(s['rails']) for s in stages.values()),record_families=len(families),record_source_status=dict(statuses),exact_runtime_samples=dict(runtime),
                  records_with_exact_runtime=len([r for r in rows if r['runtime']]),records_visual_certified=0,
                  profile_members=len(profiles['archive_members']),registry_slots=len(profiles['native_registry']),
@@ -294,7 +298,7 @@ def build_ledger(rom,code,root):
         raise ValueError('Coverage families do not partition exact stage record identities')
     return dict(schema=1,scope='Original inventory and historical sampled evidence; no inferred visual or current-build certification',
                 summary=summary,courses=courses,stages=stages,record_families={f'{s}/{t}/{i}':ids for (s,t,i),ids in sorted(families.items())},
-                actor_profiles=profiles,stage_factory_evidence=factory_evidence,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
+                actor_profiles=profiles,stage_factory_evidence=factory_evidence,map_actor_evidence=map_actor_evidence,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
 
 
 def main():
