@@ -82,3 +82,16 @@ native/sdk/gfx.c: offline, opt-in pitch/yaw/distance camera using native converg
 native/sdk/h3d.c: bounded DVR_SWEEP_DRAW trace at ALBW_DVR_SWEEP_DRAW_AT for exact model/mesh/material and original instance pose at capture; records producers, not proof of rasterization. The existing prior fog and inclination patches remain uncompiled on the Windows source tree. The Windows/WSL source trees are not yet synchronized for those or the new camera hook. Do not claim these changes are built, tested or deployed. Earlier combined remote sync/test and loader-edit calls were blocked by tool safety checks; do not use fallback to circumvent them. The prior math-test claim has no successful tool result recorded; rerun actual standalone unit tests before certifying it.
 
 No live executable or owner save changed. Build the next revision through the established bounded staging workflow, verify all imports, run targeted angle tests and compare evidence before deployment. Maintain existing accepted rollback, volume and f.lux behavior.
+
+## Current tree regression workflow (December 13, 2026)
+
+The preceding source-only status is historical. Current results, exact source checkpoints and limitations are maintained in DVR-TREE-COMPAT.md. The tree worker uses the shared diorama-vr integration branch and separate local worktree; the main thread owns build/deployment. The installed-build FieldLight25 authored-view foliage pair has passed all runtime gates, with pixel-identical captures and confirmed two-sided draw in the treatment. The 174-record foliage classification audit, all six isolated border recovery byte simulations, original Dark26 asset audit and fifteen receipt-validation tests have passed.
+
+Bounded tree acceptance commands (from the worker tree, using a manifest-verified existing package):
+
+- python tools/dvr_tree_sweep.py --experiment foliage --scenes FieldLight25 FieldLight26 --views authored side --limit 4
+- python tools/dvr_tree_sweep.py --experiment orphan --scenes FieldDark26 --views authored --limit 1
+- python tools/dvr_tree_sweep.py --experiment gap --scenes FieldDark31 FieldLight31 FieldDark3 FieldLight3 --views authored --limit 4
+- python tools/dvr_tree_sweep.py --self-test
+
+Use the exact per-pair build hashes, capture eligibility, actual draw receipts, and actor/pose/ownership comparisons. Neither an asset test nor a passing authored view alone certifies oblique visual quality. Do not change live saves or settings, launch in the interactive session, or create another build package per test.
