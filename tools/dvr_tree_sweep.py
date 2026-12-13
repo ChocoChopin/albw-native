@@ -54,6 +54,9 @@ def verify_package(source, experiment="ownership"):
     if experiment=="foliage" and any(marker not in guest for marker in
             (b"DVR_TREE_TWOSIDED:",b"ALBW_DVR_TREE_TWOSIDED",b"ALBW_DVR_TREE_TWOSIDED_AT")):
         raise RuntimeError("Package lacks the scoped two-sided foliage experiment")
+    if experiment=="gap" and any(marker not in guest for marker in
+            (b"DVR_TREE_GAP_RESTORE:",b"ALBW_DVR_TREE_GAP_LEGACY")):
+        raise RuntimeError("Package lacks isolated tree gap recovery")
     PACKAGE.mkdir(exist_ok=True)
     for name in NAMES:
         src,dst=src_dir/name,PACKAGE/name
@@ -162,10 +165,25 @@ ORPHAN_EXPECTED = {
     ("FieldDark27","fld_u_2C",3):360,
 }
 
-def orphan_audit(lines, enabled):
+GAP_EXPECTED = {
+    ("FieldDark12","fld_u_14",12):336,
+    ("FieldDark24","fld_u_29",0):1248,
+    ("FieldDark32","fld_u_32",5):192,
+    ("FieldLight11","fld_o_13",8):36,
+    ("FieldLight24","fld_o_29",6):326,
+    ("FieldLight32","fld_o_32",6):63,
+}
+GAP_SCENES = {
+    "FieldDark3":{"FieldDark12"},
+    "FieldDark31":{"FieldDark24","FieldDark32"},
+    "FieldLight3":{"FieldLight11"},
+    "FieldLight31":{"FieldLight24","FieldLight32"},
+}
+
+def orphan_audit(lines, enabled, table=ORPHAN_EXPECTED, required=None, kind="ORPHAN"):
     """Validate each restoration receipt, including repeated resource loads."""
     pattern = re.compile(
-        r"DVR_TREE_ORPHAN_RESTORE: area=(\S+) model=(\S+) "
+        r"DVR_TREE_"+kind+r"_RESTORE: area=(\S+) model=(\S+) "
         r"mesh=(\d+) restored=(\d+) expected=(\d+)")
     observed = collections.defaultdict(list)
     bad = []
@@ -177,17 +195,17 @@ def orphan_audit(lines, enabled):
         area,model,mesh,restored,expected=m.groups()
         key=(area,model,int(mesh))
         observed[key].append((int(restored),int(expected)))
-        n=ORPHAN_EXPECTED.get(key)
+        n=table.get(key)
         if not enabled or n is None or (int(restored),int(expected))!=(n,n):
             bad.append(line)
-    missing = sorted(set(ORPHAN_EXPECTED)-set(observed)) if enabled else []
+    missing = sorted((set(table) if required is None else set(required))-set(observed)) if enabled else []
     return dict(enabled=enabled,passed=not bad and not missing,
                 receipts=[dict(area=k[0],model=k[1],mesh=k[2],
                                counts=v) for k,v in sorted(observed.items())],
                 missing=missing,invalid=bad,
-                restored_unique_faces=sum(ORPHAN_EXPECTED[k] for k,v in observed.items()
-                    if enabled and k in ORPHAN_EXPECTED
-                    and all(x==(ORPHAN_EXPECTED[k],)*2 for x in v)))
+                restored_unique_faces=sum(table[k] for k,v in observed.items()
+                    if enabled and k in table
+                    and all(x==(table[k],)*2 for x in v)))
 
 def test_orphan_receipts():
     def receipt(key, restored, expected):
@@ -205,7 +223,20 @@ def test_orphan_receipts():
     assert not orphan_audit(good+[receipt(("other","model",1),1,1)],True)["passed"]
     result=orphan_audit(good+good,True)
     assert result["passed"] and result["restored_unique_faces"]==378
-    print("PASS: nine orphan receipt cases; repeated loads do not inflate recovered geometry.")
+    # Site-specific visibility: allow other known source receipts in the
+    # same course but never use them as a substitute for the target site.
+    dark={k:v for k,v in GAP_EXPECTED.items() if k[0].startswith("FieldDark")}
+    required={k for k in dark if k[0] in GAP_SCENES["FieldDark31"]}
+    gap=[receipt(k,n,n).replace("ORPHAN","GAP") for k,n in dark.items()]
+    def check(lines,enabled=True):
+        return orphan_audit(lines,enabled,dark,required,"GAP")
+    assert check(gap)["passed"] and check(gap)["restored_unique_faces"]==1776
+    assert check(gap[1:])["passed"] and check(gap[1:])["restored_unique_faces"]==1440
+    assert not check(gap[:1])["passed"]
+    assert not check(gap,False)["passed"] and check([],False)["passed"]
+    assert not check(gap+[gap[-1].replace("restored=192","restored=0")])["passed"]
+    assert check(gap+gap)["restored_unique_faces"]==1776
+    print("PASS: nine orphan and six gap receipt cases; repeated loads do not inflate recovered geometry.")
     return 0
 
 def capture_quality(r):
@@ -223,7 +254,7 @@ def capture_quality(r):
 def run():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true", help="Check receipt validation without launching the game")
-    ap.add_argument("--experiment", choices=("ownership","orphan","foliage"), default="ownership")
+    ap.add_argument("--experiment", choices=("ownership","orphan","foliage","gap"), default="ownership")
     ap.add_argument("--scenes", nargs="+")
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
     ap.add_argument("--limit", type=int, default=3, help="Maximum A/B pairs, 1..6")
@@ -233,7 +264,11 @@ def run():
     args=ap.parse_args()
     if args.self_test:return test_orphan_receipts()
     if args.scenes is None:
-        args.scenes=["FieldDark26","FieldDark18","FieldDark27"] if args.experiment=="orphan" else ["FieldLight25","FieldLight26","FieldLight27"]
+        args.scenes=(list(GAP_SCENES) if args.experiment=="gap" else
+                     ["FieldDark26","FieldDark18","FieldDark27"] if args.experiment=="orphan" else
+                     ["FieldLight25","FieldLight26","FieldLight27"])
+    if args.experiment=="gap" and not set(args.scenes)<=GAP_SCENES.keys():
+        ap.error("gap experiment requires one of the four verified owner scenes")
     assert 1<=args.limit<=6 and args.offset>=0
     session=ctypes.c_ulong()
     if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session)) or session.value!=0:
@@ -264,7 +299,8 @@ def run():
                 point=scene["entries"][0]["point"] if scene["entries"] else 0
                 modes={"ownership":("tree-legacy","neighbours"),
                        "orphan":("orphan-legacy","orphan-restored"),
-                       "foliage":("foliage-authored","foliage-twosided")}[args.experiment]
+                       "foliage":("foliage-authored","foliage-twosided"),
+                       "gap":("gap-legacy","gap-restored")}[args.experiment]
                 a,b=(sweep.run_case(scene,point,mode,view,sweep.ROM,build,hashes,fixture,None)
                      for mode in modes)
                 # An A/B test must actually reach the corrected loader, not
@@ -277,7 +313,8 @@ def run():
                         "same_visibility":a["visibility_trace"]==b["visibility_trace"]}
                 control={"ownership":"ALBW_DVR_TREE_LEGACY",
                          "orphan":"ALBW_DVR_TREE_ORPHAN_LEGACY",
-                         "foliage":"ALBW_DVR_TREE_TWOSIDED"}[args.experiment]
+                         "foliage":"ALBW_DVR_TREE_TWOSIDED",
+                         "gap":"ALBW_DVR_TREE_GAP_LEGACY"}[args.experiment]
                 before_value,after_value=("0","1") if args.experiment=="foliage" else ("1","0")
                 checks["correct_control_values"]=(a["render_options"].get(control)==before_value and b["render_options"].get(control)==after_value)
                 options=lambda r:{k:v for k,v in r["render_options"].items() if k!=control}
@@ -299,6 +336,22 @@ def run():
                     required={key[1] for key in ORPHAN_EXPECTED}
                     checks["both_sources_submitted"]=all(required<=set(r["terrain_draw_models"]) for r in (a,b))
                     orphan=dict(control=before,restored=after,base_ownership=base_audit)
+                elif args.experiment=="gap":
+                    target=scene["scene"]
+                    course="FieldDark" if target.startswith("FieldDark") else "FieldLight"
+                    table={k:n for k,n in GAP_EXPECTED.items() if k[0].startswith(course)}
+                    required={k for k in table if k[0] in GAP_SCENES[target]}
+                    before=orphan_audit(a["tree_gap_restore"],False,table,required,"GAP")
+                    after=orphan_audit(b["tree_gap_restore"],True,table,required,"GAP")
+                    checks["gap_disabled_control"]=before["passed"]
+                    checks["gap_restoration_verified"]=after["passed"]
+                    checks["same_base_tree_ownership"]=(
+                        collections.Counter(a["tree_ownership"])==collections.Counter(b["tree_ownership"]))
+                    checks["same_orphan_restoration"]=(
+                        collections.Counter(a["tree_orphan_restore"])==collections.Counter(b["tree_orphan_restore"]))
+                    checks["target_sources_submitted"]=all(
+                        {k[1] for k in required}<=set(r["terrain_draw_models"]) for r in (a,b))
+                    orphan=dict(control=before,restored=after,required=sorted(required))
                 elif args.experiment=="foliage":
                     checks["authored_culling_control"]=not a["tree_twosided"]
                     checks["tagged_foliage_draw_observed"]=any(
@@ -309,6 +362,8 @@ def run():
                         collections.Counter(a["tree_ownership"])==collections.Counter(b["tree_ownership"]))
                     checks["same_orphan_restoration"]=(
                         collections.Counter(a["tree_orphan_restore"])==collections.Counter(b["tree_orphan_restore"]))
+                    checks["same_gap_restoration"]=(
+                        collections.Counter(a["tree_gap_restore"])==collections.Counter(b["tree_gap_restore"]))
                     checks["same_model_inventory"]=(
                         a["terrain_draw_models"]==b["terrain_draw_models"])
                 else:
@@ -325,7 +380,9 @@ def run():
                           images=images,visual_review="pending",
                           legacy_failures=a["failures"],corrected_failures=b["failures"],
                           corrected_ownership=b["tree_ownership"],
-                          ownership_audit=audit,capture_quality=quality,orphan_audit=orphan,
+                          ownership_audit=audit,capture_quality=quality,
+                          orphan_audit=orphan if args.experiment=="orphan" else None,
+                          gap_audit=orphan if args.experiment=="gap" else None,
                           foliage_receipts=[a.get("tree_twosided",[]),b.get("tree_twosided",[])])
                 sweep.atomic_json(WORK/"evidence"/b["key"]/"pair.json",pair)
                 pairs.append(pair)
