@@ -1612,19 +1612,26 @@ static void h3d_register_file_body(uint32_t resfile) {
         for (uint32_t k = 0; k < nmesh && k < 65536; k++) {
             uint32_t me = meshes + k * 0x38;
             uint32_t subs = G32(me, 0x10), nsub = G32(me, 0x14);
-            /* Independent ROM audit: the 21 Light and 20 Dark canonical
-             * foliage meshes are v0x21 visible-list meshes with these
-             * exact material names. Do not tag low-detail, stumps, actors
-             * or similarly named materials outside the field models. */
+            /* Exact audited model/material pairs. Field terrain uses
+             * visible lists; standalone tree actors use one submesh.
+             * Preserve the apple tree's rigid bone path and all original
+             * attributes. Exclude stumps, low LOD and unrelated models. */
             unsigned tree_tag=0;
             unsigned mi=G16(me,0);
-            if(version==0x21&&!nsub&&mi<nmat&&strlen(name)==8&&
-               (!strncmp(name,"fld_o_",6)||!strncmp(name,"fld_u_",6))){
+            if(version==0x21&&mi<nmat){
                 uint32_t mat=mats+mi*msz,np=G32(mat,0x28);
                 const char *mn=np?(const char *)GA(np):"";
-                if((!strncmp(name,"fld_o_",6)&&!strcmp(mn,"m_o_TreeLight"))||
-                   (!strncmp(name,"fld_u_",6)&&!strcmp(mn,"m_u_TreeDark")))
-                    tree_tag=H3D_VTX_DVR_FOLIAGE;
+                int field=!nsub&&strlen(name)==8&&
+                    ((!strncmp(name,"fld_o_",6)&&!strcmp(mn,"m_o_TreeLight"))||
+                     (!strncmp(name,"fld_u_",6)&&!strcmp(mn,"m_u_TreeDark")));
+                int standalone=nsub==1&&
+                    ((!strcmp(name,"TreeLight")&&!strcmp(mn,"mtTreeLight"))||
+                     (!strcmp(name,"TreeLight_Yellow")&&!strcmp(mn,"mtTreeLight"))||
+                     (!strcmp(name,"TreeDark")&&!strcmp(mn,"mtTreeDark"))||
+                     (!strcmp(name,"TreeDark_Red")&&!strcmp(mn,"mtTreeDark_Red"))||
+                     (!strcmp(name,"TreeDark_Yellow")&&!strcmp(mn,"mtTreeDark_Yellow"))||
+                     (!strcmp(name,"TreeApple")&&!strcmp(mn,"mtTreeApple")));
+                if(field||standalone)tree_tag=H3D_VTX_DVR_FOLIAGE;
             }
             ROp tree_prefix=op_new(ROP_EXT);
             tree_prefix.u.ext.kind=H3D_DVR_FOG_TAG;
