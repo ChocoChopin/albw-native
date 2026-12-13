@@ -89,6 +89,7 @@
 #include "../assets/bch.h"
 #include "field_areas.h"
 #include "../render/dvr_visibility.h"
+#include "dvr_visual_trace.h"
 
 /* ------------------------------------------------------------------ game symbols */
 extern char data_00709DF8[];   /* scene manager (004EECD4): +0x18 s8 course, +0x1C scene, +0x48 s8 pending */
@@ -725,6 +726,25 @@ static int nt_same_centre(char *m,const FieldArea *a){
     float x=RF(m,M_WORLD+0x0C,float),z=RF(m,M_WORLD+0x2C,float);
     return fabsf(x-a->x)<SAME_CENTRE&&fabsf(z-a->z)<SAME_CENTRE;
 }
+/* Read the actual table selected by 004CE804, rather than assuming the
+ * environment index proves its materials were rebound. */
+static void nt_visual_model(const char *phase,const char *name,char *m,int added,int rejected,int covered){
+    char *table=RP(m,0x20),*materials=table?RP(table,0):NULL;
+    int count=table?RF(table,4,int32_t):0;
+    uint32_t hash=2166136261u;
+    unsigned first=0,last=0;
+    if(materials&&count>0&&count<=4096){
+        for(int i=0;i<count;i++){
+            unsigned light=RF(materials+i*0x154,0x20,uint16_t);
+            if(!i)first=light;
+            last=light;
+            hash=(hash^light)*16777619u;
+        }
+    }else count=-1;
+    fprintf(stderr,"DVR_WORLD_VISUAL_MODEL: f=%ld phase=%s name=%s model=%08x owner=%08x enabled=%u flags=%08x passes=%02x base=%g alpha=%g env=%d tracked=%d table=%08x materials=%d light_first=%u light_last=%u light_hash=%08x added=%d rejected=%d covered=%d\n",
+        g_plat_frames,phase,name,GPTR_OF(m),RF(m,0x54,uint32_t),(unsigned)RF(m,0x30,uint8_t),RF(m,M_FLAGS,uint32_t),(unsigned)RF(m,0x168,uint8_t),
+        (double)RF(m,0x158,float),(double)RF(m,0x154,float),RF(m,0x15c,int32_t),g_nt_light_id,GPTR_OF(table),count,first,last,hash,added,rejected,covered);
+}
 static int game_has_terrain_at(const FieldArea *a) {
     extern uint32_t data_0070B960[];
     char *scene = GPTR_TO(char, data_0070B960[0]);
@@ -773,6 +793,7 @@ static void nt_refresh_ownership(void){
             if(!same||!nt_same_centre(m,fa))continue;
             int si=g_area_slot[a];
             if(si>=0&&g_slot[si].model==GPTR_OF(m))break;
+            if(dvr_visual_trace_frame(g_plat_frames))nt_visual_model("native_before_sync",fa->archive,m,-1,0,g_native_covered[a]);
             if(!low){
                 /* Ownership is now decided from the current draw submission,
                  * not a render-eligibility byte left over from the last frame. */
@@ -862,6 +883,13 @@ void albw_neighbour_begin_submission(const void *packet,int count,int cap){
     memset(g_native_submit_owner,0,sizeof g_native_submit_owner);
     memset(g_resident_complete,0,sizeof g_resident_complete);
     g_nt_coverage_probe=g_plat_frames%600==0;
+    if(dvr_visual_trace_frame(g_plat_frames)){
+        char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
+        const float *p=albw_debug_player_pos();
+        fprintf(stderr,"DVR_WORLD_VISUAL_FRAME: f=%ld course=%d scene=%d pending=%d env=%d pos=%g,%g,%g count=%d cap=%d\n",
+            g_plat_frames,g_full_course,sm?RF(sm,SM_SCENE,int32_t):-1,sm?(int)RF(sm,SM_PENDING,int8_t):-1,g_nt_light_id,
+            p?(double)p[0]:0.,p?(double)p[1]:0.,p?(double)p[2]:0.,count,cap);
+    }
     /* Reuse the existing bounded sweep frame list. No per-mesh parsing
      * and no retained host env pointer in save-state statics. */
     const char *p=getenv("ALBW_DVR_SWEEP_DRAW_AT");
@@ -877,6 +905,11 @@ void albw_neighbour_begin_submission(const void *packet,int count,int cap){
 void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int optical_rejected){
     if(g_full_course<0||!model)return;
     sc_note(model,added,optical_rejected);
+    if(dvr_visual_trace_frame(g_plat_frames)){
+        char *m=GPTR_TO(char,model);
+        const char *name=nt_model_name(m);
+        if(name&&!strncmp(name,"fld_",4))nt_visual_model("native_submit",name,m,added,optical_rejected,-1);
+    }
     if(added<=0)return;
     char *m=GPTR_TO(char,model);
     uint32_t flags=RF(m,M_FLAGS,uint32_t);
@@ -933,6 +966,8 @@ void albw_neighbour_finish_native_submission(void){
                 g_plat_frames,field_areas[slot->area].archive,
                 g_native_submit_owner[slot->area],covered);
         slot->hidden=covered;
+        if(dvr_visual_trace_frame(g_plat_frames))
+            nt_visual_model("resident_select",field_areas[slot->area].archive,GPTR_TO(char,slot->model),-1,0,covered);
         /* Never set the native hidden flag from a previous frame's decision.
          * The render-task selector below omits the current covered copy. */
         RF(GPTR_TO(char,slot->model),M_FLAGS,uint32_t)&=~(uint32_t)M_FLAG_HIDDEN;
@@ -956,6 +991,7 @@ void albw_neighbour_note_resident_submission(uint32_t model,int added){
         int complete=added>0&&n0>=0&&n1>=0&&n0<=4096&&n1<=4096&&
             added==n0+n1&&RF(m,0x154,float)>=1.f;
         g_resident_complete[s->area]=complete?model:0;
+        if(dvr_visual_trace_frame(g_plat_frames))nt_visual_model("resident_submit",field_areas[s->area].archive,m,added,0,complete);
         if(g_nt_coverage_probe)
             fprintf(stderr,"DVR_WORLD_COVERAGE: f=%ld area=%s owner=%08x added=%d expected=%d passes=%02x flags=%08x complete=%d\n",
                 g_plat_frames,field_areas[s->area].archive,model,added,

@@ -13,6 +13,7 @@
 #include "../route/route.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "../runtime/dvr_visual_trace.h"
 
 extern int DAT_0058205c;   /* room table: offset of the room count */
 extern int DAT_00582060;   /* room record size in words */
@@ -23,11 +24,13 @@ int func_00582014(int param_1, int param_2, int *param_3)
     char *model = GPTR_TO(char, GPTR_OF(param_3));
     char *tbl = RP(mgr, 0x38);
     float alpha = RF(model, 0x158, float);
+    float base=alpha, factor=1.f;
     uint32_t flag = 0;
     if (tbl && param_2 < RF(tbl, DAT_0058205c, int32_t)) {
         char *room = tbl + 0x183C + param_2 * DAT_00582060 * 4;
         flag = RF(room, 0x3FD, uint8_t);
-        alpha = RF(room, 0x3F8, float) * alpha;
+        factor=RF(room,0x3F8,float);
+        alpha = factor * alpha;
     }
     { /* debug: ALBW_ROOMFADE_TRACE=1: each room's fade factor when it changes */
         static int rt = -1; static float last[64];
@@ -43,8 +46,14 @@ int func_00582014(int param_1, int param_2, int *param_3)
         }
     }
     int32_t bits;
+    uint32_t room_flag=flag;
     memcpy(&bits, &alpha, 4);
     if (bits >= 0x3F800000)
         flag = 0;
-    return RVFN(int (*)(int *, int, float), model, 0x18)(param_3, (int)flag, alpha);
+    int result=RVFN(int (*)(int *, int, float), model, 0x18)(param_3, (int)flag, alpha);
+    extern long g_plat_frames;
+    if(dvr_visual_trace_frame(g_plat_frames))
+        fprintf(stderr,"DVR_WORLD_VISUAL_FADE: f=%ld model=%08x room=%d base=%g factor=%g mode=%u applied_mode=%u requested=%g effective=%g\n",
+            g_plat_frames,GPTR_OF(model),param_2,(double)base,(double)factor,room_flag,flag,(double)alpha,(double)RF(model,0x154,float));
+    return result;
 }

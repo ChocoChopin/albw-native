@@ -1336,10 +1336,12 @@ static int dvr_shadow_receiver_draw(const ROp *op,GLenum prim,GLenum type,int *c
     typedef void (GLPCS *Uniform1i)(GLint,GLint);
     typedef void (GLPCS *ReadPixels)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*);
     typedef void (GLPCS *BindFramebuffer)(GLenum,GLuint);
+    typedef void (GLPCS *GetAttachment)(GLenum,GLenum,GLenum,GLint*);
     static GetUniform getuniform;
     static Uniform1i uniform1i;
     static ReadPixels read_pixels;
     static BindFramebuffer bind_fbo;
+    static GetAttachment get_attachment;
     if(!getuniform)getuniform=(GetUniform)SDL_GL_GetProcAddress("glGetUniformLocation");
     if(!uniform1i)uniform1i=(Uniform1i)SDL_GL_GetProcAddress("glUniform1i");
     GLint program=0,loc=-1;
@@ -1355,26 +1357,42 @@ static int dvr_shadow_receiver_draw(const ROp *op,GLenum prim,GLenum type,int *c
      * changed RGB within that mask. Eye ordinal is draw execution order,
      * not inferred from the single shared command producer. */
     GLint vp[4]={0},read=0,draw=0,pbo=0,align=0,row=0,skipx=0,skipy=0,bits=0;
+    GLint attachment_type=0,attachment_name=0;
+    GLenum probe_error=0;
     size_t pixels=0;
     unsigned char *buf=NULL;
     if(probe){
         if(!read_pixels)read_pixels=(ReadPixels)SDL_GL_GetProcAddress("glReadPixels");
         if(!bind_fbo)bind_fbo=(BindFramebuffer)SDL_GL_GetProcAddress("glBindFramebuffer");
+        if(!get_attachment)get_attachment=(GetAttachment)SDL_GL_GetProcAddress("glGetFramebufferAttachmentParameteriv");
         glGetIntegerv(0x0BA2,vp);glGetIntegerv(0x8CAA,&read);glGetIntegerv(0x8CA6,&draw);
         glGetIntegerv(0x88ED,&pbo);glGetIntegerv(GL_PACK_ALIGNMENT,&align);
         glGetIntegerv(0x0D02,&row);glGetIntegerv(0x0D04,&skipx);glGetIntegerv(0x0D03,&skipy);
-        glGetIntegerv(0x0D57,&bits);
-        if(read_pixels&&bind_fbo&&draw&&!pbo&&!row&&!skipx&&!skipy&&bits>=8&&align>0&&
-           vp[2]>0&&vp[3]>0&&vp[2]<=4096&&vp[3]<=4096&&vp[2]%align==0){
+        /* GL_STENCIL_BITS is not a valid core-profile state query. The
+         * receiver already requires a D24S8 target, so query the actual
+         * bound draw framebuffer's stencil attachment instead. */
+        if(draw&&get_attachment){
+            get_attachment(0x8CA9,0x8D20,0x8CD0,&attachment_type);
+            if(attachment_type){
+                get_attachment(0x8CA9,0x8D20,0x8CD1,&attachment_name);
+                get_attachment(0x8CA9,0x8D20,0x8217,&bits);
+            }
+        }
+        probe_error=glGetError();
+        if(!probe_error&&read_pixels&&bind_fbo&&draw&&!pbo&&!row&&!skipx&&!skipy&&bits>=8&&align>0&&
+           vp[2]>0&&vp[3]>0&&vp[2]<=4096&&vp[3]<=4096){
             pixels=(size_t)vp[2]*vp[3];
             if(pixels<=4000000u)buf=malloc(pixels*10);
         }
         if(buf){
             bind_fbo(0x8CA8,(GLuint)draw);
+            glPixelStorei(GL_PACK_ALIGNMENT,1);
             read_pixels(vp[0],vp[1],vp[2],vp[3],0x1901,GL_UNSIGNED_BYTE,buf);
             read_pixels(vp[0],vp[1],vp[2],vp[3],GL_RGBA,GL_UNSIGNED_BYTE,buf+pixels*2);
+            glPixelStorei(GL_PACK_ALIGNMENT,align);
             bind_fbo(0x8CA8,(GLuint)read);
-            if(glGetError()!=0){free(buf);buf=NULL;}
+            probe_error=glGetError();
+            if(probe_error){free(buf);buf=NULL;}
         }
     }
     if(corrected)uniform1i(loc,1);
@@ -1384,8 +1402,10 @@ static int dvr_shadow_receiver_draw(const ROp *op,GLenum prim,GLenum type,int *c
         unsigned ordinal=probe_count++;
         if(buf){
             bind_fbo(0x8CA8,(GLuint)draw);
+            glPixelStorei(GL_PACK_ALIGNMENT,1);
             read_pixels(vp[0],vp[1],vp[2],vp[3],0x1901,GL_UNSIGNED_BYTE,buf+pixels);
             read_pixels(vp[0],vp[1],vp[2],vp[3],GL_RGBA,GL_UNSIGNED_BYTE,buf+pixels*6);
+            glPixelStorei(GL_PACK_ALIGNMENT,align);
             bind_fbo(0x8CA8,(GLuint)read);
             GLenum err=glGetError();
             if(err==0){
@@ -1396,11 +1416,11 @@ static int dvr_shadow_receiver_draw(const ROp *op,GLenum prim,GLenum type,int *c
                     before+=a!=0;after+=b!=0;missed+=a&&b;
                     darkened+=a&&changed;other+=!a&&changed;
                 }
-                fprintf(stderr,"DVR_SHADOW_RASTER: f=%ld ordinal=%u corrected=%d fbo=%d pixels=%zu stencil_before=%zu stencil_after=%zu missed=%zu shadow_rgb_changed=%zu outside_rgb_changed=%zu\n",
-                    g_plat_frames,ordinal,corrected,draw,pixels,before,after,missed,darkened,other);
+                fprintf(stderr,"DVR_SHADOW_RASTER: f=%ld ordinal=%u corrected=%d fbo=%d stencil_attachment=%d stencil_bits=%d pixels=%zu stencil_before=%zu stencil_after=%zu missed=%zu shadow_rgb_changed=%zu outside_rgb_changed=%zu\n",
+                    g_plat_frames,ordinal,corrected,draw,attachment_name,bits,pixels,before,after,missed,darkened,other);
             }else fprintf(stderr,"DVR_SHADOW_RASTER_UNAVAILABLE: f=%ld ordinal=%u gl_error=%x\n",g_plat_frames,ordinal,(unsigned)err);
             free(buf);
-        }else fprintf(stderr,"DVR_SHADOW_RASTER_UNAVAILABLE: f=%ld ordinal=%u fbo=%d stencil_bits=%d\n",g_plat_frames,ordinal,draw,bits);
+        }else fprintf(stderr,"DVR_SHADOW_RASTER_UNAVAILABLE: f=%ld ordinal=%u fbo=%d stencil_type=%x stencil_attachment=%d stencil_bits=%d gl_error=%x viewport=%d,%d,%d,%d pack=%d/%d/%d/%d pbo=%d\n",g_plat_frames,ordinal,draw,(unsigned)attachment_type,attachment_name,bits,(unsigned)probe_error,vp[0],vp[1],vp[2],vp[3],align,row,skipx,skipy,pbo);
     }
     return 1;
 }

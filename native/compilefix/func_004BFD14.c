@@ -6,7 +6,7 @@
  * 00581C9C room eligibility. 00324A1C also writes the original result
  * into actor+0x471. Keep that result, the return value, and the original
  * actor+0x915 cull state: 004BC9E8 consumes that state for later actor
- * updates. Only separate the primary/secondary model registration.
+ * updates. Separate primary/secondary model and shadow render registration.
  * 004BC7BC/004BCAD8 explicitly hide/show the models using +0x860; retain
  * that guard, +0x85e, and the secondary-model suppression at +0x919.
  */
@@ -72,9 +72,33 @@ int func_004BFD14(int actor)
                 func_004CF478((int)secondary,render_visible);
         }
     }
-    /* The shadow object has its own native update/list semantics. Keep
-     * those unchanged; this correction is only to model registration. */
-    if(native_changed&&RF(a,0x78c,uint32_t))
-        func_00151148(RF(a,0x78c,uint32_t),native_visible);
+    /* 00151148 -> 002C34A4 links/unlinks the volume at shadow+0x1c;
+     * +0xa1 of that volume is its actual listed state. 00518694's
+     * binocular caster path cannot recover a volume already unlinked by
+     * the old actor camera range. Keep an already enabled caster through
+     * a range-only rejection. Never enable a currently unlisted volume
+     * just because its actor is optically eligible: 002CD4E0, for example,
+     * explicitly disables the shadow during an authored animation. The
+     * original native-visible transition still controls native re-enable.
+     * Room loss must still remove the caster, including when +0x915 did
+     * not change. Explicit actor hide/show above remains untouched. */
+    uint32_t shadow=RF(a,0x78c,uint32_t);
+    if(shadow){
+        const char *legacy=getenv("ALBW_DVR_SHADOW_RANGE_LEGACY");
+        int extend=vr&&(!legacy||strcmp(legacy,"1"));
+        if(!extend){
+            if(native_changed)func_00151148(shadow,native_visible);
+        }else{
+            char *volume=RP(GPTR_TO(char,shadow),0x1c);
+            int listed=volume&&RF(volume,0xa1,uint8_t)!=0;
+            if(native_changed&&native_visible)func_00151148(shadow,1);
+            else if(!native_visible&&!render_visible&&listed)
+                func_00151148(shadow,0);
+            if(native_changed&&!native_visible&&render_visible&&listed)
+                fprintf(stderr,"DVR_SHADOW_RANGE_HOLD: f=%ld actor=%08x shadow=%08x volume=%08x room=%d listed=1 pos=%.3f,%.3f,%.3f\n",
+                    g_plat_frames,(unsigned)actor,shadow,GPTR_OF(volume),(int)RF(a,0x54,int16_t),
+                    (double)RF(a,0x3d0,float),(double)RF(a,0x3d4,float),(double)RF(a,0x3d8,float));
+        }
+    }
     return result;
 }
