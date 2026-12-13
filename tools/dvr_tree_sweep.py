@@ -242,6 +242,13 @@ def test_orphan_receipts():
     assert not check(gap,False)["passed"] and check([],False)["passed"]
     assert not check(gap+[gap[-1].replace("restored=192","restored=0")])["passed"]
     assert check(gap+gap)["restored_unique_faces"]==1776
+    boot=[receipt(k,n,n).replace("ORPHAN","GAP") for k,n in GAP_EXPECTED.items()
+          if k[0].startswith("FieldLight")]
+    mixed=orphan_audit(boot+gap,True,GAP_EXPECTED,required,"GAP")
+    assert mixed["passed"] and mixed["restored_unique_faces"]==2201
+    assert not orphan_audit(boot,True,GAP_EXPECTED,required,"GAP")["passed"]
+    assert not orphan_audit(boot+gap+[boot[0].replace("restored=36","restored=0")],
+                            True,GAP_EXPECTED,required,"GAP")["passed"]
     # Camera provenance: test that a target cannot silently fall back to
     # the ordinary camera and that different poses cannot share evidence.
     c=sweep.inspection_camera("side",[-1,2.5,32.5],.5)
@@ -261,7 +268,7 @@ def test_orphan_receipts():
         try:sweep.inspection_camera(view,target,distance)
         except ValueError:pass
         else:raise AssertionError("Invalid inspection camera accepted")
-    print("PASS: nine orphan and six gap receipt cases; explicit inspection camera validation and receipt checks.")
+    print("PASS: nine orphan and nine gap receipt cases, including cross-course boot; explicit inspection camera validation and receipt checks.")
     return 0
 
 def capture_quality(r):
@@ -372,8 +379,10 @@ def run():
                     orphan=dict(control=before,restored=after,base_ownership=base_audit)
                 elif args.experiment=="gap":
                     target=scene["scene"]
-                    course="FieldDark" if target.startswith("FieldDark") else "FieldLight"
-                    table={k:n for k,n in GAP_EXPECTED.items() if k[0].startswith(course)}
+                    # Boot may load the other overworld before the debug
+                    # route enters this scene. Validate all known receipts;
+                    # only the target site's sources satisfy its coverage gate.
+                    table=GAP_EXPECTED
                     required={k for k in table if k[0] in GAP_SCENES[target]}
                     before=orphan_audit(a["tree_gap_restore"],False,table,required,"GAP")
                     after=orphan_audit(b["tree_gap_restore"],True,table,required,"GAP")
