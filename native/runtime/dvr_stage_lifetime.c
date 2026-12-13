@@ -22,7 +22,6 @@ extern long g_plat_frames;
 extern void func_004EF004__decomp(char *);
 extern uint64_t func_004EF06C__decomp(char *,char *);
 extern uint32_t func_004EF64C__decomp(char *,char *);
-extern void func_004EE5AC__decomp(char *);
 extern uint32_t func_00588BE4(void *);
 extern uint32_t data_00729028[];
 extern void func_004EFCE8__decomp(char *);
@@ -171,10 +170,6 @@ uint64_t func_004EF06C(char *sm,char *target){
  * stack. Do not tear down its heap inside 004EF418. The stock FULL
  * scene teardown already destroys every actor and both stage heaps.
  * Forget only our ownership metadata at the actual teardown boundary. */
-void func_004EE5AC(char *sm){
-    memset(&hold,0,sizeof hold);
-    func_004EE5AC__decomp(sm);
-}
 void func_004EFCE8(char *sm){
     memset(&hold,0,sizeof hold);
     func_004EFCE8__decomp(sm);

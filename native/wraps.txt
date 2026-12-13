@@ -11,5 +11,4 @@ func_0032259C   frame vtbl+0x78 swap -> sdk/render_early.c (runs the bound list 
 func_004EF004   DVR defer native field stage retirement
 func_004EF06C   DVR drain retired field slot before reuse
 func_004EF64C   DVR protect retained archive heap from preloading
-func_004EE5AC   DVR forget retained area metadata at full teardown
 func_004EFCE8   DVR release retained stage at shutdown
