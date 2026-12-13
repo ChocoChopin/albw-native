@@ -72,13 +72,14 @@ def external_textures(raw,name):
            for j in range(nmat) for k in (0x1c,0x20,0x24)}-{""}
     return sorted(names-local)
 
-def audit_stump_placements(files, tiles, seen):
-    # Both IDs were matched to native MassTreeStump/D actor positions;
+def audit_embedded_tree_placements(files, tiles, seen):
+    # IDs were matched to native MassTreeStump/D and MassTreeDarkRed positions;
     # restrict authored pre-seeding to registered course areas, not
     # disconnected stage files. Every eligible original archive contains
-    # the exact already-audited, texture-contained stump model.
+    # the exact already-audited, texture-contained model.
     for course,ident,name,expected in ((0,122,"TreeStumpLight",7),
-                                       (1,123,"TreeStumpDark",11)):
+                                       (1,123,"TreeStumpDark",11),
+                                       (1,546,"TreeDark_Red",4)):
         count=0
         for area,tile in tiles.items():
             if tile["course"]!=course:continue
@@ -138,7 +139,7 @@ def main():
             raw=canonical[name]
             assert orphan.fingerprint(bytes([raw[0]^1])+raw[1:])!=guards[name][3]
     assert set(canonical)==set(guards)
-    audit_stump_placements(files,tiles,seen)
+    audit_embedded_tree_placements(files,tiles,seen)
     print("PASS: all five canonical fallback assets match original archive bytes and embedded textures; no green/apple substitution.")
 if __name__=="__main__":
     main()

@@ -523,12 +523,13 @@ static int sc_create(ScRecord *s){
 /* The resident representation reads the course and stage data directly.
  * Verified Hyrule profiles and both authored stump variants match native
  * model identity and placement, including grouped System placements.
- * See tools/dvr_tree_resource_audit.py for the stump archive checks.
+ * See tools/dvr_tree_resource_audit.py for the embedded-texture archive checks.
  * No story-conditioned record is guessed: the active game's observed
  * state can supplement those until its flag evaluator is separated. */
 static const char *sc_authored_name(int course,int type,int id){
     if(type==9&&course==0&&id==122)return "TreeStumpLight";
     if(type==9&&course==1&&id==123)return "TreeStumpDark";
+    if(type==9&&course==1&&id==546)return "TreeDark_Red";
     if(course!=0)return NULL;
     if(type==1&&id==303)return "TileTornado";
     if(type!=9)return NULL;
