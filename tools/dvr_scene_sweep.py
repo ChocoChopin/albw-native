@@ -211,6 +211,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     # Isolate orphan recovery from the original whole-component repair.
     env["ALBW_DVR_TREE_ORPHAN_LEGACY"]="1" if mode=="orphan-legacy" else "0"
     env["ALBW_DVR_TREE_TWOSIDED"]="1" if mode=="foliage-twosided" else "0"
+    env["ALBW_DVR_TREE_TWOSIDED_AT"]=str(CAPTURE-1) if mode.startswith("foliage-") else "-1"
     # Experiments have an explicit allowlist and per-case evidence, never
     # implicitly inherit the owner's runtime environment.
     for name in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH",
