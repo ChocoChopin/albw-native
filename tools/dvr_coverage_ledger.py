@@ -22,6 +22,7 @@ from dvr_bch_exception_audit import audit as legacy_bch_audit
 from dvr_stage_factory_audit import factory_map, annotate_system
 from dvr_map_actor_audit import annotate as annotate_map_actors
 from dvr_room_slot_audit import annotate as annotate_room_slots
+from dvr_special_route_audit import annotate as annotate_special_routes
 from dvr_tree_acceptance import exact_positions, placement_audit, records, close
 from dvr_tree_texture_cases import CASES, case_key, crossing_audit, authored_dark_audit
 
@@ -279,6 +280,7 @@ def build_ledger(rom,code,root):
     resources=materials_inventory(root,files,model_names)
     map_actor_evidence=annotate_map_actors(files,code.read_bytes(),stages,resources['material_rows'])
     room_slot_evidence=annotate_room_slots(files,code.read_bytes(),stages)
+    special_route_evidence=annotate_special_routes(files,code.read_bytes(),stages,courses)
     rows=[r for s in stages.values() for records_ in s['records'].values() for r in records_]
     statuses=Counter(r['source_audit'] for r in rows)
     runtime=Counter(x['kind'] for r in rows for x in r['runtime'])
@@ -288,6 +290,10 @@ def build_ledger(rom,code,root):
                  named_map_actor_records=map_actor_evidence['counts']['records'],
                  named_map_actor_unique_stage_members=map_actor_evidence['counts']['unique_same_stage_member'],
                  map_dungeon_exact_slots=room_slot_evidence['counts']['exact_source_slot_and_kcl'],
+                 native_scene_slots_with_stage_assets=special_route_evidence['counts']['debug_and_native_table']+special_route_evidence['counts']['native_table_not_in_debug_menu'],
+                 native_scene_slots_outside_debug=special_route_evidence['counts']['native_table_not_in_debug_menu'],
+                 stage_assets_absent_from_native_table=special_route_evidence['counts']['asset_absent_from_native_table'],
+                 native_exit_records=special_route_evidence['counts']['exit_records'],
                  rails=sum(len(s['rails']) for s in stages.values()),record_families=len(families),record_source_status=dict(statuses),exact_runtime_samples=dict(runtime),
                  records_with_exact_runtime=len([r for r in rows if r['runtime']]),records_visual_certified=0,
                  profile_members=len(profiles['archive_members']),registry_slots=len(profiles['native_registry']),
@@ -301,7 +307,7 @@ def build_ledger(rom,code,root):
         raise ValueError('Coverage families do not partition exact stage record identities')
     return dict(schema=1,scope='Original inventory and historical sampled evidence; no inferred visual or current-build certification',
                 summary=summary,courses=courses,stages=stages,record_families={f'{s}/{t}/{i}':ids for (s,t,i),ids in sorted(families.items())},
-                actor_profiles=profiles,stage_factory_evidence=factory_evidence,map_actor_evidence=map_actor_evidence,room_slot_evidence=room_slot_evidence,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
+                actor_profiles=profiles,stage_factory_evidence=factory_evidence,map_actor_evidence=map_actor_evidence,room_slot_evidence=room_slot_evidence,special_route_evidence=special_route_evidence,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
 
 
 def main():
