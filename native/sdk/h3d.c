@@ -1895,12 +1895,16 @@ static void dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const f
  * Keep the actor inclination control and the architecture experiment
  * independent when collecting A/B evidence. */
 extern int albw_neighbour_full_course_active(void) __attribute__((weak));
-static int dvr_gateway_world(uint32_t res,uint32_t mesh,const float base[12],float out[12],float *used_ratio){
-    if(!res||!mesh||!albw_neighbour_full_course_active||
-       !albw_neighbour_full_course_active()||
-       G32(res,0x44)!=34||G32(res,0x38)!=32||G32(res,0x74)||
-       G32(res,0x40)!=mesh||G16(mesh,0)!=20||G32(mesh,0x14)||
-       G32(mesh,0x2C)!=res)return 0;
+static int dvr_gateway_local(uint32_t res,uint32_t mesh,float local[12],float *used_ratio){
+    /* Cheap material-index rejection before testing the calibrated asset.
+     * The centre and layout guard also excludes unrelated revisions. */
+    if(!res||!mesh||G16(mesh,0)!=20||G32(res,0x44)!=34||
+       G32(res,0x40)!=mesh||G32(res,0x38)!=32||G32(res,0x74)||
+       G32(mesh,0x14)||G32(mesh,0x2C)!=res||
+       fabsf(GF(mesh,0x20)-23.4809971f)>.001f||
+       fabsf(GF(mesh,0x24)-2.1903579f)>.001f||
+       fabsf(GF(mesh,0x28)-27.6535168f)>.001f||
+       !albw_neighbour_full_course_active||!albw_neighbour_full_course_active())return 0;
     uint32_t np=G32(res,0x84);
     if(!np||strcmp((const char*)GA(np),"fld_o_18"))return 0;
     uint32_t mats=G32(res,0x34);
@@ -1914,11 +1918,7 @@ static int dvr_gateway_world(uint32_t res,uint32_t mesh,const float base[12],flo
         if(!strcmp(mode,"upright"))ratio=0.f;
         else if(strcmp(mode,"dynamic"))return 0;
     }
-    float local[12];
     if(!dvr_gateway_delta(ratio,local))return 0;
-    /* Right multiplication rotates the baked local geometry about the
-     * calibrated footing axis. The model's placement remains unchanged. */
-    dvr_mtx34_mul(base,local,out);
     *used_ratio=ratio;
     return 1;
 }
@@ -1928,7 +1928,7 @@ static void dvr_gateway_receipt(float ratio){
     long at=e?atol(e):-1;
     int probe=at>=0&&g_plat_frames==at;
     if(!first||(probe&&last!=g_plat_frames)){
-        fprintf(stderr,"DVR_GATEWAY_INCLINE: f=%ld capture_probe=%d model=fld_o_18 mesh=0 authored=%.5f target=%.5f ratio=%.5f\\n",
+        fprintf(stderr,"DVR_GATEWAY_INCLINE: f=%ld capture_probe=%d model=fld_o_18 mesh=0 authored=%.5f target=%.5f ratio=%.5f\n",
             g_plat_frames,probe,DVR_GATEWAY_LEAN_RAD*57.2957795f,
             DVR_GATEWAY_LEAN_RAD*57.2957795f*ratio,ratio);
         first=1;last=g_plat_frames;
@@ -2256,13 +2256,16 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
        Never cache environment flags in guest save-state data. */
     extern unsigned albw_dvr_scenery_batch(uint32_t,const float **) __attribute__((weak));
     const float *batch=NULL;
-    float gate_base[12],gate_world[12],gate_ratio=1.f;
+    float gate_base[12],gate_local[12],gate_world[12],gate_ratio=1.f;
     /* The original producer skips repeated world uniforms on consecutive
      * elements of one model. Always restore the base matrix after this
      * one mesh so the next terrain mesh cannot inherit its correction. */
-    read_mtx(model+0x104,gate_base,12);
-    dvr_correct_matrix(correction,gate_base);
-    int gateway=!G8(model,0x16B)&&dvr_gateway_world(G32(mesh,0x2C),mesh,gate_base,gate_world,&gate_ratio);
+    int gateway=!G8(model,0x16B)&&dvr_gateway_local(G32(mesh,0x2C),mesh,gate_local,&gate_ratio);
+    if(gateway){
+        read_mtx(model+0x104,gate_base,12);
+        dvr_correct_matrix(correction,gate_base);
+        dvr_mtx34_mul(gate_base,gate_local,gate_world);
+    }
     unsigned bn=(!gateway&&!G8(model,0x16B)&&!correction&&albw_dvr_scenery_batch)?
         albw_dvr_scenery_batch(model,&batch):0;
     if(bn>1){
@@ -2277,11 +2280,14 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
         else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
     } else {
         if(gateway)ctx_mtx34(ctx,G8(loc,0x1A),gate_world);
-        if (lists) func_00568798(mesh, ctx, element_list(elem, model), 0);
+        uint32_t *list=lists?element_list(elem,model):NULL;
+        if (lists) func_00568798(mesh, ctx, list, 0);
         else func_005681C0(mesh, ctx, 0, y);
         if(gateway){
             ctx_mtx34(ctx,G8(loc,0x1A),gate_base);
-            dvr_gateway_receipt(gate_ratio);
+            /* Receipt proves a selected corrected index-list producer,
+             * not rasterized pixels or the original culling bounds. */
+            if(!lists||(list&&G8(GPTR_OF(list),8)))dvr_gateway_receipt(gate_ratio);
         }
     }
     if(bn>1){
@@ -2335,9 +2341,9 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
     for (int32_t i = 0; i < n; i++) {
         uint32_t mesh = G32(meshes, 0) + (uint32_t)i * 0x38;
         if (!G8(model, 0x16B)) {
-            float gate_world[12],ratio=1.f;
-            int gateway=dvr_gateway_world(modelres,mesh,m,gate_world,&ratio);
-            if(gateway)ctx_mtx34(ctx,G8(loc,0x1A),gate_world);
+            float gate_local[12],gate_world[12],ratio=1.f;
+            int gateway=dvr_gateway_local(modelres,mesh,gate_local,&ratio);
+            if(gateway){dvr_mtx34_mul(m,gate_local,gate_world);ctx_mtx34(ctx,G8(loc,0x1A),gate_world);}
             func_005681C0(mesh, ctx, 0, 0);
             if(gateway){ctx_mtx34(ctx,G8(loc,0x1A),m);dvr_gateway_receipt(ratio);}
         } else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
