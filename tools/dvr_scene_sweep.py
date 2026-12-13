@@ -315,8 +315,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
     res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
     res["tree_gap_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_GAP_RESTORE:")]
-    res["tree_scenery"]=[dict(frame=int(f),course=int(c),scene=int(s),offscreen_records=int(n),boundary_reuses=int(b))
-        for f,c,s,n,b in re.findall(r"(?m)^DVR_SCENERY_TREE: f=(\d+) course=(\d+) scene=(\d+) offscreen_records=(\d+) boundary_reuses=(\d+)$",log)]
+    res["tree_scenery"]=[dict(frame=int(f),course=int(c),scene=int(s),offscreen_records=int(n),total_offscreen_records=int(t),boundary_reuses=int(b))
+        for f,c,s,n,t,b in re.findall(r"(?m)^DVR_SCENERY_TREE: f=(\d+) course=(\d+) scene=(\d+) area_offscreen_records=(\d+) total_offscreen_records=(\d+) boundary_reuses=(\d+)$",log)]
     res["render_options"]["ALBW_DVR_TREE_GAP_LEGACY"]=env["ALBW_DVR_TREE_GAP_LEGACY"]
     res["render_options"]["ALBW_DVR_TREE_LEGACY"]=env["ALBW_DVR_TREE_LEGACY"]
     res["render_options"]["ALBW_DVR_TREE_ORPHAN_LEGACY"]=env["ALBW_DVR_TREE_ORPHAN_LEGACY"]
