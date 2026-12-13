@@ -9,6 +9,7 @@
  * visited tiles; select draw instances by the binocular optical packet,
  * never by distance to Link.
  */
+#include "dvr_tree_scenery_policy.h"
 enum { SC_MAX_RECORDS=4096, SC_MAX_COPIES=192, SC_MAX_RESOURCES=96,
        SC_HEAP_SIZE=16*1024*1024, SC_NATIVE_RESERVE=128, SC_MASK_BYTES=32 };
 static const char *const sc_names[]={
@@ -38,7 +39,8 @@ static unsigned g_sc_count,g_sc_res_count,g_sc_copy_count,g_sc_epoch,g_sc_drawn,
 static uint32_t g_sc_block,g_sc_heap;
 static int g_sc_current=-1,g_sc_registry_count,g_sc_registry_cap;
 static DvrVisibility g_sc_view;
-static int g_sc_have_view,g_sc_enabled;
+static int g_sc_have_view,g_sc_enabled,g_sc_tree_compat;
+static unsigned g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses;
 
 static int sc_kind(const char *name){
     if(!name)return -1;
@@ -114,6 +116,7 @@ static void sc_begin(const void *packet,int count,int cap){
     g_sc_enabled=env_int("ALBW_DVR_SCENERY",1)!=0;
     if(!g_sc_enabled)return;
     g_sc_current=sc_current_area();
+    g_sc_tree_compat=!env_int("ALBW_DVR_TREE_SCENERY_LEGACY",0);
     ++g_sc_epoch;
     if(!g_sc_epoch)++g_sc_epoch;
     g_sc_drawn=g_sc_elements=0;
@@ -122,11 +125,12 @@ static void sc_begin(const void *packet,int count,int cap){
     g_sc_have_view=packet!=NULL;
     if(packet)memcpy(&g_sc_view,packet,sizeof g_sc_view);
 }
-static void sc_note(uint32_t model,int added){
+static void sc_note(uint32_t model,int added,int optical_rejected){
     if(!g_sc_enabled||g_sc_current<0||!model)return;
     char *m=GPTR_TO(char,model);
     int kind=sc_kind(nt_model_name(m));
     if(kind<0)return;
+    int tree_compat=g_sc_tree_compat&&!strncmp(sc_names[kind],"Tree",4);
     const float *w=(const float *)(m+M_WORLD);
     for(int k=0;k<12;k++)if(!isfinite(w[k])||fabsf(w[k])>512.f)return;
     if(fabsf(w[0])+fabsf(w[1])+fabsf(w[2])<.001f)return;
@@ -138,6 +142,18 @@ static void sc_note(uint32_t model,int added){
     for(i=0;i<g_sc_count;i++){
         ScRecord *s=g_sc_record+i;
         if(s->source==model&&s->kind==kind&&s->seen+1==g_sc_epoch&&s->area==area)break;
+        if(tree_compat&&s->area>=0&&s->area<NT_SLOTS){
+            const FieldArea *old=field_areas+s->area;
+            int inside=old->course==g_full_course&&
+                fabsf(w[3]-old->x)<=old->half_x+.25f&&
+                fabsf(w[11]-old->z)<=old->half_z+.25f;
+            if(dvr_tree_scenery_keep_area(s->source,s->seen,g_sc_epoch,model,
+                                         s->kind==kind,inside,s->home,w)){
+                if(area!=s->area)g_sc_tree_boundary_reuses++;
+                area=s->area;
+                break;
+            }
+        }
     }
     if(i==g_sc_count){
         for(i=0;i<g_sc_count;i++){
@@ -149,16 +165,27 @@ static void sc_note(uint32_t model,int added){
     }
     int enabled=RF(m,0x30,uint8_t)!=0&&!(RF(m,M_FLAGS,uint32_t)&M_FLAG_HIDDEN);
     if(i==g_sc_count){
-        /* Do not manufacture a prop from an inactive actor or from an
-         * uninitialised model. Actual submissions also establish presence. */
-        if(!enabled||added<=0||g_sc_count==SC_MAX_RECORDS)return;
+        /* A verified optical rejection also proves that an enabled tree
+         * exists. Otherwise an offscreen tree can vanish forever after
+         * leaving its stage, because no snapshot was ever made. */
+        int node_enabled=0;
+        if(tree_compat&&optical_rejected&&area==g_sc_current&&enabled){
+            unsigned n=sc_mask_size(m);
+            const uint8_t *mask=RP(m,0x28);
+            for(unsigned j=0;j<n;j++)if(mask[j]){node_enabled=1;break;}
+        }
+        if(!dvr_tree_scenery_seed(enabled,added,tree_compat,optical_rejected,
+                                 area==g_sc_current,node_enabled)||
+           g_sc_count==SC_MAX_RECORDS)return;
+        if(added<=0)g_sc_tree_offscreen_records++;
         ScRecord *s=g_sc_record+g_sc_count++;
         memset(s,0,sizeof *s);s->area=area;s->kind=kind;
         s->home[0]=w[3];s->home[1]=w[7];s->home[2]=w[11];
         s->enabled=1;
     }
     ScRecord *s=g_sc_record+i;
-    s->source=model;s->seen=g_sc_epoch;s->submitted=added>0;
+    int already_submitted=tree_compat&&s->seen==g_sc_epoch&&s->submitted;
+    s->source=model;s->seen=g_sc_epoch;s->submitted=already_submitted||added>0;
     /* At teardown the game disables its old actors. That is a lifetime
      * operation, not a cut/break event. Keep the last real state outside
      * the active area unless the native object actually drew again. */
@@ -353,6 +380,9 @@ static void sc_frame(void){
         for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy&&sc_candidate(g_sc_record[i].copy,v)>0)visible++;
         fprintf(stderr,"DVR_SCENERY: f=%ld scene=%d records=%u copies=%u visible_candidates=%u drawn=%u elements=%u\n",
             g_plat_frames,field_areas[g_sc_current].scene,g_sc_count,g_sc_copy_count,visible,g_sc_drawn,g_sc_elements);
+        if(g_sc_tree_compat)
+            fprintf(stderr,"DVR_SCENERY_TREE: f=%ld offscreen_records=%u boundary_reuses=%u\n",
+                    g_plat_frames,g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses);
     }
 }
 static void sc_clear(void){
@@ -372,4 +402,5 @@ static void sc_clear(void){
     g_sc_count=g_sc_res_count=g_sc_copy_count=g_sc_epoch=0;
     g_sc_heap=g_sc_block=0;g_sc_current=-1;g_sc_enabled=0;
     g_sc_have_view=0;g_sc_registry_count=g_sc_registry_cap=0;
+    g_sc_tree_compat=0;g_sc_tree_offscreen_records=g_sc_tree_boundary_reuses=0;
 }
