@@ -39,7 +39,8 @@ VIEWS = {"authored": None, "low": (-30,0,1.35), "high": (30,0,1.35),
 MODES = {"reference": False, "neighbours": True, "tree-legacy": True,
          "orphan-legacy": True, "orphan-restored": True,
          "foliage-authored": True, "foliage-twosided": True,
-         "gap-legacy": True, "gap-restored": True}
+         "gap-legacy": True, "gap-restored": True,
+         "tree-scenery-legacy": True, "tree-scenery-complete": True}
 RUN_MAX = 24
 EVIDENCE_CAP = 96 * 1024 * 1024
 BOOT = 3300
@@ -248,13 +249,14 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     # Isolate orphan recovery from the original whole-component repair.
     env["ALBW_DVR_TREE_ORPHAN_LEGACY"]="1" if mode=="orphan-legacy" else "0"
     env["ALBW_DVR_TREE_GAP_LEGACY"]="1" if mode=="gap-legacy" else "0"
+    env["ALBW_DVR_TREE_SCENERY_LEGACY"]="1" if mode=="tree-scenery-legacy" else "0"
     env["ALBW_DVR_TREE_TWOSIDED"]="1" if mode=="foliage-twosided" else "0"
     env["ALBW_DVR_TREE_TWOSIDED_AT"]=str(CAPTURE-1) if mode.startswith("foliage-") else "-1"
     # Experiments have an explicit allowlist and per-case evidence, never
     # implicitly inherit the owner's runtime environment.
     for name in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH",
                  "ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE",
-                 "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW",
+                 "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY",
                  "ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM"):
         value=os.environ.get("DVR_SWEEP_"+name)
         if value is not None:env[name]=value
@@ -307,11 +309,14 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             res["failures"].append("story_actor_not_observed");res["status"]="fail"
     res.update(key=key,scene=scene["scene"],point=point,mode=mode,view=view,build=build,save_fixture=save_hash,seconds=round(time.monotonic()-start,3),images={})
     res["render_options"]={k:v for k,v in env.items() if k in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH","ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE")}
-    for name in ("ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM","ALBW_DVR_SWEEP_TARGET"):
+    for name in ("ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM","ALBW_DVR_SWEEP_TARGET",
+                 "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY"):
         if name in env:res["render_options"][name]=env[name]
     res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
     res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
     res["tree_gap_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_GAP_RESTORE:")]
+    res["tree_scenery"]=[dict(frame=int(f),course=int(c),scene=int(s),offscreen_records=int(n),boundary_reuses=int(b))
+        for f,c,s,n,b in re.findall(r"(?m)^DVR_SCENERY_TREE: f=(\d+) course=(\d+) scene=(\d+) offscreen_records=(\d+) boundary_reuses=(\d+)$",log)]
     res["render_options"]["ALBW_DVR_TREE_GAP_LEGACY"]=env["ALBW_DVR_TREE_GAP_LEGACY"]
     res["render_options"]["ALBW_DVR_TREE_LEGACY"]=env["ALBW_DVR_TREE_LEGACY"]
     res["render_options"]["ALBW_DVR_TREE_ORPHAN_LEGACY"]=env["ALBW_DVR_TREE_ORPHAN_LEGACY"]
