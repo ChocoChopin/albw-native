@@ -58,7 +58,7 @@ def verify_package(source, experiment="ownership", targeted=False):
             (b"DVR_TREE_GAP_RESTORE:",b"ALBW_DVR_TREE_GAP_LEGACY")):
         raise RuntimeError("Package lacks isolated tree gap recovery")
     if experiment=="scenery" and any(marker not in guest for marker in
-            (b"ALBW_DVR_TREE_SCENERY_LEGACY",b"DVR_SCENERY_TREE:")):
+            (b"ALBW_DVR_TREE_SCENERY_LEGACY",b"DVR_SCENERY_TREE:",b"area_offscreen_records=")):
         raise RuntimeError("Package lacks the tree snapshot compatibility policy")
     if targeted and any(marker not in guest for marker in
             (b"ALBW_DVR_SWEEP_TARGET",b"DVR_SWEEP_TARGET:")):
