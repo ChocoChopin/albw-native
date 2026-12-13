@@ -242,6 +242,120 @@ static uint32_t uf_find(uint32_t *p, uint32_t x) {
     while (p[x] != x) x = p[x] = p[p[x]];
     return x;
 }
+/* Tree ownership is geometric, not indexed connectivity. UV/hard-normal
+ * seams deliberately duplicate vertices; merge them only in the temporary
+ * union-find used for deciding which complete pieces belong to this tile.
+ * Never modify vertex attributes or the indices of a retained triangle.
+ * Scope this to the audited discrete tree materials, not ground sheets. */
+typedef struct { int32_t x,y,z; uint32_t vertex; } NtTreeKey;
+static int nt_tree_material(const BchModel *md,const BchMesh *m){
+    if(m->material>=md->material_count)return 0;
+    const char *s=md->materials[m->material].name;
+    return s&&(strstr(s,"TreeLight")||strstr(s,"TreeDark")||
+               strstr(s,"TreeApple")||strstr(s,"TreeStump"));
+}
+static int nt_tree_key_cmp(const void *ap,const void *bp){
+    const NtTreeKey *a=ap,*b=bp;
+    if(a->x!=b->x)return a->x<b->x?-1:1;
+    if(a->y!=b->y)return a->y<b->y?-1:1;
+    if(a->z!=b->z)return a->z<b->z?-1:1;
+    return 0;
+}
+static int32_t nt_tree_quant(float x){
+    double v=(double)x*10000.0;
+    return (int32_t)(v+(v<0?-.5:.5));
+}
+static uint32_t nt_tree_index(const BchSubMesh *sm,uint32_t i){
+    return sm->index_16bit?(uint32_t)(sm->indices[2*i]|sm->indices[2*i+1]<<8):sm->indices[i];
+}
+/* Return -1 before touching bytes on unsupported input or allocation failure.
+ * All selected meshes in the corpus were validated as triangle lists with
+ * unambiguous rigid bone assignments. Do not partially edit an unverified mesh. */
+static int nt_clip_tree(uint8_t *raw,size_t n,const BchFile *bf,
+                        const BchModel *md,const BchMesh *m,
+                        const BchAttrib *pa,const float (*bone)[12],
+                        const FieldArea *a,int *kept_out){
+    uint32_t nv=m->vertex_count;
+    uint32_t *par=malloc((size_t)nv*sizeof *par);
+    int *owner=malloc((size_t)nv*sizeof *owner);
+    NtTreeKey *keys=malloc((size_t)nv*sizeof *keys);
+    float (*pos)[3]=malloc((size_t)nv*sizeof *pos);
+    float (*box)[4]=malloc((size_t)nv*sizeof *box);
+    int result=-1,kept=0,dropped=0;
+    if(!nv||!par||!owner||!keys||!pos||!box)goto done;
+    for(uint32_t i=0;i<nv;i++){
+        par[i]=i;owner[i]=-2;
+        box[i][0]=box[i][2]=1e30f;
+        box[i][1]=box[i][3]=-1e30f;
+    }
+    for(int si=0;si<m->submesh_count;si++){
+        const BchSubMesh *sm=&m->submeshes[si];
+        if(sm->primitive!=0||sm->index_count%3||sm->skinning==1||sm->skinning>2)goto done;
+        int bi=-1;
+        if(sm->skinning==2){
+            if(!sm->bone_count||sm->bones[0]>=md->bone_count)goto done;
+            bi=sm->bones[0];
+        }
+        size_t off=(size_t)(sm->indices-bf->data);
+        if(off>n||sm->index_count>(n-off)/(sm->index_16bit?2:1))goto done;
+        for(uint32_t i=0;i<sm->index_count;i++){
+            uint32_t v=nt_tree_index(sm,i);
+            if(v>=nv||(owner[v]!=-2&&owner[v]!=bi))goto done;
+            if(owner[v]==-2){
+                float p[4];bch_vertex_attr(m,pa,v,p);
+                for(int j=0;j<3;j++)p[j]+=m->position_offset[j];
+                for(int j=0;j<3;j++){
+                    pos[v][j]=bi<0?p[j]:bone[bi][4*j]*p[0]+bone[bi][4*j+1]*p[1]+bone[bi][4*j+2]*p[2]+bone[bi][4*j+3];
+                    if(!isfinite(pos[v][j])||fabsf(pos[v][j])>100000.f)goto done;
+                }
+                owner[v]=bi;
+            }
+        }
+        for(uint32_t i=0;i<sm->index_count;i+=3){
+            uint32_t r=uf_find(par,nt_tree_index(sm,i));
+            par[uf_find(par,nt_tree_index(sm,i+1))]=r;
+            par[uf_find(par,nt_tree_index(sm,i+2))]=r;
+        }
+    }
+    size_t nk=0;
+    for(uint32_t i=0;i<nv;i++)if(owner[i]!=-2)
+        keys[nk++]=(NtTreeKey){nt_tree_quant(pos[i][0]),nt_tree_quant(pos[i][1]),nt_tree_quant(pos[i][2]),i};
+    qsort(keys,nk,sizeof *keys,nt_tree_key_cmp);
+    uint32_t rep=0;
+    for(size_t i=0;i<nk;i++){
+        if(!i||nt_tree_key_cmp(&keys[i-1],&keys[i]))rep=keys[i].vertex;
+        par[uf_find(par,keys[i].vertex)]=uf_find(par,rep);
+    }
+    for(uint32_t i=0;i<nv;i++)if(owner[i]!=-2){
+        float *b=box[uf_find(par,i)];
+        b[0]=fminf(b[0],pos[i][0]);b[1]=fmaxf(b[1],pos[i][0]);
+        b[2]=fminf(b[2],pos[i][2]);b[3]=fmaxf(b[3],pos[i][2]);
+    }
+    /* Only discrete pieces: an unexpectedly connected large sheet is not
+     * one of the audited tree shapes. Leave its bytes untouched. */
+    for(uint32_t i=0;i<nv;i++)if(box[i][1]-box[i][0]>NT_PIECE_MAX||
+                                box[i][3]-box[i][2]>NT_PIECE_MAX)goto done;
+    for(int si=0;si<m->submesh_count;si++){
+        const BchSubMesh *sm=&m->submeshes[si];
+        uint8_t *ix=raw+(sm->indices-bf->data);
+        for(uint32_t i=0;i<sm->index_count;i+=3){
+            uint32_t v=nt_tree_index(sm,i);
+            const float *b=box[uf_find(par,v)];
+            float x=(b[0]+b[1])*.5f,z=(b[2]+b[3])*.5f;
+            if(x>=-a->half_x&&x<=a->half_x&&z>=-a->half_z&&z<=a->half_z){kept++;continue;}
+            for(uint32_t j=i+1;j<=i+2;j++){
+                if(sm->index_16bit){ix[2*j]=(uint8_t)v;ix[2*j+1]=(uint8_t)(v>>8);}
+                else ix[j]=(uint8_t)v;
+            }
+            dropped++;
+        }
+    }
+    *kept_out=kept;result=dropped;
+done:
+    free(par);free(owner);free(keys);free(pos);free(box);
+    return result;
+}
+
 static int clip_to_square(uint8_t *raw, size_t n, const FieldArea *a, int *kept_out, int *other_out) {
     BchFile bf;
     memset(&bf, 0, sizeof bf);
@@ -261,6 +375,25 @@ static int clip_to_square(uint8_t *raw, size_t n, const FieldArea *a, int *kept_
             const BchAttrib *pa = bch_mesh_attr(m, BCH_ATTR_POSITION);
             uint32_t nv = m->vertex_count;
             if (!pa || !nv) continue;
+            if (nt_tree_material(md,m)) {
+                const char *legacy=getenv("ALBW_DVR_TREE_LEGACY");
+                if(!legacy||strcmp(legacy,"1")){
+                    int kkeep=0,cut=nt_clip_tree(raw,n,&bf,md,m,pa,bone,a,&kkeep);
+                    if(cut>=0){
+                        dropped+=cut;kept+=kkeep;
+                        fprintf(stderr,"DVR_TREE_OWNERSHIP: area=%s model=%s mesh=%d material=%s kept=%d dropped=%d\n",
+                            a->archive,md->name,k,md->materials[m->material].name,kkeep,cut);
+                    }else{
+                        /* Fail closed to intact original geometry, not fragmented trees. */
+                        fprintf(stderr,"DVR_TREE_OWNERSHIP: area=%s model=%s mesh=%d unsupported; kept intact\n",a->archive,md->name,k);
+                        for(int si=0;si<m->submesh_count;si++){
+                            if(m->submeshes[si].primitive==0)kept+=m->submeshes[si].index_count/3;
+                            else other++;
+                        }
+                    }
+                    continue;
+                }
+            }
             /* model-space x / z of every vertex (rigid sub-meshes: through their bone) */
             float *vx = malloc(nv * sizeof *vx), *vz = malloc(nv * sizeof *vz);
             uint32_t *par = malloc(nv * sizeof *par);
