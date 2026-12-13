@@ -5,6 +5,8 @@
 #define main material_audit_main
 #include "dvr_material_audit.c"
 #undef main
+#include <stdint.h>
+#include <inttypes.h>
 
 typedef struct { long long x,y,z; unsigned i; } Key;
 typedef struct { unsigned a,b; unsigned kept,forward,proposed; } Edge;
@@ -28,6 +30,77 @@ static unsigned long long cuts_total,mixed_total,source_open_total,candidate_cut
 static int tree_name(const char *s){
     return strstr(nn(s),"TreeLight")||strstr(nn(s),"TreeDark")||
            strstr(nn(s),"TreeApple")||strstr(nn(s),"TreeStump");
+}
+/* World-space oriented triangle multiset fingerprints. Sort cyclic
+ * rotations, NOT arbitrary permutations: reversed winding is different.
+ * Sorting removes index/submesh order differences; duplicates still
+ * contribute multiplicity. Position-only, quantized diagnostic signatures
+ * are not proof of equal normals, UVs, material state or exact floats. */
+typedef struct { unsigned group; int64_t xyz[9]; } TreeFace;
+static int nt_audit_xyzcmp(const int64_t *a,const int64_t *b,int n){
+    for(int i=0;i<n;i++)if(a[i]!=b[i])return a[i]<b[i]?-1:1;
+    return 0;
+}
+static int nt_audit_facecmp(const void *ap,const void *bp){
+    const TreeFace *a=ap,*b=bp;
+    if(a->group!=b->group)return a->group<b->group?-1:1;
+    return nt_audit_xyzcmp(a->xyz,b->xyz,9);
+}
+static uint64_t nt_audit_word(uint64_t h,uint64_t x){
+    for(unsigned i=0;i<8;i++){h^=(x>>(i*8))&255;h*=UINT64_C(1099511628211);}
+    return h;
+}
+static void nt_audit_component_signatures(const char *path,unsigned asset,
+                const BchModel *md,const BchMesh *m,int mi,const FieldArea *area,
+                const V *v,unsigned *w,const Box *wbox,unsigned nv,
+                const Tri *tri,size_t n){
+    if(!area||!n)return;
+    TreeFace *faces=malloc(n*sizeof *faces);
+    uint64_t *fine=calloc(nv,sizeof *fine),*coarse=calloc(nv,sizeof *coarse);
+    unsigned *counts=calloc(nv,sizeof *counts);
+    if(!faces||!fine||!coarse||!counts)exit(2);
+    for(int pass=0;pass<2;pass++){
+        double quant=pass?1000.:10000.;
+        size_t used=0;
+        for(size_t i=0;i<n;i++){
+            const Tri *t=&tri[i];V p[3]={v[t->a],v[t->b],v[t->c]};
+            if(area2(p[0],p[1],p[2])<1e-7f)continue;
+            int64_t xyz[3][3];
+            for(int j=0;j<3;j++){
+                xyz[j][0]=llround(((double)p[j].x+area->x)*quant);
+                xyz[j][1]=llround((double)p[j].y*quant);
+                xyz[j][2]=llround(((double)p[j].z+area->z)*quant);
+            }
+            int64_t best[9],candidate[9];
+            for(int k=0;k<3;k++){
+                for(int j=0;j<3;j++)memcpy(candidate+3*j,xyz[(j+k)%3],3*sizeof *candidate);
+                if(!k||nt_audit_xyzcmp(candidate,best,9)<0)memcpy(best,candidate,sizeof best);
+            }
+            faces[used].group=root(w,t->a);
+            memcpy(faces[used++].xyz,best,sizeof best);
+        }
+        qsort(faces,used,sizeof *faces,nt_audit_facecmp);
+        for(size_t i=0,j;i<used;i=j){
+            unsigned group=faces[i].group;
+            uint64_t h=UINT64_C(14695981039346656037);
+            for(j=i;j<used&&faces[j].group==group;j++)
+                for(int k=0;k<9;k++)h=nt_audit_word(h,(uint64_t)faces[j].xyz[k]);
+            h=nt_audit_word(h,j-i);
+            if(pass){coarse[group]=h;}
+            else{fine[group]=h;counts[group]=(unsigned)(j-i);}
+        }
+    }
+    const BchMaterial *ma=&md->materials[m->material];
+    for(unsigned i=0;i<nv;i++)if(wbox[i].used&&counts[i]){
+        const Box *b=&wbox[i];
+        int own=fabsf((b->lo.x+b->hi.x)*.5f)<=area->half_x&&
+                fabsf((b->lo.z+b->hi.z)*.5f)<=area->half_z;
+        fprintf(out,"component\t%s\t%08x\t%s\t%d\t%s\t%u\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%u\t%d\t%016" PRIx64 "\t%016" PRIx64 "\n",
+            path,asset,nn(md->name),mi,nn(ma->name),i,
+            b->lo.x,b->lo.y,b->lo.z,b->hi.x,b->hi.y,b->hi.z,
+            counts[i],own,fine[i],coarse[i]);
+    }
+    free(faces);free(fine);free(coarse);free(counts);
 }
 static void topology(const char *path,unsigned hash,const BchModel *md,const BchMesh *m,
                      int mi,const FieldArea *area,const float (*bone)[12]){
@@ -134,6 +207,7 @@ static void topology(const char *path,unsigned hash,const BchModel *md,const Bch
             ed[ne++]=(Edge){x<y?x:y,x<y?y:x,keep,x<y,proposed};
         }
     }
+    nt_audit_component_signatures(path,hash,md,m,mi,area,v,w,wbox,nv,tr,n);
     unsigned mixed=0;
     for(unsigned i=0;i<nv;i++)if(state[i]==3){
         ++mixed;Box B=wbox[i];
@@ -185,6 +259,7 @@ int main(int argc,char **argv){
     if(romfs_open(argv[1]))return 1;
     out=fopen(argv[2],"wb");if(!out)return 1;
     fputs("# mesh: archive hash model mesh material canonical vertices used_vertices triangles degenerate raw_components welded_components flat_y_components mixed_ownership_groups kept dropped source_open_edges retained_open_edges new_open_edges nonmanifold_edges up_area_fraction down_area_fraction side_area_fraction cull depth_test depth_write\n# mixed: archive hash model mesh material group local_min_xyz local_max_xyz\n# weld grid 0.0001 world units; source open edges include authored intentional seams; no raster proof.\n",out);
+    fputs("# component: archive hash model mesh material group local_min_xyz local_max_xyz nondegenerate_triangles center_owned oriented_world_position_hash_1e4 oriented_world_position_hash_1e3\n",out);
     for(size_t i=0;i<romfs_count();i++){
         const RomfsFile *f=romfs_file(i);
         if(!suffix(f->path,".bch")&&!(strstr(f->path,"Archive/")==f->path&&suffix(f->path,".szs")))continue;
