@@ -26,10 +26,11 @@ def tagged(version, name, material, nsub):
         (name.startswith("fld_u_") and material == "m_u_TreeDark"))
 
 def opaque_backface(regs):
-    mode,blend,logic,depth,cull = (regs[k] for k in (0x100,0x101,0x102,0x107,0x40))
+    mode,blend,depth,cull = (regs[k] for k in (0x100,0x101,0x107,0x40))
+    logic = regs.get(0x102) # blend mode does not require a logic-op command
     enabled = (mode >> 8) & 1
     # Same PICA fields decoded by native/sdk/h3d.c.
-    copy = not enabled and (logic & 15) == 3
+    copy = not enabled and logic is not None and (logic & 15) == 3
     overwrite = enabled and (blend & 7) == 0 and ((blend >> 8) & 7) == 0 and (
         (blend >> 16) & 0xffff) == 0x0101
     return ((cull & 3) == 2 and bool(depth & 1) and bool(depth & 0x1000)
