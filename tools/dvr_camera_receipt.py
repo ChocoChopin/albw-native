@@ -57,11 +57,16 @@ def camera_receipt(log, user_degrees, start, capture, require_dialogue=False):
             errors.append("actual_authored_talk_camera_not_observed")
         if abs(user) > .001 and not adapted:
             errors.append("nondefault_dialogue_adaptation_not_observed")
+    # Native stereo dump counts submissions, while camera traces count
+    # platform frames. Keep the actual nearby trace row for pixel review;
+    # do not claim exact framebuffer lineage from a frame number alone.
+    capture_camera = rows[-1] if rows and rows[-1]["f"] >= capture-1 else None
     return {"frames": len(rows), "valid_player_frames": len(valid),
             "native_follow_frames": len(follow), "authored_dialogue_frames": len(dialogue),
             "adapted_dialogue_frames": len(adapted),
             "first_frame": rows[0]["f"] if rows else None,
             "last_frame": rows[-1]["f"] if rows else None,
+            "capture_camera_nearby": capture_camera,
             "max_pivot_error_m": max(pivot_errors, default=None),
             "dialogue_entered": any(not a["dialogue"] and b["dialogue"] for a,b in zip(rows,rows[1:])),
             "dialogue_exited": any(a["dialogue"] and not b["dialogue"] for a,b in zip(rows,rows[1:])),

@@ -33,12 +33,14 @@ class CameraReceiptTests(unittest.TestCase):
         self.assertEqual(r["adapted_dialogue_frames"],2)
         self.assertTrue(r["dialogue_entered"] and r["dialogue_exited"])
         self.assertLess(r["max_pivot_error_m"],.0001)
+        self.assertEqual(r["capture_camera_nearby"]["dialogue"],0)
 
     def test_default_dialogue_identity(self):
         r=self.receipt(row(100,user=0),row(300,True,0x91,user=0,authored=25),
                        user=0,require_dialogue=True)
         self.assertEqual(r["failures"],[])
         self.assertEqual(r["adapted_dialogue_frames"],0)
+        self.assertEqual(r["capture_camera_nearby"]["action"],0x91)
 
     def test_pitch_pivot_and_dialogue_missing(self):
         r=self.receipt(row(100),row(300,True,0x91,authored=25,
@@ -54,6 +56,7 @@ class CameraReceiptTests(unittest.TestCase):
         self.assertIn("player_camera_not_observed_at_capture",r["failures"])
         self.assertIn("native_follow_camera_unverified",r["failures"])
         self.assertIn("player_camera_not_observed_at_capture",self.receipt(row(100))["failures"])
+        self.assertIsNone(self.receipt(row(100))["capture_camera_nearby"])
         r=self.receipt(row(300,pivot=float("nan")),row(300))
         self.assertIn("nonmonotonic_camera_trace",r["failures"])
         self.assertIn("nonfinite_player_camera",r["failures"])

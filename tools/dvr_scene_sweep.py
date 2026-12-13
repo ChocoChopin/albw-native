@@ -654,7 +654,7 @@ def report(inventory):
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rom",type=Path,default=ROM)
-    ap.add_argument("--fixture-source",type=Path,default=ROOT/"native-resident-acceptance-data" if BENCHMARK else PROFILE)
+    ap.add_argument("--fixture-source",type=Path,default=ROOT/"native-resident-acceptance-data" if BENCHMARK or PLAYER_CAMERA else PROFILE)
     ap.add_argument("--story",choices=["gulley-lead"])
     ap.add_argument("--catalog",action="store_true")
     ap.add_argument("--report",action="store_true")
@@ -666,6 +666,16 @@ def main():
     ap.add_argument("--limit",type=int,default=4)
     ap.add_argument("--offset",type=int,default=0)
     args=ap.parse_args()
+    if PLAYER_CAMERA:
+        # The existing non-input smoke launcher pins one scene and view.
+        # Explicit diagnostic selectors allow it to run the same isolated
+        # camera case without changing the ordinary acceptance defaults.
+        if scene:=os.environ.get("DVR_SWEEP_CAMERA_SCENE"):
+            if args.all or args.all_entries:raise SystemExit("Camera scene selector requires a single entry")
+            args.scenes=[scene]
+        if view:=os.environ.get("DVR_SWEEP_CAMERA_VIEW"):
+            if view not in VIEWS:raise SystemExit("Unknown camera diagnostic view")
+            args.views=[view]
     if PLAYER_CAMERA and any(VIEWS[v] and VIEWS[v][1]!=0 for v in args.views):
         raise SystemExit("Player camera diagnostic supports authored, low, high or wide views")
     if BENCHMARK:
