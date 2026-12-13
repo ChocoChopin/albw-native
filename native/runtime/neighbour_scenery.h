@@ -87,6 +87,19 @@ static unsigned sc_mask_size(char *m){
     }
     return n;
 }
+static int sc_has_enabled_mesh(char *m){
+    unsigned bytes=sc_mask_size(m);
+    if(!bytes)return 0;
+    char *r=RP(m,0x50),*mr=RP(r,8);
+    const uint8_t *mask=RP(m,0x28);
+    const char *mesh=RP(mr,0x40);
+    uint32_t count=RF(mr,0x44,uint32_t);
+    for(uint32_t i=0;i<count;i++){
+        unsigned node=RF(mesh+i*0x38,4,uint16_t);
+        if((node>>3)<bytes&&(mask[node>>3]&(1u<<(node&7))))return 1;
+    }
+    return 0;
+}
 static int sc_proxy_index(uint32_t model){
     if(!g_sc_copy_count)return -1;
     for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy==model&&model)return (int)i;
@@ -168,12 +181,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         /* A verified optical rejection also proves that an enabled tree
          * exists. Otherwise an offscreen tree can vanish forever after
          * leaving its stage, because no snapshot was ever made. */
-        int node_enabled=0;
-        if(tree_compat&&optical_rejected&&area==g_sc_current&&enabled){
-            unsigned n=sc_mask_size(m);
-            const uint8_t *mask=RP(m,0x28);
-            for(unsigned j=0;j<n;j++)if(mask[j]){node_enabled=1;break;}
-        }
+        int node_enabled=tree_compat&&optical_rejected&&area==g_sc_current&&enabled&&sc_has_enabled_mesh(m);
         if(!dvr_tree_scenery_seed(enabled,added,tree_compat,optical_rejected,
                                  area==g_sc_current,node_enabled)||
            g_sc_count==SC_MAX_RECORDS)return;
