@@ -182,8 +182,44 @@ def parse_log(log, scene, view, rc):
         "failures":failures,"status":"fail" if failures else "smoke_pass",
         "visual_review":{"actor_occlusion":"pending","material_seams":"pending","depth":"pending","fog_coverage":"pending","hud_readability":"pending"}}
 
-def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story):
+def inspection_camera(view, target=None, distance=None):
+    """Explicit override only; retain the historical camera when absent."""
+    if target is None and distance is None:
+        return None
+    if VIEWS[view] is None:
+        raise ValueError("Target/distance override requires a non-authored view")
+    pitch,yaw,d=VIEWS[view]
+    d=d if distance is None else float(distance)
+    if not math.isfinite(d) or not .35<=d<=3.5:
+        raise ValueError("Inspection distance must be between 0.35 and 3.5 metres")
+    xyz=None if target is None else [float(v) for v in target]
+    if xyz is not None and (len(xyz)!=3 or not all(math.isfinite(v) and abs(v)<=512 for v in xyz)):
+        raise ValueError("Inspection target must contain three finite native coordinates within 512 units")
+    return dict(pose=[pitch,yaw,d],target=xyz)
+
+def inspection_receipt(log, camera):
+    if camera is None:
+        return True
+    def close(a,b,tol):
+        return len(a)==len(b) and all(math.isfinite(x) and abs(x-y)<=tol for x,y in zip(a,b))
+    poses=[]
+    for m in re.finditer(r"(?m)^DVR_SWEEP_CAMERA: f=(\d+) pitch=([^ ]+) yaw=([^ ]+) distance=([^ ]+) ",log):
+        if CAMERA_START<=int(m[1])<CAPTURE:
+            poses.append([float(m[i]) for i in (2,3,4)])
+    if not poses or not all(close(p,camera["pose"],.0011) for p in poses):
+        return False
+    targets=[]
+    for m in re.finditer(r"(?m)^DVR_SWEEP_TARGET: f=(\d+) xyz=([^,]+),([^,]+),([^ ]+) distance=([^\s]+)",log):
+        if CAMERA_START<=int(m[1])<CAPTURE:
+            targets.append([float(m[i]) for i in (2,3,4,5)])
+    xyz=camera["target"]
+    return not targets if xyz is None else bool(targets) and all(
+        close(t,xyz+[camera["pose"][2]],.0001) for t in targets)
+
+def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story, camera=None):
     key=scene["scene"]+"-p"+str(point)+"-"+mode+"-"+view+("-"+story if story else "")
+    if camera is not None:
+        key+="-inspect-"+hashlib.sha256(json.dumps(camera,sort_keys=True).encode()).hexdigest()[:12]
     # Replace only artifacts owned by this harness under this case key.
     evidence=WORK/"evidence"/key;evidence.mkdir(parents=True,exist_ok=True)
     scratch=WORK/"scratch";scratch.mkdir(exist_ok=True)
@@ -229,8 +265,11 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         event="FieldLight_2B_BlackSmithKid_Lead_00"
         env["ALBW_ROUTE"]=f"at {BOOT};scene {scene['course_id']} {scene['room']} {point} 0;at {CAMERA_START-60};log;event {event};at {CAPTURE-4};log;actors;at {END};quit"
     if VIEWS[view] is not None:
-        env["ALBW_DVR_SWEEP_CAMERA"]=",".join(map(str,VIEWS[view]))
+        pose=camera["pose"] if camera is not None else VIEWS[view]
+        env["ALBW_DVR_SWEEP_CAMERA"]=",".join(map(str,pose))
         env["ALBW_DVR_SWEEP_FROM"]=str(CAMERA_START)
+    if camera is not None and camera["target"] is not None:
+        env["ALBW_DVR_SWEEP_TARGET"]=",".join(map(str,camera["target"]))
     # Regression processes must not acquire the owner's physical gamepad.
     for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
                  "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
@@ -257,6 +296,10 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             candidate=p.read_text(errors="replace")
             if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
     res=parse_log(log,scene,view,rc)
+    res["inspection_camera"]=camera
+    res["inspection_camera_verified"]=inspection_receipt(log,camera)
+    if not res["inspection_camera_verified"]:
+        res["failures"].append("inspection_camera_unverified");res["status"]="fail"
     if story:
         res["story"]=story
         res["story_actor_present"]=any(re.search(r"BlacksmithKid|Gulley|Gully",a["name"],re.I) for a in res["actors"])
@@ -264,6 +307,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             res["failures"].append("story_actor_not_observed");res["status"]="fail"
     res.update(key=key,scene=scene["scene"],point=point,mode=mode,view=view,build=build,save_fixture=save_hash,seconds=round(time.monotonic()-start,3),images={})
     res["render_options"]={k:v for k,v in env.items() if k in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH","ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE")}
+    for name in ("ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM","ALBW_DVR_SWEEP_TARGET"):
+        if name in env:res["render_options"][name]=env[name]
     res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
     res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
     res["tree_gap_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_GAP_RESTORE:")]
@@ -302,7 +347,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if any(x["unique_rgb"]<8 for x in res["images"].values()):
         res["failures"].append("nearly_blank_capture");res["status"]="fail"
     # Bounded log slice, with exact scene/actor/fog/camera evidence.
-    relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_SCENERY","DVR_NATIVE_STAGE:","DVR_ACTOR_VIS:","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_SWEEP_CAMERA:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_TREE_ORPHAN_RESTORE:","DVR_TREE_GAP_RESTORE:","DVR_TREE_TWOSIDED:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
+    relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_SCENERY","DVR_NATIVE_STAGE:","DVR_ACTOR_VIS:","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_SWEEP_CAMERA:","DVR_SWEEP_TARGET:","DVR_SWEEP_TARGET_INVALID:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_TREE_ORPHAN_RESTORE:","DVR_TREE_GAP_RESTORE:","DVR_TREE_TWOSIDED:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
     if res["failures"]:
         relevant+=["--- final log tail ---"]+log.splitlines()[-40:]
     (evidence/"trace.txt").write_text("\n".join(relevant[-5000:]),encoding="utf-8")
@@ -317,7 +362,8 @@ def report(inventory):
     groups=collections.defaultdict(dict)
     for r in cases:
         identity=(r["scene"],r["point"],r["view"],r.get("story"),
-                  json.dumps(r["build"],sort_keys=True),json.dumps(r["save_fixture"],sort_keys=True))
+                  json.dumps(r["build"],sort_keys=True),json.dumps(r["save_fixture"],sort_keys=True),
+                  json.dumps(r.get("inspection_camera"),sort_keys=True))
         groups[identity][r["mode"]]=r
     pairs=[]
     for key,modes in groups.items():
