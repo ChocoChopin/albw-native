@@ -18,6 +18,7 @@ from dvr_tree_boundary_audit import load_tiles
 from dvr_tree_resource_audit import sarc
 from dvr_tree_profile_audit import original_profiles, dark_assets, apple_asset
 from dvr_actor_native_audit import original_code, original_props
+from dvr_bch_exception_audit import audit as legacy_bch_audit
 from dvr_tree_acceptance import exact_positions, placement_audit, records, close
 from dvr_tree_texture_cases import CASES, case_key, crossing_audit, authored_dark_audit
 
@@ -221,6 +222,19 @@ def materials_inventory(root, files, model_names):
         elif kind=='error':
             errors.append(dict(line=ln,archive=archive,member_hash=t[2],reason=' '.join(t[3:]),source_audit='parser_blocked'));failed[archive]+=1
         else:raise ValueError(f'Unexpected material audit row at line {ln}: {kind}/{len(t)}')
+    legacy=legacy_bch_audit(files)
+    by_identity={(r['archive'],r['member_hash']):r for r in legacy}
+    for err in errors:
+        key=(err['archive'],err['member_hash'])
+        if key not in by_identity and (key[0],None) in by_identity:
+            # Standalone BCH rows use an empty/zero member placeholder.
+            if key[1] not in ('','00000000','-','0'):
+                raise ValueError(f'Unexpected standalone BCH member: {key}')
+            key=(key[0],None)
+        if key in by_identity:
+            err['legacy_resource_inventory']=by_identity.pop(key)
+    if by_identity:
+        raise ValueError(f'Legacy BCH inventory has no corresponding parser receipt: {list(by_identity)}')
     # A draw's bare model name is NOT a unique archive/member/material ID.
     candidates=defaultdict(set)
     for m in material:candidates[m['model']].add((m['archive'],m['member_hash']))
