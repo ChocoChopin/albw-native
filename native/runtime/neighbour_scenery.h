@@ -18,7 +18,10 @@ static const char *const sc_names[]={
     "TreeStumpLight","TreeStumpDark","TreeLightYellow","TreeDarkYellow","TreeDarkRed",
     "RockSLight","RockSLightB","RockLLight","RockLLightB",
     "RockSDark","RockSDarkB","RockLDark","RockLDarkB",
-    "HammerStopLight","HammerStopDark","Scarecrow","Signboard_Upper","Signboard_Lower"
+    "HammerStopLight","HammerStopDark","Scarecrow","Signboard_Upper","Signboard_Lower",
+    /* BCH model names (distinct from the corresponding actor names).
+     * Append rather than renumber existing saved ScRecord.kind values. */
+    "TreeLight_Yellow","TreeDark_Yellow","TreeDark_Red"
 };
 typedef struct {
     int area,kind;
