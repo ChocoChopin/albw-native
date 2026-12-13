@@ -19,6 +19,7 @@ from dvr_tree_resource_audit import sarc
 from dvr_tree_profile_audit import original_profiles, dark_assets, apple_asset
 from dvr_actor_native_audit import original_code, original_props
 from dvr_bch_exception_audit import audit as legacy_bch_audit
+from dvr_stage_factory_audit import factory_map
 from dvr_tree_acceptance import exact_positions, placement_audit, records, close
 from dvr_tree_texture_cases import CASES, case_key, crossing_audit, authored_dark_audit
 
@@ -76,6 +77,15 @@ def exact_record(index, area, section, unq):
 
 def annotate_sources(rom, code, tiles, stages, index):
     mapping,condition=original_profiles(code.read_bytes())
+    factory,factory_evidence=factory_map(code.read_bytes())
+    for stage in stages.values():
+        for row in stage['records']['Objs']:
+            obj=row['original']; m=factory.get(obj['ID'])
+            if m is not None:
+                row.update(source_audit='native_factory_candidate_resolved',factory_candidate=m,
+                           source_evidence='dvr_stage_factory_audit.factory_map')
+            else:
+                row['factory_unresolved']='negative ID or missing native factory assignment'
     prop_mapping,_=original_code(code)
     verified_props=original_props(rom,prop_mapping)
     # Resolve only the specifically audited type-9 families in registered
@@ -122,7 +132,7 @@ def annotate_sources(rom, code, tiles, stages, index):
         row.update(source_audit='original_resource_verified_state_unresolved',profile=p['profile'],profile_name=p['name'],
                    model=p['model'],world=p['world'],asset_sha256=p['asset_sha256'],
                    source_evidence='dvr_actor_native_audit.original_props',unresolved=p['reason'])
-    return placements, dark, light, condition
+    return placements, dark, light, condition, factory_evidence
 
 
 def evidence_inventory(root, stages):
@@ -247,7 +257,7 @@ def materials_inventory(root, files, model_names):
 def build_ledger(rom,code,root):
     files=dict(romfs_files(str(rom)));tiles=load_tiles(REPO/'native/runtime/field_areas.h')
     inv,stages,courses,index,families=stage_inventory(rom,files,tiles)
-    placements,dark,light,condition=annotate_sources(rom,code,tiles,stages,index)
+    placements,dark,light,condition,factory_evidence=annotate_sources(rom,code,tiles,stages,index)
     cases,actor_names,model_names,errors=evidence_inventory(root,stages)
     for stage in stages.values():
         refs=stage['runtime_cases']
@@ -260,6 +270,7 @@ def build_ledger(rom,code,root):
     runtime=Counter(x['kind'] for r in rows for x in r['runtime'])
     summary=dict(stages=len(stages),debug_rooms=inv['debug_warpable'],debug_entries=inv['entry_points'],courses=len(courses),resident_tiles=len(tiles),
                  stage_records=len(rows),object_records=sum(len(s['records']['Objs']) for s in stages.values()),system_records=sum(len(s['records']['System']) for s in stages.values()),
+                 object_factory_candidates=sum('factory_candidate' in r for s in stages.values() for r in s['records']['Objs']),
                  rails=sum(len(s['rails']) for s in stages.values()),record_families=len(families),record_source_status=dict(statuses),exact_runtime_samples=dict(runtime),
                  records_with_exact_runtime=len([r for r in rows if r['runtime']]),records_visual_certified=0,
                  profile_members=len(profiles['archive_members']),registry_slots=len(profiles['native_registry']),
@@ -273,7 +284,7 @@ def build_ledger(rom,code,root):
         raise ValueError('Coverage families do not partition exact stage record identities')
     return dict(schema=1,scope='Original inventory and historical sampled evidence; no inferred visual or current-build certification',
                 summary=summary,courses=courses,stages=stages,record_families={f'{s}/{t}/{i}':ids for (s,t,i),ids in sorted(families.items())},
-                actor_profiles=profiles,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
+                actor_profiles=profiles,stage_factory_evidence=factory_evidence,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
 
 
 def main():
