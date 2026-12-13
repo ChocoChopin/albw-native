@@ -38,6 +38,7 @@ int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,v
 extern int albw_neighbour_draw_candidate(uint32_t,const void*) __attribute__((weak));
 extern void albw_neighbour_begin_submission(const void *,int,int) __attribute__((weak));
 extern void albw_neighbour_note_native_submission(uint32_t,int) __attribute__((weak));
+extern void albw_neighbour_note_native_submission_optical(uint32_t,int,int) __attribute__((weak));
 extern void albw_neighbour_finish_native_submission(void) __attribute__((weak));
 extern void albw_neighbour_note_resident_submission(uint32_t,int) __attribute__((weak));
 #include <stdio.h>
@@ -282,6 +283,7 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
              * Preserve explicit per-pass disables in +0x164. A missing
              * pose fails open, rather than reverting to the 3DS view. */
             dvr_actor_mesh_model=0;
+            int optical_rejected=0;
             if(actor_view&&pass==0&&resident<0&&dvr_actor_owned(m)){
                 uint32_t flags=RF(m,0x164,uint32_t);
                 if(ok&&!(flags&0x1000u)){
@@ -296,14 +298,19 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
                         RF(m,0x168,uint8_t)=0;
                         RF(m,0x164,uint32_t)=flags|0x20000u;
                         ++actor_culled;
+                        optical_rejected=1;
                     }
                 }else ++actor_ineligible;
             }
             int before=RF(sb,0x1870,int32_t);
             func_004D033C((int)GPTR_OF(m), mtx, pos, RF(sb, 0x2C1D, uint8_t) == 0 ? 1 : 0, 0.0f, 0.0f, 0.0f);
             dvr_actor_mesh_model=0;
-            if(full&&pass==0)
-                albw_neighbour_note_native_submission(GPTR_OF(m),RF(sb,0x1870,int32_t)-before);
+            if(full&&pass==0){
+                int added=RF(sb,0x1870,int32_t)-before;
+                if(albw_neighbour_note_native_submission_optical)
+                    albw_neighbour_note_native_submission_optical(GPTR_OF(m),added,optical_rejected);
+                else albw_neighbour_note_native_submission(GPTR_OF(m),added);
+            }
             else if(full&&albw_neighbour_note_resident_submission)
                 albw_neighbour_note_resident_submission(GPTR_OF(m),RF(sb,0x1870,int32_t)-before);
             r5++;
