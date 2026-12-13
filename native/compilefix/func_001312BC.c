@@ -179,6 +179,44 @@ static void collect_nodes(char *sb)
     last_dropped=dropped;
 }
 
+/* Actor-owned draw selection must not depend on the authored camera's
+ * delayed room/mesh visibility caches. 004CEF4C still establishes native
+ * model eligibility, including live actor ownership, enable and scale;
+ * only its render-frustum result is replaced. 001710CC is called solely
+ * by 004D033C during this same submission, so scope the mesh override to
+ * that exact model. No new TLS or change to actor/simulation state. */
+static uint32_t dvr_actor_mesh_model;
+int albw_dvr_actor_mesh_optical(uint32_t model){
+    return model!=0&&model==dvr_actor_mesh_model;
+}
+static int dvr_actor_owned(char *m){
+    char *owner=RP(m,0x54);
+    return owner&&RF(owner,0,uint32_t)!=0;
+}
+static int dvr_actor_view_enabled(void){
+    const char *e=getenv("ALBW_DVR_ACTOR_VIEW");
+    return !e||strcmp(e,"0");
+}
+static int dvr_actor_in_view(char *m,const DvrVisibility *v){
+    /* A stale transform must not cause one-frame disappearing actors.
+     * The world matrix is computed in 004CEAF0; fail open while dirty. */
+    if(!v||(RF(m,0x164,uint32_t)&0x40800000u))return 1;
+    const float *w=(const float *)(m+0x104);
+    const float *c=(const float *)(m+0x140);
+    float radius=RF(m,0x14c,float),box[6];
+    if(!isfinite(radius)||radius<=0||radius>512)return 1;
+    for(int i=0;i<3;i++){
+        float x=w[4*i]*c[0]+w[4*i+1]*c[1]+w[4*i+2]*c[2]+w[4*i+3];
+        float scale=sqrtf(w[4*i]*w[4*i]+w[4*i+1]*w[4*i+1]+w[4*i+2]*w[4*i+2]);
+        if(!isfinite(x)||!isfinite(scale)||scale<=0||scale>64)return 1;
+        /* Pad for animation and local shadow casting. This bound is
+         * projected against both eyes, never a radius around Link. */
+        float r=radius*scale+4.f;
+        box[i]=x-r;box[i+3]=x+r;
+    }
+    return dvr_visibility_intersects(v,box);
+}
+
 /* the model submission loop; visible: frustum flag of 00232D34; shadow: r8 */
 static void submit_models(char *sb, int visible, int shadow, float *mtx, float *pos, int mgr,const void *packet)
 {
@@ -195,6 +233,8 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
         &&albw_neighbour_draw_candidate&&albw_neighbour_begin_submission
         &&albw_neighbour_note_native_submission&&albw_neighbour_finish_native_submission;
     if(full)albw_neighbour_begin_submission(packet,RF(sb,0x5c,int32_t),RF(sb,0x60,int32_t));
+    int actor_view=full&&dvr_actor_view_enabled();
+    unsigned actor_tested=0,actor_recovered=0,actor_culled=0,actor_ineligible=0;
     for(int pass=0;pass<(full?2:1);pass++){
     r5=0;
     if(RF(sb,0x5C,int32_t)<=0)break;
@@ -237,8 +277,31 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
                     else func_00233450(mgr, (int)GPTR_OF(m), a);
                 }
             }
+            /* 004CEF4C sets seven draw-pass bits at +0x168 from the
+             * native eligibility and the old room visibility result.
+             * Preserve explicit per-pass disables in +0x164. A missing
+             * pose fails open, rather than reverting to the 3DS view. */
+            dvr_actor_mesh_model=0;
+            if(actor_view&&pass==0&&resident<0&&dvr_actor_owned(m)){
+                uint32_t flags=RF(m,0x164,uint32_t);
+                if(ok&&!(flags&0x1000u)){
+                    ++actor_tested;
+                    if(dvr_actor_in_view(m,packet)){
+                        uint8_t passes=(uint8_t)(~flags&0x7fu);
+                        if(passes&&!RF(m,0x168,uint8_t))++actor_recovered;
+                        RF(m,0x168,uint8_t)=passes;
+                        RF(m,0x164,uint32_t)=flags&~0x20000u;
+                        if(passes)dvr_actor_mesh_model=GPTR_OF(m);
+                    }else{
+                        RF(m,0x168,uint8_t)=0;
+                        RF(m,0x164,uint32_t)=flags|0x20000u;
+                        ++actor_culled;
+                    }
+                }else ++actor_ineligible;
+            }
             int before=RF(sb,0x1870,int32_t);
             func_004D033C((int)GPTR_OF(m), mtx, pos, RF(sb, 0x2C1D, uint8_t) == 0 ? 1 : 0, 0.0f, 0.0f, 0.0f);
+            dvr_actor_mesh_model=0;
             if(full&&pass==0)
                 albw_neighbour_note_native_submission(GPTR_OF(m),RF(sb,0x1870,int32_t)-before);
             else if(full&&albw_neighbour_note_resident_submission)
@@ -251,6 +314,9 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     if (vt) { extern long g_plat_frames __attribute__((weak));
               fprintf(stderr, "vis: f=%ld visible=%d models %d ok %d\n", &g_plat_frames ? g_plat_frames : 0L, visible, n_tot, n_ok); }
     extern long g_plat_frames;
+    if(actor_view&&g_plat_frames%120==0)
+        fprintf(stderr,"DVR_ACTOR_VIS: f=%ld optical=%d tested=%u recovered=%u culled=%u ineligible=%u\n",
+            g_plat_frames,packet!=NULL,actor_tested,actor_recovered,actor_culled,actor_ineligible);
     if((static_drawn||static_culled)&&g_plat_frames%600==0)
         fprintf(stderr,"DVR_WORLD_SUBMIT: f=%ld resident_drawn=%u resident_culled=%u native_models=%u\n",
             g_plat_frames,static_drawn,static_culled,native_models);
