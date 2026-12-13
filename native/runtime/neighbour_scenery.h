@@ -530,6 +530,8 @@ static const char *sc_authored_name(int course,int type,int id){
     if(type==9&&course==0&&id==122)return "TreeStumpLight";
     if(type==9&&course==1&&id==123)return "TreeStumpDark";
     if(type==9&&course==1&&id==546)return "TreeDark_Red";
+    if(type==9&&course==0&&id==251)return "TreeLight_Yellow";
+    if(type==9&&course==1&&id==545)return "TreeDark_Yellow";
     if(course!=0)return NULL;
     if(type==1&&id==303)return "TileTornado";
     if(type!=9)return NULL;

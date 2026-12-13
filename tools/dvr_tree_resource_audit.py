@@ -73,13 +73,15 @@ def external_textures(raw,name):
     return sorted(names-local)
 
 def audit_embedded_tree_placements(files, tiles, seen):
-    # IDs were matched to native MassTreeStump/D and MassTreeDarkRed positions;
+    # IDs were matched to native stump and colored-tree actor positions;
     # restrict authored pre-seeding to registered course areas, not
     # disconnected stage files. Every eligible original archive contains
     # the exact already-audited, texture-contained model.
     for course,ident,name,expected in ((0,122,"TreeStumpLight",7),
                                        (1,123,"TreeStumpDark",11),
-                                       (1,546,"TreeDark_Red",4)):
+                                       (1,546,"TreeDark_Red",4),
+                                       (0,251,"TreeLight_Yellow",3),
+                                       (1,545,"TreeDark_Yellow",3)):
         count=0
         for area,tile in tiles.items():
             if tile["course"]!=course:continue
