@@ -9,6 +9,7 @@ import hashlib
 import re
 import struct
 from pathlib import Path
+from collections import Counter, defaultdict
 
 from extract_code import EU_SHA1
 
@@ -72,3 +73,65 @@ def factory_map(code):
     return mapping, dict(executable_sha1=EU_SHA1, direct_branches={hex(k): hex(v) for k, v in branches.items()},
                          table_keys=len(keys), assigned=len(mapping), missing_assignments=missing,
                          scope='Objs factory candidate only; native eligibility, actual resource, animation/state, runtime and visual unresolved')
+
+
+def annotate_system(code, stages):
+    if hashlib.sha1(code).hexdigest() != EU_SHA1:
+        raise ValueError('Unexpected original executable revision')
+
+    def word(addr):
+        return struct.unpack_from('<I', code, addr - 0x100000)[0]
+
+    # EU 0027BB24 branches on System ID (not TYP) to three native stores.
+    # ID 7 copies a sample (00276950 USA); ID 27 constructs room bounds
+    # (002767E8 USA); default appends a 0x38 record (00276EAC USA).
+    compares = {0x27bbb8: 0xe3550007, 0x27bbcc: 0xe355001b}
+    if any(word(addr) != value for addr, value in compares.items()):
+        raise ValueError('Original System ID comparisons changed')
+    branches = {0x27be40: 0x276978, 0x27bbe4: 0x27beac, 0x27bcd0: 0x276ed4}
+    for addr, target in branches.items():
+        insn = word(addr)
+        actual = addr + 8 + ((insn & 0xffffff) - ((insn & 0x800000) << 1)) * 4
+        if insn & 0x0e000000 != 0x0a000000 or actual != target:
+            raise ValueError('Original System branch changed')
+    counts = Counter()
+    for stage in stages.values():
+        families = defaultdict(list)
+        unqs = defaultdict(list)
+        for row in stage['records']['Objs']:
+            obj = row['original']
+            families[obj['TYP'], obj['ID']].append(row)
+            unqs[obj['UNQ']].append(row)
+        for row in stage['records']['System']:
+            obj = row['original']
+            pair = obj['TYP'], obj['ID']
+            if pair == (5, 7):
+                kind = 'sample_record'
+            elif pair == (6, 27):
+                kind = 'room_bounds_record'
+            elif pair[0] == 9 and pair[1] not in (7, 27):
+                kind = 'placement_record'
+            else:
+                raise ValueError(f'Unreviewed System family {pair}')
+            counts[kind] += 1
+            evidence = dict(loader_branch=kind, source='original EU 0027BB24',
+                            actual_lifetime='unresolved')
+            if kind == 'placement_record':
+                candidates = families[pair]
+                matches = [r for link in obj.get('LNK', []) for r in unqs[link[0]]
+                           if (r['original']['TYP'], r['original']['ID']) == pair]
+                if not candidates:
+                    raise ValueError(f'Placement without same-stage Objs family {row["key"]}')
+                if len(matches) > 1:
+                    raise ValueError(f'Ambiguous exact controller link {row["key"]}')
+                evidence.update(same_stage_family_candidates=[r['key'] for r in candidates],
+                                explicit_same_family_link=[r['key'] for r in matches])
+                counts['placement_with_explicit_family_link' if matches else 'placement_without_explicit_family_link'] += 1
+                counts['placement_single_family_candidate' if len(candidates) == 1 else 'placement_multiple_family_candidates'] += 1
+            row['system_loader']=evidence
+            if row['source_audit'] == 'inventory_only':
+                row.update(source_audit='native_system_storage_route_resolved',
+                           source_evidence='dvr_stage_factory_audit.annotate_system')
+    return dict(compares={hex(a): hex(v) for a, v in compares.items()},
+                direct_branches={hex(a): hex(v) for a, v in branches.items()}, counts=dict(counts),
+                scope='Native store route and original structural associations; candidate is not observed runtime ownership')

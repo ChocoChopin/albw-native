@@ -19,7 +19,7 @@ from dvr_tree_resource_audit import sarc
 from dvr_tree_profile_audit import original_profiles, dark_assets, apple_asset
 from dvr_actor_native_audit import original_code, original_props
 from dvr_bch_exception_audit import audit as legacy_bch_audit
-from dvr_stage_factory_audit import factory_map
+from dvr_stage_factory_audit import factory_map, annotate_system
 from dvr_tree_acceptance import exact_positions, placement_audit, records, close
 from dvr_tree_texture_cases import CASES, case_key, crossing_audit, authored_dark_audit
 
@@ -132,6 +132,7 @@ def annotate_sources(rom, code, tiles, stages, index):
         row.update(source_audit='original_resource_verified_state_unresolved',profile=p['profile'],profile_name=p['name'],
                    model=p['model'],world=p['world'],asset_sha256=p['asset_sha256'],
                    source_evidence='dvr_actor_native_audit.original_props',unresolved=p['reason'])
+    factory_evidence['system']=annotate_system(code.read_bytes(),stages)
     return placements, dark, light, condition, factory_evidence
 
 
