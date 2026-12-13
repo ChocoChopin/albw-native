@@ -8,6 +8,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include "bridge.h"
+#include "spatial.h"
 #include "diorama.h"
 #include "seated_origin.h"
 #include <algorithm>
@@ -209,7 +210,7 @@ struct Session {
         if(!check(xrEndFrame(session,&e),"end frame")||!released){fatal=true;return -1;}
         return complete?1:0;
     }
-    int begin(const DvrGlPlacement &p,DvrGlFrame &out){
+    int begin(const DvrGlPlacement &p,DvrGlFrame &out,const DvrGlSpatial *sp=nullptr,float (*hud)[2][16]=nullptr){
         if(!owner()||begun||fatal||exiting)return -1;
         if(!poll()){fatal=true;return -1;}
         if(exiting)return -1;
@@ -241,6 +242,7 @@ struct Session {
             {{p.stage_position[0],p.stage_position[1],p.stage_position[2]},
              {p.stage_orientation[0],p.stage_orientation[1],p.stage_orientation[2],p.stage_orientation[3]}},
              p.metres_per_world_unit};
+        if(sp&&!albw_dvr::apply_world(*sp,placement))return end(false);
         auto &a=placement.stage_anchor;
         auto placed=seated.place({{a.position.x,a.position.y,a.position.z},{a.orientation.x,a.orientation.y,a.orientation.z,a.orientation.w}});
         a={{float(placed.position.x),float(placed.position.y),float(placed.position.z)},
@@ -253,6 +255,7 @@ struct Session {
         }
         dvr_stereo_frame f{};
         if(dvr_build_frame(&placement,eye,p.near_metres,p.far_metres,DVR_GL_NEG_ONE_TO_ONE,uint64_t(display),&f)!=DVR_OK)return end(false);
+        if(sp&&(!hud||!albw_dvr::hud_matrices(*sp,seated,eye,p.near_metres,p.far_metres,uint64_t(display),*hud)))return end(false);
         for(auto &e:eyes)if(!acquire(e)){end(false);fatal=true;return -1;}
         DvrGlFrame packet{};packet.abi=DVR_GL_ABI;packet.size=sizeof packet;
         packet.display_time_lo=uint32_t(display);packet.display_time_hi=uint32_t(uint64_t(display)>>32);
@@ -279,6 +282,11 @@ extern "C" int dvr_gl_xr_begin(const DvrGlPlacement *p,DvrGlFrame *f){
     if(!rt||!p||!f||p->abi!=DVR_GL_ABI||p->size!=sizeof *p||
        f->abi!=DVR_GL_ABI||f->size!=sizeof *f)return -1;
     return rt->begin(*p,*f);
+}
+extern "C" int dvr_gl_xr_begin_spatial(const DvrGlPlacement *p,const DvrGlSpatial *sp,DvrGlSpatialFrame *f){
+    if(!rt||!p||!sp||!f||p->abi!=DVR_GL_ABI||p->size!=sizeof *p||
+       f->world.abi!=DVR_GL_ABI||f->world.size!=sizeof f->world||!albw_dvr::valid(*sp))return -1;
+    return rt->begin(*p,f->world,sp,&f->hud_raw_clip_to_eye_clip);
 }
 extern "C" int dvr_gl_xr_end(int submit){return rt?rt->end(submit!=0):-1;}
 extern "C" void dvr_gl_xr_recenter(void){if(rt&&rt->owner())rt->seated.request();}
