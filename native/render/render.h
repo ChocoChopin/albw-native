@@ -366,6 +366,7 @@ void render_draw_done(void);
 int render_dvr_fog_extension_allowed(unsigned flags);
 /* Only the primary 3D world target, for tagged opaque foliage draws. */
 int render_dvr_tree_twosided_allowed(void);
+int render_dvr_shadow_receiver_allowed(void);
 /* inside bind / done: draw this one `units` of polygon offset further back (neighbour terrain) */
 void render_draw_behind(float units);
 

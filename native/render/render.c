@@ -33,6 +33,7 @@
 #include "../platform/platform.h"
 #include "../platform/layout.h"
 #include "fraglight.h"
+#include "h3d.h"
 #include "effects.h"
 #include "interp.h"
 #include "prim.h"
@@ -4299,6 +4300,29 @@ int render_dvr_tree_twosided_allowed(void){
           R.frag.src_rgb==1&&R.frag.dst_rgb==0&&R.frag.src_a==1&&R.frag.dst_a==0));
 }
 
+/* The tagged receiver is a stencil composite, not world geometry.
+ * Require the original material state on the actual native top target.
+ * Never change coverage in the non-VR or interpolation/replay paths. */
+int render_dvr_shadow_receiver_allowed(void){
+    static int enabled=-1;
+    if(enabled<0){
+        const char *vr=getenv("ALBW_DVR_VR"),*st=getenv("ALBW_DVR_NATIVE_STEREO");
+        enabled=vr&&*vr&&strcmp(vr,"0")&&st&&!strcmp(st,"1");
+    }
+    const RFragState *f=&R.frag;
+    return enabled&&!R.replaying&&!interp_capturing()&&
+        R.prog_id==RPROG_H3D_DEFAULT&&R.prog_variant==H3D_VARIANT(H3D_SKIN_RS,H3D_LIGHT_NL,3)&&
+        R.cur_c&&R.cur_c->addr==0x1f000080u&&R.cur_c->w==240&&R.cur_c->h==400&&
+        R.cur_d&&R.cur_d->fmt==RDEPTH_D24S8&&
+        R.vp[0]==0&&R.vp[1]==0&&R.vp[2]==240&&R.vp[3]==400&&
+        !f->depth_test&&!f->depth_write&&!f->alpha_test&&!f->logic_enable&&
+        f->cull==2&&f->color_mask==15&&f->blend_enable&&
+        f->eq_rgb==0&&f->src_rgb==0&&f->dst_rgb==10&&
+        f->stencil_test&&f->stencil_func==3&&f->stencil_ref==0&&
+        f->stencil_mask==0x3f&&f->stencil_write==0xff&&
+        f->stencil_fail==0&&f->stencil_zfail==0&&f->stencil_zpass==1&&
+        !R.tex_enable&&!R.fog.mode;
+}
 /* Only approve extension of the two original fog effects, with their
  * exact native material/optical state. This function NEVER changes a
  * uniform, transform, texture, blend, depth, or viewport. */

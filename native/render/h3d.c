@@ -141,6 +141,7 @@ const char RENDER_VS_H3D[] =
     "vec4 sphere(){ return vec4(r14.xy * 0.5 + 0.5, 1.0, 1.0); }\n"
     "vec4 reflection(){ vec3 e = normalize(-r15.xyz); return vec4(2.0 * dot(e, r14) * r14 - e, 0.0); }\n"
     "layout(location = 12) in vec3 dvr_instance_offset; uniform int dvr_batch_active;\n"
+    "uniform int dvr_shadow_receiver;\n"
     "void main(){\n"
     "  p = vec4(v0.xyz * c[7].x + c[6].xyz, 1.0); n = v1.xyz * c[7].y; t = v2.xyz * c[7].z;\n"
     "  hasN = c[7].y != 0.0; hasT = c[7].z != 0.0;\n"
@@ -160,6 +161,10 @@ const char RENDER_VS_H3D[] =
     "  r14 = hasN ? normalize(nrm3(r12)) : n;\n"
     "  r13 = (hasN && hasT) ? normalize(nrm3(r11)) : t;\n"
     "  gl_Position = pica_out(vec4(dot(c[86], r15), dot(c[87], r15), dot(c[88], r15), dot(c[89], r15)));\n"
+    /* The original four vertices are exactly +/-0.5 in local XY.
+       This pass only composites and clears the stencil. Retain every
+       other varying and the authored fragment pipeline. */
+    "  if (dvr_shadow_receiver != 0) gl_Position = vec4(2.0*p.xy, 0.0, 1.0);\n"
     "  v_view = -r15.xyz;\n"
     "  v_normal = hasN ? r14 : vec3(0.0, 0.0, 1.0);\n"
     "  v_tangent = (hasN && hasT) ? r13 : vec3(0.0);\n"
@@ -1255,6 +1260,103 @@ static void dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVtx *v
     uniform1i(loc,0);
     if(g_plat_frames%600==0)fprintf(stderr,"DVR_H3D_BATCH: f=%ld instances=%u indices=%d hardware=%d\n",g_plat_frames,g_dvr_batch_count,count,drawi&&divisor);
 }
+/* The native material already implements the exact stencil compositing
+ * semantics. Only its old camera-facing receiver geometry needs optical
+ * coverage. Keep the original six indices, shader varyings and state.
+ * No per-draw uniform lookup on ordinary meshes. */
+static int dvr_shadow_receiver_draw(const ROp *op,GLenum prim,GLenum type){
+    if(!(op->flags&H3D_DRAW_DVR_SHADOW_RECEIVER))return 0;
+    extern long g_plat_frames;
+    static int enabled=-1,reported;
+    static long probe_at=-2,probe_last=-1;
+    static unsigned probe_count;
+    if(enabled<0){const char *e=getenv("ALBW_DVR_SHADOW_RECEIVER");enabled=!e||strcmp(e,"0");}
+    if(probe_at==-2){const char *e=getenv("ALBW_DVR_SHADOW_PROBE_AT");probe_at=e?atol(e):-1;}
+    if(probe_last!=g_plat_frames){probe_last=g_plat_frames;probe_count=0;}
+    int probe=probe_at==g_plat_frames&&probe_count<4;
+    if(prim!=GL_TRIANGLES||op->u.ext.b!=6||g_dvr_batch_count>=2||
+       !render_dvr_shadow_receiver_allowed()){
+        if(probe){
+            const RFragState *f=render_frag_state();
+            int variant;int program=render_current_program(&variant);
+            fprintf(stderr,"DVR_SHADOW_RECEIVER_REJECT: f=%ld ordinal=%u prog=%d/%d indices=%u stencil=%u/%u/%u/%u/%u/%u depth=%u/%u blend=%u/%u/%u cull=%u\n",
+                g_plat_frames,probe_count++,program,variant,op->u.ext.b,
+                f->stencil_test,f->stencil_func,f->stencil_ref,f->stencil_mask,f->stencil_write,f->stencil_zpass,
+                f->depth_test,f->depth_write,f->blend_enable,f->src_rgb,f->dst_rgb,f->cull);
+        }
+        return 0;
+    }
+    typedef GLint (GLPCS *GetUniform)(GLuint,const char *);
+    typedef void (GLPCS *Uniform1i)(GLint,GLint);
+    typedef void (GLPCS *ReadPixels)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*);
+    typedef void (GLPCS *BindFramebuffer)(GLenum,GLuint);
+    static GetUniform getuniform;
+    static Uniform1i uniform1i;
+    static ReadPixels read_pixels;
+    static BindFramebuffer bind_fbo;
+    if(!getuniform)getuniform=(GetUniform)SDL_GL_GetProcAddress("glGetUniformLocation");
+    if(!uniform1i)uniform1i=(Uniform1i)SDL_GL_GetProcAddress("glUniform1i");
+    GLint program=0,loc=-1;
+    if(enabled&&getuniform&&uniform1i){
+        glGetIntegerv(0x8B8D,&program);
+        loc=getuniform((GLuint)program,"dvr_shadow_receiver");
+    }
+    int corrected=enabled&&loc>=0;
+    if(!reported){reported=1;fprintf(stderr,"DVR_SHADOW_RECEIVER: f=%ld corrected=%d indices=6\n",g_plat_frames,corrected);}
+    /* Only a nominated diagnostic frame reads GPU buffers. Count actual
+     * nonzero shadow-mask pixels before and after the receiver, and
+     * changed RGB within that mask. Eye ordinal is draw execution order,
+     * not inferred from the single shared command producer. */
+    GLint vp[4]={0},read=0,draw=0,pbo=0,align=0,row=0,skipx=0,skipy=0,bits=0;
+    size_t pixels=0;
+    unsigned char *buf=NULL;
+    if(probe){
+        if(!read_pixels)read_pixels=(ReadPixels)SDL_GL_GetProcAddress("glReadPixels");
+        if(!bind_fbo)bind_fbo=(BindFramebuffer)SDL_GL_GetProcAddress("glBindFramebuffer");
+        glGetIntegerv(0x0BA2,vp);glGetIntegerv(0x8CAA,&read);glGetIntegerv(0x8CA6,&draw);
+        glGetIntegerv(0x88ED,&pbo);glGetIntegerv(GL_PACK_ALIGNMENT,&align);
+        glGetIntegerv(0x0D02,&row);glGetIntegerv(0x0D04,&skipx);glGetIntegerv(0x0D03,&skipy);
+        glGetIntegerv(0x0D57,&bits);
+        if(read_pixels&&bind_fbo&&draw&&!pbo&&!row&&!skipx&&!skipy&&bits>=8&&align>0&&
+           vp[2]>0&&vp[3]>0&&vp[2]<=4096&&vp[3]<=4096&&vp[2]%align==0){
+            pixels=(size_t)vp[2]*vp[3];
+            if(pixels<=4000000u)buf=malloc(pixels*10);
+        }
+        if(buf){
+            bind_fbo(0x8CA8,(GLuint)draw);
+            read_pixels(vp[0],vp[1],vp[2],vp[3],0x1901,GL_UNSIGNED_BYTE,buf);
+            read_pixels(vp[0],vp[1],vp[2],vp[3],GL_RGBA,GL_UNSIGNED_BYTE,buf+pixels*2);
+            bind_fbo(0x8CA8,(GLuint)read);
+            if(glGetError()!=0){free(buf);buf=NULL;}
+        }
+    }
+    if(corrected)uniform1i(loc,1);
+    glDrawElements(prim,6,type,0);
+    if(corrected)uniform1i(loc,0);
+    if(probe){
+        unsigned ordinal=probe_count++;
+        if(buf){
+            bind_fbo(0x8CA8,(GLuint)draw);
+            read_pixels(vp[0],vp[1],vp[2],vp[3],0x1901,GL_UNSIGNED_BYTE,buf+pixels);
+            read_pixels(vp[0],vp[1],vp[2],vp[3],GL_RGBA,GL_UNSIGNED_BYTE,buf+pixels*6);
+            bind_fbo(0x8CA8,(GLuint)read);
+            GLenum err=glGetError();
+            if(err==0){
+                size_t before=0,after=0,missed=0,darkened=0,other=0;
+                for(size_t i=0;i<pixels;i++){
+                    int a=buf[i]&0x3f,b=buf[pixels+i]&0x3f;
+                    int changed=memcmp(buf+pixels*2+4*i,buf+pixels*6+4*i,3)!=0;
+                    before+=a!=0;after+=b!=0;missed+=a&&b;
+                    darkened+=a&&changed;other+=!a&&changed;
+                }
+                fprintf(stderr,"DVR_SHADOW_RASTER: f=%ld ordinal=%u corrected=%d fbo=%d pixels=%zu stencil_before=%zu stencil_after=%zu missed=%zu shadow_rgb_changed=%zu outside_rgb_changed=%zu\n",
+                    g_plat_frames,ordinal,corrected,draw,pixels,before,after,missed,darkened,other);
+            }else fprintf(stderr,"DVR_SHADOW_RASTER_UNAVAILABLE: f=%ld ordinal=%u gl_error=%x\n",g_plat_frames,ordinal,(unsigned)err);
+            free(buf);
+        }else fprintf(stderr,"DVR_SHADOW_RASTER_UNAVAILABLE: f=%ld ordinal=%u fbo=%d stencil_bits=%d\n",g_plat_frames,ordinal,draw,bits);
+    }
+    return 1;
+}
 static void draw(const ROp *op) {
     { /* debug (ALBW_H3D_VTXTRACE): draws whose layout has a colour attribute but colour scale c7.w = 0 */
         static int vt = -1; static unsigned with_col, zero_scale, total;
@@ -1566,7 +1668,8 @@ static void draw(const ROp *op) {
         }
     }
     DvrFogTimer *ft=dvr_fog_timing_begin(op->flags,fog_before!=NULL||fq||qon);
-    dvr_draw_batch(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, v);
+    if(!dvr_shadow_receiver_draw(op,PRIM[op->u.ext.c % 3],u16?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE))
+        dvr_draw_batch(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, v);
     if(two_sided){
         /* Report actual issued draws, not merely a loaded model or a
          * successful binding. One initial receipt and one at the requested

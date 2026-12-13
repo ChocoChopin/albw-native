@@ -1381,7 +1381,7 @@ static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int
         if(draw_tags)for(int i=0;i<d->ops.n;i++){
             ROp *op=&d->ops.v[i];
             if(op->type!=ROP_EXT)continue;
-            if(op->u.ext.kind==H3D_DRAW)op->flags|=draw_tags&12u;
+            if(op->u.ext.kind==H3D_DRAW)op->flags|=draw_tags&(12u|H3D_DRAW_DVR_SHADOW_RECEIVER);
             if(op->u.ext.kind==H3D_VTX&&op->u.ext.ptr)
                 op->flags|=draw_tags&H3D_VTX_DVR_FOLIAGE;
         }
@@ -1639,8 +1639,28 @@ static void h3d_register_file_body(uint32_t resfile) {
             tree_prefix.u.ext.a=tree_tag;
             convert_blob(G32(me, 0x08), G32(me, 0x0C), tree_tag?&tree_prefix:NULL,tree_tag?1:0);
             convert_blob(G32(me, 0x18), G32(me, 0x1C), NULL, 0);
+            /* ActorCommon 7ccbad96: one unskinned unit quad with a
+             * textureless multiplicative stencil-clear material. Verify
+             * the native command signature, not just the generic name
+             * "plane". A second guard checks the actual draw state. */
+            unsigned draw_flags=fog_flags;
+            if(version==0x21&&nmesh==1&&nmat==1&&mi==0&&nsub==1&&
+               !G32(m,0x74)&&!strcmp(name,"plane")){
+                uint32_t mat=mats,np=G32(mat,0x28),par=G32(mat,0);
+                uint32_t sh=par?G32(par,0x104):0;
+                if(np&&sh&&!strcmp((const char*)GA(np),"lambert1")&&
+                   !strcmp((const char*)GA(sh),"3@DefaultShader-rs-nl")){
+                    uint32_t a=G32(par,0xc8),w=G32(par,0xcc);
+                    if(blob_reg(a,w,0x105)==0x3f00ff31u&&
+                       blob_reg(a,w,0x106)==0x100u&&
+                       blob_reg(a,w,0x107)==0xf40u&&
+                       blob_reg(a,w,0x101)==0x10a00000u)
+                        draw_flags|=H3D_DRAW_DVR_SHADOW_RECEIVER;
+                }
+            }
+            fog_tag.u.ext.a=draw_flags;
             for (uint32_t s = 0; s < nsub && s < 4096; s++)
-                convert_blob(G32(subs + s * 0x34, 0x2C), G32(subs + s * 0x34, 0x30), fog_flags?&fog_tag:NULL, fog_flags?1:0);
+                convert_blob(G32(subs + s * 0x34, 0x2C), G32(subs + s * 0x34, 0x30), draw_flags?&fog_tag:NULL, draw_flags?1:0);
         }
     }
     uint32_t stbl = G32(cont, 2 * 12), scnt = G32(cont, 2 * 12 + 4);

@@ -256,6 +256,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         ALBW_ROUTE=f"at {BOOT};scene {scene['course_id']} {scene['room']} {point} 0;at {CAMERA_START-60};log;at {CAPTURE-4};log;actors;at {END};quit",
         ALBW_DVR_SWEEP_DRAW_AT=str(CAPTURE-1),
         ALBW_DVR_FOG_COLOR_AT=str(CAPTURE-1),
+        ALBW_DVR_SHADOW_PROBE_AT=str(CAPTURE-1),
         ALBW_DVR_NATIVE_DUMP_AT=str(CAPTURE),ALBW_SHOT=str(CAPTURE),
         ALBW_SHOT_DIR=str(scratch),ALBW_PERF="2",ALBW_PERF_INTERVAL="2")
     # Tree A/B control: both cases enable the same terrain system.
@@ -274,7 +275,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                  "ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE",
                  "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY",
                  "ALBW_DVR_AUTHORED_SCENERY","ALBW_DVR_SHADOW_LEGACY","ALBW_DVR_SCENERY_BATCH",
-                 "ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM"):
+                 "ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM",
+                 "ALBW_DVR_SHADOW_RECEIVER","ALBW_DVR_SHADOW_PROBE_AT"):
         value=os.environ.get("DVR_SWEEP_"+name)
         if value is not None:env[name]=value
     if os.environ.get("DVR_SWEEP_TRANSITION_ROUTE"):
@@ -373,6 +375,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["view_visibility"]=[l for l in log.splitlines() if l.startswith("DVR_VIEW_VISIBILITY:")][-20:]
     res["actor_gate"]=[l for l in log.splitlines() if l.startswith("DVR_ACTOR_GATE:")]
     res["world_fade_hold"]=[l for l in log.splitlines() if l.startswith("DVR_WORLD_FADE_HOLD:")]
+    res["shadow_receiver"]=[l for l in log.splitlines() if l.startswith(("DVR_SHADOW_RECEIVER","DVR_SHADOW_RASTER"))]
+    for name in ("ALBW_DVR_SHADOW_RECEIVER","ALBW_DVR_SHADOW_PROBE_AT"):
+        if name in env:res["render_options"][name]=env[name]
 
 
     # Save compact evidence; raw captures and logs are overwritten, not accumulated.
@@ -388,7 +393,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if any(x["unique_rgb"]<8 for x in res["images"].values()):
         res["failures"].append("nearly_blank_capture");res["status"]="fail"
     # Bounded log slice, with exact scene/actor/fog/camera evidence.
-    relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_SCENERY","DVR_AUTHORED_STAGE:","DVR_SHADOW_SET:","DVR_NATIVE_STAGE:","DVR_ACTOR_VIS:","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_H3D_BATCH","DVR_SWEEP_CAMERA:","DVR_SWEEP_TARGET:","DVR_SWEEP_TARGET_INVALID:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_TREE_ORPHAN_RESTORE:","DVR_TREE_GAP_RESTORE:","DVR_TREE_TWOSIDED:","DVR_GATEWAY_INCLINE:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
+    relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_SCENERY","DVR_AUTHORED_STAGE:","DVR_SHADOW_","DVR_NATIVE_STAGE:","DVR_ACTOR_GATE:","DVR_ACTOR_VIS:","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_H3D_BATCH","DVR_SWEEP_CAMERA:","DVR_SWEEP_TARGET:","DVR_SWEEP_TARGET_INVALID:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_TREE_ORPHAN_RESTORE:","DVR_TREE_GAP_RESTORE:","DVR_TREE_TWOSIDED:","DVR_GATEWAY_INCLINE:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
     if res["failures"]:
         relevant+=["--- final log tail ---"]+log.splitlines()[-40:]
     (evidence/"trace.txt").write_text("\n".join(relevant[-5000:]),encoding="utf-8")
