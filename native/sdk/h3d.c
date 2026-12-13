@@ -1901,9 +1901,9 @@ static int dvr_gateway_local(uint32_t res,uint32_t mesh,float local[12],float *u
     if(!res||!mesh||G16(mesh,0)!=20||G32(res,0x44)!=34||
        G32(res,0x40)!=mesh||G32(res,0x38)!=32||G32(res,0x74)||
        G32(mesh,0x14)||G32(mesh,0x2C)!=res||
-       fabsf(GF(mesh,0x20)-23.4809971f)>.001f||
-       fabsf(GF(mesh,0x24)-2.1903579f)>.001f||
-       fabsf(GF(mesh,0x28)-27.6535168f)>.001f||
+       !(fabsf(GF(mesh,0x20)-23.4809971f)<.001f)||
+       !(fabsf(GF(mesh,0x24)-2.1903579f)<.001f)||
+       !(fabsf(GF(mesh,0x28)-27.6535168f)<.001f)||
        !albw_neighbour_full_course_active||!albw_neighbour_full_course_active())return 0;
     uint32_t np=G32(res,0x84);
     if(!np||strcmp((const char*)GA(np),"fld_o_18"))return 0;
@@ -2287,7 +2287,13 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
             ctx_mtx34(ctx,G8(loc,0x1A),gate_base);
             /* Receipt proves a selected corrected index-list producer,
              * not rasterized pixels or the original culling bounds. */
-            if(!lists||(list&&G8(GPTR_OF(list),8)))dvr_gateway_receipt(gate_ratio);
+            if(lists&&list&&G8(GPTR_OF(list),8)){
+                uint32_t la=GPTR_OF(list),arr=G32(la,0);
+                unsigned n=G8(la,8),positive=0;
+                for(unsigned i=0;arr&&i<n;i++)
+                    if(G32(arr,8*i+4)>0){positive=1;break;}
+                if(positive)dvr_gateway_receipt(gate_ratio);
+            }
         }
     }
     if(bn>1){
@@ -2345,7 +2351,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
             int gateway=dvr_gateway_local(modelres,mesh,gate_local,&ratio);
             if(gateway){dvr_mtx34_mul(m,gate_local,gate_world);ctx_mtx34(ctx,G8(loc,0x1A),gate_world);}
             func_005681C0(mesh, ctx, 0, 0);
-            if(gateway){ctx_mtx34(ctx,G8(loc,0x1A),m);dvr_gateway_receipt(ratio);}
+            if(gateway)ctx_mtx34(ctx,G8(loc,0x1A),m);
         } else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
     }
 }
