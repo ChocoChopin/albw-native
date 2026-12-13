@@ -427,17 +427,68 @@ static const NtOrphanRule nt_orphan_rules[]={
     {"FieldDark27","fld_u_2C",326872,UINT64_C(0xc5fe1a5a2c801e0c),3,360,
      nt_orphan_dark27,sizeof nt_orphan_dark27/sizeof *nt_orphan_dark27}
 };
+/* Isolated source components in tree-less owner tiles (Light/Dark 3/31).
+ * The independent coverage scan excludes any nearby retained component
+ * and any overlapping dropped component from another source area.
+ * Original assets only, exact-content guards; no new vertices.
+ * See tools/dvr_tree_gap_recovery.py. */
+static const NtOrphanRange nt_gap_dark12[]={
+    {126,174},{178,214},{1421,1469},{1477,1513},
+    {3079,3127},{3176,3212},{4254,4302},{4350,4386}
+};
+static const NtOrphanRange nt_gap_dark24[]={
+    {8365,8400},{8448,8453},{8527,8551},{8587,8591},
+    {9197,9232},{9397,9421},{9700,10057},{10084,10140},
+    {10155,10285},{10289,10301},{10309,10345},{10398,10689},
+    {10798,10811},{10815,10873},{11744,11792},{11838,11874},
+    {12690,12738},{12784,12820}
+};
+static const NtOrphanRange nt_gap_dark32[]={
+    {710,734},{808,828},{922,946},{948,972},
+    {1060,1100},{1107,1119},{1135,1147},{1156,1192}
+};
+static const NtOrphanRange nt_gap_light11[]={
+    {93,129}
+};
+static const NtOrphanRange nt_gap_light24[]={
+    {9000,9014},{9261,9266},{9283,9291},{9426,9506},
+    {9641,9813},{9826,9871},{9880,9882}
+};
+static const NtOrphanRange nt_gap_light32[]={
+    {589,652}
+};
+static const NtOrphanRule nt_gap_rules[]={
+    {"FieldDark12","fld_u_14",691540,UINT64_C(0xf630831c0d419da),12,336,
+     nt_gap_dark12,sizeof nt_gap_dark12/sizeof *nt_gap_dark12},
+    {"FieldDark24","fld_u_29",700656,UINT64_C(0x3fa40c4c7b5fbd06),0,1248,
+     nt_gap_dark24,sizeof nt_gap_dark24/sizeof *nt_gap_dark24},
+    {"FieldDark32","fld_u_32",383180,UINT64_C(0x22407b69542928be),5,192,
+     nt_gap_dark32,sizeof nt_gap_dark32/sizeof *nt_gap_dark32},
+    {"FieldLight11","fld_o_13",442200,UINT64_C(0x2839328ed5bb949f),8,36,
+     nt_gap_light11,sizeof nt_gap_light11/sizeof *nt_gap_light11},
+    {"FieldLight24","fld_o_29",533708,UINT64_C(0xb0e1c07b280b4014),6,326,
+     nt_gap_light24,sizeof nt_gap_light24/sizeof *nt_gap_light24},
+    {"FieldLight32","fld_o_32",237492,UINT64_C(0xe8f2665e48c31cb6),6,63,
+     nt_gap_light32,sizeof nt_gap_light32/sizeof *nt_gap_light32}
+};
 /* FNV-1a over the original, unrelocated asset. Not a security checksum;
  * a version/content guard to avoid applying ordinals to a different mesh. */
-static const NtOrphanRule *nt_orphan_rule(const uint8_t *raw,size_t n,const FieldArea *a){
-    for(unsigned i=0;i<sizeof nt_orphan_rules/sizeof *nt_orphan_rules;i++){
-        const NtOrphanRule *r=&nt_orphan_rules[i];
+static const NtOrphanRule *nt_find_recovery_rule(const uint8_t *raw,size_t n,const FieldArea *a,
+                                                const NtOrphanRule *rules,unsigned count){
+    for(unsigned i=0;i<count;i++){
+        const NtOrphanRule *r=&rules[i];
         if(n!=r->bytes||strcmp(a->archive,r->area)||strcmp(a->model,r->model))continue;
         uint64_t h=UINT64_C(14695981039346656037);
         for(size_t j=0;j<n;j++)h=(h^raw[j])*UINT64_C(1099511628211);
         return h==r->fingerprint?r:NULL;
     }
     return NULL;
+}
+static const NtOrphanRule *nt_orphan_rule(const uint8_t *raw,size_t n,const FieldArea *a){
+    return nt_find_recovery_rule(raw,n,a,nt_orphan_rules,sizeof nt_orphan_rules/sizeof *nt_orphan_rules);
+}
+static const NtOrphanRule *nt_gap_rule(const uint8_t *raw,size_t n,const FieldArea *a){
+    return nt_find_recovery_rule(raw,n,a,nt_gap_rules,sizeof nt_gap_rules/sizeof *nt_gap_rules);
 }
 /* First validate every selected face against the completed tree cut.
  * Only then restore the exact original index triplets. On any discrepancy
@@ -474,6 +525,8 @@ static int nt_restore_orphan(uint8_t *raw,size_t n,const BchFile *bf,
 static int clip_to_square(uint8_t *raw, size_t n, const FieldArea *a, int *kept_out, int *other_out) {
     const NtOrphanRule *orphan=g_full_course>=0&&!env_int("ALBW_DVR_TREE_ORPHAN_LEGACY",0)?
                                nt_orphan_rule(raw,n,a):NULL;
+    const NtOrphanRule *gap=g_full_course>=0&&!env_int("ALBW_DVR_TREE_GAP_LEGACY",0)?
+                            nt_gap_rule(raw,n,a):NULL;
     BchFile bf;
     memset(&bf, 0, sizeof bf);
     if (bch_load(&bf, raw, n) != 0) {
@@ -506,6 +559,13 @@ static int clip_to_square(uint8_t *raw, size_t n, const FieldArea *a, int *kept_
                             dropped-=restored;kept+=restored;
                             fprintf(stderr,"DVR_TREE_ORPHAN_RESTORE: area=%s model=%s mesh=%d restored=%d expected=%u\n",
                                     a->archive,md->name,k,restored,orphan->faces);
+                        }
+                        if(gap&&(unsigned)k==gap->mesh&&!strcmp(md->name,gap->model)&&
+                           !strcmp(md->materials[m->material].name,a->course?"m_u_TreeDark":"m_o_TreeLight")){
+                            int restored=nt_restore_orphan(raw,n,&bf,m,gap);
+                            dropped-=restored;kept+=restored;
+                            fprintf(stderr,"DVR_TREE_GAP_RESTORE: area=%s model=%s mesh=%d restored=%d expected=%u\n",
+                                    a->archive,md->name,k,restored,gap->faces);
                         }
                     }else{
                         /* Fail closed to intact original geometry, not fragmented trees. */
@@ -907,12 +967,13 @@ static void slot_free(NtSlot *s, const char *why) {
  * Uncut bytes are independent of the tree policy. */
 static int nt_asset_policy(int cut){
     if(!cut)return 0;
-    enum { NT_CLIP_POLICY_REV=0x100, NT_CLIP_ENABLED=1,
-           NT_CLIP_TREE_LEGACY=2, NT_CLIP_ORPHAN_LEGACY=4 };
+    enum { NT_CLIP_POLICY_REV=0x200, NT_CLIP_ENABLED=1,
+           NT_CLIP_TREE_LEGACY=2, NT_CLIP_ORPHAN_LEGACY=4, NT_CLIP_GAP_LEGACY=8 };
     const char *legacy=getenv("ALBW_DVR_TREE_LEGACY");
     int policy=NT_CLIP_POLICY_REV|NT_CLIP_ENABLED;
     if(legacy&&!strcmp(legacy,"1"))return policy|NT_CLIP_TREE_LEGACY;
     if(env_int("ALBW_DVR_TREE_ORPHAN_LEGACY",0))policy|=NT_CLIP_ORPHAN_LEGACY;
+    if(env_int("ALBW_DVR_TREE_GAP_LEGACY",0))policy|=NT_CLIP_GAP_LEGACY;
     return policy;
 }
 
