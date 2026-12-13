@@ -2005,7 +2005,8 @@ static float g_dvr_sweep_tan[2][4];
 static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float convergence){
     extern long g_plat_frames;
     static int initialized,enabled;
-    static float pitch,yaw,distance;
+    static float pitch,yaw,distance,target[3];
+    static int targeted;
     static long from;
     if(!initialized){
         const char *e=getenv("ALBW_DVR_SWEEP_CAMERA"),*f=getenv("ALBW_DVR_SWEEP_FROM");
@@ -2016,6 +2017,20 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
            fabsf(pitch)<=60.f&&fabsf(yaw)<=180.f&&distance>=.35f&&distance<=3.5f){
             pitch*=.01745329252f;yaw*=.01745329252f;
             from=f?atol(f):0;enabled=1;
+            /* Optional world-space inspection point, diagnostic only.
+             * Never alter the live XR path or the game's actor position.
+             * Refuse malformed targets instead of silently testing a
+             * different camera than the evidence describes. */
+            const char *t=getenv("ALBW_DVR_SWEEP_TARGET");
+            if(t){
+                int used=0;
+                if(sscanf(t,"%f,%f,%f%n",target,target+1,target+2,&used)!=3||
+                   !used||t[used]||!dvr_finite_floats(target,3)||
+                   fabsf(target[0])>512.f||fabsf(target[1])>512.f||fabsf(target[2])>512.f){
+                    fprintf(stderr,"DVR_SWEEP_TARGET_INVALID: expected finite native world x,y,z within 512 units\n");
+                    enabled=0;
+                }else targeted=1;
+            }
         }
     }
     if(!enabled||g_plat_frames<from||!isfinite(convergence)||convergence<=.01f||
@@ -2025,13 +2040,19 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
     float base[12],rot[12],stage[12],view[2][12],proj[2][16];
     for(int i=0;i<12;i++)base[i]=.5f*(vl[i]+vr[i]);
     base[11]+=convergence;
-    double inv[12];
-    if(!dvr_inv34(base,inv))return 0;
+    double anchor[3];
+    if(targeted){
+        for(int i=0;i<3;i++)anchor[i]=target[i];
+    }else{
+        double inv[12];
+        if(!dvr_inv34(base,inv))return 0;
+        anchor[0]=inv[3];anchor[1]=inv[7];anchor[2]=inv[11];
+    }
     float cy=cosf(yaw),sy=sinf(yaw),cp=cosf(pitch),sp=sinf(pitch);
     for(int row=0;row<3;row++){
         float *a=base+4*row,*b=rot+4*row;
         b[0]=a[0]*cy-a[2]*sy;b[1]=a[1];b[2]=a[0]*sy+a[2]*cy;
-        b[3]=(float)-(b[0]*inv[3]+b[1]*inv[7]+b[2]*inv[11]);
+        b[3]=(float)-(b[0]*anchor[0]+b[1]*anchor[1]+b[2]*anchor[2]);
     }
     for(int j=0;j<4;j++){
         stage[j]=rot[j];
@@ -2057,6 +2078,8 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
             first=1;
             fprintf(stderr,"DVR_SWEEP_CAMERA: f=%ld pitch=%.3f yaw=%.3f distance=%.3f convergence=%.3f ratio=%.5f\n",
                 g_plat_frames,pitch*57.2957795f,yaw*57.2957795f,distance,convergence,albw_dvr_incline_factor());
+            if(targeted)fprintf(stderr,"DVR_SWEEP_TARGET: f=%ld xyz=%.6f,%.6f,%.6f distance=%.6f\n",
+                g_plat_frames,target[0],target[1],target[2],distance);
         }
     }
     memcpy(pl,proj[0],sizeof proj[0]);memcpy(pr,proj[1],sizeof proj[1]);
