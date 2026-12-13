@@ -9,6 +9,7 @@ Optional --views authored low high wide side (requires camera sweep hook for non
 Never runs the live profile; serial processes, fixed binary package, no candidate accumulation.
 """
 import argparse
+import bisect
 import collections
 import hashlib
 import itertools
@@ -19,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -29,7 +31,18 @@ from event_catalog import romfs_files, byaml
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO.parent
-WORK = ROOT / ("native-dev-builds/acceptance-smoke" if os.environ.get("DVR_SWEEP_ACCEPTANCE")=="1" else "native-fog-regression/scene-evidence" if os.environ.get("DVR_SWEEP_WORLD_PROBE")=="1" else "native-scene-sweep")
+BENCHMARK_MODE = os.environ.get("DVR_SWEEP_BENCHMARK", "")
+if BENCHMARK_MODE=="1":BENCHMARK_MODE="stereo-full-side"
+BENCHMARK_CONFIGS={"mono-local":("reference","authored"),
+                   "stereo-local-authored":("reference","authored"),
+                   "stereo-local-side":("reference","side"),
+                   "stereo-full-side":("neighbours","side")}
+BENCHMARK = bool(BENCHMARK_MODE)
+if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
+    raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
+# The existing isolated smoke worker can opt into a separate, explicitly
+# benchmark-only case without replacing the ordinary acceptance evidence.
+WORK = ROOT / ("native-scene-sweep" if BENCHMARK else "native-dev-builds/acceptance-smoke" if os.environ.get("DVR_SWEEP_ACCEPTANCE")=="1" else "native-fog-regression/scene-evidence" if os.environ.get("DVR_SWEEP_WORLD_PROBE")=="1" else "native-scene-sweep")
 STAGE = ROOT / "native-dev-builds/staged"
 PROFILE = ROOT / "native-viewport-test-data"
 ROM = Path(r"C:\Emulation\ROMs\3DS\00040000000EC400 The Legend of Zelda - A Link Between Worlds (Europe).cci")
@@ -45,9 +58,11 @@ MODES = {"reference": False, "neighbours": True, "tree-legacy": True,
 RUN_MAX = 24
 EVIDENCE_CAP = 96 * 1024 * 1024
 BOOT = 3300
-CAMERA_START = 3900
-CAPTURE = 4200
-END = 4260
+CAMERA_START = 3500 if BENCHMARK else 3900
+CAPTURE = 4560 if BENCHMARK else 4200
+END = CAPTURE+60
+MEASURE_START, MEASURE_END = 3720, 4440
+BENCHMARK_VERSION = 2
 
 def digest(path):
     h = hashlib.sha256()
@@ -231,10 +246,64 @@ def inspection_receipt(log, camera):
             return False
     return True
 
-def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story, camera=None):
+def benchmark_metrics(log, scene):
+    """Select only steady windows whose entire possible frame span is in
+    the measured interval. The periodic coverage log and capture are not
+    representative steady workload; retain exact windows for review."""
+    lines=log.splitlines()
+    markers=[(i,int(m[1])) for i,l in enumerate(lines)
+             if (m:=re.match(r"route: f=(\d+) course ",l))]
+    positions=[i for i,_ in markers]
+    windows=[]
+    for i,l in enumerate(lines):
+        m=re.match(r"perf: t=(\d+) n=(\d+) fps=([\d.]+) p50=([\d.]+) p95=([\d.]+) p99=([\d.]+).*work99=([\d.]+)",l)
+        if not m:continue
+        k=bisect.bisect_right(positions,i)
+        if k==0 or k==len(markers):continue
+        lo,hi=markers[k-1][1]-int(m[2]),markers[k][1]
+        if lo<MEASURE_START or hi>=MEASURE_END or lo//600!=hi//600 or lo%600==0:continue
+        windows.append(dict(t=int(m[1]),n=int(m[2]),fps=float(m[3]),p50=float(m[4]),p95=float(m[5]),p99=float(m[6]),work99=float(m[7]),possible_frames=[lo,hi]))
+    phases=[]
+    for m in re.finditer(r"DVR_WORLD_TIMING: f=(\d+) optical=1 native_ms=([\d.]+) terrain_ms=([\d.]+) batch_ms=([\d.]+) detached_ms=([\d.]+) total_ms=([\d.]+)",log):
+        f=int(m[1])
+        if MEASURE_START<f<MEASURE_END and f%600:phases.append(dict(frame=f,**dict(zip(("native","terrain","batch","detached","total"),map(float,m.groups()[1:])))))
+    residency_all=[(int(m[1]),int(m[2]),int(m[3]),int(m[4]),int(m[5])) for m in re.finditer(r"DVR_WORLD_RESIDENCY: f=(\d+) course=(\d+) scene=(\d+) resident=(\d+) wanted=(\d+)",log)]
+    prior=[r for r in residency_all if r[0]<=MEASURE_START]
+    residency=prior[-1:]+[r for r in residency_all if MEASURE_START<r[0]<MEASURE_END]
+    optical=[(int(m[1]),int(m[2]),int(m[3])) for m in re.finditer(r"DVR_VIEW_VISIBILITY: f=(\d+) optical=(\d+) age=\d+ matched=(\d+)",log) if MEASURE_START<=int(m[1])<MEASURE_END]
+    routes=[(int(m[1]),int(m[2]),int(m[3])) for m in re.finditer(r"route: f=(\d+) course (-?\d+) scene (-?\d+)",log)]
+    expected=(scene["course_id"],scene["room"]-1)
+    boundaries=all(any(abs(f-bound)<=2 and (c,s)==expected for f,c,s in routes) for bound in (MEASURE_START,MEASURE_END))
+    failures=[]
+    if not boundaries:failures.append("benchmark_scene_boundaries_unverified")
+    if BENCHMARK_MODE=="stereo-full-side" and (len(residency)<2 or any((c,s)!=expected or n!=37 or w!=37 for _,c,s,n,w in residency)):failures.append("benchmark_full_residency_unverified")
+    if BENCHMARK_MODE.endswith("-side") and (len(optical)<4 or any(not v or not matched for _,v,matched in optical)):failures.append("benchmark_optical_packet_unverified")
+    if len(windows)<3 or (BENCHMARK_MODE=="stereo-full-side" and len(phases)<4):failures.append("benchmark_insufficient_steady_samples")
+    if any((c,s)!=expected for f,c,s in routes if MEASURE_START<=f<=MEASURE_END+2):failures.append("benchmark_scene_changed")
+    # Existing native perf accounting: render components are inclusive;
+    # do not add their child causes again, and never add async GPU time to
+    # the CPU-side wall clock. Slow-frame sampling is explicitly selective.
+    frame_samples=[]
+    for m in re.finditer(r"(?m)^frame-ms: f=(\d+) ([\d.]+) ms: busy ([\d.]+) \(render ([\d.]+):([^;]+); blocked ([\d.]+).*?; game ([\d.]+)\) wait ([\d.]+) \(swap ([\d.]+) pace ([\d.]+).*?\| top (\S+) ([\d.]+) \|",log):
+        f=int(m[1])
+        if not MEASURE_START<=f<MEASURE_END or f%600==0:continue
+        row=dict(frame=f,frame_ms=float(m[2]),busy=float(m[3]),render=float(m[4]),blocked=float(m[6]),game=float(m[7]),wait=float(m[8]),swap=float(m[9]),pace=float(m[10]),top=m[11],top_ms=float(m[12]))
+        row.update({name:float(value) for name,value in re.findall(r"(exec|scanout|composite|frame_end) ([\d.]+)",m[5])})
+        frame_samples.append(row)
+    frame_keys=("frame_ms","busy","render","blocked","game","wait","swap","pace","exec","scanout","composite","frame_end")
+    attribution=dict(threshold_ms=25,sampled_frames=len(frame_samples),limit_hit="frame-ms: further lines suppressed" in log,
+                     selected_slow_frames=True,mean_ms={k:statistics.mean(r[k] for r in frame_samples) for k in frame_keys if frame_samples and all(k in r for r in frame_samples)},
+                     top_causes=dict(collections.Counter(r["top"] for r in frame_samples)))
+    return dict(version=BENCHMARK_VERSION,configuration=BENCHMARK_MODE,frames=[MEASURE_START,MEASURE_END],mode="unpaced offline; not live XR or an original stock executable",windows=windows,phase_ms=phases,residency=residency,optical=optical,scene_boundaries=boundaries,failures=failures,
+        fps=sum(w["n"] for w in windows)/sum(w["n"]/w["fps"] for w in windows) if windows else None,
+        window_p95_median=statistics.median(w["p95"] for w in windows) if windows else None,
+        phase_medians={k:statistics.median(p[k] for p in phases) for k in ("native","terrain","batch","detached","total")} if phases else {},frame_attribution=attribution)
+
+def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story, camera=None, benchmark_repeat=0):
     key=scene["scene"]+"-p"+str(point)+"-"+mode+"-"+view+("-"+story if story else "")
     if camera is not None:
         key+="-inspect-"+hashlib.sha256(json.dumps(camera,sort_keys=True).encode()).hexdigest()[:12]
+    if benchmark_repeat:key+="-bench-"+build["albw"][:12]+"-v"+str(BENCHMARK_VERSION)+"-"+BENCHMARK_MODE+"-r"+str(benchmark_repeat)
     # Replace only artifacts owned by this harness under this case key.
     evidence=WORK/"evidence"/key;evidence.mkdir(parents=True,exist_ok=True)
     scratch=WORK/"scratch";scratch.mkdir(exist_ok=True)
@@ -259,6 +328,17 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         ALBW_DVR_SHADOW_PROBE_AT=str(CAPTURE-1),
         ALBW_DVR_NATIVE_DUMP_AT=str(CAPTURE),ALBW_SHOT=str(CAPTURE),
         ALBW_SHOT_DIR=str(scratch),ALBW_PERF="2",ALBW_PERF_INTERVAL="2")
+    if benchmark_repeat:
+        # Expensive debug output and the single-frame raster probes must
+        # not dominate the steady window. Ordinary smoke defaults remain.
+        for name in ("ALBW_H3D_MODELS","ALBW_H3D_MODELS_BT","ALBW_DVR_HUD_TRACE","ALBW_DVR_FOG_PROBE","ALBW_DVR_FOG_COLOR_AT","ALBW_DVR_SHADOW_PROBE_AT"):
+            env.pop(name,None)
+        env["ALBW_PERF_INTERVAL"]="1"
+        env["ALBW_FRAME_MS"]="25"
+        env["ALBW_DVR_FOG_TIMING"]="1"
+        # Exact route frame markers are available even with native stereo off.
+        markers=";".join(f"at {f};log" for f in range(MEASURE_START,MEASURE_END+1,120))
+        env["ALBW_ROUTE"]=f"at {BOOT};scene {scene['course_id']} {scene['room']} {point} 0;{markers};at {CAPTURE-4};log;actors;at {END};quit"
     # Tree A/B control: both cases enable the same terrain system.
     env["ALBW_DVR_TREE_LEGACY"]="1" if mode=="tree-legacy" else "0"
     # Isolate orphan recovery from the original whole-component repair.
@@ -297,6 +377,17 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         env["ALBW_DVR_AUTHORED_SCENERY"]="0"
     if camera is not None and camera["target"] is not None:
         env["ALBW_DVR_SWEEP_TARGET"]=",".join(map(str,camera["target"]))
+    if benchmark_repeat:
+        # Pin all comparison cells. These are diagnostic modes on the same
+        # modified guest, never proposed live visual reductions.
+        full=BENCHMARK_MODE=="stereo-full-side"
+        stereo=BENCHMARK_MODE!="mono-local"
+        env.update(ALBW_DVR_FULL_COURSE=str(int(full)),ALBW_DVR_NEIGHBOUR=str(int(full)),
+                   ALBW_NEIGHBOURS=str(int(full)),ALBW_DVR_FOG_WORLD=str(int(full)),
+                   ALBW_DVR_VR=str(int(stereo)),ALBW_DVR_CAMERA=str(int(stereo)))
+        env.pop("ALBW_DVR_HUD_OFFLINE_PROBE",None)
+        if stereo:env["ALBW_DVR_NATIVE_STEREO"]="1"
+        else:env.pop("ALBW_DVR_NATIVE_STEREO",None)
     # Regression processes must not acquire the owner's physical gamepad.
     for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
                  "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
@@ -308,7 +399,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     start=time.monotonic(); started_ns=time.time_ns()
     with (scratch/"launch.log").open("wb") as out:
         proc=subprocess.Popen([str(STAGE/"ALBW.exe"),"--system-gl","--rom",str(rom)],cwd=scratch,env=env,stdout=out,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,"BELOW_NORMAL_PRIORITY_CLASS",0))
-        try:rc=proc.wait(timeout=75)
+        # Two dense repeats must fit within the enclosing 180s isolated worker.
+        # The initial 75s/5340-frame attempt timed out at approximately 4740.
+        try:rc=proc.wait(timeout=82 if benchmark_repeat else 75)
         except subprocess.TimeoutExpired:
             subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=out,stderr=subprocess.STDOUT,check=False)
             rc=124
@@ -323,6 +416,12 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             candidate=p.read_text(errors="replace")
             if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
     res=parse_log(log,scene,view,rc)
+    if benchmark_repeat and BENCHMARK_MODE=="mono-local":
+        # Mono intentionally has no stereo pair records. Preserve all other
+        # process, scene and image checks.
+        if "stereo_missing" in res["failures"]:res["failures"].remove("stereo_missing")
+        if res["stereo"] is not None:res["failures"].append("benchmark_unexpected_stereo")
+        res["status"]="fail" if res["failures"] else "smoke_pass"
     res["inspection_camera"]=camera
     res["inspection_camera_verified"]=inspection_receipt(log,camera)
     if not res["inspection_camera_verified"]:
@@ -333,6 +432,13 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         if not res["story_actor_present"]:
             res["failures"].append("story_actor_not_observed");res["status"]="fail"
     res.update(key=key,scene=scene["scene"],point=point,mode=mode,view=view,build=build,save_fixture=save_hash,seconds=round(time.monotonic()-start,3),images={})
+    if benchmark_repeat:
+        res["benchmark"]=benchmark_metrics(log,scene)
+        res["benchmark"]["repeat"]=benchmark_repeat
+        res["benchmark"]["layout_sha256"]=digest(fixture_source/"config/albw-port/layout.cfg")
+        res["benchmark"]["configuration_env"]={k:env.get(k) for k in ("ALBW_DVR_NATIVE_STEREO","ALBW_DVR_VR","ALBW_DVR_CAMERA","ALBW_DVR_FULL_COURSE","ALBW_DVR_NEIGHBOUR","ALBW_NEIGHBOURS","ALBW_DVR_FOG_WORLD","ALBW_DVR_HUD_OFFLINE_PROBE","ALBW_RENDER_SCALE","ALBW_SPEED","ALBW_INTERP")}
+        res["failures"].extend(res["benchmark"]["failures"])
+        if res["failures"]:res["status"]="fail"
     res["render_options"]={k:v for k,v in env.items() if k in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH","ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE")}
     for name in ("ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM","ALBW_DVR_SWEEP_TARGET",
                  "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY",
@@ -383,7 +489,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
 
 
     # Save compact evidence; raw captures and logs are overwritten, not accumulated.
-    for name in ("dvr-native-left.pam","dvr-native-right.pam",f"shot_{CAPTURE}_top.ppm"):
+    capture_names=(f"shot_{CAPTURE}_top.ppm",f"shot_{CAPTURE}_bottom.ppm") if benchmark_repeat and BENCHMARK_MODE=="mono-local" else ("dvr-native-left.pam","dvr-native-right.pam",f"shot_{CAPTURE}_top.ppm")
+    for name in capture_names:
         src=scratch/name
         if not src.exists():continue
         w,h,d,raw=read_image(src)
@@ -399,6 +506,10 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if res["failures"]:
         relevant+=["--- final log tail ---"]+log.splitlines()[-40:]
     (evidence/"trace.txt").write_text("\n".join(relevant[-5000:]),encoding="utf-8")
+    if benchmark_repeat:
+        # Keep selected per-frame breakdowns independently of the bounded
+        # scene trace, which may contain many post-capture draw records.
+        (evidence/"frame-attribution.txt").write_text("\n".join(l for l in log.splitlines() if l.startswith(("frame-ms:","DVR_FOG_COST:"))),encoding="utf-8")
     atomic_json(evidence/"result.json",res)
     print(key,res["status"],"actors",len(res["actors"]),"images",len(res["images"]),"failures",res["failures"],flush=True)
     temp_profile.cleanup()
@@ -441,7 +552,7 @@ def report(inventory):
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rom",type=Path,default=ROM)
-    ap.add_argument("--fixture-source",type=Path,default=PROFILE)
+    ap.add_argument("--fixture-source",type=Path,default=ROOT/"native-resident-acceptance-data" if BENCHMARK else PROFILE)
     ap.add_argument("--story",choices=["gulley-lead"])
     ap.add_argument("--catalog",action="store_true")
     ap.add_argument("--report",action="store_true")
@@ -453,6 +564,11 @@ def main():
     ap.add_argument("--limit",type=int,default=4)
     ap.add_argument("--offset",type=int,default=0)
     args=ap.parse_args()
+    if BENCHMARK:
+        if args.catalog or args.report or args.story or args.all or args.all_entries or args.offset:
+            raise SystemExit("Benchmark uses only the fixed FieldLight26 fixture/side view")
+        mode,view=BENCHMARK_CONFIGS[BENCHMARK_MODE]
+        args.scenes=["FieldLight26"];args.modes=[mode];args.views=[view];args.limit=1
     WORK.mkdir(exist_ok=True)
     inventory=catalog(args.rom);atomic_json(WORK/"catalog.json",inventory)
     print("Inventory",inventory["stage_assets"],"stage assets",inventory["debug_warpable"],"debug-table rooms",inventory["entry_points"],"declared entry points",flush=True)
@@ -484,11 +600,13 @@ def main():
         for point,mode,view in itertools.product(points,args.modes,args.views):cases.append((scene,point,mode,view))
     print("Selected",len(cases),"cases, batch",args.offset,"to",min(len(cases),args.offset+args.limit),flush=True)
     results=[]
-    for scene,point,mode,view in cases[args.offset:args.offset+args.limit]:
+    run_cases=[(scene,point,mode,view,r) for scene,point,mode,view in cases[args.offset:args.offset+args.limit] for r in ((1,2) if BENCHMARK else (0,))]
+    for scene,point,mode,view,repeat in run_cases:
         if sum(p.stat().st_size for p in (WORK/"evidence").rglob("*") if p.is_file())>EVIDENCE_CAP:
             raise SystemExit("Evidence budget reached; archive selected results before continuing.")
-        results.append(run_case(scene,point,mode,view,args.rom,build,fixture_id,snapshot,args.story))
-        atomic_json(WORK/"latest-batch.json",{"total_cases":len(cases),"offset":args.offset,"completed":len(results),"results":results})
+        camera=inspection_camera(view,(-11.,.4,55.),1.5) if repeat and view=="side" else None
+        results.append(run_case(scene,point,mode,view,args.rom,build,fixture_id,snapshot,args.story,camera,repeat))
+        atomic_json(WORK/"latest-batch.json",{"total_cases":len(run_cases) if BENCHMARK else len(cases),"offset":args.offset,"completed":len(results),"results":results})
     snapshot_owner.cleanup()
     print("Batch",len(results),"cases",sum(x["status"]=="smoke_pass" for x in results),"smoke passes; visual review not certified",flush=True)
 
