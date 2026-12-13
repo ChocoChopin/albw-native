@@ -26,5 +26,8 @@ void albw_perf_scope_end(int id);
 void albw_perf_shader_note(int binary);   /* a shader program finished: compiled (0) or binary-loaded (1) */
 void albw_perf_discontinuity(void);       /* pace_restart: the frame in progress is excluded */
 void albw_perf_ss_saved(void);            /* albw_ss_committed: the frame in progress saved a state */
+/* Complete native stereo export lineage; no-op outside a traced platform session. */
+void albw_perf_dvr_pair(unsigned epoch, unsigned serial, unsigned time_lo, unsigned time_hi,
+                        unsigned long long scene, unsigned flags, unsigned cameras, int finish_ok);
 
 #endif

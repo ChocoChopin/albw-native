@@ -2265,8 +2265,11 @@ static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_t
             fprintf(stderr,"DVR_PANEL: flags=%u layouts=%u/%u rejected=%u bottom=%d tex=%u\n",
                     flags,counts[0],counts[1],counts[2],bottom,bottom_tex);
         }
-        if (g_dvr_finish(g_dvr_ring,(uint32_t)g_dvr_scene,(uint32_t)(g_dvr_scene>>32),flags)<0)
-            g_dvr_ring_fault=1;
+        int finish_ok=g_dvr_finish(g_dvr_ring,(uint32_t)g_dvr_scene,(uint32_t)(g_dvr_scene>>32),flags)>=0;
+        if(!finish_ok)g_dvr_ring_fault=1;
+        albw_perf_dvr_pair(g_dvr_frame.request.ticket.epoch,g_dvr_frame.request.ticket.serial,
+            g_dvr_frame.request.ticket.time_lo,g_dvr_frame.request.ticket.time_hi,
+            (unsigned long long)g_dvr_scene,flags,g_dvr_camera_count,finish_ok);
         if(g_dvr_scene==1 || g_dvr_scene%120==0)
             fprintf(stderr,"DVR_DIRECT: scene=%llu ticket=%u cameras=%d complete=%d\n",(unsigned long long)g_dvr_scene,g_dvr_frame.request.ticket.serial,g_dvr_camera_count,good);
         g_dvr_active=0;g_dvr_camera_count=0;

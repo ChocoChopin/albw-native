@@ -41,6 +41,7 @@ BENCHMARK = bool(BENCHMARK_MODE)
 if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
     raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
 BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
+FRAME_TRACE = os.environ.get("DVR_SWEEP_FRAME_TRACE")=="1"
 if BENCHMARK_PROFILE and BENCHMARK_MODE!="stereo-full-side":
     raise SystemExit("The sampled CPU diagnostic requires stereo-full-side")
 # The existing isolated smoke worker can opt into a separate, explicitly
@@ -308,9 +309,12 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         key+="-inspect-"+hashlib.sha256(json.dumps(camera,sort_keys=True).encode()).hexdigest()[:12]
     if benchmark_repeat:key+="-bench-"+build["albw"][:12]+"-v"+str(BENCHMARK_VERSION)+"-"+BENCHMARK_MODE+"-r"+str(benchmark_repeat)
     if BENCHMARK_PROFILE and benchmark_repeat:key+="-cpu-profile"
+    if FRAME_TRACE:key+="-frame-trace"
     # Replace only artifacts owned by this harness under this case key.
     evidence=WORK/"evidence"/key;evidence.mkdir(parents=True,exist_ok=True)
     scratch=WORK/"scratch";scratch.mkdir(exist_ok=True)
+    for n in ("dvr-guest-frames.tsv","dvr-guest-frames.tsv.1"):
+        (scratch/n).unlink(missing_ok=True)
     for n in ("albw.log","albw.log.1","dvr-native-left.pam","dvr-native-right.pam","dvr-hud-probe-0.pam","dvr-hud-probe-1.pam","dvr-hud-probe-2.pam","dvr-hud-probe-3.pam","shot_"+str(CAPTURE)+"_top.ppm","shot_"+str(CAPTURE)+"_bottom.ppm"):
         (scratch/n).unlink(missing_ok=True)
     temp_profile=tempfile.TemporaryDirectory(prefix="case-",dir=scratch)
@@ -332,6 +336,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         ALBW_DVR_SHADOW_PROBE_AT=str(CAPTURE-1),
         ALBW_DVR_NATIVE_DUMP_AT=str(CAPTURE),ALBW_SHOT=str(CAPTURE),
         ALBW_SHOT_DIR=str(scratch),ALBW_PERF="2",ALBW_PERF_INTERVAL="2")
+    if FRAME_TRACE:env["ALBW_DVR_FRAME_TRACE"]="1"
     if benchmark_repeat:
         # Expensive debug output and the single-frame raster probes must
         # not dominate the steady window. Ordinary smoke defaults remain.
@@ -546,6 +551,41 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         # Keep selected per-frame breakdowns independently of the bounded
         # scene trace, which may contain many post-capture draw records.
         (evidence/"frame-attribution.txt").write_text("\n".join(l for l in log.splitlines() if l.startswith(("frame-ms:","DVR_FOG_COST:"))),encoding="utf-8")
+    if FRAME_TRACE:
+        trace=scratch/"dvr-guest-frames.tsv"
+        frames={};gpu={};missing={};bad=0
+        for src in (trace.with_suffix(".tsv.1"),trace):
+            if not src.exists():continue
+            shutil.copy2(src,evidence/src.name)
+            for line in src.read_text(encoding="ascii",errors="replace").splitlines():
+                if line.startswith("#"):continue
+                p=line.split("\t")
+                try:
+                    if p[0]=="F" and len(p)==39:
+                        f=int(p[1]);vals=[float(x) for x in p[7:]]
+                        if f in frames or not all(math.isfinite(x) and x>=0 for x in vals):bad+=1
+                        frames[f]=(int(p[5]),vals)
+                    elif p[0]=="G" and len(p)==3:gpu[int(p[1])]=int(p[2])/1e6
+                    elif p[0]=="M" and len(p)==3:missing[int(p[1])]=int(p[2])
+                    elif p[0]=="P" and len(p)==10:pass
+                    else:bad+=1
+                except (ValueError,IndexError):bad+=1
+        lo,hi=(MEASURE_START,MEASURE_END) if benchmark_repeat else (CAMERA_START,CAPTURE)
+        chosen=[v for f,(flags,v) in frames.items() if lo<=f<hi and not flags&1]
+        gpu_ms=[v for f,v in gpu.items() if lo<=f<hi]
+        def stats(v):
+            s=sorted(v)
+            return {"n":len(s),"mean":statistics.mean(s),"p50":statistics.median(s),
+                    "p95":s[max(0,math.ceil(.95*len(s))-1)],"max":s[-1]} if s else {"n":0}
+        names=("frame","busy","wait","render","blocked","exec","scanout","composite","frame_end","shader",
+               "tex_decode","tex_upload","texpack_sync","texpack_drain","game","gfx_wait","wait_sync","sleep",
+               "sched","swap0","romfs_main","swap","pace","core_wait","wait_other")
+        res["frame_trace"]={"frames":len(frames),"bad_rows":bad,"gpu_samples":len(gpu),"gpu_missing":len(missing),
+            "interval":[lo,hi],"cpu":{name:stats([v[i] for v in chosen]) for i,name in enumerate(names)},
+            "gpu_timestamp_span_ms":stats(gpu_ms)}
+        if bad or len(chosen)!=hi-lo or len(gpu_ms)!=hi-lo:
+            res["failures"].append("frame_trace_incomplete");res["status"]="fail"
+        res["render_options"]["ALBW_DVR_FRAME_TRACE"]="1"
     atomic_json(evidence/"result.json",res)
     print(key,res["status"],"actors",len(res["actors"]),"images",len(res["images"]),"failures",res["failures"],flush=True)
     temp_profile.cleanup()

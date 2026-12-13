@@ -55,6 +55,10 @@ extern int texpack_poll(TexpackResult *out) __attribute__((weak));
 __attribute__((weak)) void albw_perf_scope_begin(int id) { (void)id; }
 __attribute__((weak)) void albw_perf_scope_end(int id) { (void)id; }
 __attribute__((weak)) void albw_perf_shader_note(int binary) { (void)binary; }
+__attribute__((weak)) void albw_perf_dvr_pair(unsigned epoch, unsigned serial, unsigned lo, unsigned hi,
+    unsigned long long scene, unsigned flags, unsigned cameras, int ok) {
+    (void)epoch; (void)serial; (void)lo; (void)hi; (void)scene; (void)flags; (void)cameras; (void)ok;
+}
 
 /* ================================================================== GL functions beyond gl.h */
 
