@@ -1332,13 +1332,6 @@ static void draw(const ROp *op) {
         if (getenv("ALBW_H3D_DROPTRACE")) fprintf(stderr, "h3d-drop: render_draw_bind failed\n");
         pthread_mutex_unlock(&g_mx); g_st.dropped++; return; }
     if (eft_prim) render_set_vs_bool(eft_vsb);
-    if(two_sided){
-        static int reported;
-        if(!reported){
-            fprintf(stderr,"DVR_TREE_TWOSIDED: first tagged opaque world draw\n");
-            reported=1;
-        }
-    }
     {   /* zoom-out neighbour terrain (runtime/neighbour_terrain.c): its vertices lie in a neighbour's
          * BCH bytes; drawn behind, so the game's own area wins wherever both draw (the current
          * area's model reaches a few units past its square, e.g. FieldLight24's southern trees,
@@ -1521,6 +1514,20 @@ static void draw(const ROp *op) {
     }
     DvrFogTimer *ft=dvr_fog_timing_begin(op->flags,fog_before!=NULL||fq||qon);
     glDrawElements(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, 0);
+    if(two_sided){
+        /* Report actual issued draws, not merely a loaded model or a
+         * successful binding. One initial receipt and one at the requested
+         * test frame; do not flood the ordinary runtime log. */
+        static int reported;
+        static long at=-2,last=-1;
+        if(at==-2){const char *e=getenv("ALBW_DVR_TREE_TWOSIDED_AT");at=e?atol(e):-1;}
+        int probe=at>=0&&g_plat_frames==at;
+        if(!reported||(probe&&last!=g_plat_frames)){
+            fprintf(stderr,"DVR_TREE_TWOSIDED: f=%ld capture_probe=%d indices=%u\n",
+                g_plat_frames,probe,(unsigned)op->u.ext.b);
+            reported=1;last=g_plat_frames;
+        }
+    }
     if(ft){dvr_ft_end(0x88bf);dvr_ft_begin(0x88bf,ft->q[1]);ft->cpu_ns=SDL_GetTicksNS();}
     if(fog_before){
         fog_bind(0x8CA8,(GLuint)fog_draw);
