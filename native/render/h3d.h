@@ -35,6 +35,7 @@ enum {
     H3D_BLENDCOLOR,  /* a: blend constant colour RGBA (R low byte), rest of the blend state kept */
     H3D_TEXBORDER,   /* unit; a: border colour RGBA (R low byte) */
     H3D_DVR_FOG_TAG, /* load-time prefix only; consumed by the BCH decoder */
+    H3D_DVR_BATCH, /* ext.ptr: immutable xyz translations; ext.a: count; zero ends batch */
 };
 
 /* H3D_VTX flags: identity of an audited full-detail field foliage layout.

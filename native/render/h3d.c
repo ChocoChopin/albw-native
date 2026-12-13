@@ -140,6 +140,7 @@ const char RENDER_VS_H3D[] =
     "}\n"
     "vec4 sphere(){ return vec4(r14.xy * 0.5 + 0.5, 1.0, 1.0); }\n"
     "vec4 reflection(){ vec3 e = normalize(-r15.xyz); return vec4(2.0 * dot(e, r14) * r14 - e, 0.0); }\n"
+    "layout(location = 12) in vec3 dvr_instance_offset; uniform int dvr_batch_active;\n"
     "void main(){\n"
     "  p = vec4(v0.xyz * c[7].x + c[6].xyz, 1.0); n = v1.xyz * c[7].y; t = v2.xyz * c[7].z;\n"
     "  hasN = c[7].y != 0.0; hasT = c[7].z != 0.0;\n"
@@ -154,6 +155,7 @@ const char RENDER_VS_H3D[] =
     "#else\n"
     "  if (B(1)) skin_smooth(false); else skin_rigid();\n"
     "#endif\n"
+    "  if (dvr_batch_active != 0) r10.xyz += dvr_instance_offset;\n"
     "  r15 = vec4(dot(c[90], r10), dot(c[91], r10), dot(c[92], r10), 1.0);\n"
     "  r14 = hasN ? normalize(nrm3(r12)) : n;\n"
     "  r13 = (hasN && hasT) ? normalize(nrm3(r11)) : t;\n"
@@ -1202,6 +1204,57 @@ static __attribute__((noinline)) void h3d_interp_capture(const H3dVtx *v, const 
     render_cap_ext_draw(PRIM[op->u.ext.c % 3], op->u.ext.b, u16, ib->shadow, bufs, nb, at);
 }
 
+static const float *g_dvr_batch_offsets;
+static unsigned g_dvr_batch_count;
+static void dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVtx *v){
+    extern long g_plat_frames;
+    if(!g_dvr_batch_offsets||g_dvr_batch_count<2){glDrawElements(prim,count,type,0);return;}
+    typedef void (GLPCS *Instanced)(GLenum,GLsizei,GLenum,const void *,GLsizei);
+    typedef void (GLPCS *Divisor)(GLuint,GLuint);
+    typedef GLint (GLPCS *GetUniform)(GLuint,const char *);
+    typedef void (GLPCS *Uniform1i)(GLint,GLint);
+    static Instanced drawi;
+    static Divisor divisor;
+    static GetUniform getuniform;
+    static Uniform1i uniform1i;
+    static SDL_GLContext context;
+    static GLuint buffer;
+    SDL_GLContext current=SDL_GL_GetCurrentContext();
+    if(context!=current||!buffer){
+        context=current;glGenBuffers(1,&buffer);
+        drawi=(Instanced)SDL_GL_GetProcAddress("glDrawElementsInstanced");
+        divisor=(Divisor)SDL_GL_GetProcAddress("glVertexAttribDivisor");
+        getuniform=(GetUniform)SDL_GL_GetProcAddress("glGetUniformLocation");
+        uniform1i=(Uniform1i)SDL_GL_GetProcAddress("glUniform1i");
+    }
+    GLint program=0;glGetIntegerv(0x8B8D,&program);
+    GLint loc=getuniform&&uniform1i?getuniform((GLuint)program,"dvr_batch_active"):-1;
+    if(loc<0){
+        fprintf(stderr,"DVR_H3D_BATCH_REJECT: shader=%d count=%u\n",program,g_dvr_batch_count);
+        glDrawElements(prim,count,type,0);return;
+    }
+    uniform1i(loc,1);
+    if(drawi&&divisor){
+        glBindBuffer(GL_ARRAY_BUFFER,buffer);
+        glBufferData(GL_ARRAY_BUFFER,(GLsizeiptr)(g_dvr_batch_count*3*sizeof(float)),g_dvr_batch_offsets,GL_STREAM_DRAW);
+        glEnableVertexAttribArray(12);
+        glVertexAttribPointer(12,3,GL_FLOAT,GL_FALSE,3*sizeof(float),(void *)0);
+        divisor(12,1);
+        drawi(prim,count,type,0,(GLsizei)g_dvr_batch_count);
+        divisor(12,0);pDisableVertexAttribArray(12);
+        glBindBuffer(GL_ARRAY_BUFFER,v->vbo);
+    }else{
+        pDisableVertexAttribArray(12);
+        for(unsigned i=0;i<g_dvr_batch_count;i++){
+            const float *d=g_dvr_batch_offsets+i*3;
+            pVertexAttrib4f(12,d[0],d[1],d[2],1);
+            glDrawElements(prim,count,type,0);
+        }
+    }
+    pVertexAttrib4f(12,0,0,0,1);
+    uniform1i(loc,0);
+    if(g_plat_frames%600==0)fprintf(stderr,"DVR_H3D_BATCH: f=%ld instances=%u indices=%d hardware=%d\n",g_plat_frames,g_dvr_batch_count,count,drawi&&divisor);
+}
 static void draw(const ROp *op) {
     { /* debug (ALBW_H3D_VTXTRACE): draws whose layout has a colour attribute but colour scale c7.w = 0 */
         static int vt = -1; static unsigned with_col, zero_scale, total;
@@ -1513,7 +1566,7 @@ static void draw(const ROp *op) {
         }
     }
     DvrFogTimer *ft=dvr_fog_timing_begin(op->flags,fog_before!=NULL||fq||qon);
-    glDrawElements(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, 0);
+    dvr_draw_batch(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, v);
     if(two_sided){
         /* Report actual issued draws, not merely a loaded model or a
          * successful binding. One initial receipt and one at the requested
@@ -1670,6 +1723,7 @@ static void ext_op(const ROp *op) {
         }
         break;
     case H3D_DRAW: draw(op); break;
+    case H3D_DVR_BATCH: g_dvr_batch_offsets=(const float *)op->u.ext.ptr;g_dvr_batch_count=op->u.ext.a;break;
     case H3D_TEXADDR: {
         RTexUnit *u = render_texunit(op->unit);
         u->addr = (uintptr_t)a;

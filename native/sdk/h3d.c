@@ -2208,6 +2208,15 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
        is corrected upstream; a raw mesh draw is NOT an equivalent
        replacement for the indexed room submesh traversal.
        Never cache environment flags in guest save-state data. */
+    extern unsigned albw_dvr_scenery_batch(uint32_t,const float **) __attribute__((weak));
+    const float *batch=NULL;
+    unsigned bn=(!G8(model,0x16B)&&!correction&&albw_dvr_scenery_batch)?
+        albw_dvr_scenery_batch(model,&batch):0;
+    if(bn>1){
+        ROp op=op_new(ROP_EXT);op.u.ext.kind=H3D_DVR_BATCH;
+        op.u.ext.ptr=(uintptr_t)batch;op.u.ext.a=bn;ctx_rec(ctx,&op);
+        lists=0;
+    }
     const char *nc=getenv("ALBW_NO_CULL_LISTS");
     if(nc && nc[0]=='1' && !nc[1] && !getenv("ALBW_DVR_RING_PID")) lists=0;
     if (G8(model, 0x16B)) {
@@ -2216,6 +2225,10 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
     } else {
         if (lists) func_00568798(mesh, ctx, element_list(elem, model), 0);
         else func_005681C0(mesh, ctx, 0, y);
+    }
+    if(bn>1){
+        ROp op=op_new(ROP_EXT);op.u.ext.kind=H3D_DVR_BATCH;
+        ctx_rec(ctx,&op);
     }
 }
 

@@ -41,6 +41,7 @@ extern void albw_neighbour_note_native_submission(uint32_t,int) __attribute__((w
 extern void albw_neighbour_note_native_submission_optical(uint32_t,int,int) __attribute__((weak));
 extern void albw_neighbour_finish_native_submission(void) __attribute__((weak));
 extern void albw_neighbour_note_resident_submission(uint32_t,int) __attribute__((weak));
+extern void albw_neighbour_detached_prepare(const void *) __attribute__((weak));
 extern unsigned albw_neighbour_detached_count(void) __attribute__((weak));
 extern uint32_t albw_neighbour_detached_at(unsigned,const void *) __attribute__((weak));
 #include <stdio.h>
@@ -324,6 +325,7 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
      * one of the 512 gameplay registration nodes. Submit it through the
      * ordinary native draw producer after the native ownership decision. */
     if(full&&albw_neighbour_detached_count&&albw_neighbour_detached_at){
+        if(albw_neighbour_detached_prepare)albw_neighbour_detached_prepare(packet);
         unsigned n=albw_neighbour_detached_count();
         for(unsigned i=0;i<n;i++){
             uint32_t model=albw_neighbour_detached_at(i,packet);

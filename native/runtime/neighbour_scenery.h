@@ -29,12 +29,12 @@ typedef struct {
     int area,kind;
     uint32_t source,seen,copy;
     unsigned submitted,enabled,mask_bytes,pass_mask;
-    unsigned authored,observed,dirty,detached;
+    unsigned authored,observed,dirty,detached,batch_ok;
     float home[3],world[12];
     uint8_t mask[SC_MASK_BYTES];
     long retry;
 } ScRecord;
-typedef struct {int kind,area;uint32_t res,mres;} ScResource;
+typedef struct {int kind,area;uint32_t res,mres;int batch_ok;} ScResource;
 static ScRecord g_sc_record[SC_MAX_RECORDS];
 static ScResource g_sc_resource[SC_MAX_RESOURCES];
 static unsigned g_sc_count,g_sc_res_count,g_sc_copy_count,g_sc_epoch,g_sc_drawn,g_sc_elements;
@@ -361,7 +361,31 @@ static int sc_shared_field(int kind){
     return !strcmp(n,"LawnLight")||!strcmp(n,"LawnDark")||
            !strcmp(n,"TileTornado")||!strcmp(n,"TreeLight")||!strcmp(n,"TreeDark");
 }
-static uint32_t sc_resource(const ScRecord *s){
+/* Only the verified static, unskinned grass/lawn meshes may share a draw.
+ * The native resource and all non-translation state must agree. */
+static int sc_batch_resource_ok(const uint8_t *raw,size_t n,const char *name){
+    if(strcmp(name,"GrassLight")&&strcmp(name,"LawnLight"))return 0;
+    BchFile f;int ok=0;
+    if(!bch_load(&f,raw,n)){
+        for(int j=0;j<f.model_count;j++){
+            BchModel *m=f.models+j;
+            if(!m->name||strcmp(m->name,name))continue;
+            ok=m->bone_count==0&&m->mesh_count>0;
+            for(int k=0;k<m->mesh_count;k++){
+                BchMesh *mesh=m->meshes+k;
+                if(mesh->material>=m->material_count){ok=0;break;}
+                BchMaterial *mat=m->materials+mesh->material;
+                int opaque=!mat->blend_enable||(mat->blend_eq_rgb==0&&mat->blend_eq_a==0&&mat->blend_src_rgb==1&&mat->blend_dst_rgb==0&&mat->blend_src_a==1&&mat->blend_dst_a==0);
+                if(!mat->shader_ref||!strstr(mat->shader_ref,"@DefaultShader")||!mat->depth_test||!mat->depth_write||!opaque||mesh->layer!=0)ok=0;
+            }
+            break;
+        }
+    }
+    bch_free(&f);
+    fprintf(stderr,"DVR_SCENERY_BATCH_RESOURCE: model=%s eligible=%d\n",name,ok);
+    return ok;
+}
+static uint32_t sc_resource(ScRecord *s){
     int common=sc_common(s->kind);
     int area=common?-1:sc_shared_field(s->kind)?-2:s->area;
     /* Positive shared resources are course-lifetime entries; a missing
@@ -372,7 +396,7 @@ static uint32_t sc_resource(const ScRecord *s){
         ScResource *r=g_sc_resource+i;
         if(r->kind!=s->kind)continue;
         int match=dvr_scenery_resource_match(area,s->area,r->area,r->mres);
-        if(match>0)return r->mres;
+        if(match>0){s->batch_ok=r->batch_ok;return r->mres;}
         if(match<0)missed=1;
     }
     if(missed||g_sc_res_count==SC_MAX_RESOURCES)return 0;
@@ -391,6 +415,7 @@ static uint32_t sc_resource(const ScRecord *s){
     uint8_t *data=func_0010CF28((uint32_t)n,heap,0x80);
     char *res=data?func_006893EC(NULL,heap,4):NULL;
     if(!res){free(bch);return 0;}
+    s->batch_ok=sc_batch_resource_ok(bch,n,name);
     memcpy(data,bch,n);free(bch);
     RF(res,R_DATA,uint32_t)=GPTR_OF(data);
     RF(res,R_SIZE,uint32_t)=(uint32_t)n;
@@ -400,7 +425,7 @@ static uint32_t sc_resource(const ScRecord *s){
     func_0023387C(res,heap);
     route_safestr key=route_safestr_make(name);
     uint32_t mr=func_00533400(res,&key);
-    g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,mr?area:miss_area,GPTR_OF(res),mr};
+    g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,mr?area:miss_area,GPTR_OF(res),mr,s->batch_ok};
     if(!mr)fprintf(stderr,"DVR_SCENERY_RESOURCE: missing model %s\n",name);
     return mr;
 }
@@ -580,11 +605,79 @@ static void sc_seed_frame(void){
         g_plat_frames,field_areas[a].archive,g_sc_authored_count-before,g_sc_authored_count,
         g_sc_authored_areas,g_sc_flagged,g_sc_unsupported_srt);
 }
+typedef struct {unsigned rep,count,offset,write;} ScBatchGroup;
+typedef struct {
+    unsigned epoch,n;
+    unsigned group[SC_MAX_RECORDS];
+    ScBatchGroup groups[SC_MAX_RECORDS];
+    float delta[SC_MAX_RECORDS][3];
+} ScBatchFrame;
+/* The command stream consumes these immutable translation lists. Rotate
+ * the backing store so the next submission cannot overwrite a live list. */
+static ScBatchFrame g_sc_batches[4];
+static unsigned g_sc_batch_prepared;
+static int sc_batch_equal(const ScRecord *a,const ScRecord *b){
+    if(a->kind!=b->kind||a->mask_bytes!=b->mask_bytes||a->pass_mask!=b->pass_mask||
+       memcmp(a->mask,b->mask,a->mask_bytes))return 0;
+    char *am=GPTR_TO(char,a->copy),*bm=GPTR_TO(char,b->copy);
+    char *ar=RP(am,0x50),*br=RP(bm,0x50);
+    if(!ar||!br||RP(ar,8)!=RP(br,8)||RF(am,0x15c,int32_t)!=RF(bm,0x15c,int32_t))return 0;
+    const float *aw=(const float *)(am+M_WORLD),*bw=(const float *)(bm+M_WORLD);
+    for(unsigned j=0;j<12;j++)if(j%4!=3&&aw[j]!=bw[j])return 0;
+    return 1;
+}
+void albw_neighbour_detached_prepare(const void *packet){
+    ScBatchFrame *f=g_sc_batches+(g_sc_epoch&3);
+    g_sc_batch_prepared=0;
+    if(!g_sc_enabled||!g_sc_authored||!env_int("ALBW_DVR_SCENERY_BATCH",1)||
+       !env_int("ALBW_DVR_NATIVE_STEREO",0))return;
+    f->epoch=g_sc_epoch;f->n=0;
+    memset(f->group,0,sizeof f->group);
+    for(unsigned i=0;i<g_sc_count;i++){
+        ScRecord *s=g_sc_record+i;
+        if(!s->copy||!s->authored||!s->detached||!s->batch_ok||
+           RF(GPTR_TO(char,s->copy),0x16b,uint8_t)||sc_candidate(s->copy,packet)<=0)continue;
+        unsigned g;
+        for(g=0;g<f->n;g++)if(sc_batch_equal(s,g_sc_record+f->groups[g].rep))break;
+        if(g==f->n){f->groups[g]=(ScBatchGroup){i,0,0,0};f->n++;}
+        f->group[i]=g+1;
+        f->groups[g].count++;
+    }
+    unsigned offset=0,batches=0,instances=0;
+    for(unsigned g=0;g<f->n;g++){
+        ScBatchGroup *p=f->groups+g;p->offset=offset;offset+=p->count;
+        if(p->count>1){batches++;instances+=p->count;}
+    }
+    for(unsigned i=0;i<g_sc_count;i++){
+        unsigned g=f->group[i];if(!g)continue;
+        ScBatchGroup *p=f->groups+g-1;
+        const float *w=(const float *)(GPTR_TO(char,g_sc_record[i].copy)+M_WORLD);
+        const float *r=(const float *)(GPTR_TO(char,g_sc_record[p->rep].copy)+M_WORLD);
+        float *d=f->delta[p->offset+p->write++];
+        for(unsigned k=0;k<3;k++)d[k]=w[4*k+3]-r[4*k+3];
+    }
+    g_sc_batch_prepared=1;
+    if(g_plat_frames%600==0)fprintf(stderr,"DVR_SCENERY_BATCH: f=%ld batches=%u instances=%u saved_submissions=%u\n",g_plat_frames,batches,instances,instances-batches);
+}
+unsigned albw_dvr_scenery_batch(uint32_t model,const float **offsets){
+    if(offsets)*offsets=NULL;
+    ScBatchFrame *f=g_sc_batches+(g_sc_epoch&3);
+    if(!g_sc_batch_prepared||f->epoch!=g_sc_epoch)return 0;
+    int i=sc_proxy_index(model);
+    if(i<0||!f->group[i])return 0;
+    ScBatchGroup *p=f->groups+f->group[i]-1;
+    if(p->rep!=(unsigned)i||p->count<2)return 0;
+    if(offsets)*offsets=f->delta[p->offset];
+    return p->count;
+}
 unsigned albw_neighbour_detached_count(void){return g_sc_enabled?g_sc_count:0;}
 uint32_t albw_neighbour_detached_at(unsigned i,const void *packet){
     if(i>=g_sc_count)return 0;
     ScRecord *s=g_sc_record+i;
     if(!s->copy||!s->detached||sc_candidate(s->copy,packet)<=0)return 0;
+    ScBatchFrame *f=g_sc_batches+(g_sc_epoch&3);
+    if(g_sc_batch_prepared&&f->epoch==g_sc_epoch&&f->group[i]&&
+       f->groups[f->group[i]-1].rep!=i)return 0;
     return s->copy;
 }
 static void sc_frame(void){
@@ -633,6 +726,7 @@ static void sc_frame(void){
     }
 }
 static void sc_clear(void){
+    g_sc_batch_prepared=0;
     if(g_sc_heap){
         void *prev=func_0010983C(heap_mgr(),GPTR_TO(void,g_sc_heap));
         for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy){

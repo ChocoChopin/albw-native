@@ -913,8 +913,9 @@ void albw_neighbour_finish_native_submission(void){
 
 void albw_neighbour_note_resident_submission(uint32_t model,int added){
     if(added>0&&sc_proxy_index(model)>=0){
-        ++g_sc_drawn;
-        g_sc_elements+=(unsigned)added;
+        unsigned mult=albw_dvr_scenery_batch(model,NULL);if(!mult)mult=1;
+        g_sc_drawn+=mult;
+        g_sc_elements+=(unsigned)added*mult;
     }
 }
 int albw_neighbour_draw_candidate(uint32_t model,const void *packet){
