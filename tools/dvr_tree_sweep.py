@@ -4,6 +4,7 @@ import argparse
 import collections
 import ctypes
 import hashlib
+import importlib.util
 import json
 import msvcrt
 import os
@@ -11,6 +12,7 @@ import re
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -23,6 +25,36 @@ SOURCE = ROOT / "native-dev-builds/staged"
 PACKAGE = WORK / "package"
 CAP = 48 * 1024 * 1024
 NAMES = ("ALBW.exe", "albw", "albw.ssmap", "SDL3.dll")
+
+def require_private_isolation():
+    # Preserve the established noninteractive route. Other sessions must
+    # prove actual desktop isolation, never just a launch/environment flag.
+    session=ctypes.c_ulong()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session)):
+        raise ctypes.WinError()
+    if session.value==0:
+        return dict(pid=os.getpid(),session=0,isolation="session-0")
+    spec=importlib.util.spec_from_file_location("dvr_private_desktop",ROOT/"dvr_private_desktop.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Private desktop verification helper unavailable")
+    helper=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper.require_isolated_desktop()
+
+def check_private_isolation():
+    # No game, lock, package snapshot or evidence mutation. Exercise the
+    # actual preflight and the ordinary subprocess desktop inheritance.
+    parent=require_private_isolation()
+    print("Tree guard:",json.dumps(parent),flush=True)
+    raw=subprocess.check_output([sys.executable,"-B","-c",
+        "import json; from dvr_tree_sweep import require_private_isolation; print(json.dumps(require_private_isolation()))"],
+        cwd=Path(__file__).resolve().parent,timeout=15,text=True)
+    child=json.loads(raw)
+    for key in ("session","station","desktop","receiving_input","isolation"):
+        if parent.get(key)!=child.get(key):
+            raise RuntimeError(f"Tree guard descendant desktop differs: {child}")
+    print("Tree guard descendant:",json.dumps(child),flush=True)
+    return 0
 
 def verify_package(source, experiment="ownership", targeted=False):
     # Prefer the installed, manifest-verified build; shared staging may be
@@ -295,6 +327,7 @@ def capture_quality(r):
 def run():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true", help="Check receipt validation without launching the game")
+    ap.add_argument("--check-isolation", action="store_true", help="Verify actual desktop isolation and ordinary child inheritance without running a test")
     ap.add_argument("--experiment", choices=("ownership","orphan","foliage","gap","scenery","gateway"), default="ownership")
     ap.add_argument("--scenes", nargs="+")
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
@@ -308,6 +341,7 @@ def run():
     ap.add_argument("--source", choices=("active","staged"), default="active")
     args=ap.parse_args()
     if args.self_test:return test_orphan_receipts()
+    if args.check_isolation:return check_private_isolation()
     if args.scenes is None:
         args.scenes=(["FieldLight16"] if args.experiment=="gateway" else
                      list(GAP_SCENES) if args.experiment=="gap" else
@@ -331,9 +365,7 @@ def run():
         for c in cameras.values():
             c.update(snapshot_isolation=True,from_frame=sweep.BOOT-120)
     assert 1<=args.limit<=6 and args.offset>=0
-    session=ctypes.c_ulong()
-    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session)) or session.value!=0:
-        raise RuntimeError("Tree tests require noninteractive Windows session 0")
+    print("Tree guard:",json.dumps(require_private_isolation()),flush=True)
     WORK.mkdir(exist_ok=True)
     with (WORK/"tree-sweep.lock").open("a+b") as lock:
         lock.seek(0)
