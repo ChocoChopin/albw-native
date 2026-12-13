@@ -10,6 +10,7 @@ import hashlib
 import re
 import struct
 
+from event_catalog import byaml
 import dvr_tree_authored_audit as geo
 import dvr_tree_boundary_audit as boundary
 import dvr_tree_orphan_audit as orphan
@@ -71,6 +72,26 @@ def external_textures(raw,name):
            for j in range(nmat) for k in (0x1c,0x20,0x24)}-{""}
     return sorted(names-local)
 
+def audit_stump_placements(files, tiles, seen):
+    # Both IDs were matched to native MassTreeStump/D actor positions;
+    # restrict authored pre-seeding to registered course areas, not
+    # disconnected stage files. Every eligible original archive contains
+    # the exact already-audited, texture-contained stump model.
+    for course,ident,name,expected in ((0,122,"TreeStumpLight",7),
+                                       (1,123,"TreeStumpDark",11)):
+        count=0
+        for area,tile in tiles.items():
+            if tile["course"]!=course:continue
+            stage=byaml(files["World/Byaml/"+area+"_stage.byaml"]())
+            for obj in stage.get("System",[]):
+                if obj.get("TYP")!=9 or obj.get("ID")!=ident:continue
+                assert obj.get("FLG")==[0,0,0,0],(area,obj["UNQ"])
+                assert len(obj["SRT"])==9 and obj["SRT"][:6]==[1,1,1,0,0,0],(area,obj["UNQ"])
+                assert area in seen[name] and not seen[name][area][2],(area,name)
+                count+=1
+        assert count==expected,(name,count)
+        print(name,"verified unconditional registered placements",count)
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rom",type=geo.Path,default=geo.ROM)
@@ -117,6 +138,7 @@ def main():
             raw=canonical[name]
             assert orphan.fingerprint(bytes([raw[0]^1])+raw[1:])!=guards[name][3]
     assert set(canonical)==set(guards)
+    audit_stump_placements(files,tiles,seen)
     print("PASS: all five canonical fallback assets match original archive bytes and embedded textures; no green/apple substitution.")
 if __name__=="__main__":
     main()
