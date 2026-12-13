@@ -297,6 +297,7 @@ static H3dVtx **g_vtx; static size_t g_nvtx, g_capvtx;
 static Ibuf **g_ib; static size_t g_nib, g_capib;   /* all index buffers */
 static Ibuf **g_ibh; static size_t g_capibh;         /* open-addressing index on (addr, count) */
 static H3dVtx *g_cur;
+static int g_cur_dvr_foliage; /* scoped to the currently selected vertex layout */
 static int g_mat_variant = H3D_VARIANT(H3D_SKIN_ANY, H3D_LIGHT_NL, 0); /* last material's shader */
 static H3dStats g_st;
 static VtxShadow *g_vsh; static size_t g_capvsh, g_nvsh;   /* open addressing on the H3dVtx pointer */
@@ -502,6 +503,7 @@ size_t h3d_ss_state(void *buf, size_t n, int restore) {
         g_mat_variant = x->mat_variant;
         g_st = x->st;
         g_cur = NULL;
+        g_cur_dvr_foliage = 0;
         for (size_t i = 0; i < g_capvsh; i++) { free(g_vsh[i].bytes); g_vsh[i] = (VtxShadow){0}; }   /* upload copies */
         g_nvsh = 0;
         for (size_t i = 0; i < g_nib; i++) ib_shadow_drop(g_ib[i]);
@@ -1314,11 +1316,29 @@ static void draw(const ROp *op) {
             }
         }
     }
-    if (!render_draw_bind()) {
+    /* All 41 audited field-tree meshes use the visible-index-list route,
+     * so the load-time vertex-layout tag also covers those direct draws.
+     * Capture the actual two-sided state in render_draw_bind; restore the
+     * authored state immediately afterwards, including on failed binding.
+     * The next draw re-applies it through the ordinary dirty-state path. */
+    int two_sided=g_cur_dvr_foliage&&!(op->flags&2u)&&
+        op->u.ext.c==RPRIM_TRIANGLES&&albw_neighbour_full_course_active&&
+        albw_neighbour_full_course_active()&&render_dvr_tree_twosided_allowed();
+    if(two_sided){render_frag_state()->cull=0;render_frag_dirty();}
+    int bound=render_draw_bind();
+    if(two_sided){render_frag_state()->cull=2;render_frag_dirty();}
+    if (!bound) {
         if (eft_prim) render_set_vs_bool(eft_vsb);
         if (getenv("ALBW_H3D_DROPTRACE")) fprintf(stderr, "h3d-drop: render_draw_bind failed\n");
         pthread_mutex_unlock(&g_mx); g_st.dropped++; return; }
     if (eft_prim) render_set_vs_bool(eft_vsb);
+    if(two_sided){
+        static int reported;
+        if(!reported){
+            fprintf(stderr,"DVR_TREE_TWOSIDED: first tagged opaque world draw\n");
+            reported=1;
+        }
+    }
     {   /* zoom-out neighbour terrain (runtime/neighbour_terrain.c): its vertices lie in a neighbour's
          * BCH bytes; drawn behind, so the game's own area wins wherever both draw (the current
          * area's model reaches a few units past its square, e.g. FieldLight24's southern trees,
@@ -1620,6 +1640,7 @@ static void ext_op(const ROp *op) {
     switch (op->u.ext.kind) {
     case H3D_VTX:
         g_cur = (H3dVtx *)op->u.ext.ptr;
+        g_cur_dvr_foliage = g_cur && (op->flags & H3D_VTX_DVR_FOLIAGE);
         { /* debug: ALBW_H3D_VTXTRACE=1: each vertex layout once (buffers, attributes, constants) */
             static int vt = -1;
             static const void *seen[4096]; static unsigned nseen;
