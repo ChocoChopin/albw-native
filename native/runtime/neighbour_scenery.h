@@ -367,12 +367,13 @@ static uint32_t sc_resource(const ScRecord *s){
     /* Positive shared resources are course-lifetime entries; a missing
      * archive member is not. Search all successful entries before honoring
      * a local failure, so a later successful load repairs earlier misses. */
-    int miss_area=area==-2?s->area:area,missed=0;
+    int miss_area=dvr_scenery_miss_area(area,s->area),missed=0;
     for(unsigned i=0;i<g_sc_res_count;i++){
         ScResource *r=g_sc_resource+i;
         if(r->kind!=s->kind)continue;
-        if(r->mres&&r->area==area)return r->mres;
-        if(!r->mres&&r->area==miss_area)missed=1;
+        int match=dvr_scenery_resource_match(area,s->area,r->area,r->mres);
+        if(match>0)return r->mres;
+        if(match<0)missed=1;
     }
     if(missed||g_sc_res_count==SC_MAX_RESOURCES)return 0;
     size_t n=0;
