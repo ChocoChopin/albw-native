@@ -20,8 +20,21 @@ def registers(b, addr, words):
         regs[reg] = (regs.get(reg, 0) & ~bits) | (value & bits)
     return regs
 
+STANDALONE = {
+    "TreeLight":"mtTreeLight",
+    "TreeLight_Yellow":"mtTreeLight",
+    "TreeDark":"mtTreeDark",
+    "TreeDark_Red":"mtTreeDark_Red",
+    "TreeDark_Yellow":"mtTreeDark_Yellow",
+    "TreeApple":"mtTreeApple",
+}
+
 def tagged(version, name, material, nsub):
-    return version == 0x21 and nsub == 0 and len(name) == 8 and (
+    if version != 0x21:
+        return False
+    if nsub == 1:
+        return name in STANDALONE and STANDALONE[name] == material
+    return nsub == 0 and len(name) == 8 and (
         (name.startswith("fld_o_") and material == "m_o_TreeLight") or
         (name.startswith("fld_u_") and material == "m_u_TreeDark"))
 
@@ -47,6 +60,7 @@ def main():
         assets[(row[1], row[2])].append(row)
     files = dict(geo.romfs_files(str(args.rom)))
     counts = Counter()
+    standalone_seen = set()
     for (archive, asset), group in assets.items():
         raw = geo.sarc_asset(files[archive](), int(asset, 16))
         b,c,ver = geo.relocated(raw)
@@ -74,14 +88,39 @@ def main():
             pp = geo.u32(b,ma)
             frag = registers(b,*struct.unpack_from("<2I",b,pp+0xc8))
             assert opaque_backface(frag), ("unsupported authored state",archive,model)
-            counts[material if canonical else "noncanonical matching material"] += 1
+            if model in STANDALONE:
+                assert nsub == 1 and not canonical
+                sm = geo.u32(b,me+0x10)
+                assert b[sm] == (2 if model == "TreeApple" else 0)
+                assert geo.u16(b,sm+2) == (1 if model == "TreeApple" else 0)
+                sub = registers(b,*struct.unpack_from("<2I",b,sm+0x2c))
+                # The selected mesh layout remains current for this draw.
+                assert 0x201 not in sub and 0x202 not in sub
+                assert sub[0x228] > 0 and sub[0x228] % 3 == 0
+                assert sub.get(0x25e,0) & 0x300 == 0
+                assert sub[0x22f] == 1
+                standalone_seen.add(model)
+                counts["standalone "+model] += 1
+            else:
+                counts[material if canonical else "noncanonical matching material"] += 1
     assert counts["m_o_TreeLight"] == 21 and counts["m_u_TreeDark"] == 20
+    assert standalone_seen == set(STANDALONE)
+    assert sum(counts["standalone "+m] for m in STANDALONE) == 26
+    assert counts["excluded"] == 100
+    for model,material in STANDALONE.items():
+        assert tagged(0x21,model,material,1)
+        assert not tagged(0x21,model,material,0)
+        assert not tagged(0x21,model,material,2)
+        assert not tagged(0x20,model,material,1)
+    assert not tagged(0x21,"TreeStumpLight","mtTreeStumpLight",1)
+    assert not tagged(0x21,"TreeStumpDark","mtTreeStumpDark",1)
     assert not tagged(0x21,"TreeLight","m_o_TreeLight",0)
+    assert not tagged(0x21,"TreeDark","mtTreeDark_Red",1)
     assert not tagged(0x21,"fld_o_18_low","m_o_TreeLight",0)
     assert not tagged(0x21,"fld_o_18","m_o_TreeStumpLight",0)
     assert not tagged(0x21,"fld_u_14","m_o_TreeLight",0)
     assert not tagged(0x20,"fld_o_18","m_o_TreeLight",0)
     assert not tagged(0x21,"fld_o_18","m_o_TreeLight",1)
-    print("PASS:",dict(counts),"; canonical layouts and opaque fragment commands agree")
+    print("PASS:",dict(counts),"; field and standalone layouts, submesh routes and opaque fragment commands agree")
 if __name__=="__main__":
     main()
