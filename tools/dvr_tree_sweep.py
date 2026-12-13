@@ -261,6 +261,12 @@ def test_orphan_receipts():
     assert not sweep.inspection_receipt(log.replace("distance=0.500 ","distance=1.500 "),c)
     assert not sweep.inspection_receipt(log.replace(f"f={f}",f"f={f-1}"),c)
     assert not sweep.inspection_receipt(log,sweep.inspection_camera("side",None,.5))
+    early=dict(c,snapshot_isolation=True,from_frame=sweep.BOOT-120)
+    before=log.replace(f"f={f}",f"f={sweep.BOOT-120}")
+    assert not sweep.inspection_receipt(log,early)
+    assert sweep.inspection_receipt(before+"\n"+log,early)
+    assert not sweep.inspection_receipt(before.splitlines()[0]+"\n"+log,early)
+    assert not sweep.inspection_receipt(before.replace("32.500000","33.500000")+"\n"+log,early)
     assert sweep.inspection_camera("side") is None
     for view,target,distance in (("authored",[-1,2.5,32.5],.5),
                                  ("side",[1,2],.5),("side",[1,2,float("nan")],.5),
@@ -291,6 +297,8 @@ def run():
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
     ap.add_argument("--target", type=float, nargs=3, metavar=("X","Y","Z"), help="Native world coordinates to inspect (one scene)")
     ap.add_argument("--distance", type=float, help="Offline inspection distance in metres")
+    ap.add_argument("--snapshot-isolation",action="store_true",
+                    help="Scenery only: start the targeted camera before scene entry and disable authored pre-seeding in both private cases")
     ap.add_argument("--limit", type=int, default=3, help="Maximum A/B pairs, 1..6")
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--fixture-source", type=Path, default=sweep.PROFILE)
@@ -307,6 +315,11 @@ def run():
         ap.error("An explicit world-space target requires one scene")
     try:cameras={v:sweep.inspection_camera(v,args.target,args.distance) for v in args.views}
     except ValueError as e:ap.error(str(e))
+    if args.snapshot_isolation:
+        if args.experiment!="scenery" or args.target is None or any(c is None for c in cameras.values()):
+            ap.error("--snapshot-isolation requires scenery and an explicit target/non-authored view")
+        for c in cameras.values():
+            c.update(snapshot_isolation=True,from_frame=sweep.BOOT-120)
     assert 1<=args.limit<=6 and args.offset>=0
     session=ctypes.c_ulong()
     if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(),ctypes.byref(session)) or session.value!=0:
@@ -404,6 +417,11 @@ def run():
                              and sweep.BOOT<=r["frame"]<=sweep.CAPTURE]
                     checks["legacy_no_tree_snapshot_receipts"]=not a["tree_scenery"]
                     checks["offscreen_tree_snapshot_observed"]=any(r["offscreen_records"]>0 for r in records)
+                    if args.snapshot_isolation:
+                        checks["isolated_authored_seeding_disabled"]=all(
+                            r["render_options"].get("ALBW_DVR_AUTHORED_SCENERY")=="0" and
+                            r["render_options"].get("ALBW_DVR_SWEEP_FROM")==str(sweep.BOOT-120)
+                            for r in (a,b))
                     checks["same_base_tree_ownership"]=(
                         collections.Counter(a["tree_ownership"])==collections.Counter(b["tree_ownership"]))
                     checks["same_orphan_restoration"]=(
