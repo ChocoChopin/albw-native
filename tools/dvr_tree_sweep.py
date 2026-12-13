@@ -51,6 +51,9 @@ def verify_package(source, experiment="ownership"):
     if experiment=="orphan" and any(marker not in guest for marker in
             (b"DVR_TREE_ORPHAN_RESTORE:",b"ALBW_DVR_TREE_ORPHAN_LEGACY")):
         raise RuntimeError("Package lacks the Dark26 restoration and its A/B control")
+    if experiment=="foliage" and any(marker not in guest for marker in
+            (b"DVR_TREE_TWOSIDED:",b"ALBW_DVR_TREE_TWOSIDED")):
+        raise RuntimeError("Package lacks the scoped two-sided foliage experiment")
     PACKAGE.mkdir(exist_ok=True)
     for name in NAMES:
         src,dst=src_dir/name,PACKAGE/name
@@ -220,7 +223,7 @@ def capture_quality(r):
 def run():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true", help="Check receipt validation without launching the game")
-    ap.add_argument("--experiment", choices=("ownership","orphan"), default="ownership")
+    ap.add_argument("--experiment", choices=("ownership","orphan","foliage"), default="ownership")
     ap.add_argument("--scenes", nargs="+")
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
     ap.add_argument("--limit", type=int, default=3, help="Maximum A/B pairs, 1..6")
@@ -259,7 +262,9 @@ def run():
                 if sum(p.stat().st_size for p in (WORK/"evidence").rglob("*") if p.is_file())>CAP:
                     raise RuntimeError("Tree evidence budget reached")
                 point=scene["entries"][0]["point"] if scene["entries"] else 0
-                modes=("orphan-legacy","orphan-restored") if args.experiment=="orphan" else ("tree-legacy","neighbours")
+                modes={"ownership":("tree-legacy","neighbours"),
+                       "orphan":("orphan-legacy","orphan-restored"),
+                       "foliage":("foliage-authored","foliage-twosided")}[args.experiment]
                 a,b=(sweep.run_case(scene,point,mode,view,sweep.ROM,build,hashes,fixture,None)
                      for mode in modes)
                 # An A/B test must actually reach the corrected loader, not
@@ -270,8 +275,11 @@ def run():
                         "no_unsupported_tree":not any("unsupported" in x for x in b["tree_ownership"]),
                         "same_pose":a["camera_trace"]==b["camera_trace"],
                         "same_visibility":a["visibility_trace"]==b["visibility_trace"]}
-                control="ALBW_DVR_TREE_ORPHAN_LEGACY" if args.experiment=="orphan" else "ALBW_DVR_TREE_LEGACY"
-                checks["correct_control_values"]=(a["render_options"].get(control)=="1" and b["render_options"].get(control)=="0")
+                control={"ownership":"ALBW_DVR_TREE_LEGACY",
+                         "orphan":"ALBW_DVR_TREE_ORPHAN_LEGACY",
+                         "foliage":"ALBW_DVR_TREE_TWOSIDED"}[args.experiment]
+                before_value,after_value=("0","1") if args.experiment=="foliage" else ("1","0")
+                checks["correct_control_values"]=(a["render_options"].get(control)==before_value and b["render_options"].get(control)==after_value)
                 options=lambda r:{k:v for k,v in r["render_options"].items() if k!=control}
                 checks["same_other_options"]=options(a)==options(b)
                 audit=ownership_audit(b["tree_ownership"])
@@ -291,6 +299,15 @@ def run():
                     required={key[1] for key in ORPHAN_EXPECTED}
                     checks["both_sources_submitted"]=all(required<=set(r["terrain_draw_models"]) for r in (a,b))
                     orphan=dict(control=before,restored=after,base_ownership=base_audit)
+                elif args.experiment=="foliage":
+                    checks["authored_culling_control"]=not a["tree_twosided"]
+                    checks["tagged_foliage_draw_observed"]=bool(b["tree_twosided"])
+                    checks["same_base_tree_ownership"]=(
+                        collections.Counter(a["tree_ownership"])==collections.Counter(b["tree_ownership"]))
+                    checks["same_orphan_restoration"]=(
+                        collections.Counter(a["tree_orphan_restore"])==collections.Counter(b["tree_orphan_restore"]))
+                    checks["same_model_inventory"]=(
+                        a["terrain_draw_models"]==b["terrain_draw_models"])
                 else:
                     checks["legacy_no_new_rule"]=not a["tree_ownership"]
                 quality=[capture_quality(r) for r in (a,b)]
@@ -305,7 +322,8 @@ def run():
                           images=images,visual_review="pending",
                           legacy_failures=a["failures"],corrected_failures=b["failures"],
                           corrected_ownership=b["tree_ownership"],
-                          ownership_audit=audit,capture_quality=quality,orphan_audit=orphan)
+                          ownership_audit=audit,capture_quality=quality,orphan_audit=orphan,
+                          foliage_receipts=[a.get("tree_twosided",[]),b.get("tree_twosided",[])])
                 sweep.atomic_json(WORK/"evidence"/b["key"]/"pair.json",pair)
                 pairs.append(pair)
                 sweep.atomic_json(WORK/"latest-pairs.json",pairs)
