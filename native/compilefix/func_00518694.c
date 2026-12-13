@@ -153,6 +153,7 @@ LAB_00518880:
     if (tr < 0) tr = getenv("ALBW_518694_TRACE") != 0;
     if (tr && n++ % 120 == 0) fprintf(stderr, "518694: #%u obj %#x flag150 %u sel %d\n", n, (unsigned)iVar8, *(unsigned char *)(iVar8 + 0x150), (int)uVar13);
   }
+  unsigned shadow_count=0,shadow_hash=2166136261u;
   if (*(char *)(iVar8 + 0x150) != '\0') {
     iVar14 = iVar8 + 0x118;
     if (uVar13 < 2) {
@@ -166,7 +167,23 @@ LAB_00518880:
     iVar17 = *(int *)(iVar11 + 0xc);
     for (piVar7 = (int *)(*(int *)(iVar11 + 4) - iVar17); piVar7 != (int *)(iVar14 - iVar15);
         piVar7 = (int *)(*(int *)((int)piVar7 + iVar17 + 4) - iVar17)) {
-      iVar11 = func_002C35A4((int)piVar7);
+      /* The stock stencil volume test 002C35A4 uses a single native
+       * camera frustum (0051E740), and mutates a visibility/countdown
+       * cache on every invocation. Left and right eye calls can disagree.
+       * In VR retain every authored enabled volume in the common caster
+       * set, including offscreen casters whose shadow reaches either eye.
+       * The element draw (002C3870) independently refreshes its dirty
+       * transform, so this does not skip required matrix preparation.
+       * Non-VR rendering keeps the original test and cache. */
+      static int dvr_shadow = -1;
+      if (dvr_shadow < 0) {
+        const char *e = getenv("ALBW_DVR_NATIVE_STEREO");
+        const char *legacy = getenv("ALBW_DVR_SHADOW_LEGACY");
+        dvr_shadow = e && e[0]=='1' && !e[1] &&
+                     !(legacy && legacy[0]=='1' && !legacy[1]);
+      }
+      iVar11 = dvr_shadow ? (*(unsigned char *)((int)piVar7 + 0xa1) != 0)
+                         : func_002C35A4((int)piVar7);
       { static int tr2 = -1; static unsigned n2;
         if (tr2 < 0) tr2 = getenv("ALBW_518694_TRACE") != 0;
         if (tr2 && n2++ % 120 == 0) fprintf(stderr, "518694:   elem %#x vis %d kind %u slot %#x\n", (unsigned)(uintptr_t)piVar7, iVar11,
@@ -178,12 +195,19 @@ LAB_00518880:
           piVar16 = piVar16 + *(byte *)(piVar7 + 6);
         }
         if (*piVar16 != 0) {
+          ++shadow_count;
+          shadow_hash=(shadow_hash^(unsigned)(uintptr_t)piVar7)*16777619u;
           /* lost 4th argument: r3 = *piVar16 (the slot just tested, EU 00518938), the model
              holder 002C3870 reads (+8 -> +0x40 first mesh) */
           (**(code **)(*piVar7 + 0x10))(piVar7,param_3,iVar18,*piVar16);
         }
       }
     }
+  }
+  { extern long g_plat_frames;
+    if(getenv("ALBW_DVR_NATIVE_STEREO") && g_plat_frames%600==0)
+      fprintf(stderr,"DVR_SHADOW_SET: f=%ld obj=%08x pass=%u count=%u hash=%08x\n",
+          g_plat_frames,(unsigned)(uintptr_t)param_1,(unsigned)param_2,shadow_count,shadow_hash);
   }
   *(undefined4 *)(iVar6 + 0x1c) = 0;
   *(undefined1 *)(iVar6 + 0x2c) = 0;

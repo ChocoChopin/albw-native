@@ -10,8 +10,9 @@
  * never by distance to Link.
  */
 #include "dvr_tree_scenery_policy.h"
-enum { SC_MAX_RECORDS=4096, SC_MAX_COPIES=192, SC_MAX_RESOURCES=96,
-       SC_HEAP_SIZE=16*1024*1024, SC_NATIVE_RESERVE=128, SC_MASK_BYTES=32 };
+#include "dvr_authored_stage.h"
+enum { SC_MAX_RECORDS=4096, SC_LEGACY_COPIES=192, SC_MAX_RESOURCES=256,
+       SC_HEAP_SIZE=32*1024*1024, SC_NATIVE_RESERVE=128, SC_MASK_BYTES=32 };
 static const char *const sc_names[]={
     "GrassLight","GrassDark","LawnLight","LawnDark","ShrubLight","ShrubDark",
     "TileTornado","YukaPeraWind","YukaPeraDark",
@@ -28,6 +29,7 @@ typedef struct {
     int area,kind;
     uint32_t source,seen,copy;
     unsigned submitted,enabled,mask_bytes,pass_mask;
+    unsigned authored,observed,dirty,detached;
     float home[3],world[12];
     uint8_t mask[SC_MASK_BYTES];
     long retry;
@@ -39,7 +41,19 @@ static unsigned g_sc_count,g_sc_res_count,g_sc_copy_count,g_sc_epoch,g_sc_drawn,
 static uint32_t g_sc_block,g_sc_heap;
 static int g_sc_current=-1,g_sc_registry_count,g_sc_registry_cap;
 static DvrVisibility g_sc_view;
-static int g_sc_have_view,g_sc_enabled,g_sc_tree_compat;
+static int g_sc_have_view,g_sc_enabled,g_sc_tree_compat,g_sc_authored,g_sc_build_detached;
+static unsigned char g_sc_seeded[NT_SLOTS],g_sc_origin_valid[NT_SLOTS];
+static float g_sc_origin[NT_SLOTS][3];
+static int g_sc_course_read=-1;
+static unsigned g_sc_authored_count,g_sc_authored_areas,g_sc_flagged,g_sc_unsupported_srt;
+int albw_dvr_scenery_detached_build(void){return g_sc_build_detached;}
+static unsigned sc_model_slot[8192]; /* open-addressed copy identity -> record + 1 */
+static unsigned sc_hash(uint32_t model){return ((model>>4)*2654435761u)&8191u;}
+static void sc_index_copy(unsigned i){
+    unsigned slot=sc_hash(g_sc_record[i].copy);
+    while(sc_model_slot[slot])slot=(slot+1)&8191u;
+    sc_model_slot[slot]=i+1;
+}
 static unsigned g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses;
 static unsigned g_sc_tree_area_offscreen[NT_SLOTS];
 
@@ -102,15 +116,25 @@ static int sc_has_enabled_mesh(char *m){
     return 0;
 }
 static int sc_proxy_index(uint32_t model){
-    if(!g_sc_copy_count)return -1;
-    for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy==model&&model)return (int)i;
+    if(!model||!g_sc_copy_count)return -1;
+    for(unsigned slot=sc_hash(model);sc_model_slot[slot];slot=(slot+1)&8191u){
+        unsigned i=sc_model_slot[slot]-1;
+        if(g_sc_record[i].copy==model)return (int)i;
+    }
     return -1;
 }
 static int sc_intersects(const ScRecord *s,const DvrVisibility *v){
     if(!v||!v->plane_count||v->plane_count>6)return 1;
     /* Conservative model-centred sphere/AABB. The native sphere, when
      * valid, may grow the bounds. Missing bounds never reject scenery. */
-    if(!s->copy)return 1;
+    if(!s->copy){
+        /* Coarse authored placement bound is only for scheduling loads.
+         * Actual draws use the original model's transformed bounds. */
+        float r=8.f;
+        float b[6]={s->home[0]-r,s->home[1]-r,s->home[2]-r,
+                    s->home[0]+r,s->home[1]+r,s->home[2]+r};
+        return dvr_visibility_intersects(v,b);
+    }
     char *m=GPTR_TO(char,s->copy);
     const float *w=s->world,*c=(const float *)(m+0x140);
     float scale=0,center[3];
@@ -130,6 +154,7 @@ static void sc_begin(const void *packet,int count,int cap){
     g_sc_enabled=env_int("ALBW_DVR_SCENERY",1)!=0;
     if(!g_sc_enabled)return;
     g_sc_current=sc_current_area();
+    g_sc_authored=env_int("ALBW_DVR_AUTHORED_SCENERY",1)!=0;
     g_sc_tree_compat=!env_int("ALBW_DVR_TREE_SCENERY_LEGACY",0);
     ++g_sc_epoch;
     if(!g_sc_epoch)++g_sc_epoch;
@@ -173,7 +198,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         for(i=0;i<g_sc_count;i++){
             ScRecord *s=g_sc_record+i;
             if(s->area==area&&s->kind==kind&&s->seen!=g_sc_epoch&&
-               fabsf(s->home[0]-w[3])<.12f&&fabsf(s->home[1]-w[7])<.2f&&
+               fabsf(s->home[0]-w[3])<.12f&&(s->authored||fabsf(s->home[1]-w[7])<.2f)&&
                fabsf(s->home[2]-w[11])<.12f)break;
         }
     }
@@ -199,11 +224,16 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
      * operation, not a cut/break event. Keep the last real state outside
      * the active area unless the native object actually drew again. */
     if(area==g_sc_current||added>0){
+        unsigned pass=RF(m,M_FLAGS,uint32_t)&0x7f,n=sc_mask_size(m);
+        if(!s->observed||s->enabled!=(unsigned)enabled||s->pass_mask!=pass||
+           memcmp(s->world,w,sizeof s->world)||s->mask_bytes!=n||
+           (n&&memcmp(s->mask,RP(m,0x28),n)))s->dirty=1;
+        s->observed=1;
         s->enabled=enabled;
         memcpy(s->world,w,sizeof s->world);
-        s->pass_mask=RF(m,M_FLAGS,uint32_t)&0x7f;
-        s->mask_bytes=sc_mask_size(m);
-        if(s->mask_bytes)memcpy(s->mask,RP(m,0x28),s->mask_bytes);
+        s->pass_mask=pass;
+        s->mask_bytes=n;
+        if(n)memcpy(s->mask,RP(m,0x28),n);
     }
 }
 static void sc_finish(void){
@@ -212,7 +242,10 @@ static void sc_finish(void){
      * Never resurrect it on a later scroll. */
     for(unsigned i=0;i<g_sc_count;i++){
         ScRecord *s=g_sc_record+i;
-        if(s->area==g_sc_current&&s->seen!=g_sc_epoch&&
+        /* Authored records are not a side effect of visibility: never
+         * interpret absence from a render registry as actor destruction.
+         * Explicit native node/enable state above still wins. */
+        if(!s->authored&&s->area==g_sc_current&&s->seen!=g_sc_epoch&&
            (uint32_t)(g_sc_epoch-s->seen)>2)s->enabled=0;
     }
 }
@@ -220,8 +253,9 @@ static int sc_candidate(uint32_t model,const void *packet){
     int i=sc_proxy_index(model);
     if(i<0)return -1;
     ScRecord *s=g_sc_record+i;
-    if(!g_sc_enabled||!s->enabled||s->area==g_sc_current||
+    if(!g_sc_enabled||!s->enabled||
        (s->seen==g_sc_epoch&&s->submitted))return 0;
+    if(s->area==g_sc_current&&(!s->authored||s->seen==g_sc_epoch))return 0;
     return sc_intersects(s,packet);
 }
 /* Inspect only the original unrelocated BCH model-name dictionary. Do
@@ -319,8 +353,17 @@ static int sc_common(int kind){
     const char *n=sc_names[kind];
     return !strncmp(n,"Grass",5)||!strncmp(n,"Rock",4);
 }
+/* These exact model files are byte-identical in the original field
+ * archives. Share one relocated resource per name, not a copy per tile.
+ * Other actor assets retain their area-specific resource key. */
+static int sc_shared_field(int kind){
+    const char *n=sc_names[kind];
+    return !strcmp(n,"LawnLight")||!strcmp(n,"LawnDark")||
+           !strcmp(n,"TileTornado")||!strcmp(n,"TreeLight")||!strcmp(n,"TreeDark");
+}
 static uint32_t sc_resource(const ScRecord *s){
-    int area=sc_common(s->kind)?-1:s->area;
+    int common=sc_common(s->kind);
+    int area=common?-1:sc_shared_field(s->kind)?-2:s->area;
     for(unsigned i=0;i<g_sc_res_count;i++){
         ScResource *r=g_sc_resource+i;
         if(r->kind==s->kind&&r->area==area)return r->mres;
@@ -328,9 +371,9 @@ static uint32_t sc_resource(const ScRecord *s){
     if(g_sc_res_count==SC_MAX_RESOURCES)return 0;
     size_t n=0;
     const char *name=sc_names[s->kind];
-    uint8_t *bch=sc_read_archive(area<0?"ActorCommon":field_areas[area].archive,name,&n);
-    if(!bch&&area>=0)bch=sc_read_archive("ActorCommon",name,&n);
-    if(!bch)bch=sc_read_tree_fallback(name,area,&n);
+    uint8_t *bch=sc_read_archive(common?"ActorCommon":field_areas[s->area].archive,name,&n);
+    if(!bch&&!common)bch=sc_read_archive("ActorCommon",name,&n);
+    if(!bch)bch=sc_read_tree_fallback(name,s->area,&n);
     if(!bch||!n||n>2u*1024*1024){
         free(bch);
         g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,area,0,0};
@@ -356,6 +399,7 @@ static uint32_t sc_resource(const ScRecord *s){
 }
 static void sc_apply(ScRecord *s){
     char *m=GPTR_TO(char,s->copy);
+    if(!s->dirty&&g_nt_light_id==RF(m,0x15c,int32_t))return;
     if(memcmp(m+M_LOCAL,s->world,sizeof s->world)){
         memcpy(m+M_LOCAL,s->world,sizeof s->world);
         RF(m,0x74,float)=RF(m,0x78,float)=RF(m,0x7c,float)=1.f;
@@ -367,6 +411,29 @@ static void sc_apply(ScRecord *s){
     RF(m,M_FLAGS,uint32_t)=(RF(m,M_FLAGS,uint32_t)&~0x7fu)|s->pass_mask;
     if(g_nt_light_id>=0&&RF(m,0x15c,int32_t)!=g_nt_light_id)
         func_004CE804((int)s->copy,g_nt_light_id,0,0,0.f);
+    s->dirty=0;
+}
+static void sc_initial_state(ScRecord *s){
+    char *m=GPTR_TO(char,s->copy);
+    s->pass_mask=RF(m,M_FLAGS,uint32_t)&0x7f;
+    unsigned n=sc_mask_size(m);
+    if(!n)return;
+    s->mask_bytes=n;
+    memcpy(s->mask,RP(m,0x28),n);
+    const char *name=sc_names[s->kind];
+    /* The native mass grass/lawn actors select mesh 1 (intact);
+     * mesh 0 is the cut/broken alternative. Resolve its node index
+     * from the resource instead of assuming mesh == node. */
+    if(!strncmp(name,"Grass",5)||!strncmp(name,"Lawn",4)){
+        char *r=RP(m,0x50),*mr=RP(r,8),*mesh=RP(mr,0x40);
+        if(RF(mr,0x44,uint32_t)>=2){
+            unsigned a=RF(mesh,4,uint16_t),b=RF(mesh+0x38,4,uint16_t);
+            if(a!=b&&(a>>3)<n&&(b>>3)<n){
+                s->mask[a>>3]&=(uint8_t)~(1u<<(a&7));
+                s->mask[b>>3]|=(uint8_t)(1u<<(b&7));
+            }
+        }
+    }
 }
 static int sc_create(ScRecord *s){
     if(!g_sc_heap){
@@ -388,9 +455,15 @@ static int sc_create(ScRecord *s){
         arg[4]=mr;arg[6]=1;
         arg[8]=arg[9]=arg[10]=arg[11]=g_sc_heap;
         RF(arg,0x38,uint8_t)=1;RF(arg,0x39,uint8_t)=0xc4;
+        g_sc_build_detached=g_sc_authored;
         s->copy=func_002C2D00(arg);
+        g_sc_build_detached=0;
         if(s->copy){
+            s->detached=g_sc_authored;
+            if(s->authored&&!s->observed)sc_initial_state(s);
+            s->dirty=1;
             sc_apply(s);
+            sc_index_copy((unsigned)(s-g_sc_record));
             ++g_sc_copy_count;
             fprintf(stderr,"DVR_SCENERY_CREATE: f=%ld area=%s model=%s count=%u\n",
                 g_plat_frames,field_areas[s->area].archive,sc_names[s->kind],g_sc_copy_count);
@@ -399,22 +472,134 @@ static int sc_create(ScRecord *s){
     func_0010983C(heap_mgr(),prev);
     return s->copy!=0;
 }
+/* The resident representation reads the course and stage data directly.
+ * These five Hyrule profiles were matched against native model identity,
+ * transforms and mesh draw traces, including grouped System placements.
+ * No story-conditioned record is guessed: the active game's observed
+ * state can supplement those until its flag evaluator is separated. */
+static const char *sc_authored_name(int course,int type,int id){
+    if(course!=0)return NULL;
+    if(type==1&&id==303)return "TileTornado";
+    if(type!=9)return NULL;
+    switch(id){
+        case 51:return "GrassLight";
+        case 69:return "RockSLight";
+        case 110:return "TreeLight";
+        case 118:return "LawnLight";
+        default:return NULL;
+    }
+}
+static uint8_t *sc_byaml_read(const char *archive,const char *suffix,size_t *n){
+    if(romfs_open(albw_rom_path())!=0)return NULL;
+    char path[96];
+    snprintf(path,sizeof path,"World/Byaml/%s_%s.byaml",archive,suffix);
+    return romfs_read(path,n);
+}
+static void sc_course_origins(void){
+    if(g_sc_course_read==g_full_course)return;
+    g_sc_course_read=g_full_course;
+    size_t n=0;DvrByaml b;
+    uint8_t *bytes=sc_byaml_read(g_full_course==0?"FieldLight":"FieldDark","course",&n);
+    if(bytes&&dby_open(&b,bytes,n)){
+        DvrByValue set=dby_get(&b,b.root,"SET");
+        for(unsigned i=0;i<dby_count(&b,set);i++){
+            DvrByValue e=dby_at(&b,set,i),name=dby_get(&b,e.value,"NME");
+            const char *s=name.type==0xa0?dby_str(&b,b.strings,name.value):NULL;
+            if(!s||e.type!=0xc1)continue;
+            for(int a=0;a<NT_SLOTS;a++)
+                if(field_areas[a].course==g_full_course&&!strcmp(s,field_areas[a].archive))
+                    g_sc_origin_valid[a]=dby_floats(&b,dby_get(&b,e.value,"POS"),g_sc_origin[a],3);
+        }
+    }
+    free(bytes);
+}
+static void sc_seed_records(const DvrByaml *b,DvrByValue list,int a,int system){
+    for(unsigned i=0;i<dby_count(b,list);i++){
+        DvrByValue e=dby_at(b,list,i);
+        if(e.type!=0xc1)continue;
+        int type=dby_int(dby_get(b,e.value,"TYP"),-1),id=dby_int(dby_get(b,e.value,"ID"),-1);
+        /* The mass actor is a group controller. Its linked System list
+         * contains the individual authored instances, including the first. */
+        if((type==9)!=system)continue;
+        const char *name=sc_authored_name(g_full_course,type,id);
+        int kind=sc_kind(name);
+        if(kind<0)continue;
+        DvrByValue flags=dby_get(b,e.value,"FLG");
+        int conditional=dby_count(b,flags)!=4;
+        for(unsigned k=0;k<dby_count(b,flags);k++)
+            if(dby_int(dby_at(b,flags,k),-1))conditional=1;
+        if(conditional){++g_sc_flagged;continue;}
+        float srt[9],world[12];
+        if(!dby_floats(b,dby_get(b,e.value,"SRT"),srt,9)||
+           !dvr_authored_matrix(srt,g_sc_origin[a],world)){++g_sc_unsupported_srt;continue;}
+        unsigned j;
+        for(j=0;j<g_sc_count;j++){
+            ScRecord *s=g_sc_record+j;
+            if(s->area==a&&s->kind==kind&&fabsf(s->home[0]-world[3])<.08f&&
+               fabsf(s->home[2]-world[11])<.08f)break;
+        }
+        if(j==g_sc_count){
+            if(g_sc_count==SC_MAX_RECORDS)return;
+            ScRecord *s=g_sc_record+g_sc_count++;
+            memset(s,0,sizeof *s);
+            s->area=a;s->kind=kind;s->enabled=1;s->dirty=1;
+            s->home[0]=world[3];s->home[1]=world[7];s->home[2]=world[11];
+            memcpy(s->world,world,sizeof s->world);
+        }
+        if(!g_sc_record[j].authored){
+            g_sc_record[j].authored=1;++g_sc_authored_count;
+        }
+    }
+}
+static void sc_seed_frame(void){
+    if(!g_sc_authored)return;
+    sc_course_origins();
+    int a=-1;
+    if(g_sc_current>=0&&!g_sc_seeded[g_sc_current])a=g_sc_current;
+    if(a<0)for(int i=0;i<NT_SLOTS;i++)
+        if(field_areas[i].course==g_full_course&&!g_sc_seeded[i]){a=i;break;}
+    if(a<0)return;
+    g_sc_seeded[a]=1;
+    size_t n=0;DvrByaml b;
+    uint8_t *bytes=sc_byaml_read(field_areas[a].archive,"stage",&n);
+    unsigned before=g_sc_authored_count;
+    if(bytes&&g_sc_origin_valid[a]&&dby_open(&b,bytes,n)){
+        sc_seed_records(&b,dby_get(&b,b.root,"System"),a,1);
+        sc_seed_records(&b,dby_get(&b,b.root,"Objs"),a,0);
+        ++g_sc_authored_areas;
+    }
+    free(bytes);
+    fprintf(stderr,"DVR_AUTHORED_STAGE: f=%ld area=%s new=%u total=%u areas=%u conditional=%u unsupported_srt=%u\n",
+        g_plat_frames,field_areas[a].archive,g_sc_authored_count-before,g_sc_authored_count,
+        g_sc_authored_areas,g_sc_flagged,g_sc_unsupported_srt);
+}
+unsigned albw_neighbour_detached_count(void){return g_sc_enabled?g_sc_count:0;}
+uint32_t albw_neighbour_detached_at(unsigned i,const void *packet){
+    if(i>=g_sc_count)return 0;
+    ScRecord *s=g_sc_record+i;
+    if(!s->copy||!s->detached||sc_candidate(s->copy,packet)<=0)return 0;
+    return s->copy;
+}
 static void sc_frame(void){
     if(!g_sc_enabled||g_full_course<0||g_sc_current<0)return;
+    sc_seed_frame();
     unsigned created=0,attempted=0;
+    unsigned budget=g_sc_authored?12:4;
     const DvrVisibility *v=g_sc_have_view?&g_sc_view:NULL;
     for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy)sc_apply(g_sc_record+i);
     /* Warm active scenery before the transition, then retain previously
      * observed scenery. No player distance test; registry headroom is a
      * safety constraint, not a visibility criterion. */
-    for(int pass=0;pass<2&&attempted<4;pass++)
-        for(unsigned i=0;i<g_sc_count&&attempted<4;i++){
+    for(int pass=0;pass<3&&attempted<budget;pass++)
+        for(unsigned i=0;i<g_sc_count&&attempted<budget;i++){
             ScRecord *s=g_sc_record+i;
-            if(s->copy||!s->enabled||s->retry>g_plat_frames||
-               ((s->area==g_sc_current)!=(pass==0)))continue;
-            if(g_sc_copy_count>=SC_MAX_COPIES||
+            if(s->copy||!s->enabled||s->retry>g_plat_frames)continue;
+            if(pass==0&&s->area!=g_sc_current)continue;
+            if(pass==1&&(s->area==g_sc_current||!sc_intersects(s,v)))continue;
+            if(pass==2&&(!g_sc_authored||sc_intersects(s,v)))continue;
+            if(!g_sc_authored&&(g_sc_copy_count>=SC_LEGACY_COPIES||
                g_sc_registry_cap<=SC_NATIVE_RESERVE||
-               g_sc_registry_count+(int)created>=g_sc_registry_cap-SC_NATIVE_RESERVE){
+               g_sc_registry_count+(int)created>=g_sc_registry_cap-SC_NATIVE_RESERVE)){
                 static long reported=-1000;
                 if(g_plat_frames-reported>600){
                     reported=g_plat_frames;
@@ -423,7 +608,6 @@ static void sc_frame(void){
                 }
                 return;
             }
-            if(pass==1&&!sc_intersects(s,v))continue;
             ++attempted;
             if(sc_create(s))created++;
             else{s->retry=g_plat_frames+600;fprintf(stderr,"DVR_SCENERY_MISSING: %s %s\n",
@@ -432,8 +616,9 @@ static void sc_frame(void){
     if(g_plat_frames%600==0){
         unsigned visible=0;
         for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy&&sc_candidate(g_sc_record[i].copy,v)>0)visible++;
-        fprintf(stderr,"DVR_SCENERY: f=%ld scene=%d records=%u copies=%u visible_candidates=%u drawn=%u elements=%u\n",
-            g_plat_frames,field_areas[g_sc_current].scene,g_sc_count,g_sc_copy_count,visible,g_sc_drawn,g_sc_elements);
+        fprintf(stderr,"DVR_SCENERY: f=%ld scene=%d records=%u copies=%u visible_candidates=%u drawn=%u elements=%u authored=%u areas=%u\n",
+            g_plat_frames,field_areas[g_sc_current].scene,g_sc_count,g_sc_copy_count,visible,g_sc_drawn,g_sc_elements,
+            g_sc_authored_count,g_sc_authored_areas);
         if(g_sc_tree_compat)
             fprintf(stderr,"DVR_SCENERY_TREE: f=%ld course=%d scene=%d area_offscreen_records=%u total_offscreen_records=%u boundary_reuses=%u\n",
                     g_plat_frames,g_full_course,field_areas[g_sc_current].scene,g_sc_tree_area_offscreen[g_sc_current],
@@ -459,4 +644,9 @@ static void sc_clear(void){
     g_sc_have_view=0;g_sc_registry_count=g_sc_registry_cap=0;
     g_sc_tree_compat=0;g_sc_tree_offscreen_records=g_sc_tree_boundary_reuses=0;
     memset(g_sc_tree_area_offscreen,0,sizeof g_sc_tree_area_offscreen);
+    g_sc_authored=g_sc_build_detached=0;g_sc_course_read=-1;
+    g_sc_authored_count=g_sc_authored_areas=g_sc_flagged=g_sc_unsupported_srt=0;
+    memset(g_sc_seeded,0,sizeof g_sc_seeded);
+    memset(g_sc_origin_valid,0,sizeof g_sc_origin_valid);
+    memset(sc_model_slot,0,sizeof sc_model_slot);
 }

@@ -41,6 +41,8 @@ extern void albw_neighbour_note_native_submission(uint32_t,int) __attribute__((w
 extern void albw_neighbour_note_native_submission_optical(uint32_t,int,int) __attribute__((weak));
 extern void albw_neighbour_finish_native_submission(void) __attribute__((weak));
 extern void albw_neighbour_note_resident_submission(uint32_t,int) __attribute__((weak));
+extern unsigned albw_neighbour_detached_count(void) __attribute__((weak));
+extern uint32_t albw_neighbour_detached_at(unsigned,const void *) __attribute__((weak));
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -317,6 +319,26 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
         }
     } while (RF(sb, 0x5C, int32_t) > r5);
     if(full&&pass==0)albw_neighbour_finish_native_submission();
+    }
+    /* The persistent visual stage owns its own models. It never occupies
+     * one of the 512 gameplay registration nodes. Submit it through the
+     * ordinary native draw producer after the native ownership decision. */
+    if(full&&albw_neighbour_detached_count&&albw_neighbour_detached_at){
+        unsigned n=albw_neighbour_detached_count();
+        for(unsigned i=0;i<n;i++){
+            uint32_t model=albw_neighbour_detached_at(i,packet);
+            if(!model)continue;
+            char *m=GPTR_TO(char,model);
+            if(!func_004CEF4C((int *)m,(int)RF(sb,0x28CC,uint32_t)))continue;
+            RF(m,0x168,uint8_t)=(uint8_t)(~RF(m,0x164,uint32_t)&0x7fu);
+            RF(m,0x164,uint32_t)&=~0x20000u;
+            dvr_actor_mesh_model=model;
+            int before=RF(sb,0x1870,int32_t);
+            func_004D033C((int)model,mtx,pos,RF(sb,0x2C1D,uint8_t)==0?1:0,0.f,0.f,0.f);
+            dvr_actor_mesh_model=0;
+            if(albw_neighbour_note_resident_submission)
+                albw_neighbour_note_resident_submission(model,RF(sb,0x1870,int32_t)-before);
+        }
     }
     if (vt) { extern long g_plat_frames __attribute__((weak));
               fprintf(stderr, "vis: f=%ld visible=%d models %d ok %d\n", &g_plat_frames ? g_plat_frames : 0L, visible, n_tot, n_ok); }
