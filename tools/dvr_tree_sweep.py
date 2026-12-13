@@ -57,6 +57,9 @@ def verify_package(source, experiment="ownership", targeted=False):
     if experiment=="gap" and any(marker not in guest for marker in
             (b"DVR_TREE_GAP_RESTORE:",b"ALBW_DVR_TREE_GAP_LEGACY")):
         raise RuntimeError("Package lacks isolated tree gap recovery")
+    if experiment=="scenery" and any(marker not in guest for marker in
+            (b"ALBW_DVR_TREE_SCENERY_LEGACY",b"DVR_SCENERY_TREE:")):
+        raise RuntimeError("Package lacks the tree snapshot compatibility policy")
     if targeted and any(marker not in guest for marker in
             (b"ALBW_DVR_SWEEP_TARGET",b"DVR_SWEEP_TARGET:")):
         raise RuntimeError("Package lacks the explicit inspection camera")
@@ -276,7 +279,7 @@ def capture_quality(r):
 def run():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true", help="Check receipt validation without launching the game")
-    ap.add_argument("--experiment", choices=("ownership","orphan","foliage","gap"), default="ownership")
+    ap.add_argument("--experiment", choices=("ownership","orphan","foliage","gap","scenery"), default="ownership")
     ap.add_argument("--scenes", nargs="+")
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
     ap.add_argument("--target", type=float, nargs=3, metavar=("X","Y","Z"), help="Native world coordinates to inspect (one scene)")
@@ -328,7 +331,8 @@ def run():
                 modes={"ownership":("tree-legacy","neighbours"),
                        "orphan":("orphan-legacy","orphan-restored"),
                        "foliage":("foliage-authored","foliage-twosided"),
-                       "gap":("gap-legacy","gap-restored")}[args.experiment]
+                       "gap":("gap-legacy","gap-restored"),
+                       "scenery":("tree-scenery-legacy","tree-scenery-complete")}[args.experiment]
                 a,b=(sweep.run_case(scene,point,mode,view,sweep.ROM,build,hashes,fixture,None,cameras[view])
                      for mode in modes)
                 # An A/B test must actually reach the corrected loader, not
@@ -343,7 +347,8 @@ def run():
                 control={"ownership":"ALBW_DVR_TREE_LEGACY",
                          "orphan":"ALBW_DVR_TREE_ORPHAN_LEGACY",
                          "foliage":"ALBW_DVR_TREE_TWOSIDED",
-                         "gap":"ALBW_DVR_TREE_GAP_LEGACY"}[args.experiment]
+                         "gap":"ALBW_DVR_TREE_GAP_LEGACY",
+                         "scenery":"ALBW_DVR_TREE_SCENERY_LEGACY"}[args.experiment]
                 before_value,after_value=("0","1") if args.experiment=="foliage" else ("1","0")
                 checks["correct_control_values"]=(a["render_options"].get(control)==before_value and b["render_options"].get(control)==after_value)
                 options=lambda r:{k:v for k,v in r["render_options"].items() if k!=control}
@@ -381,6 +386,21 @@ def run():
                     checks["target_sources_submitted"]=all(
                         {k[1] for k in required}<=set(r["terrain_draw_models"]) for r in (a,b))
                     orphan=dict(control=before,restored=after,required=sorted(required))
+                elif args.experiment=="scenery":
+                    # Only receipts from the requested native scene count.
+                    # This establishes offscreen snapshot creation, not
+                    # the eventual proxy draw on a later transition.
+                    records=[r for r in b["tree_scenery"]
+                             if r["course"]==scene["course_id"] and r["scene"]==scene["room"]-1
+                             and sweep.BOOT<=r["frame"]<=sweep.CAPTURE]
+                    checks["legacy_no_tree_snapshot_receipts"]=not a["tree_scenery"]
+                    checks["offscreen_tree_snapshot_observed"]=any(r["offscreen_records"]>0 for r in records)
+                    checks["same_base_tree_ownership"]=(
+                        collections.Counter(a["tree_ownership"])==collections.Counter(b["tree_ownership"]))
+                    checks["same_orphan_restoration"]=(
+                        collections.Counter(a["tree_orphan_restore"])==collections.Counter(b["tree_orphan_restore"]))
+                    checks["same_gap_restoration"]=(
+                        collections.Counter(a["tree_gap_restore"])==collections.Counter(b["tree_gap_restore"]))
                 elif args.experiment=="foliage":
                     checks["authored_culling_control"]=not a["tree_twosided"]
                     checks["tagged_foliage_draw_observed"]=any(
@@ -413,7 +433,8 @@ def run():
                           ownership_audit=audit,capture_quality=quality,
                           orphan_audit=orphan if args.experiment=="orphan" else None,
                           gap_audit=orphan if args.experiment=="gap" else None,
-                          foliage_receipts=[a.get("tree_twosided",[]),b.get("tree_twosided",[])])
+                          foliage_receipts=[a.get("tree_twosided",[]),b.get("tree_twosided",[])],
+                          tree_scenery_receipts=[a.get("tree_scenery",[]),b.get("tree_scenery",[])])
                 sweep.atomic_json(WORK/"evidence"/b["key"]/"pair.json",pair)
                 pairs.append(pair)
                 sweep.atomic_json(WORK/"latest-pairs.json",pairs)
