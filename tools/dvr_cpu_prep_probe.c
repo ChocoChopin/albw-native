@@ -16,6 +16,7 @@
 #include "sarc.h"
 #include "bch.h"
 #include "texdecode.h"
+#include "dvr_replay_range.h"
 #include "dvr_cpu_prep_kernels.inc"
 
 enum { MAX_JOBS=8192, MAX_THREADS=4, RAW_CAP=64*1024*1024,
@@ -244,6 +245,120 @@ static int contains(const BchFile *b,const uint8_t *p,size_t n){
     return x>=base&&x-base<=b->size&&n<=b->size-(x-base);
 }
 static unsigned skipped;
+/* Static asset census: the canonical H3D draw sets (0,0,0,1) on every
+ * register with no array, then writes each authored fixed attribute. A
+ * default immediately overwritten by a fixed write can be omitted without
+ * changing the final generic values. Counts are per source submesh, never
+ * claims about actual visibility, instances or per-frame GPU submission. */
+static struct {
+    size_t meshes, submeshes, default_calls, fixed_calls, overwritten;
+} attr_census;
+static void count_attrs(const BchMesh *m){
+    unsigned arrays=0,fixed=0, fixed_calls=0;
+    for(int k=0;k<m->attr_count;k++){
+        const BchAttrib *a=&m->attrs[k];
+        if(a->semantic>=12)continue;
+        if(a->fixed){fixed|=1u<<a->semantic;fixed_calls++;}
+        else arrays|=1u<<a->semantic;
+    }
+    size_t submeshes=0;
+    for(int k=0;k<m->submesh_count;k++)
+        if(m->submeshes[k].index_count)submeshes++;
+    attr_census.meshes++;
+    attr_census.submeshes+=submeshes;
+    attr_census.default_calls+=submeshes*(12u-(unsigned)__builtin_popcount(arrays));
+    attr_census.fixed_calls+=submeshes*fixed_calls;
+    attr_census.overwritten+=submeshes*(unsigned)__builtin_popcount(fixed&~arrays);
+}
+static void attr_census_selftest(void){
+    BchSubMesh sub[3]={{.index_count=1},{.index_count=0},{.index_count=2}};
+    BchMesh m={.attr_count=6,.submesh_count=3,.submeshes=sub};
+    m.attrs[0]=(BchAttrib){.semantic=0};
+    m.attrs[1]=(BchAttrib){.semantic=1,.fixed=1};
+    m.attrs[2]=(BchAttrib){.semantic=1,.fixed=1};
+    m.attrs[3]=(BchAttrib){.semantic=2};
+    m.attrs[4]=(BchAttrib){.semantic=2,.fixed=1};
+    m.attrs[5]=(BchAttrib){.semantic=13,.fixed=1};
+    count_attrs(&m);
+    require(attr_census.meshes==1&&attr_census.submeshes==2&&
+            attr_census.default_calls==20&&attr_census.fixed_calls==6&&
+            attr_census.overwritten==2,"attribute census fixed/array overlap and duplicate register");
+    memset(&attr_census,0,sizeof attr_census);
+}
+
+/* Exact data from the BCH parser, with simulated repeated stereo requests.
+ * One vertex generation per mesh, one index generation per submesh. The
+ * source archive can be freed after staging: the table retains no pointer.
+ * This deliberately models only static, single-buffer original assets;
+ * actual live draw counts/ranges/uploads and actor eligibility are separate. */
+static struct {
+    DvrReplayRangeCache cache;
+    uint64_t generation, requests_bytes;
+    uint8_t *stage[2];
+    size_t len[2], cap[2], submeshes, skipped;
+} geometry;
+static int64_t geometry_append(void *ctx,uint32_t kind,const void *p,size_t n){
+    (void)ctx;
+    unsigned k=kind-1;
+    size_t at=(geometry.len[k]+15u)&~(size_t)15u;
+    if(at>RAW_CAP||n>RAW_CAP-at)return -1;
+    if(at+n>geometry.cap[k]){
+        size_t cap=geometry.cap[k]?geometry.cap[k]:65536;
+        while(cap<at+n)cap*=2;
+        void *buf=realloc(geometry.stage[k],cap);
+        require(buf!=NULL,"geometry staging allocation");
+        geometry.stage[k]=buf;geometry.cap[k]=cap;
+    }
+    memset(geometry.stage[k]+geometry.len[k],0,at-geometry.len[k]);
+    memcpy(geometry.stage[k]+at,p,n);
+    geometry.len[k]=at+n;
+    return (int64_t)at;
+}
+static void geometry_stage(uint32_t kind,uint64_t generation,const void *p,
+                           size_t size,size_t off,size_t n){
+    unsigned k=kind-1;
+    int64_t pos=dvr_replay_range_stage(&geometry.cache,kind,generation,p,size,off,n,
+                                     geometry.len[k],geometry_append,NULL);
+    require(pos>=0&&(uint64_t)pos+n<=geometry.len[k]&&
+            !memcmp(geometry.stage[k]+pos,(const uint8_t *)p+off,n),
+            "geometry exact staged bytes");
+    geometry.requests_bytes+=n;
+}
+static void geometry_mesh(const BchFile *b,const BchMesh *m){
+    uint64_t vertex_size=(uint64_t)m->vertex_count*m->stride;
+    if(m->buffer_count!=1||!vertex_size||vertex_size>RAW_CAP||
+       !contains(b,m->vertices,(size_t)vertex_size)){
+        for(int q=0;q<m->submesh_count;q++)if(m->submeshes[q].index_count)geometry.skipped++;
+        return;
+    }
+    uint64_t vg=dvr_replay_range_next_generation(&geometry.generation);
+    uint64_t ig0=geometry.generation;
+    /* Allocate identities once, then repeat precisely the same mesh
+     * submesh ranges with each eye. A real runtime may share some index
+     * buffers; distinct identities here avoid overstating reuse. */
+    for(int q=0;q<m->submesh_count;q++)
+        require(dvr_replay_range_next_generation(&geometry.generation)!=0,"index generation");
+    for(int eye=0;eye<2;eye++)for(int q=0;q<m->submesh_count;q++){
+        const BchSubMesh *sm=&m->submeshes[q];
+        if(!sm->index_count)continue;
+        uint64_t n=(uint64_t)sm->index_count*(1+sm->index_16bit);
+        if(sm->index_16bit>1||n>RAW_CAP||!contains(b,sm->indices,(size_t)n)){
+            if(!eye)geometry.skipped++;
+            continue;
+        }
+        uint32_t mn=UINT32_MAX,mx=0;
+        for(uint32_t i=0;i<sm->index_count;i++){
+            uint32_t v=sm->index_16bit?(uint32_t)(sm->indices[2*i]|sm->indices[2*i+1]<<8):sm->indices[i];
+            if(v<mn)mn=v;
+            if(v>mx)mx=v;
+        }
+        if(mx>=m->vertex_count){if(!eye)geometry.skipped++;continue;}
+        size_t off=(size_t)mn*m->stride,len=(size_t)(mx-mn+1)*m->stride;
+        geometry_stage(DVR_RANGE_VERTEX,vg,m->vertices,(size_t)vertex_size,off,len);
+        geometry_stage(DVR_RANGE_INDEX,ig0+(uint64_t)q+1,sm->indices,(size_t)n,0,(size_t)n);
+        if(!eye)geometry.submeshes++;
+    }
+}
 static void load_bch(Input *s,const uint8_t *p,size_t n){
     if(!bch_is(p,n))return;
     BchFile b={0};
@@ -261,6 +376,8 @@ static void load_bch(Input *s,const uint8_t *p,size_t n){
     for(int m=0;m<b.model_count;m++)
         for(int k=0;k<b.models[m].mesh_count;k++){
             const BchMesh *mesh=&b.models[m].meshes[k];
+            count_attrs(mesh);
+            geometry_mesh(&b,mesh);
             for(int q=0;q<mesh->submesh_count;q++){
                 const BchSubMesh *sm=&mesh->submeshes[q];
                 if(!sm->index_count||sm->index_16bit>1){skipped++;continue;}
@@ -284,6 +401,7 @@ static void load_archive(Input *s,const char *path){
     printf("archive=%s jobs=%zu owned_bytes=%zu\n",path,s->count-before,s->n-bytes_before);
 }
 static void selftest(void){
+    attr_census_selftest();
     Input src,snap;input_init(&src);input_init(&snap);
     uint8_t raw[256];for(unsigned i=0;i<sizeof raw;i++)raw[i]=(uint8_t)(i*13+2);
     uint16_t idx[5]={5,7,2,65535,4};
@@ -362,6 +480,18 @@ static void fixture(const char *rom,int bench){
     require(textures&&indices,"nonempty actual asset sample");
     printf("fixture textures=%zu texture_bytes=%zu index_jobs=%zu index_bytes=%zu rgba_bytes=%zu skipped=%u\n",
            textures,rawtex,indices,rawidx,src.rgba_n,skipped);
+    printf("static_attr_census meshes=%zu nonempty_submeshes=%zu default_calls=%zu fixed_calls=%zu overwritten_defaults=%zu\n",
+           attr_census.meshes,attr_census.submeshes,attr_census.default_calls,attr_census.fixed_calls,attr_census.overwritten);
+    require(geometry.submeshes&&geometry.cache.hits&&geometry.cache.requests==4*geometry.submeshes&&
+            geometry.requests_bytes==geometry.cache.copied_bytes+geometry.cache.reused_bytes,
+            "geometry reuse accounting");
+    printf("static_stereo_geometry PASS submeshes=%zu skipped=%zu range_requests=%" PRIu64
+           " hits=%" PRIu64 " bypasses=%" PRIu64 " direct_payload_bytes=%" PRIu64
+           " copied_payload_bytes=%" PRIu64 " reused_payload_bytes=%" PRIu64
+           " staged_vertex_bytes=%zu staged_index_bytes=%zu\n",geometry.submeshes,geometry.skipped,
+           geometry.cache.requests,geometry.cache.hits,geometry.cache.bypasses,geometry.requests_bytes,
+           geometry.cache.copied_bytes,geometry.cache.reused_bytes,geometry.len[0],geometry.len[1]);
+    free(geometry.stage[0]);free(geometry.stage[1]);
     Output a,b;output_init(&a,&src);output_init(&b,&src);
     Pool p2,p4;pool_init(&p2,2);pool_init(&p4,4);
     src.generation=1;serial(&src,&a,1);require(valid_results(&a,&src),"fixture serial");
