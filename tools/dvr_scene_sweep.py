@@ -371,6 +371,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["fog_contribution"]=[l for l in log.splitlines() if l.startswith(("DVR_FOG_COLOR:","DVR_FOG_EXTENSION_COLOR:"))]
     res["world_submit"]=[l for l in log.splitlines() if l.startswith("DVR_WORLD_SUBMIT:")][-20:]
     res["world_coverage"]=[l for l in log.splitlines() if l.startswith("DVR_WORLD_COVERAGE:")]
+    res["world_timing"]=[l for l in log.splitlines() if l.startswith("DVR_WORLD_TIMING:")]
     res["draw_capacity"]=[l for l in log.splitlines() if l.startswith("DVR_DRAW_CAPACITY:")][-20:]
     res["world_assets"]=[l for l in log.splitlines() if l.startswith("DVR_WORLD_ASSET:")]
     res["view_visibility"]=[l for l in log.splitlines() if l.startswith("DVR_VIEW_VISIBILITY:")][-20:]

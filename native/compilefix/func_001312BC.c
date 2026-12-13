@@ -46,6 +46,7 @@ extern unsigned albw_neighbour_detached_count(void) __attribute__((weak));
 extern uint32_t albw_neighbour_detached_at(unsigned,const void *) __attribute__((weak));
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 extern uint32_t data_00712468[], data_0070BB18[], data_007A9248[], data_0070B928[],
     data_0070B960[], data_0070B9E8[], data_0070BB80[];
@@ -221,6 +222,14 @@ static int dvr_actor_in_view(char *m,const DvrVisibility *v){
     return dvr_visibility_intersects(v,box);
 }
 
+/* CPU wall time on the render-command producer, not GPU completion time.
+ * Sample whole phases rather than taking a clock reading per model. */
+static double dvr_submit_clock_ms(void){
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return -1.;
+    return (double)t.tv_sec*1000.+(double)t.tv_nsec/1000000.;
+}
+
 /* the model submission loop; visible: frustum flag of 00232D34; shadow: r8 */
 static void submit_models(char *sb, int visible, int shadow, float *mtx, float *pos, int mgr,const void *packet)
 {
@@ -237,6 +246,9 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     int full=albw_neighbour_full_course_active&&albw_neighbour_full_course_active()
         &&albw_neighbour_draw_candidate&&albw_neighbour_begin_submission
         &&albw_neighbour_note_native_submission&&albw_neighbour_finish_native_submission;
+    extern long g_plat_frames;
+    int sample=full&&g_plat_frames%120==0;
+    double start=sample?dvr_submit_clock_ms():-1.,native_done=-1.;
     if(full)albw_neighbour_begin_submission(packet,RF(sb,0x5c,int32_t),RF(sb,0x60,int32_t));
     int actor_view=full&&dvr_actor_view_enabled();
     unsigned actor_tested=0,actor_recovered=0,actor_culled=0,actor_ineligible=0;
@@ -321,13 +333,19 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
             r5++;
         }
     } while (RF(sb, 0x5C, int32_t) > r5);
-    if(full&&pass==0)albw_neighbour_finish_native_submission();
+    if(full&&pass==0){
+        albw_neighbour_finish_native_submission();
+        if(sample)native_done=dvr_submit_clock_ms();
     }
+    }
+    double terrain_done=sample?dvr_submit_clock_ms():-1.;
+    double batch_done=terrain_done,detached_done=terrain_done;
     /* The persistent visual stage owns its own models. It never occupies
      * one of the 512 gameplay registration nodes. Submit it through the
      * ordinary native draw producer after the native ownership decision. */
     if(full&&albw_neighbour_detached_count&&albw_neighbour_detached_at){
         if(albw_neighbour_detached_prepare)albw_neighbour_detached_prepare(packet);
+        if(sample)batch_done=dvr_submit_clock_ms();
         unsigned n=albw_neighbour_detached_count();
         for(unsigned i=0;i<n;i++){
             uint32_t model=albw_neighbour_detached_at(i,packet);
@@ -343,10 +361,15 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
             if(albw_neighbour_note_resident_submission)
                 albw_neighbour_note_resident_submission(model,RF(sb,0x1870,int32_t)-before);
         }
+        if(sample)detached_done=dvr_submit_clock_ms();
     }
+    if(sample&&start>=0.&&native_done>=start&&terrain_done>=native_done&&
+       batch_done>=terrain_done&&detached_done>=batch_done)
+        fprintf(stderr,"DVR_WORLD_TIMING: f=%ld optical=%d native_ms=%.3f terrain_ms=%.3f batch_ms=%.3f detached_ms=%.3f total_ms=%.3f\n",
+            g_plat_frames,packet!=NULL,native_done-start,terrain_done-native_done,
+            batch_done-terrain_done,detached_done-batch_done,detached_done-start);
     if (vt) { extern long g_plat_frames __attribute__((weak));
               fprintf(stderr, "vis: f=%ld visible=%d models %d ok %d\n", &g_plat_frames ? g_plat_frames : 0L, visible, n_tot, n_ok); }
-    extern long g_plat_frames;
     if(actor_view&&g_plat_frames%120==0)
         fprintf(stderr,"DVR_ACTOR_VIS: f=%ld optical=%d tested=%u recovered=%u culled=%u ineligible=%u\n",
             g_plat_frames,packet!=NULL,actor_tested,actor_recovered,actor_culled,actor_ineligible);
