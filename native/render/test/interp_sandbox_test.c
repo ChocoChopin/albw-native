@@ -1987,6 +1987,39 @@ static void test_shared_buffer_clear(void) {
     render_frame_end();
 }
 
+/* Both outputs must retain their own versioned dependencies, even when
+   the same native colour/depth attachments are overwritten for eye 2. */
+static void test_stereo_pair_closure(void) {
+    static uint8_t right[TOP_W * TOP_H * 4];
+    render_display_register(right, sizeof right, TOP_W, TOP_H, RFMT_RGBA8);
+    interp_submission_begin(600);
+    render_fill(g_main, sizeof g_main, 0x101020FFu, 32);
+    render_fill(g_depth, sizeof g_depth, 0x00FFFFFFu, 32);
+    draw_quad((uintptr_t)g_main, (uintptr_t)g_depth, 1, 1);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, g_disp_top, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+    render_fill(g_main, sizeof g_main, 0x604020FFu, 32);
+    render_fill(g_depth, sizeof g_depth, 0x00FFFFFFu, 32);
+    draw_quad((uintptr_t)g_main, (uintptr_t)g_depth, 1, 1);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, right, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+    CHECK(interp_submission_seal_pair((uintptr_t)g_disp_top, (uintptr_t)right) == 1);
+    uint64_t l=tex_content(render_debug_display_tex((uintptr_t)g_disp_top,NULL));
+    uint64_t r=tex_content(render_debug_display_tex((uintptr_t)right,NULL));
+    CHECK(l != r);
+    unsigned tex[2]={0,0}; InterpFallback why;
+    CHECK(interp_replay_native_pair(tex,&why)==1 && why==INTERP_FB_NONE);
+    CHECK(tex[0] && tex[1] && tex[0]!=tex[1]);
+    CHECK(tex_content(tex[0])==l && tex_content(tex[1])==r);
+    render_frame_end();
+    interp_submission_begin(601);
+    render_fill(g_main, sizeof g_main, 0x101020FFu, 32);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, g_disp_top, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+    CHECK(interp_submission_seal_pair((uintptr_t)g_disp_top, (uintptr_t)right)==0);
+    CHECK(interp_replay_native_pair(tex,&why)==0 && why==INTERP_FB_NO_OUTPUT);
+    CHECK(tex[0]==0 && tex[1]==0);
+    render_frame_end();
+    render_display_unregister(right);
+}
+
 /* 9. a draw that tests depth but writes neither depth nor the shared depth's stencil only reads it: its
    colour target (g_aux2, never read by the output) is pruned, the shared depth is not versioned by it */
 static void test_readonly_depth(void) {
@@ -3945,6 +3978,7 @@ static int run_suite(void) {
     test_texture_retirement();
     test_resource_failures();
     test_shared_buffer_clear();
+    test_stereo_pair_closure();
     test_readonly_depth();
     test_self_feedback();
     test_cube_pair();

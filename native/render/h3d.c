@@ -641,7 +641,7 @@ static DvrFogTimer *dvr_fog_timing_begin(unsigned flags,int probe){
  * an entire course would lift its far edge tens of world units into the sky.
  * No view/headset transform enters this construction. */
 static int dvr_fog_extend(const H3dVtx *v,const Ibuf *ib,const ROp *op){
-    if(!render_dvr_fog_extension_allowed(op->flags)||interp_capturing())return 0;
+    if(!render_dvr_fog_extension_allowed(op->flags))return 0;
     const char *name=(op->flags&4u)?"PEMorningFog":"PEForestFog";
     const H3dAttr *pa=NULL,*uv=NULL;
     unsigned nv=ib->max_index+1,st=v->stride;
@@ -763,6 +763,19 @@ static int dvr_fog_extend(const H3dVtx *v,const Ibuf *ib,const ROp *op){
     }
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,ebo);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,(GLsizeiptr)sizeof ix,ix,GL_STREAM_DRAW);
+    if(interp_capturing()){
+        InterpVSrc src={verts,st};
+        InterpAttr at[RENDER_MAX_ATTRIBS];memset(at,0,sizeof at);
+        for(unsigned r=0;r<RENDER_MAX_ATTRIBS;r++)at[r].k[3]=1.f;
+        for(unsigned j=0;j<v->nattr;j++){
+            const H3dAttr *a=v->attr+j;
+            if(a->reg>=12||a->reg>=RENDER_MAX_ATTRIBS)continue;
+            InterpAttr *d=at+a->reg;
+            if(a->fixed){memcpy(d->k,a->value,sizeof d->k);d->enabled=0;continue;}
+            d->enabled=1;d->count=a->comps;d->type=a->type&3;d->stride=st;d->offset=a->offset;
+        }
+        render_cap_ext_append(GL_TRIANGLES,ni,1,ix,&src,1,at);
+    }
     glDrawElements(GL_TRIANGLES,(GLsizei)ni,GL_UNSIGNED_SHORT,0);
     glBindVertexArray(v->vao);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,ib->ibo);
     glBindBuffer(GL_ARRAY_BUFFER,v->vbo);
@@ -1204,7 +1217,8 @@ static void snap_maybe(void) {
  * ineligible (never live memory). Debug probes that change GL state behind the renderer's back make the frame
  * ineligible too. The canonical VBO / IBO are never used by a replay (it draws from the frame's own staging), so
  * re-uploading or deleting them never races a retained frame. */
-static __attribute__((noinline)) void h3d_interp_capture(const H3dVtx *v, const Ibuf *ib, const ROp *op, int u16, int dbg) {
+static __attribute__((noinline)) void h3d_interp_capture(const H3dVtx *v, const Ibuf *ib, const ROp *op, int u16, int dbg,
+                                                        const float *instances,unsigned instance_count,int receiver) {
     if (dbg) { interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW); return; }
     const VtxShadow *sh = vsh_find(v);
     if (!sh || !sh->bytes || !ib->shadow || ib->u16 != u16 || op->u.ext.b > ib->count || ib->max_index >= sh->verts) {
@@ -1236,14 +1250,15 @@ static __attribute__((noinline)) void h3d_interp_capture(const H3dVtx *v, const 
         d->stride = bufs[k].bytes;
         d->offset = a->offset;
     }
-    render_cap_ext_draw(PRIM[op->u.ext.c % 3], op->u.ext.b, u16, ib->shadow, bufs, nb, at);
+    render_cap_ext_draw_dvr(PRIM[op->u.ext.c % 3], op->u.ext.b, u16, ib->shadow, bufs, nb, at,
+                           instances,instance_count,receiver);
 }
 
 static const float *g_dvr_batch_offsets;
 static unsigned g_dvr_batch_count;
-static void dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVtx *v){
+static unsigned dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVtx *v){
     extern long g_plat_frames;
-    if(!g_dvr_batch_offsets||g_dvr_batch_count<2){glDrawElements(prim,count,type,0);return;}
+    if(!g_dvr_batch_offsets||g_dvr_batch_count<2){glDrawElements(prim,count,type,0);return 0;}
     typedef void (GLPCS *Instanced)(GLenum,GLsizei,GLenum,const void *,GLsizei);
     typedef void (GLPCS *Divisor)(GLuint,GLuint);
     typedef GLint (GLPCS *GetUniform)(GLuint,const char *);
@@ -1266,7 +1281,7 @@ static void dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVtx *v
     GLint loc=getuniform&&uniform1i?getuniform((GLuint)program,"dvr_batch_active"):-1;
     if(loc<0){
         fprintf(stderr,"DVR_H3D_BATCH_REJECT: shader=%d count=%u\n",program,g_dvr_batch_count);
-        glDrawElements(prim,count,type,0);return;
+        glDrawElements(prim,count,type,0);return 0;
     }
     uniform1i(loc,1);
     if(drawi&&divisor){
@@ -1289,12 +1304,13 @@ static void dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVtx *v
     pVertexAttrib4f(12,0,0,0,1);
     uniform1i(loc,0);
     if(g_plat_frames%600==0)fprintf(stderr,"DVR_H3D_BATCH: f=%ld instances=%u indices=%d hardware=%d\n",g_plat_frames,g_dvr_batch_count,count,drawi&&divisor);
+    return g_dvr_batch_count;
 }
 /* The native material already implements the exact stencil compositing
  * semantics. Only its old camera-facing receiver geometry needs optical
  * coverage. Keep the original six indices, shader varyings and state.
  * No per-draw uniform lookup on ordinary meshes. */
-static int dvr_shadow_receiver_draw(const ROp *op,GLenum prim,GLenum type){
+static int dvr_shadow_receiver_draw(const ROp *op,GLenum prim,GLenum type,int *capture_corrected){
     if(!(op->flags&H3D_DRAW_DVR_SHADOW_RECEIVER))return 0;
     extern long g_plat_frames;
     static int enabled=-1,reported;
@@ -1332,6 +1348,7 @@ static int dvr_shadow_receiver_draw(const ROp *op,GLenum prim,GLenum type){
         loc=getuniform((GLuint)program,"dvr_shadow_receiver");
     }
     int corrected=enabled&&loc>=0;
+    if(capture_corrected)*capture_corrected=corrected;
     if(!reported){reported=1;fprintf(stderr,"DVR_SHADOW_RECEIVER: f=%ld corrected=%d indices=6\n",g_plat_frames,corrected);}
     /* Only a nominated diagnostic frame reads GPU buffers. Count actual
      * nonzero shadow-mask pixels before and after the receiver, and
@@ -1645,9 +1662,6 @@ static void draw(const ROp *op) {
         }
     }
     { extern unsigned long g_render_draws; g_render_draws++; }
-    if (interp_capturing())
-        h3d_interp_capture(v, ib, op, u16, white || skipv >= 0 || nod >= 0 || noa >= 0 || qon || noat >= 0 ||
-                                               getenv("ALBW_H3D_NOCULL") || getenv("ALBW_H3D_DFUNC_VAR"));
     int fog=0;
     /* One bounded actual rasterization query per named fog asset. */
     static unsigned fog_sampled[2];
@@ -1698,8 +1712,13 @@ static void draw(const ROp *op) {
         }
     }
     DvrFogTimer *ft=dvr_fog_timing_begin(op->flags,fog_before!=NULL||fq||qon);
-    if(!dvr_shadow_receiver_draw(op,PRIM[op->u.ext.c % 3],u16?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE))
-        dvr_draw_batch(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, v);
+    unsigned instances=0;int receiver=0;
+    if(!dvr_shadow_receiver_draw(op,PRIM[op->u.ext.c % 3],u16?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE,&receiver))
+        instances=dvr_draw_batch(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, v);
+    if (interp_capturing())
+        h3d_interp_capture(v,ib,op,u16,white||skipv>=0||nod>=0||noa>=0||qon||noat>=0||
+                           getenv("ALBW_H3D_NOCULL")||getenv("ALBW_H3D_DFUNC_VAR"),
+                           g_dvr_batch_offsets,instances,receiver);
     if(two_sided){
         /* Report actual issued draws, not merely a loaded model or a
          * successful binding. One initial receipt and one at the requested

@@ -43,6 +43,7 @@ if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
     raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
 BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
 FRAME_TRACE = os.environ.get("DVR_SWEEP_FRAME_TRACE")=="1"
+REPLAY_PAIR = os.environ.get("DVR_SWEEP_REPLAY_PAIR")=="1"
 PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
 if PLAYER_CAMERA and BENCHMARK:
     raise SystemExit("Player-height camera diagnosis is separate from matched performance runs")
@@ -314,6 +315,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if benchmark_repeat:key+="-bench-"+build["albw"][:12]+"-v"+str(BENCHMARK_VERSION)+"-"+BENCHMARK_MODE+"-r"+str(benchmark_repeat)
     if BENCHMARK_PROFILE and benchmark_repeat:key+="-cpu-profile"
     if FRAME_TRACE:key+="-frame-trace"
+    if REPLAY_PAIR:key+="-replay-pair-"+build["albw"][:12]
     if PLAYER_CAMERA:
         key+="-player-camera-"+build["albw"][:12]
         if not story and os.environ.get("DVR_SWEEP_CAMERA_REQUIRE_DIALOGUE")=="1":key+="-talk"
@@ -324,7 +326,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     scratch=WORK/"scratch";scratch.mkdir(exist_ok=True)
     for n in ("dvr-guest-frames.tsv","dvr-guest-frames.tsv.1"):
         (scratch/n).unlink(missing_ok=True)
-    for n in ("albw.log","albw.log.1","dvr-native-left.pam","dvr-native-right.pam","dvr-hud-probe-0.pam","dvr-hud-probe-1.pam","dvr-hud-probe-2.pam","dvr-hud-probe-3.pam","shot_"+str(CAPTURE)+"_top.ppm","shot_"+str(CAPTURE)+"_bottom.ppm"):
+    for n in ("albw.log","albw.log.1","dvr-native-left.pam","dvr-native-right.pam","dvr-replay-left.pam","dvr-replay-right.pam","dvr-hud-probe-0.pam","dvr-hud-probe-1.pam","dvr-hud-probe-2.pam","dvr-hud-probe-3.pam","shot_"+str(CAPTURE)+"_top.ppm","shot_"+str(CAPTURE)+"_bottom.ppm"):
         (scratch/n).unlink(missing_ok=True)
     temp_profile=tempfile.TemporaryDirectory(prefix="case-",dir=scratch)
     data=fixture(Path(temp_profile.name),fixture_source)
@@ -346,6 +348,11 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         ALBW_DVR_NATIVE_DUMP_AT=str(CAPTURE),ALBW_SHOT=str(CAPTURE),
         ALBW_SHOT_DIR=str(scratch),ALBW_PERF="2",ALBW_PERF_INTERVAL="2")
     if FRAME_TRACE:env["ALBW_DVR_FRAME_TRACE"]="1"
+    if REPLAY_PAIR:
+        env["ALBW_DVR_REPLAY_PAIR_AT"]=str(CAPTURE)
+        # Avoid unrelated synchronous probes inside the capture window.
+        for name in ("ALBW_DVR_FOG_PROBE","ALBW_DVR_FOG_COLOR_AT","ALBW_DVR_SHADOW_PROBE_AT"):
+            env.pop(name,None)
     if benchmark_repeat:
         # Expensive debug output and the single-frame raster probes must
         # not dominate the steady window. Ordinary smoke defaults remain.
@@ -556,6 +563,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
 
     # Save compact evidence; raw captures and logs are overwritten, not accumulated.
     capture_names=(f"shot_{CAPTURE}_top.ppm",f"shot_{CAPTURE}_bottom.ppm") if benchmark_repeat and BENCHMARK_MODE=="mono-local" else ("dvr-native-left.pam","dvr-native-right.pam",f"shot_{CAPTURE}_top.ppm")
+    if REPLAY_PAIR:capture_names+=("dvr-replay-left.pam","dvr-replay-right.pam")
     for name in capture_names:
         src=scratch/name
         if not src.exists():continue
@@ -567,10 +575,23 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         res["failures"].append("capture_missing");res["status"]="fail"
     if any(x["unique_rgb"]<8 for x in res["images"].values()):
         res["failures"].append("nearly_blank_capture");res["status"]="fail"
+    if REPLAY_PAIR:
+        res["replay_pair"]={"receipt":[l for l in log.splitlines() if l.startswith("DVR_REPLAY_PAIR:")],"eyes":{}}
+        for eye in ("left","right"):
+            a=scratch/f"dvr-native-{eye}.pam";b=scratch/f"dvr-replay-{eye}.pam"
+            if a.exists() and b.exists():
+                aw,ah,ad,ar=read_image(a);bw,bh,bd,br=read_image(b)
+                same=(aw,ah,ad)==(bw,bh,bd)
+                res["replay_pair"]["eyes"][eye]={"same_dimensions":same,"exact_pixels":same and ar==br,
+                    "different_channels":sum(x!=y for x,y in zip(ar,br)) if same else None,
+                    "max_channel_delta":max((abs(x-y) for x,y in zip(ar,br)),default=0) if same else None}
+        if len(res["replay_pair"]["eyes"])!=2 or not all(x["exact_pixels"] for x in res["replay_pair"]["eyes"].values()):
+            res["failures"].append("stereo_replay_identity");res["status"]="fail"
     # Bounded log slice, with exact scene/actor/fog/camera evidence.
     relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_SCENERY","DVR_AUTHORED_STAGE:","DVR_SHADOW_","DVR_NATIVE_STAGE:","DVR_ACTOR_GATE:","DVR_ACTOR_VIS:","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_H3D_BATCH","DVR_SWEEP_CAMERA:","DVR_SWEEP_TARGET:","DVR_SWEEP_TARGET_INVALID:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_TREE_ORPHAN_RESTORE:","DVR_TREE_GAP_RESTORE:","DVR_TREE_TWOSIDED:","DVR_GATEWAY_INCLINE:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
     if res["failures"]:
         relevant+=["--- final log tail ---"]+log.splitlines()[-40:]
+    if REPLAY_PAIR:relevant += res["replay_pair"]["receipt"]
     (evidence/"trace.txt").write_text("\n".join(relevant[-5000:]),encoding="utf-8")
     if benchmark_repeat:
         # Keep selected per-frame breakdowns independently of the bounded

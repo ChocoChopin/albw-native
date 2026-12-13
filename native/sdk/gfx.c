@@ -2372,12 +2372,14 @@ static int dvr_direct_panel_enabled(void){return 0;}
 static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_tex) {(void)valid;(void)tex;(void)bottom_tex;}
 #endif
 void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id, uint32_t bottom_dbuf_id) {
-    static int native_stereo = -1, dump_at;
+    static int native_stereo = -1, dump_at, replay_at;
     if (native_stereo < 0) {
         const char *e = getenv("ALBW_DVR_NATIVE_STEREO");
         native_stereo = e && e[0] == '1' && e[1] == '\0';
         e = getenv("ALBW_DVR_NATIVE_DUMP_AT");
         dump_at = e ? atoi(e) : 0;
+        e = getenv("ALBW_DVR_REPLAY_PAIR_AT");
+        replay_at = e ? atoi(e) : 0;
     }
     if (!on_gl_thread() || (!native_stereo && !interp_enabled())) {
         func_00601390();
@@ -2388,11 +2390,14 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
         /* Use the game's ORIGINAL two-eye rendering and display transfers.
            Do not run extra replay or change either native camera here. */
         static uint64_t frames, paired, missing;
+        const int capture_pair = replay_at > 0 && frames+1 == (uint64_t)replay_at;
+        const int previous_interp = capture_pair ? interp_enabled() : 0;
         uint64_t before_l = albw_gfx_dbuf_serial(top_dbuf_id);
         uint64_t before_r = albw_gfx_dbuf_serial(right_dbuf_id);
         uint64_t before_b = albw_gfx_dbuf_serial(bottom_dbuf_id);
         const int offline_probe=getenv("ALBW_DVR_HUD_OFFLINE_PROBE")!=NULL;
         render_dvr_panel_begin(dvr_direct_panel_enabled()||offline_probe);
+        if (capture_pair) { interp_set_enabled(1); interp_submission_begin((uint32_t)(frames+1)); }
         func_00601390();
         func_00601600();
         render_dvr_panel_end();
@@ -2417,6 +2422,22 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
             render_dvr_display_image(mem[1], &tex[1], &w[1], &h[1]) &&
             tex[0] != tex[1] && w[0] == w[1] && h[0] == h[1];
         if (ok) ++paired; else ++missing;
+        if (capture_pair) {
+            unsigned replay[2]={0,0}; InterpFallback why=INTERP_FB_NO_OUTPUT;
+            int sealed=ok && interp_submission_seal_pair((uintptr_t)mem[0],(uintptr_t)mem[1]);
+            if (!ok) interp_submission_abort();
+            int replayed=sealed && interp_replay_native_pair(replay,&why);
+            InterpFrameInfo info={0}; interp_debug_frame_info(0,&info);
+            int l=0,r=0;
+            if (replayed) {
+                l=render_dvr_dump_rgba(replay[0],w[0],h[0],"dvr-replay-left.pam");
+                r=render_dvr_dump_rgba(replay[1],w[1],h[1],"dvr-replay-right.pam");
+            }
+            fprintf(stderr,"DVR_REPLAY_PAIR: frame=%llu seal=%d replay=%d dump=%d/%d kept=%u draws=%u ext=%u arena=%zu vtx=%zu idx=%zu reason=%s\n",
+                (unsigned long long)frames,sealed,replayed,l,r,info.kept,info.kept_draws,info.replayed_ext_draws,
+                info.arena_bytes,info.vtx_bytes,info.idx_bytes,interp_fallback_name(sealed?why:info.why));
+            interp_reset(); interp_set_enabled(previous_interp);
+        }
         unsigned bottom_tex=0;int bw=0,bh=0;
         if(bottom_mem)render_dvr_display_image(bottom_mem,&bottom_tex,&bw,&bh);
         if(offline_probe && ok && (frames%60==0 || frames==1)){

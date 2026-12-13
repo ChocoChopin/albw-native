@@ -106,6 +106,8 @@ void interp_submission_begin(uint32_t submission_id);
  * ineligible: INTERP_FB_MISSING_RESOURCE), rotates prev / curr. Returns 1 if the sealed frame is
  * eligible for replay. */
 int interp_submission_seal(uintptr_t top_display);
+/* Native stereo: both distinct display buffers must be in the same closure. */
+int interp_submission_seal_pair(uintptr_t left_display, uintptr_t right_display);
 void interp_submission_abort(void);
 
 /* Replay the current frame at `alpha` into the sandbox and scan its top screen out into
@@ -116,6 +118,8 @@ void interp_submission_abort(void);
 InterpStatus interp_replay_frame(float alpha, int out_w, int out_h, InterpFallback *why);
 /* replay_screen[0]'s texture after INTERP_REPLAYED (0 after a fallback) */
 unsigned interp_replay_output_tex(void);
+/* Identity-only stereo diagnostic. On failure both output names are zero. */
+int interp_replay_native_pair(unsigned tex[2], InterpFallback *why);
 /* Diagnostic split: replays a proven terminal top-screen layout pass to
    a transparent premultiplied raw-orientation texture, and the remaining
    scene to the usual upright output. Both are valid only on success.
@@ -316,6 +320,8 @@ typedef struct {
     uint32_t count;
     int32_t basevertex;
     uint32_t ioff;                       /* byte offset in the frame IBO */
+    uint32_t instance_count, instance_offset; /* native DVR instancing, frame VBO */
+    uint8_t shadow_receiver;             /* actual scoped native shadow correction */
     InterpAttr attr[RENDER_MAX_ATTRIBS];
     InterpUnit unit[3];
 } InterpDraw;
@@ -381,6 +387,12 @@ void render_cap_end(void);
  * bufs[attr[].buf], disabled attributes carry their constant) and the index buffer */
 void render_cap_ext_draw(int prim, uint32_t count, int u16, const void *indices,
                          const InterpVSrc *bufs, int nbufs, const InterpAttr attr[RENDER_MAX_ATTRIBS]);
+void render_cap_ext_draw_dvr(int prim, uint32_t count, int u16, const void *indices,
+                             const InterpVSrc *bufs, int nbufs, const InterpAttr attr[RENDER_MAX_ATTRIBS],
+                             const float *instances, unsigned instance_count, int receiver);
+/* A second draw using the exact resolved material of the preceding extension draw. */
+void render_cap_ext_append(int prim, uint32_t count, int u16, const void *indices,
+                           const InterpVSrc *bufs, int nbufs, const InterpAttr attr[RENDER_MAX_ATTRIBS]);
 int render_replay_begin(void);                                   /* 0: no GL */
 int render_replay_end(void);                                     /* 0: a no-upload / no-validate violation */
 uintptr_t render_replay_twin(const InterpSurfDesc *d, uintptr_t seed);

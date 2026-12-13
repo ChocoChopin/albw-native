@@ -170,7 +170,7 @@ typedef struct {
     uint32_t *tref; uint32_t ntref, captref;   /* open-addressing set of GL texture names */
     uint64_t *kkey; uint32_t *koff; uint32_t nkey, capkey;   /* interp_cap_keyed: key -> arena offset */
     uint32_t last_blk[INTERP_BLK_COUNT];
-    int32_t out_node, out_surf;
+    int32_t out_node, out_surf, right_out_node, right_out_surf;
     uint32_t draws, kept, kept_draws, seeds_needed, ops;
     uint32_t ext_draws, kept_ext_draws, replayed_ext_draws;   /* extension (H3D) draws; replayed: by the last replay */
     uint64_t t_begin;
@@ -407,6 +407,7 @@ static void ip_frame_clear(Frame *f) {
     f->eligible = f->failed = 0;
     f->why = INTERP_FB_NONE;
     f->out_node = f->out_surf = -1;
+    f->right_out_node = f->right_out_surf = -1;
     f->draws = f->kept = f->kept_draws = f->seeds_needed = f->ops = 0;
     f->ext_draws = f->kept_ext_draws = f->replayed_ext_draws = 0;
     f->last_replay_fence = 0;
@@ -704,15 +705,25 @@ __attribute__((noinline)) void interp_submission_begin(uint32_t submission_id) {
 }
 
 /* exact dependency closure of the top output (see interp.h) */
-static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display) {
+static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display, uintptr_t right_display) {
     f->out_node = -1;
+    f->right_out_node = -1;
     for (uint32_t i = f->nnode; i-- > 0;) {
         const Node *n = &f->node[i];
         if (n->type != REC_BLIT || !n->nw) continue;
         const Surf *s = &f->surf[n->w[0].surf];
-        if (s->d.display && s->d.addr == top_display) { f->out_node = (int32_t)i; f->out_surf = n->w[0].surf; break; }
+        if (!s->d.display) continue;
+        if (f->out_node < 0 && s->d.addr == top_display) {
+            f->out_node = (int32_t)i; f->out_surf = n->w[0].surf;
+        }
+        if (right_display && f->right_out_node < 0 && s->d.addr == right_display) {
+            f->right_out_node = (int32_t)i; f->right_out_surf = n->w[0].surf;
+        }
+        if (f->out_node >= 0 && (!right_display || f->right_out_node >= 0)) break;
     }
-    if (f->out_node < 0) { f->eligible = 0; f->why = INTERP_FB_NO_OUTPUT; return; }
+    if (f->out_node < 0 || (right_display && (f->right_out_node < 0 || f->right_out_surf == f->out_surf))) {
+        f->eligible = 0; f->why = INTERP_FB_NO_OUTPUT; return;
+    }
     /* needed (surface, version) bitmap: versions 0 .. surf.ver of every surface */
     uint32_t total = 0;
     for (uint32_t i = 0; i < f->nsurf; i++) { f->surf[i].need_base = total; total += f->surf[i].ver + 1; f->surf[i].used = 0; }
@@ -720,9 +731,10 @@ static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display
     if (!need) abort();
 #define NEED(s, v) need[f->surf[s].need_base + (v)]
     for (uint32_t i = 0; i < f->nnode; i++) f->node[i].keep = 0;
-    for (int32_t i = f->out_node; i >= 0; i--) {
+    int32_t last = f->right_out_node > f->out_node ? f->right_out_node : f->out_node;
+    for (int32_t i = last; i >= 0; i--) {
         Node *n = &f->node[i];
-        bool keep = i == f->out_node;
+        bool keep = i == f->out_node || i == f->right_out_node;
         for (int k = 0; k < n->nw && !keep; k++) keep = NEED(n->w[k].surf, n->w[k].ver) != 0;
         if (!keep) continue;
         n->keep = 1;
@@ -755,7 +767,7 @@ static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display
     }
 }
 
-__attribute__((noinline)) int interp_submission_seal(uintptr_t top_display) {
+static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, uintptr_t right_display) {
     Frame *f = ip_building();
     if (!f) return 0;
     uint64_t t0 = ip_now_ns();
@@ -771,7 +783,7 @@ __attribute__((noinline)) int interp_submission_seal(uintptr_t top_display) {
     } else if (interp_inval_gen() != f->inval_gen) {
         f->eligible = 0; f->why = INTERP_FB_INVAL_GEN;   /* invalidated while it was captured */
     } else {
-        ip_closure(f, top_display);
+        ip_closure(f, top_display, right_display);
     }
     /* the staged vertices / indices into the frame's own buffers: a failed upload (allocation, GL error)
        leaves nothing to replay from */
@@ -803,6 +815,16 @@ __attribute__((noinline)) int interp_submission_seal(uintptr_t top_display) {
     if (t1 - t0 > g_perf.seal_ns_max) g_perf.seal_ns_max = t1 - t0;
     ip_ring_put(INTERP_PCT_SEAL, t1 - t0);
     return f->eligible;
+}
+
+int interp_submission_seal(uintptr_t top_display) { return ip_submission_seal(top_display, 0); }
+
+int interp_submission_seal_pair(uintptr_t left_display, uintptr_t right_display) {
+    if (!left_display || !right_display || left_display == right_display) {
+        interp_submission_abort();
+        return 0;
+    }
+    return ip_submission_seal(left_display, right_display);
 }
 
 void interp_reset(void) {
@@ -977,7 +999,7 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
     if (g) return ip_replay_fail(g, why);
     DvrHudPlan hud_plan;
     uintptr_t hud = 0;
-    if (g_dvr_split && !ip_dvr_hud_plan(f, &hud_plan))
+    if (g_dvr_split && (f->right_out_node >= 0 || !ip_dvr_hud_plan(f, &hud_plan)))
         return ip_replay_fail(INTERP_FB_UNCAPTURED_DRAW, why);
     InterpDvrCamera camera = {0};
     if (g_dvr_eye_clip && (!g_dvr_split || !ip_dvr_camera(f,hud_plan.source,&camera)))
@@ -1056,7 +1078,10 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
     }
     if (!r) {
         render_replay_set_output(0, g_twins[f->out_surf]);
+        render_replay_set_output(1, f->right_out_node >= 0 ? g_twins[f->right_out_surf] : 0);
         if (out_w > 0 && out_h > 0 && !render_replay_scanout(0, out_w, out_h)) r = INTERP_FB_MISSING_RESOURCE;
+        if (!r && f->right_out_node >= 0 && out_w > 0 && out_h > 0 && !render_replay_scanout(1, out_w, out_h))
+            r = INTERP_FB_MISSING_RESOURCE;
     }
     if (tq >= 0) {
         igl_end_query(IGL_TIME_ELAPSED);
@@ -1099,6 +1124,21 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
     g_perf.replayed++;
     g_perf.draws_replayed += draws;
     return INTERP_REPLAYED;
+}
+
+int interp_replay_native_pair(unsigned tex[2], InterpFallback *why) {
+    if (!tex) return 0;
+    tex[0] = tex[1] = 0;
+    Frame *f = g_curr >= 0 ? &g_fr[g_curr] : NULL;
+    if (!f || f->state != FR_SEALED || f->right_out_node < 0) {
+        if (why) *why = f && f->why ? f->why : INTERP_FB_NO_OUTPUT;
+        return 0;
+    }
+    if (interp_replay_frame(1.0f, 0, 0, why) != INTERP_REPLAYED) return 0;
+    unsigned l = render_replay_disp_tex(0), r = render_replay_disp_tex(1);
+    if (!l || !r || l == r) { if (why) *why = INTERP_FB_NO_OUTPUT; return 0; }
+    tex[0] = l; tex[1] = r;
+    return 1;
 }
 
 unsigned interp_replay_output_tex(void) { return g_out_tex; }

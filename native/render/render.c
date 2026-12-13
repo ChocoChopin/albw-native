@@ -617,6 +617,7 @@ static bool rrp_guard(void) {
 }
 static InterpDraw g_cap_d;          /* the draw being captured (render_draw_bind .. its GL draw) */
 static bool g_cap_pending;
+static bool g_cap_ext_complete;
 static bool g_cap_units_on;         /* bind_unit records what it binds into g_cap_unit */
 static InterpUnit g_cap_unit[3];
 /* the last 2D binding a captured bind_unit made on each unit (a cube draw keeps unit i's 2D binding) */
@@ -629,10 +630,17 @@ static void rcap_last2d(int i, uint8_t pair, GLuint gl, uint32_t tex, int32_t su
 static void rcap_cube_pair(int i, InterpUnit *cu);
 static void rcap_draw_vertices(uint32_t vmin, uint32_t nv);
 static void rcap_finish(void);
+static void rcap_dvr_panel_native(int routed);
 static void rrp_seed_defer_flush(void);
 
 #define STREAM_BYTES (8u << 20)
-typedef struct PStream PStream;
+#define PS_SEGS 4
+typedef struct PStream {
+    uint8_t *ptr;
+    void *fence[PS_SEGS];
+    unsigned pending, inflight;
+    int cur;
+} PStream;
 static PStream g_ps_vbo, g_ps_ibo;
 static void stream_buffer_init(GLenum target, GLuint *buf, size_t cap, PStream *ps);
 
@@ -4320,7 +4328,7 @@ int render_dvr_shadow_receiver_allowed(void){
         enabled=vr&&*vr&&strcmp(vr,"0")&&st&&!strcmp(st,"1");
     }
     const RFragState *f=&R.frag;
-    return enabled&&!R.replaying&&!interp_capturing()&&
+    return enabled&&!R.replaying&&
         R.prog_id==RPROG_H3D_DEFAULT&&R.prog_variant==H3D_VARIANT(H3D_SKIN_RS,H3D_LIGHT_NL,3)&&
         R.cur_c&&R.cur_c->addr==0x1f000080u&&R.cur_c->w==240&&R.cur_c->h==400&&
         R.cur_d&&R.cur_d->fmt==RDEPTH_D24S8&&
@@ -4657,17 +4665,8 @@ static void upload_uniforms(Program *p) {
  * given up for the rest of the run (ps_retire: back to a buffer mapped per upload).
  * ALBW_STREAM=map | subdata | persist (default on Android: persist when the extension is there, else map;
  * elsewhere: map). */
-#define PS_SEGS 4
 #define PS_WAIT_NS 1000000000ull   /* one blocking wait for a segment's fence ... */
 #define PS_WAIT_TRIES 3            /* ... and how many of them before the GPU is taken for stuck */
-struct PStream {
-    uint8_t *ptr;           /* the persistent mapping; NULL = this buffer streams the old way */
-    void *fence[PS_SEGS];   /* GLsync: the GPU is done with that segment once it signals */
-    unsigned pending;       /* segments the writer left whose fence is still to be inserted */
-    unsigned inflight;      /* segments written for the draw being set up: not issued yet, nothing can wait for it */
-    int cur;                /* the segment the writer is in */
-};
-static PStream g_ps_vbo, g_ps_ibo;
 static int g_stream_mode = -1;   /* 0 map (or subdata off ES), 1 subdata, 2 persist */
 static void (GLPCS *rgl_buffer_storage)(GLenum, GLsizeiptr, const void *, GLbitfield);
 static void *(GLPCS *rgl_fence_sync)(GLenum, GLbitfield);
@@ -5193,7 +5192,7 @@ void render_dvr_panel_end(void) {g_dvr_ui_active=0;}
  * screen's sub-viewport. Native HUD geometry and textures are unchanged.
  * The LCD stereo uniform is removed for this independent physical plane. */
 static int dvr_panel_route_draw(void){
-    if(!g_dvr_ui_active||g_dvr_ui_eye>=2||R.replaying||interp_capturing()||
+    if(!g_dvr_ui_active||g_dvr_ui_eye>=2||R.replaying||
        R.prog_id!=RPROG_FONT_RECT||!R.cur_c)return 0;
     const RFragState *f=&R.frag;
     const int top=R.cur_c->addr==0x1f000080u && R.cur_c->w==240 && R.cur_c->h==400 &&
@@ -5284,6 +5283,8 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
     if (rrp_guard()) { unlock(); return; }
     bool ok = draw_setup(first, first + count - 1);
     if (!ok) g_cap_pending = false;   /* dropped: nothing drawn, nothing captured */
+    int routed=ok&&!dumping()?dvr_panel_route_draw():0;
+    rcap_dvr_panel_native(routed);
     if (ok && g_cap_pending) {
         if (dumping()) { g_cap_pending = false; interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW); }   /* debug probes */
         else { g_cap_d.prim = (uint8_t)(prim % 3); g_cap_d.count = count; rcap_finish(); }
@@ -5292,7 +5293,6 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
         uint8_t *before = NULL;
         bool dmp = dumping();
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
-        int routed=dmp?0:dvr_panel_route_draw();
         glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
         if(dvr_panel_restore_draw(routed)){
             glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
@@ -5352,6 +5352,8 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
     if (ok && !stream(GL_ELEMENT_ARRAY_BUFFER, R.ibo, &R.ibo_off, STREAM_BYTES / 4, indices,
                       (size_t)count * (index_u16 ? 2 : 1), &ibo_o)) ok = false;
     if (!ok) g_cap_pending = false;
+    int routed=ok&&!dumping()?dvr_panel_route_draw():0;
+    rcap_dvr_panel_native(routed);
     if (ok && g_cap_pending) {
         if (dumping()) { g_cap_pending = false; interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW); }
         else {
@@ -5374,7 +5376,6 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         uint8_t *before = NULL;
         bool dmp = dumping();
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
-        int routed=dmp?0:dvr_panel_route_draw();
         rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                   (const void *)(uintptr_t)o, -(GLint)mn);
         if(dvr_panel_restore_draw(routed)){
@@ -6596,6 +6597,7 @@ static void rcap_fl_block(InterpDraw *dr) {
 
 static void rcap_draw_state(Program *p, uint32_t kind) {
     memset(&g_cap_d, 0, sizeof g_cap_d);
+    g_cap_ext_complete = false;
     g_cap_d.kind = kind;
     Surface *c, *d;
     rcap_atts(&c, &d);
@@ -6660,9 +6662,27 @@ static void rcap_finish(void) {
     interp_cap_draw(&g_cap_d);
 }
 
+/* A routed HUD remains on the independent canonical panel. Capture only
+   its native attachment side effects, not a second eye-baked HUD. */
+static void rcap_dvr_panel_native(int routed) {
+    if (!routed || !g_cap_pending) return;
+    if (!(routed & 2)) { g_cap_pending = false; return; }
+    const uint8_t *arena = interp_cap_arena();
+    if (!arena || !g_cap_d.blk[INTERP_BLK_STATE]) {
+        g_cap_pending = false;
+        interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW);
+        return;
+    }
+    RRState st;
+    memcpy(&st, arena + g_cap_d.blk[INTERP_BLK_STATE], sizeof st);
+    st.frag.color_mask = 0;
+    g_cap_d.blk[INTERP_BLK_STATE] = interp_cap_block(INTERP_BLK_STATE, &st, sizeof st);
+    g_cap_d.rw &= ~INTERP_RW_C_WRITE;
+}
+
 /* an extension draw (render_draw_bind .. render_draw_done): its own layout, read from the game's bytes */
-__attribute__((noinline)) void render_cap_ext_draw(int prim, uint32_t count, int u16, const void *indices, const InterpVSrc *bufs, int nbufs,
-                         const InterpAttr attr[RENDER_MAX_ATTRIBS]) {
+__attribute__((noinline)) void render_cap_ext_draw_dvr(int prim, uint32_t count, int u16, const void *indices, const InterpVSrc *bufs, int nbufs,
+                         const InterpAttr attr[RENDER_MAX_ATTRIBS], const float *instances, unsigned instance_count, int receiver) {
     /* between render_draw_bind and render_draw_done: the GL thread already holds the (recursive) lock. Never waits
        for another thread's hold (never_blocks[]): the capture fails instead */
     if (!lock_try()) { g_cap_pending = false; interp_cap_fail(INTERP_FB_REENTRANT); return; }
@@ -6710,8 +6730,37 @@ __attribute__((noinline)) void render_cap_ext_draw(int prim, uint32_t count, int
     g_cap_d.ioff = (uint32_t)io;
     g_cap_d.basevertex = 0;
     g_cap_d.basevertex -= (int32_t)mn;
+    g_cap_d.instance_count = 0;
+    g_cap_d.instance_offset = 0;
+    g_cap_d.shadow_receiver = receiver != 0;
+    if (instance_count) {
+        if (!instances || instance_count < 2 || instance_count > 65536 || receiver) {
+            g_cap_pending = false; interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW); unlock(); return;
+        }
+        int64_t off = interp_cap_vtx(instances, (size_t)instance_count * 3 * sizeof(float));
+        if (off < 0) { g_cap_pending = false; unlock(); return; }
+        g_cap_d.instance_count = instance_count;
+        g_cap_d.instance_offset = (uint32_t)off;
+    }
     rcap_finish();
+    g_cap_ext_complete = true;
     unlock();
+}
+
+void render_cap_ext_draw(int prim, uint32_t count, int u16, const void *indices, const InterpVSrc *bufs, int nbufs,
+                         const InterpAttr attr[RENDER_MAX_ATTRIBS]) {
+    render_cap_ext_draw_dvr(prim, count, u16, indices, bufs, nbufs, attr, NULL, 0, 0);
+}
+
+void render_cap_ext_append(int prim, uint32_t count, int u16, const void *indices, const InterpVSrc *bufs, int nbufs,
+                           const InterpAttr attr[RENDER_MAX_ATTRIBS]) {
+    if (!g_cap_ext_complete || g_cap_pending || g_cap_d.kind != INTERP_DRAW_EXT ||
+        g_cap_d.instance_count || g_cap_d.shadow_receiver) {
+        interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW); return;
+    }
+    g_cap_ext_complete = false;
+    g_cap_pending = true;
+    render_cap_ext_draw_dvr(prim, count, u16, indices, bufs, nbufs, attr, NULL, 0, 0);
 }
 
 /* interp_submission_begin: the targets and the complete logical state the submission inherits - fixed state,
@@ -6949,6 +6998,8 @@ static uint32_t g_rrp_blk[INTERP_BLK_COUNT];   /* blocks applied last in this re
 static RGLPhys g_rrp_phys;                      /* the canonical physical GL state at render_replay_begin */
 static bool g_rrp_attr_saved;                   /* g_rrp_attr holds every generic attribute's current value */
 static GLfloat g_rrp_attr[RENDER_MAX_ATTRIBS][4];   /* ... as found at render_replay_begin, before any replay draw */
+static bool g_rrp_instance_saved;
+static GLfloat g_rrp_instance_attr[4];
 #define RRP_TWIN_KEEP_EPOCHS 240u
 
 int render_replaying(void) { return R.replaying; }
@@ -7007,6 +7058,7 @@ __attribute__((noinline)) int render_replay_begin(void) {
     for (int i = 0; i < RENDER_MAX_ATTRIBS; i++)
         rgl_get_vattr_fv((GLuint)i, 0x8626 /* GL_CURRENT_VERTEX_ATTRIB */, g_rrp_attr[i]);
     g_rrp_attr_saved = true;
+    g_rrp_instance_saved = false;
     if (!R.replay_vao) {
         /* no name (GLES: VAO 0 is a real object) or a rejected first bind (the previous VAO stays bound): nothing is
            written through it - every replay draw and the scan-out refuse without a replay VAO, and the error stays
@@ -7049,6 +7101,10 @@ __attribute__((noinline)) int render_replay_end(void) {
     for (int i = 0; i < RENDER_MAX_ATTRIBS && g_rrp_attr_saved; i++)
         rglVertexAttrib4f((GLuint)i, g_rrp_attr[i][0], g_rrp_attr[i][1], g_rrp_attr[i][2], g_rrp_attr[i][3]);
     g_rrp_attr_saved = false;
+    if (g_rrp_instance_saved) {
+        rglVertexAttrib4f(12, g_rrp_instance_attr[0], g_rrp_instance_attr[1], g_rrp_instance_attr[2], g_rrp_instance_attr[3]);
+        g_rrp_instance_saved = false;
+    }
     /* every GL shadow: the replay bound its own framebuffers, VAO, textures, programs and uniforms */
     gl_shadow_invalidate_all();
     g_gl_rvao_enabled_valid = false;
@@ -7270,6 +7326,40 @@ int render_dvr_camera_read(const InterpDraw *d, const uint8_t *arena, float view
 }
 static const float *g_dvr_world_clip;
 static uintptr_t g_dvr_hud_target;
+/* Only tagged native DVR draws use these private vertex-shader uniforms.
+   Match the canonical scoped overrides and restore them after every draw. */
+static int rrp_dvr_ext(const InterpDraw *d, Program *p, GLenum type) {
+    if (d->instance_count && d->shadow_receiver) return 0;
+    if (d->instance_count) {
+        typedef void (GLPCS *DrawInstancedBase)(GLenum,GLsizei,GLenum,const void *,GLsizei,GLint);
+        typedef void (GLPCS *Divisor)(GLuint,GLuint);
+        static DrawInstancedBase draw;
+        static Divisor divisor;
+        if (!draw) draw=(DrawInstancedBase)SDL_GL_GetProcAddress("glDrawElementsInstancedBaseVertex");
+        if (!divisor) divisor=(Divisor)SDL_GL_GetProcAddress("glVertexAttribDivisor");
+        GLint loc=glGetUniformLocation(p->prog,"dvr_batch_active");
+        if (!draw || !divisor || loc<0) return 0;
+        if (!g_rrp_instance_saved) {
+            rgl_get_vattr_fv(12,0x8626 /* GL_CURRENT_VERTEX_ATTRIB */,g_rrp_instance_attr);
+            g_rrp_instance_saved=true;
+        }
+        glUniform1i(loc,1);
+        glVertexAttribPointer(12,3,GL_FLOAT,GL_FALSE,3*sizeof(float),(const void *)(uintptr_t)d->instance_offset);
+        glEnableVertexAttribArray(12);divisor(12,1);
+        draw((GLenum)d->prim,(GLsizei)d->count,type,(const void *)(uintptr_t)d->ioff,(GLsizei)d->instance_count,d->basevertex);
+        divisor(12,0);rglDisableVertexAttribArray(12);glUniform1i(loc,0);
+        return 1;
+    }
+    GLint receiver=-1;
+    if (d->shadow_receiver) {
+        receiver=glGetUniformLocation(p->prog,"dvr_shadow_receiver");
+        if (receiver<0) return 0;
+        glUniform1i(receiver,1);
+    }
+    rglDrawElementsBaseVertex((GLenum)d->prim,(GLsizei)d->count,type,(const void *)(uintptr_t)d->ioff,d->basevertex);
+    if (receiver>=0) glUniform1i(receiver,0);
+    return 1;
+}
 __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint8_t *arena, const uintptr_t *twins, unsigned vbo, unsigned ibo) {
     if (!R.replaying || !d || !arena) return 0;
     Program *p = (Program *)d->prog;
@@ -7365,7 +7455,7 @@ __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint
         break;
     case INTERP_DRAW_EXT:
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-        rglDrawElementsBaseVertex((GLenum)d->prim, (GLsizei)d->count, type, (const void *)(uintptr_t)d->ioff, d->basevertex);
+        if (!rrp_dvr_ext(d,p,type)) return 0;
         break;
     default:
         return 0;
@@ -7442,7 +7532,7 @@ int render_dvr_copy_panel(unsigned dst, uint32_t w,uint32_t h,
     /* A sealed, intentionally empty layout is transparent, not a missing
      * update. Select the left eye unless only the right has layout draws. */
     if(!bottom && !g_dvr_ui_draws[0] && !g_dvr_ui_draws[1]){eye=0;src=g_dvr_ui_tex[0];}
-    if(!dst||!w||!h||!src||(!bottom&&(g_dvr_ui_eye<=eye ||
+    if(!dst||!w||!h||!src||(!bottom&&(g_dvr_ui_eye<=(int)eye ||
         (!g_dvr_ui_draws[eye] && g_dvr_ui_rejected))))return 0;
     if(!render_replay_begin())return 0;
     static GLuint fbo;
