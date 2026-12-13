@@ -13,6 +13,7 @@ import struct
 
 from dvr_tree_authored_audit import ROM, ROOT
 from dvr_map_texture_dependency_audit import inspect, sha
+from dvr_tree_resource_audit import sarc
 from event_catalog import romfs_files
 from extract_code import EU_SHA1
 
@@ -42,6 +43,22 @@ def original_proof(code):
            0x4abbf4:0xe58a0000,0x4abbf8:0xe59a0000,0x4abbfc:0xe3500000,
            0x4abc00:0x159f1200,0x4abc04:0x17810004,
            0x4abda0:0x00709df8,0x4abda4:0x006c57e0,0x4abe08:0x7728,
+           0x233f20:0x0070bc20,0x504c90:0x0070bc20,
+           0x504c84:0xeb0001f2,0x504c88:0xe5860008,
+           0x14beac:0xe59f0204,0x14beb0:0xe5900000,0x14beb4:0xeb0ee46c,
+           0x14c0b8:0x0070bc28,0x505088:0xe1a08000,
+           0x5050b4:0xe28f0f4e,0x5050c8:0xe58d0040,0x505100:0xebffff06,
+           0x505104:0xe58800b0,0x50517c:0xe28f009c,0x5051a4:0xe58d0040,
+           0x5051e4:0xebfffecd,0x5051e8:0xe58800b4,
+           # Unit pointer must be null before lookup; success publishes it.
+           # Later dictionary passes skip it instead of overwriting it.
+           0x3fc608:0xe7995104,0x3fc60c:0xe5950000,0x3fc610:0xe3500000,
+           0x3fc614:0x1a000017,0x3fc618:0xe0870104,0x3fc61c:0xe590001c,
+           0x3fc620:0xe3500000,0x3fc624:0x0a000013,0x3fc628:0xe59a1030,
+           0x3fc640:0xe2860004,0x3fc644:0xeb05a112,0x3fc648:0xe2401cff,
+           0x3fc64c:0xe25110ff,0x3fc650:0x1a000003,0x3fc658:0xe3800122,
+           0x3fc664:0xe59a1030,0x3fc66c:0xe5911024,0x3fc670:0xe7910100,
+           0x3fc674:0xe5850000,
            0x233d24:0xeb0721c5,0x233d30:0x0a00001e,
            0x233d40:0xe59000b0,0x233d44:0xe59010c4,0x233d4c:0xeb0721bb,
            0x233d58:0x0a000014,0x233d68:0xe59000b4,0x233d6c:0xe59010c4,
@@ -55,16 +72,34 @@ def original_proof(code):
         v=word(a)&0xffffff
         if v&0x800000:v-=1<<24
         if a+8+4*v!=0x3fc440:raise ValueError('Binder target mismatch')
-    for a,target in [(0x4abbd4,0x1e2444),(0x4abbf0,0x504d20)]:
+    for a,target in [(0x4abbd4,0x1e2444),(0x4abbf0,0x504d20),(0x505100,0x504d20),
+                     (0x5051e4,0x504d20),(0x14beb4,0x50506c),(0x504c84,0x505454)]:
         v=word(a)&0xffffff
         if v&0x800000:v-=1<<24
         if a+8+4*v!=target:raise ValueError('Demo resource loader target mismatch')
-    for a,expected in [(0x4abda8,b'Course/dgn_EastCommon.bch'),(0x4abdc4,b'Course/Demo050_Common.bch'),(0x4abde0,b'Course/Demo090_Common.bch')]:
+    for a,expected in [(0x4abda8,b'Course/dgn_EastCommon.bch'),(0x4abdc4,b'Course/Demo050_Common.bch'),(0x4abde0,b'Course/Demo090_Common.bch'),
+                       (0x5051f4,b'Shader/nwh3d_DefaultShader.bch'),(0x505220,b'LUT/common_lut.bch')]:
         if code[a-0x100000:a-0x100000+len(expected)+1]!=expected+b'\0':raise ValueError('Demo selector path mismatch')
     return dict(code_sha1=EU_SHA1,selector='0x4ac190..0x4ac594',
                 demo_override='0x4abaf4..0x4abc04; course 8 scene0 2/4/8, load +0x772c then publish +0x7728 only on success',
-                lookup_order=['local ResFile','global +0xb0 ResFile','global +0xb4 ResFile','explicit or current course +0x7728 ResFile'],
+                lookup_order=['local ResFile','global +0xb0 DefaultShader ResFile','global +0xb4 common_lut ResFile','explicit or current course +0x7728 ResFile'],
+                null_slot_only='0x3fc608..0x3fc674',
                 original_words={hex(a):hex(v) for a,v in words.items()})
+
+
+def global_resources(files):
+    archive='EU/RegionBoot.szs';mult,entries=sarc(files[archive]());result=[]
+    for slot,path,want,sections in [(0xb0,'World/Shader/nwh3d_DefaultShader.bch',0x52b0469f,{'shaders':60}),
+                                    (0xb4,'World/LUT/common_lut.bch',0xfb3804ff,{'luts':1})]:
+        h=0
+        for b in path.encode():h=(h*mult+b)&0xffffffff
+        if h!=want:raise ValueError('Unexpected global archive member hash')
+        rows=[(n,b) for k,n,b in entries if k==h and (n is None or n==path)]
+        _,raw=rows[0] if len(rows)==1 else (None,b'')
+        info=inspect(raw)
+        if info['sections']!=sections or info['textures']:raise ValueError('Unexpected global dictionary content')
+        result.append(dict(slot=hex(slot),archive=archive,path=path,member_hash=f'{h:08x}',sha256=sha(raw),sections=sections,texture_count=0))
+    return result
 
 
 def select(code,course,scene):
@@ -115,7 +150,7 @@ def select(code,course,scene):
 
 
 def audit(files,code,ledger,base):
-    proof=original_proof(code);counts=Counter();selectors={};suppliers={};rows=[];exceptions=[]
+    proof=original_proof(code);globals_=global_resources(files);counts=Counter();selectors={};suppliers={};rows=[];exceptions=[]
     for scene,s in ledger['stages'].items():
         slot=s['native_mapdata']['slot']
         if slot is None:
@@ -151,12 +186,25 @@ def audit(files,code,ledger,base):
                 exceptions.append(dict(scene=scene,archive=row['archive'],member_hash=row['member_hash'],model=ref['model'],material=ref['material'],unit=ref['unit'],name=ref['name'],selector_status=selected['status']))
             identities={c['identity'] for c in prior+candidates}
             if len(identities)>1:counts['distinct_candidate_payload_refs']+=1
-            rows.append(dict(scene=scene,archive=row['archive'],member_hash=row['member_hash'],model=ref['model'],material=ref['material'],unit=ref['unit'],name=ref['name'],course_common=candidates,prior_status=ref['status'],distinct_payloads=len(identities),native_binding='unresolved'))
+            # For initially null units using this member's original local
+            # dictionary and the default course context, the two proven
+            # global dictionaries cannot supply any texture. Do NOT treat
+            # arbitrary other stage members as implicit native dictionaries.
+            preferred=ref['embedded'] or candidates
+            if len(preferred)==1:
+                priority='local' if ref['embedded'] else 'course_common'
+                counts['default_source_'+priority]+=1
+                candidate=preferred[0]['identity']
+                if len(identities)>1:counts['different_payload_refs_with_default_source']+=1
+            else:
+                priority='unresolved_or_ambiguous';candidate=None
+                counts['default_source_unresolved']+=1
+            rows.append(dict(scene=scene,archive=row['archive'],member_hash=row['member_hash'],model=ref['model'],material=ref['material'],unit=ref['unit'],name=ref['name'],course_common=candidates,prior_status=ref['status'],distinct_payloads=len(identities),default_initial_lookup=priority,default_source_identity=candidate,native_binding='unresolved'))
     if seen!=set(expected) or len(rows)!=base['counts']['texture_name_references']:raise ValueError('Incomplete base resource coverage')
     counts['placement_records']=len(seen);counts['course_common_files']=len(suppliers)
     counts['no_native_scene_slot']=sum(x['status']=='no_native_scene_slot' for x in selectors.values())
-    return dict(proof=proof,counts=dict(counts),selectors=selectors,rows=rows,exceptions=exceptions,
-                scope='Original selector instruction paths plus source availability; global dictionary identities and live resource bindings remain unresolved')
+    return dict(proof=proof,global_resources=globals_,counts=dict(counts),selectors=selectors,rows=rows,exceptions=exceptions,
+                scope='Source dictionary priority for initially null units using original local and default course contexts; explicit context, resource generation, active runtime unit bindings remain unresolved')
 
 
 def main():
