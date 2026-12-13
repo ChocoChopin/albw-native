@@ -226,6 +226,7 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
 {
     int32_t r5 = 0;
     unsigned static_drawn=0,static_culled=0,native_models=0;
+    unsigned resident_queued=0,resident_elements=0;
     static int vt = -1; int n_tot = 0, n_ok = 0;
     if (vt < 0) vt = getenv("ALBW_VIS_TRACE") != NULL;
     if (RF(sb, 0x5C, int32_t) <= 0)
@@ -308,14 +309,15 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
             int before=RF(sb,0x1870,int32_t);
             func_004D033C((int)GPTR_OF(m), mtx, pos, RF(sb, 0x2C1D, uint8_t) == 0 ? 1 : 0, 0.0f, 0.0f, 0.0f);
             dvr_actor_mesh_model=0;
+            int added=RF(sb,0x1870,int32_t)-before;
+            if(resident>0&&added>0){resident_queued++;resident_elements+=(unsigned)added;}
             if(full&&pass==0){
-                int added=RF(sb,0x1870,int32_t)-before;
                 if(albw_neighbour_note_native_submission_optical)
                     albw_neighbour_note_native_submission_optical(GPTR_OF(m),added,optical_rejected);
                 else albw_neighbour_note_native_submission(GPTR_OF(m),added);
             }
             else if(full&&albw_neighbour_note_resident_submission)
-                albw_neighbour_note_resident_submission(GPTR_OF(m),RF(sb,0x1870,int32_t)-before);
+                albw_neighbour_note_resident_submission(GPTR_OF(m),added);
             r5++;
         }
     } while (RF(sb, 0x5C, int32_t) > r5);
@@ -349,8 +351,8 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
         fprintf(stderr,"DVR_ACTOR_VIS: f=%ld optical=%d tested=%u recovered=%u culled=%u ineligible=%u\n",
             g_plat_frames,packet!=NULL,actor_tested,actor_recovered,actor_culled,actor_ineligible);
     if((static_drawn||static_culled)&&g_plat_frames%600==0)
-        fprintf(stderr,"DVR_WORLD_SUBMIT: f=%ld resident_drawn=%u resident_culled=%u native_models=%u\n",
-            g_plat_frames,static_drawn,static_culled,native_models);
+        fprintf(stderr,"DVR_WORLD_SUBMIT: f=%ld resident_drawn=%u resident_culled=%u native_models=%u resident_queued=%u resident_elements=%u\n",
+            g_plat_frames,static_drawn,static_culled,native_models,resident_queued,resident_elements);
 }
 
 int func_001312BC(char *sb, int param_2)

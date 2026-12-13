@@ -146,6 +146,12 @@ static size_t g_asset_bytes;
 static int g_area_slot[NT_SLOTS],g_native_covered[NT_SLOTS];
 static unsigned char g_native_ready_frames[NT_SLOTS];
 static uint32_t g_native_submit_owner[NT_SLOTS],g_native_previous_owner[NT_SLOTS];
+/* A visibility bit is not evidence of actual mesh submission. Retain
+ * low-detail fallback unless the matching resident tile queued all of
+ * its elements in this submission pass. Store the exact model identity
+ * so a freed or newly allocated slot cannot inherit coverage. */
+static uint32_t g_resident_complete[NT_SLOTS];
+static int g_nt_coverage_probe;
 static int g_nt_light_course=-1,g_nt_light_id=-1;
 
 static uint32_t g_low_models[256];
@@ -816,10 +822,8 @@ int albw_neighbour_skip_low(uint32_t model){
         const FieldArea *fa=field_areas+a;
         if(si<0||fa->course!=g_full_course||strlen(fa->model)!=n-4||
            strncmp(name,fa->model,n-4)||!nt_same_centre(m,fa))continue;
-        char *resident=GPTR_TO(char,g_slot[si].model);
-        /* The native render task writes this eligibility byte. A merely
-         * resident/culled model is not sufficient to hide its LOD fallback. */
-        return !g_slot[si].hidden&&RF(resident,0x168,uint8_t)!=0;
+        return !g_slot[si].hidden&&
+               g_resident_complete[a]==g_slot[si].model&&g_slot[si].model!=0;
     }
     return 0;
 }
@@ -856,6 +860,17 @@ int albw_neighbour_local_bounds(float box[6]){
 void albw_neighbour_begin_submission(const void *packet,int count,int cap){
     if(g_full_course<0)return;
     memset(g_native_submit_owner,0,sizeof g_native_submit_owner);
+    memset(g_resident_complete,0,sizeof g_resident_complete);
+    g_nt_coverage_probe=g_plat_frames%600==0;
+    /* Reuse the existing bounded sweep frame list. No per-mesh parsing
+     * and no retained host env pointer in save-state statics. */
+    const char *p=getenv("ALBW_DVR_SWEEP_DRAW_AT");
+    for(unsigned i=0;!g_nt_coverage_probe&&p&&*p&&i<16;i++){
+        char *end=NULL;long f=strtol(p,&end,10);
+        if(end==p||f<0)break;
+        g_nt_coverage_probe=f==g_plat_frames;
+        p=*end==','?end+1:NULL;
+    }
     sc_begin(packet,count,cap);
 }
 
@@ -925,10 +940,28 @@ void albw_neighbour_finish_native_submission(void){
 }
 
 void albw_neighbour_note_resident_submission(uint32_t model,int added){
-    if(added>0&&sc_proxy_index(model)>=0){
-        unsigned mult=albw_dvr_scenery_batch(model,NULL);if(!mult)mult=1;
-        g_sc_drawn+=mult;
-        g_sc_elements+=(unsigned)added*mult;
+    if(sc_proxy_index(model)>=0){
+        if(added>0){
+            unsigned mult=albw_dvr_scenery_batch(model,NULL);if(!mult)mult=1;
+            g_sc_drawn+=mult;
+            g_sc_elements+=(unsigned)added*mult;
+        }
+        return;
+    }
+    for(int i=0;i<NT_SLOTS;i++){
+        const NtSlot *s=&g_slot[i];
+        if(s->area<0||s->model!=model)continue;
+        char *m=GPTR_TO(char,model);
+        int n0=RF(m,0x5c,int32_t),n1=RF(m,0x68,int32_t);
+        int complete=added>0&&n0>=0&&n1>=0&&n0<=4096&&n1<=4096&&
+            added==n0+n1&&RF(m,0x154,float)>=1.f;
+        g_resident_complete[s->area]=complete?model:0;
+        if(g_nt_coverage_probe)
+            fprintf(stderr,"DVR_WORLD_COVERAGE: f=%ld area=%s owner=%08x added=%d expected=%d passes=%02x flags=%08x complete=%d\n",
+                g_plat_frames,field_areas[s->area].archive,model,added,
+                n0>=0&&n0<=4096&&n1>=0&&n1<=4096?n0+n1:-1,
+                (unsigned)RF(m,0x168,uint8_t),RF(m,M_FLAGS,uint32_t),complete);
+        return;
     }
 }
 int albw_neighbour_draw_candidate(uint32_t model,const void *packet){
@@ -961,6 +994,7 @@ int albw_neighbour_draw_candidate(uint32_t model,const void *packet){
 
 
 static void slot_free(NtSlot *s, const char *why) {
+    if(s->area>=0)g_resident_complete[s->area]=0;
     void *heap = GPTR_TO(void, s->heap);
     void *prev = func_0010983C(heap_mgr(), heap);
     if (s->model) {
@@ -1120,6 +1154,7 @@ static void free_all(const char *why) {
     memset(g_native_covered,0,sizeof g_native_covered);
     memset(g_native_submit_owner,0,sizeof g_native_submit_owner);
     memset(g_native_previous_owner,0,sizeof g_native_previous_owner);
+    memset(g_resident_complete,0,sizeof g_resident_complete);
     g_nt_light_course=g_nt_light_id=-1;
     for (int i = 0; i < NT_SLOTS; i++)
         if (g_slot[i].area >= 0) slot_free(&g_slot[i], why);
