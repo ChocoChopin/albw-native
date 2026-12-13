@@ -66,6 +66,7 @@
 #include <stdio.h>
 
 #include "render.h"
+#include "dvr_temporal.h"
 
 /* ------------------------------------------------------------------ status */
 
@@ -120,6 +121,24 @@ InterpStatus interp_replay_frame(float alpha, int out_w, int out_h, InterpFallba
 unsigned interp_replay_output_tex(void);
 /* Identity-only stereo diagnostic. On failure both output names are zero. */
 int interp_replay_native_pair(unsigned tex[2], InterpFallback *why);
+/* Sparse translation-only two-endpoint proof, never presented live. */
+typedef struct {
+    uint32_t tagged, matched, moving, unmatched, rejected;
+    uint32_t previous, current;
+    float max_offset;
+} InterpTemporalReport;
+extern int interp_temporal_probe_frame;
+void interp_temporal_set_probe(int pair);
+void interp_temporal_record_begin(const DvrTemporalTag *tag);
+void interp_temporal_record_end(void);
+/* Caller owns the renderer lock. A sidecar tags existing markers, with no
+   command-buffer expansion or pose floats in the native op pool. */
+void interp_temporal_record_marker(uintptr_t address,uint32_t token);
+void interp_temporal_capture_begin(long platform_frame,int32_t area);
+int interp_temporal_capturing(void);
+DvrTemporalTag interp_temporal_marker_enter(uintptr_t address,uint32_t token);
+void interp_temporal_marker_leave(DvrTemporalTag saved);
+int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport *report,InterpFallback *why);
 /* Diagnostic split: replays a proven terminal top-screen layout pass to
    a transparent premultiplied raw-orientation texture, and the remaining
    scene to the usual upright output. Both are valid only on success.
@@ -322,6 +341,7 @@ typedef struct {
     uint32_t ioff;                       /* byte offset in the frame IBO */
     uint32_t instance_count, instance_offset; /* native DVR instancing, frame VBO */
     uint8_t shadow_receiver;             /* actual scoped native shadow correction */
+    DvrTemporalTag temporal;             /* optional copied producer provenance */
     InterpAttr attr[RENDER_MAX_ATTRIBS];
     InterpUnit unit[3];
 } InterpDraw;
@@ -400,6 +420,7 @@ int render_replay_fill(uintptr_t twin, const InterpFill *f);
 int render_replay_blit(const InterpBlit *b, const uintptr_t *twins);   /* the blit only */
 int render_replay_clear(uintptr_t twin, const InterpClear *c);
 int render_replay_draw(const InterpDraw *d, const uint8_t *arena, const uintptr_t *twins, unsigned vbo, unsigned ibo);
+int render_replay_temporal_draw(const InterpDraw *,const uint8_t *,const uintptr_t *,unsigned,unsigned,const float offset[3]);
 void render_replay_set_output(int screen, uintptr_t twin);       /* R.replay_disp[screen] */
 int render_replay_scanout(int screen, int w, int h);            /* R.replay_disp[screen] -> replay_screen[screen] */
 unsigned render_replay_screen_tex(int screen);
