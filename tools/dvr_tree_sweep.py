@@ -60,6 +60,9 @@ def verify_package(source, experiment="ownership", targeted=False):
     if experiment=="scenery" and any(marker not in guest for marker in
             (b"ALBW_DVR_TREE_SCENERY_LEGACY",b"DVR_SCENERY_TREE:",b"area_offscreen_records=")):
         raise RuntimeError("Package lacks the tree snapshot compatibility policy")
+    if experiment=="gateway" and any(marker not in guest for marker in
+            (b"DVR_GATEWAY_INCLINE:",b"ALBW_DVR_GATEWAY_MODE",b"ALBW_DVR_GATEWAY_PROBE_AT")):
+        raise RuntimeError("Package lacks the Kakariko gateway experiment")
     if targeted and any(marker not in guest for marker in
             (b"ALBW_DVR_SWEEP_TARGET",b"DVR_SWEEP_TARGET:")):
         raise RuntimeError("Package lacks the explicit inspection camera")
@@ -292,7 +295,7 @@ def capture_quality(r):
 def run():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true", help="Check receipt validation without launching the game")
-    ap.add_argument("--experiment", choices=("ownership","orphan","foliage","gap","scenery"), default="ownership")
+    ap.add_argument("--experiment", choices=("ownership","orphan","foliage","gap","scenery","gateway"), default="ownership")
     ap.add_argument("--scenes", nargs="+")
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
     ap.add_argument("--target", type=float, nargs=3, metavar=("X","Y","Z"), help="Native world coordinates to inspect (one scene)")
@@ -306,11 +309,18 @@ def run():
     args=ap.parse_args()
     if args.self_test:return test_orphan_receipts()
     if args.scenes is None:
-        args.scenes=(list(GAP_SCENES) if args.experiment=="gap" else
+        args.scenes=(["FieldLight16"] if args.experiment=="gateway" else
+                     list(GAP_SCENES) if args.experiment=="gap" else
                      ["FieldDark26","FieldDark18","FieldDark27"] if args.experiment=="orphan" else
                      ["FieldLight25","FieldLight26","FieldLight27"])
     if args.experiment=="gap" and not set(args.scenes)<=GAP_SCENES.keys():
         ap.error("gap experiment requires one of the four verified owner scenes")
+    if args.experiment=="gateway":
+        if args.scenes!=["FieldLight16"]:
+            ap.error("gateway experiment is restricted to FieldLight16")
+        if args.target is None and "authored" not in args.views:
+            args.target=[-72.52,2.2,28.1]
+            if args.distance is None:args.distance=.6
     if args.target is not None and len(args.scenes)!=1:
         ap.error("An explicit world-space target requires one scene")
     try:cameras={v:sweep.inspection_camera(v,args.target,args.distance) for v in args.views}
@@ -352,7 +362,8 @@ def run():
                        "orphan":("orphan-legacy","orphan-restored"),
                        "foliage":("foliage-authored","foliage-twosided"),
                        "gap":("gap-legacy","gap-restored"),
-                       "scenery":("tree-scenery-legacy","tree-scenery-complete")}[args.experiment]
+                       "scenery":("tree-scenery-legacy","tree-scenery-complete"),
+                       "gateway":("gateway-authored","gateway-upright")}[args.experiment]
                 a,b=(sweep.run_case(scene,point,mode,view,sweep.ROM,build,hashes,fixture,None,cameras[view])
                      for mode in modes)
                 # An A/B test must actually reach the corrected loader, not
@@ -368,8 +379,10 @@ def run():
                          "orphan":"ALBW_DVR_TREE_ORPHAN_LEGACY",
                          "foliage":"ALBW_DVR_TREE_TWOSIDED",
                          "gap":"ALBW_DVR_TREE_GAP_LEGACY",
-                         "scenery":"ALBW_DVR_TREE_SCENERY_LEGACY"}[args.experiment]
-                before_value,after_value=("0","1") if args.experiment=="foliage" else ("1","0")
+                         "scenery":"ALBW_DVR_TREE_SCENERY_LEGACY",
+                         "gateway":"ALBW_DVR_GATEWAY_MODE"}[args.experiment]
+                before_value,after_value=(("authored","upright") if args.experiment=="gateway" else
+                    ("0","1") if args.experiment=="foliage" else ("1","0"))
                 checks["correct_control_values"]=(a["render_options"].get(control)==before_value and b["render_options"].get(control)==after_value)
                 options=lambda r:{k:v for k,v in r["render_options"].items() if k!=control}
                 checks["same_other_options"]=options(a)==options(b)
@@ -428,6 +441,20 @@ def run():
                         collections.Counter(a["tree_orphan_restore"])==collections.Counter(b["tree_orphan_restore"]))
                     checks["same_gap_restoration"]=(
                         collections.Counter(a["tree_gap_restore"])==collections.Counter(b["tree_gap_restore"]))
+                elif args.experiment=="gateway":
+                    pattern=(r"DVR_GATEWAY_INCLINE: f="+str(sweep.CAPTURE-1)+
+                             r" capture_probe=1 model=fld_o_18 mesh=0 authored=([0-9.]+) target=0\.00000 ratio=0\.00000")
+                    checks["gateway_authored_control"]=not a["gateway_incline"]
+                    checks["gateway_corrected_receipt"]=any(
+                        m and abs(float(m[1])-19.74558)<.002
+                        for m in (re.fullmatch(pattern,l) for l in b["gateway_incline"]))
+                    checks["gateway_mesh_in_both_captures"]=all(r["gateway_mesh_submitted"] for r in (a,b))
+                    checks["same_base_tree_ownership"]=(
+                        collections.Counter(a["tree_ownership"])==collections.Counter(b["tree_ownership"]))
+                    checks["same_orphan_restoration"]=(
+                        collections.Counter(a["tree_orphan_restore"])==collections.Counter(b["tree_orphan_restore"]))
+                    checks["same_gap_restoration"]=(
+                        collections.Counter(a["tree_gap_restore"])==collections.Counter(b["tree_gap_restore"]))
                 elif args.experiment=="foliage":
                     checks["authored_culling_control"]=not a["tree_twosided"]
                     checks["tagged_foliage_draw_observed"]=any(
@@ -461,7 +488,8 @@ def run():
                           orphan_audit=orphan if args.experiment=="orphan" else None,
                           gap_audit=orphan if args.experiment=="gap" else None,
                           foliage_receipts=[a.get("tree_twosided",[]),b.get("tree_twosided",[])],
-                          tree_scenery_receipts=[a.get("tree_scenery",[]),b.get("tree_scenery",[])])
+                          tree_scenery_receipts=[a.get("tree_scenery",[]),b.get("tree_scenery",[])],
+                          gateway_receipts=[a.get("gateway_incline",[]),b.get("gateway_incline",[])])
                 sweep.atomic_json(WORK/"evidence"/b["key"]/"pair.json",pair)
                 pairs.append(pair)
                 sweep.atomic_json(WORK/"latest-pairs.json",pairs)
