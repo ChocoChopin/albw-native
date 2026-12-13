@@ -8,7 +8,7 @@
 #define NT_PIECE_MAX 8.0f
 #include "dvr_tree_runtime_helper.inc"
 static unsigned runtime_checks;
-static unsigned orphan_checks;
+static unsigned orphan_checks,gap_checks,gap_faces;
 
 
 typedef struct { long long x,y,z; unsigned i; } Key;
@@ -133,6 +133,9 @@ static void topology(const char *path,unsigned hash,const BchModel *md,const Bch
         }
         runtime_checks++;
         const NtOrphanRule *orphan=nt_orphan_rule(raw,raw_n,area);
+        const NtOrphanRule *gap=nt_gap_rule(raw,raw_n,area);
+        if(orphan&&gap)exit(3);
+        if(gap)orphan=gap;
         if(orphan&&(unsigned)mi==orphan->mesh&&!strcmp(md->name,orphan->model)){
             /* Base clipping was independently verified above. Verify the
              * production restoration changes only its specified triplets. */
@@ -162,8 +165,8 @@ static void topology(const char *path,unsigned hash,const BchModel *md,const Bch
                 fprintf(stderr,"FAIL orphan restore %s mesh %d\n",path,mi);
                 exit(3);
             }
-            orphan_checks++;
-            fprintf(stderr,"EXACT_ORPHAN_BYTE_CHECK: %s mesh %d restored=%u\n",path,mi,restored);
+            if(gap){gap_checks++;gap_faces+=restored;}else orphan_checks++;
+            fprintf(stderr,"EXACT_%s_BYTE_CHECK: %s mesh %d restored=%u\n",gap?"GAP":"ORPHAN",path,mi,restored);
         }
         free(actual);free(expected);
     }
@@ -271,6 +274,7 @@ int main(int argc,char **argv){
     printf("candidate_new_open=%llu kept=%llu dropped=%llu restored=%llu removed=%llu components_over_8_units=%llu\n",candidate_cuts,candidate_kept,candidate_dropped,candidate_restored,candidate_removed,candidate_large);
     printf("EXACT_RUNTIME_BYTE_CHECKS=%u\n",runtime_checks);
     printf("EXACT_ORPHAN_BYTE_CHECKS=%u\n",orphan_checks);
-    if(runtime_checks!=41||candidate_cuts!=0||orphan_checks!=2)return 3;
+    printf("EXACT_GAP_BYTE_CHECKS=%u faces=%u\n",gap_checks,gap_faces);
+    if(runtime_checks!=41||candidate_cuts!=0||orphan_checks!=2||gap_checks!=6||gap_faces!=2201)return 3;
     return 0;
 }
