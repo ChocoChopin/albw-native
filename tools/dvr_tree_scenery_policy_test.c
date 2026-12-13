@@ -37,6 +37,22 @@ int main(void){
         assert(dvr_tree_scenery_seed(enabled,submitted,tree,optical,current,nodes)==expected);
         cases++;
     }
-    printf("PASS: %u tree snapshot policy cases\n",cases);
+    /* A failed shared lookup in one archive must never poison another.
+     * The positive shared entry also supersedes any earlier local miss. */
+    assert(dvr_scenery_miss_area(-2,12)==12);cases++;
+    assert(dvr_scenery_miss_area(-1,12)==-1);cases++;
+    assert(dvr_scenery_miss_area(12,12)==12);cases++;
+    assert(dvr_scenery_resource_match(-2,12,12,0)==-1);cases++;
+    assert(dvr_scenery_resource_match(-2,13,12,0)==0);cases++;
+    assert(dvr_scenery_resource_match(-2,12,-2,0)==0);cases++;
+    assert(dvr_scenery_resource_match(-2,13,-2,100)==1);cases++;
+    assert(dvr_scenery_resource_match(-2,12,-2,100)==1);cases++;
+    assert(dvr_scenery_resource_match(-1,12,-1,0)==-1);cases++;
+    assert(dvr_scenery_resource_match(-1,13,-1,100)==1);cases++;
+    assert(dvr_scenery_resource_match(12,12,12,0)==-1);cases++;
+    assert(dvr_scenery_resource_match(13,13,12,0)==0);cases++;
+    assert(dvr_scenery_resource_match(12,12,12,100)==1);cases++;
+    assert(dvr_scenery_resource_match(13,13,12,100)==0);cases++;
+    printf("PASS: %u tree snapshot and resource policy cases\n",cases);
     return 0;
 }
