@@ -36,7 +36,8 @@ ROM = Path(r"C:\Emulation\ROMs\3DS\00040000000EC400 The Legend of Zelda - A Link
 # pitch delta, azimuth delta, distance in metres; authored means no replacement.
 VIEWS = {"authored": None, "low": (-30,0,1.35), "high": (30,0,1.35),
          "wide": (0,0,2.6), "side": (-20,60,1.5), "reverse": (0,180,1.5)}
-MODES = {"reference": False, "neighbours": True, "tree-legacy": True}
+MODES = {"reference": False, "neighbours": True, "tree-legacy": True,
+         "orphan-legacy": True, "orphan-restored": True}
 RUN_MAX = 24
 EVIDENCE_CAP = 96 * 1024 * 1024
 BOOT = 3300
@@ -206,6 +207,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         ALBW_SHOT_DIR=str(scratch),ALBW_PERF="2",ALBW_PERF_INTERVAL="2")
     # Tree A/B control: both cases enable the same terrain system.
     env["ALBW_DVR_TREE_LEGACY"]="1" if mode=="tree-legacy" else "0"
+    # Isolate orphan recovery from the original whole-component repair.
+    env["ALBW_DVR_TREE_ORPHAN_LEGACY"]="1" if mode=="orphan-legacy" else "0"
     # Experiments have an explicit allowlist and per-case evidence, never
     # implicitly inherit the owner's runtime environment.
     for name in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH",
@@ -257,6 +260,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
     res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
     res["render_options"]["ALBW_DVR_TREE_LEGACY"]=env["ALBW_DVR_TREE_LEGACY"]
+    res["render_options"]["ALBW_DVR_TREE_ORPHAN_LEGACY"]=env["ALBW_DVR_TREE_ORPHAN_LEGACY"]
     res["terrain_draw_models"]=dict(collections.Counter(re.findall(r"DVR_SWEEP_DRAW: .*?model=(fld_\S+) ",log)))
     draw_frames={}
     for f,name,mesh,material,instance in re.findall(r"DVR_SWEEP_DRAW: f=(\d+) model=(\S+) mesh=(\d+) material=(\d+) instance=(0x[0-9a-fA-F]+)",log):
