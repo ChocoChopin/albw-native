@@ -32,7 +32,7 @@ int main(void){
         int expected=0;
         if(enabled){
             if(submitted==1)expected=1;
-            else if(tree&&optical&&current&&nodes)expected=1;
+            else if(submitted==0&&tree&&optical&&current&&nodes)expected=1;
         }
         assert(dvr_tree_scenery_seed(enabled,submitted,tree,optical,current,nodes)==expected);
         cases++;
