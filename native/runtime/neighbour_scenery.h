@@ -41,6 +41,7 @@ static int g_sc_current=-1,g_sc_registry_count,g_sc_registry_cap;
 static DvrVisibility g_sc_view;
 static int g_sc_have_view,g_sc_enabled,g_sc_tree_compat;
 static unsigned g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses;
+static unsigned g_sc_tree_area_offscreen[NT_SLOTS];
 
 static int sc_kind(const char *name){
     if(!name)return -1;
@@ -185,7 +186,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         if(!dvr_tree_scenery_seed(enabled,added,tree_compat,optical_rejected,
                                  area==g_sc_current,node_enabled)||
            g_sc_count==SC_MAX_RECORDS)return;
-        if(added<=0)g_sc_tree_offscreen_records++;
+        if(added==0){g_sc_tree_offscreen_records++;g_sc_tree_area_offscreen[area]++;}
         ScRecord *s=g_sc_record+g_sc_count++;
         memset(s,0,sizeof *s);s->area=area;s->kind=kind;
         s->home[0]=w[3];s->home[1]=w[7];s->home[2]=w[11];
@@ -389,8 +390,9 @@ static void sc_frame(void){
         fprintf(stderr,"DVR_SCENERY: f=%ld scene=%d records=%u copies=%u visible_candidates=%u drawn=%u elements=%u\n",
             g_plat_frames,field_areas[g_sc_current].scene,g_sc_count,g_sc_copy_count,visible,g_sc_drawn,g_sc_elements);
         if(g_sc_tree_compat)
-            fprintf(stderr,"DVR_SCENERY_TREE: f=%ld course=%d scene=%d offscreen_records=%u boundary_reuses=%u\n",
-                    g_plat_frames,g_full_course,field_areas[g_sc_current].scene,g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses);
+            fprintf(stderr,"DVR_SCENERY_TREE: f=%ld course=%d scene=%d area_offscreen_records=%u total_offscreen_records=%u boundary_reuses=%u\n",
+                    g_plat_frames,g_full_course,field_areas[g_sc_current].scene,g_sc_tree_area_offscreen[g_sc_current],
+                    g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses);
     }
 }
 static void sc_clear(void){
@@ -411,4 +413,5 @@ static void sc_clear(void){
     g_sc_heap=g_sc_block=0;g_sc_current=-1;g_sc_enabled=0;
     g_sc_have_view=0;g_sc_registry_count=g_sc_registry_cap=0;
     g_sc_tree_compat=0;g_sc_tree_offscreen_records=g_sc_tree_boundary_reuses=0;
+    memset(g_sc_tree_area_offscreen,0,sizeof g_sc_tree_area_offscreen);
 }
