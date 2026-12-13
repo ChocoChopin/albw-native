@@ -5780,6 +5780,8 @@ static uint32_t *rec(uint32_t *p, const ROp *op, int pinned) {
     lock();
     uint32_t tok = pool_put(op, pinned);
     R.st.ops_recorded++;
+    if(p && __atomic_load_n(&interp_temporal_probe_frame,__ATOMIC_RELAXED)>0)
+        interp_temporal_record_marker((uintptr_t)p,tok);
     unlock();
     if (!p) return NULL;
     p[0] = tok;
@@ -6219,6 +6221,7 @@ int render_exec_cmds(const void *addr, uint32_t size) {
         if (interp_capturing()) interp_cap_chunk((uintptr_t)addr, size);
     }
     /* only our own 2-word markers are looked for; nothing else in the range is interpreted */
+    int temporal=interp_temporal_capturing();
     for (int seg = 0;; seg++) {
         uintptr_t call_slot = 0; /* return-segment size slot of the last CALL run in this segment */
         for (; a + 8 <= e; a += 4) {
@@ -6241,7 +6244,11 @@ int render_exec_cmds(const void *addr, uint32_t size) {
                 continue;
             }
             ROp copy = *op; /* the pool may grow (realloc) while the op runs */
-            render_exec_op(&copy);
+            if(temporal){
+                DvrTemporalTag saved=interp_temporal_marker_enter(a,w[0]);
+                render_exec_op(&copy);
+                interp_temporal_marker_leave(saved);
+            } else render_exec_op(&copy);
             n++;
             a += 4;
             call_slot = copy.type == ROP_CALL ? a + 4 : 0;
@@ -7399,6 +7406,7 @@ int render_dvr_camera_read(const InterpDraw *d, const uint8_t *arena, float view
     return dvr_inverse_affine_rows(view, inv) && dvr_finite_floats(projection, 16);
 }
 static const float *g_dvr_world_clip;
+static const float *g_dvr_temporal_offset;
 static uintptr_t g_dvr_hud_target;
 /* Only tagged native DVR draws use these private vertex-shader uniforms.
    Match the canonical scoped overrides and restore them after every draw. */
@@ -7529,7 +7537,15 @@ __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint
         break;
     case INTERP_DRAW_EXT:
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-        if (!rrp_dvr_ext(d,p,type)) return 0;
+        if(g_dvr_temporal_offset){
+            if(R.prog_id!=RPROG_H3D_DEFAULT||d->instance_count||d->shadow_receiver)return 0;
+            GLint loc=glGetUniformLocation(p->prog,"dvr_temporal_offset");
+            if(loc<0)return 0;
+            glUniform3f(loc,g_dvr_temporal_offset[0],g_dvr_temporal_offset[1],g_dvr_temporal_offset[2]);
+            int ok=rrp_dvr_ext(d,p,type);
+            glUniform3f(loc,0,0,0);
+            if(!ok)return 0;
+        } else if (!rrp_dvr_ext(d,p,type)) return 0;
         break;
     default:
         return 0;
@@ -7545,6 +7561,14 @@ int render_dvr_world_draw(const InterpDraw *d, const uint8_t *arena,
     g_dvr_world_clip = target;
     int ok = render_replay_draw(d, arena, twins, vbo, ibo);
     g_dvr_world_clip = NULL;
+    return ok;
+}
+int render_replay_temporal_draw(const InterpDraw *d,const uint8_t *arena,const uintptr_t *twins,
+                                unsigned vbo,unsigned ibo,const float offset[3]) {
+    if(!offset||g_dvr_temporal_offset||g_dvr_world_clip||g_dvr_hud_target)return 0;
+    g_dvr_temporal_offset=offset;
+    int ok=render_replay_draw(d,arena,twins,vbo,ibo);
+    g_dvr_temporal_offset=NULL;
     return ok;
 }
 int render_dvr_hud_draw(const InterpDraw *d, const uint8_t *arena,

@@ -103,6 +103,7 @@ static int32_t perf_area(void) {
     memcpy(&scene, mp + 0x1C, 4);
     return PS_AREA((int8_t)mp[0x18], scene);
 }
+int32_t albw_perf_area_key(void) {return perf_area();}
 
 /* the price of one scope / note hook call for self= (4.9): the same thread check, clock read and push / pop,
  * timed once at init (timing every call would double its cost) */

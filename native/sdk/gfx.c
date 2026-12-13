@@ -2373,7 +2373,7 @@ static int dvr_direct_panel_enabled(void){return 0;}
 static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_tex) {(void)valid;(void)tex;(void)bottom_tex;}
 #endif
 void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id, uint32_t bottom_dbuf_id) {
-    static int native_stereo = -1, dump_at, replay_at;
+    static int native_stereo = -1, dump_at, replay_at, temporal_at, temporal_previous_interp;
     if (native_stereo < 0) {
         const char *e = getenv("ALBW_DVR_NATIVE_STEREO");
         native_stereo = e && e[0] == '1' && e[1] == '\0';
@@ -2381,6 +2381,9 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
         dump_at = e ? atoi(e) : 0;
         e = getenv("ALBW_DVR_REPLAY_PAIR_AT");
         replay_at = e ? atoi(e) : 0;
+        e=getenv("ALBW_DVR_TEMPORAL_AT");
+        temporal_at=e?atoi(e):0;
+        if(temporal_at>1 && native_stereo){interp_temporal_set_probe(temporal_at);replay_at=0;}
     }
     if (!on_gl_thread() || (!native_stereo && !interp_enabled())) {
         func_00601390();
@@ -2392,6 +2395,7 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
            Do not run extra replay or change either native camera here. */
         static uint64_t frames, paired, missing;
         const int capture_pair = replay_at > 0 && frames+1 == (uint64_t)replay_at;
+        const int temporal_pair=temporal_at>1&&(frames+1==(uint64_t)temporal_at-1||frames+1==(uint64_t)temporal_at);
         const int previous_interp = capture_pair ? interp_enabled() : 0;
         uint64_t before_l = albw_gfx_dbuf_serial(top_dbuf_id);
         uint64_t before_r = albw_gfx_dbuf_serial(right_dbuf_id);
@@ -2399,6 +2403,13 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
         const int offline_probe=getenv("ALBW_DVR_HUD_OFFLINE_PROBE")!=NULL;
         render_dvr_panel_begin(dvr_direct_panel_enabled()||offline_probe);
         if (capture_pair) { interp_set_enabled(1); interp_submission_begin((uint32_t)(frames+1)); }
+        if(temporal_pair){
+            extern long g_plat_frames;
+            extern int32_t albw_perf_area_key(void) __attribute__((weak));
+            if(frames+1==(uint64_t)temporal_at-1)temporal_previous_interp=interp_enabled();
+            interp_set_enabled(1);interp_submission_begin((uint32_t)(frames+1));
+            interp_temporal_capture_begin(g_plat_frames,albw_perf_area_key?albw_perf_area_key():-1);
+        }
         func_00601390();
         func_00601600();
         render_dvr_panel_end();
@@ -2442,6 +2453,39 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
                 (unsigned long long)frames,sealed,replayed,l,r,info.kept,info.kept_draws,info.replayed_ext_draws,
                 info.arena_bytes,info.vtx_bytes,info.idx_bytes,interp_fallback_name(sealed?why:info.why));
             interp_reset(); interp_set_enabled(previous_interp);
+        }
+        if(temporal_pair){
+            int last=frames==(uint64_t)temporal_at;
+            int sealed=ok&&interp_submission_seal_pair((uintptr_t)mem[0],(uintptr_t)mem[1]);
+            if(!ok)interp_submission_abort();
+            int l=0,r=0;
+            if(ok){
+                l=render_dvr_dump_rgba(tex[0],w[0],h[0],last?"dvr-temporal-curr-left.pam":"dvr-temporal-prev-left.pam");
+                r=render_dvr_dump_rgba(tex[1],w[1],h[1],last?"dvr-temporal-curr-right.pam":"dvr-temporal-prev-right.pam");
+            }
+            fprintf(stderr,"DVR_TEMPORAL_ENDPOINT: pair=%llu seal=%d dump=%d/%d\n",(unsigned long long)frames,sealed,l,r);
+            if(last){
+                InterpTemporalReport report={0};InterpFallback why=INTERP_FB_NO_FRAME;
+                unsigned identity[2]={0};
+                int identity_ok=sealed&&interp_replay_native_pair(identity,&why);
+                l=r=0;
+                if(identity_ok){
+                    l=render_dvr_dump_rgba(identity[0],w[0],h[0],"dvr-temporal-identity-left.pam");
+                    r=render_dvr_dump_rgba(identity[1],w[1],h[1],"dvr-temporal-identity-right.pam");
+                }
+                fprintf(stderr,"DVR_TEMPORAL_IDENTITY: pair=%llu replay=%d dump=%d/%d\n",(unsigned long long)frames,identity_ok,l,r);
+                unsigned mid[2]={0};uint64_t start=SDL_GetTicksNS();
+                int replayed=identity_ok&&l&&r&&interp_replay_temporal_pair(.5f,mid,&report,&why);
+                double ms=(SDL_GetTicksNS()-start)/1e6;
+                l=r=0;
+                if(replayed){
+                    l=render_dvr_dump_rgba(mid[0],w[0],h[0],"dvr-temporal-mid-left.pam");
+                    r=render_dvr_dump_rgba(mid[1],w[1],h[1],"dvr-temporal-mid-right.pam");
+                }
+                fprintf(stderr,"DVR_TEMPORAL_PAIR: prev=%u curr=%u alpha=.5 replay=%d dump=%d/%d tagged=%u matched=%u moving=%u unmatched=%u rejected=%u max_offset=%.6f cpu_ms=%.3f reason=%s\n",
+                    report.previous,report.current,replayed,l,r,report.tagged,report.matched,report.moving,report.unmatched,report.rejected,report.max_offset,ms,interp_fallback_name(why));
+                interp_reset();interp_set_enabled(temporal_previous_interp);interp_temporal_set_probe(0);
+            }
         }
         unsigned bottom_tex=0;int bw=0,bh=0;
         if(bottom_mem)render_dvr_display_image(bottom_mem,&bottom_tex,&bw,&bh);

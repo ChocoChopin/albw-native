@@ -44,10 +44,11 @@ if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
 BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
 FRAME_TRACE = os.environ.get("DVR_SWEEP_FRAME_TRACE")=="1"
 REPLAY_PAIR = os.environ.get("DVR_SWEEP_REPLAY_PAIR")=="1"
+TEMPORAL_PAIR = os.environ.get("DVR_SWEEP_TEMPORAL_PAIR")=="1"
 PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
 VISUAL_CASE = os.environ.get("DVR_SWEEP_VISUAL_CASE", "")
 VISUAL_CASES = ("shadow-candidate", "shadow-legacy", "flash-light")
-if VISUAL_CASE and (VISUAL_CASE not in VISUAL_CASES or BENCHMARK or PLAYER_CAMERA or FRAME_TRACE or REPLAY_PAIR):
+if VISUAL_CASE and (VISUAL_CASE not in VISUAL_CASES or BENCHMARK or PLAYER_CAMERA or FRAME_TRACE or REPLAY_PAIR or TEMPORAL_PAIR):
     raise SystemExit("Visual evidence is a separate bounded diagnostic case")
 if VISUAL_CASE and os.environ.get("DVR_SWEEP_ACCEPTANCE")!="1":
     raise SystemExit("Visual case requires Main's isolated smoke worker")
@@ -55,6 +56,8 @@ if VISUAL_CASE and any(k.startswith("DVR_SWEEP_ALBW_") or k.startswith("DVR_SWEE
     raise SystemExit("Visual case pins its own render options and route")
 if PLAYER_CAMERA and BENCHMARK:
     raise SystemExit("Player-height camera diagnosis is separate from matched performance runs")
+if TEMPORAL_PAIR and (REPLAY_PAIR or BENCHMARK or PLAYER_CAMERA or FRAME_TRACE or os.environ.get("DVR_SWEEP_ACCEPTANCE")!="1"):
+    raise SystemExit("Temporal pair proof requires its own isolated acceptance case")
 if BENCHMARK_PROFILE and BENCHMARK_MODE!="stereo-full-side":
     raise SystemExit("The sampled CPU diagnostic requires stereo-full-side")
 # The existing isolated smoke worker can opt into a separate, explicitly
@@ -330,6 +333,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if BENCHMARK_PROFILE and benchmark_repeat:key+="-cpu-profile"
     if FRAME_TRACE:key+="-frame-trace"
     if REPLAY_PAIR:key+="-replay-pair-"+build["albw"][:12]
+    if TEMPORAL_PAIR:key+="-temporal-pair-"+build["albw"][:12]
     if PLAYER_CAMERA:
         key+="-player-camera-"+build["albw"][:12]
         if not story and os.environ.get("DVR_SWEEP_CAMERA_REQUIRE_DIALOGUE")=="1":key+="-talk"
@@ -346,6 +350,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             for eye in ("left","right"):(scratch/f"dvr-visual-{frame:08d}-{eye}.pam").unlink(missing_ok=True)
     for n in ("dvr-guest-frames.tsv","dvr-guest-frames.tsv.1"):
         (scratch/n).unlink(missing_ok=True)
+    temporal_names=tuple(f"dvr-temporal-{phase}-{eye}.pam" for phase in ("prev","curr","identity","mid") for eye in ("left","right"))
+    if TEMPORAL_PAIR:
+        for n in temporal_names:(scratch/n).unlink(missing_ok=True)
     for n in ("albw.log","albw.log.1","dvr-native-left.pam","dvr-native-right.pam","dvr-replay-left.pam","dvr-replay-right.pam","dvr-hud-probe-0.pam","dvr-hud-probe-1.pam","dvr-hud-probe-2.pam","dvr-hud-probe-3.pam","shot_"+str(CAPTURE)+"_top.ppm","shot_"+str(CAPTURE)+"_bottom.ppm"):
         (scratch/n).unlink(missing_ok=True)
     temp_profile=tempfile.TemporaryDirectory(prefix="case-",dir=scratch)
@@ -371,6 +378,13 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if REPLAY_PAIR:
         env["ALBW_DVR_REPLAY_PAIR_AT"]=str(CAPTURE)
         # Avoid unrelated synchronous probes inside the capture window.
+        for name in ("ALBW_DVR_FOG_PROBE","ALBW_DVR_FOG_COLOR_AT","ALBW_DVR_SHADOW_PROBE_AT"):
+            env.pop(name,None)
+    if TEMPORAL_PAIR:
+        env["ALBW_DVR_TEMPORAL_AT"]=str(CAPTURE)
+        # Short normal circle-pad movement in the isolated field fixture;
+        # no teleport, forced animation or changed simulation clock.
+        env["ALBW_PRESS"]+=f",{CAPTURE-12}:CRIGHT:16"
         for name in ("ALBW_DVR_FOG_PROBE","ALBW_DVR_FOG_COLOR_AT","ALBW_DVR_SHADOW_PROBE_AT"):
             env.pop(name,None)
     if benchmark_repeat:
@@ -591,6 +605,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     # Save compact evidence; raw captures and logs are overwritten, not accumulated.
     capture_names=(f"shot_{CAPTURE}_top.ppm",f"shot_{CAPTURE}_bottom.ppm") if benchmark_repeat and BENCHMARK_MODE=="mono-local" else ("dvr-native-left.pam","dvr-native-right.pam",f"shot_{CAPTURE}_top.ppm")
     if REPLAY_PAIR:capture_names+=("dvr-replay-left.pam","dvr-replay-right.pam")
+    if TEMPORAL_PAIR:capture_names+=temporal_names
     for name in capture_names:
         src=scratch/name
         if not src.exists():continue
@@ -642,11 +657,29 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                     "max_channel_delta":max((abs(x-y) for x,y in zip(ar,br)),default=0) if same else None}
         if len(res["replay_pair"]["eyes"])!=2 or not all(x["exact_pixels"] for x in res["replay_pair"]["eyes"].values()):
             res["failures"].append("stereo_replay_identity");res["status"]="fail"
+    if TEMPORAL_PAIR:
+        receipt=[l for l in log.splitlines() if l.startswith(("DVR_TEMPORAL_ENDPOINT:","DVR_TEMPORAL_IDENTITY:","DVR_TEMPORAL_PAIR:"))]
+        temporal={"receipt":receipt,"eyes":{}}
+        for eye in ("left","right"):
+            files=[scratch/f"dvr-temporal-{phase}-{eye}.pam" for phase in ("prev","curr","identity","mid")]
+            if not all(f.exists() for f in files):continue
+            prev,curr,identity,mid=[read_image(f) for f in files]
+            same=prev[:3]==curr[:3]==identity[:3]==mid[:3]
+            temporal["eyes"][eye]={"same_dimensions":same,"mid_differs_prev":same and mid[3]!=prev[3],
+                "mid_differs_curr":same and mid[3]!=curr[3],"endpoint_differs":same and prev[3]!=curr[3],
+                "identity_exact":same and identity[3]==curr[3],
+                "mid_vs_curr_channels":sum(a!=b for a,b in zip(mid[3],curr[3])) if same else None}
+            for f in files:shutil.copy2(f,evidence/f.name)
+        res["temporal_pair"]=temporal
+        proof=any(re.search(r"alpha=\.5 replay=1 dump=1/1 .*moving=[1-9]\d*",l) for l in receipt)
+        if len(temporal["eyes"])!=2 or not proof or not all(x["identity_exact"] and x["mid_differs_curr"] and x["mid_differs_prev"] and x["endpoint_differs"] for x in temporal["eyes"].values()):
+            res["failures"].append("temporal_root_translation_not_proven");res["status"]="fail"
     # Bounded log slice, with exact scene/actor/fog/camera evidence.
     relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_SCENERY","DVR_AUTHORED_STAGE:","DVR_SHADOW_","DVR_NATIVE_STAGE:","DVR_ACTOR_GATE:","DVR_ACTOR_VIS:","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_H3D_BATCH","DVR_SWEEP_CAMERA:","DVR_SWEEP_TARGET:","DVR_SWEEP_TARGET_INVALID:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_TREE_ORPHAN_RESTORE:","DVR_TREE_GAP_RESTORE:","DVR_TREE_TWOSIDED:","DVR_GATEWAY_INCLINE:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
     if res["failures"]:
         relevant+=["--- final log tail ---"]+log.splitlines()[-40:]
     if REPLAY_PAIR:relevant += res["replay_pair"]["receipt"]
+    if TEMPORAL_PAIR:relevant += res["temporal_pair"]["receipt"]
     (evidence/"trace.txt").write_text("\n".join(relevant[-5000:]),encoding="utf-8")
     if benchmark_repeat:
         # Keep selected per-frame breakdowns independently of the bounded

@@ -83,6 +83,7 @@ static void ss_free(void *p) { if (pmem_free) pmem_free(p); else free(p); }
 #include "../render/dvr_adapt.h"
 #include "../render/dvr_architecture.h"
 #include "../render/render.h"
+#include "../render/interp.h"
 #include "../render/texdecode.h"
 
 /* The debug switches checked per draw / per pass are read once (getenv walks the whole environment: called per
@@ -2171,6 +2172,22 @@ static void model_trace(uint32_t elem) {
 volatile float *g_skel_watch; /* ALBW_SKEL_TRAP (debug) */
 volatile uint32_t g_model_watch; /* ALBW_MODEL_TRAP (debug) */
 extern int albw_neighbour_skip_low(uint32_t model) __attribute__((weak));
+/* Opaque producer identities for a sparse capture only. No new game words,
+ * game state, or per-draw live renderer work in the ordinary path. */
+static int temporal_scope(uint32_t owner,uint32_t mesh,uint32_t mat,uint32_t kind,const float m[12],uint32_t res){
+    int at=__atomic_load_n(&interp_temporal_probe_frame,__ATOMIC_RELAXED);
+    if(at<=1)return 0;
+    extern long g_plat_frames;
+    if(g_plat_frames<at-3L||g_plat_frames>at)return 0;
+    uint32_t np=res?G32(res,0x84):0;
+    const char *name=np?(const char *)GA(np):"";
+    if(!strncmp(name,"PE",2)||!strncmp(name,"StoryIllust",11)||
+       !strcmp(name,"BlackFilter")||!strcmp(name,"GlassFilter"))return 0;
+    DvrTemporalTag t={.owner=owner,.mesh=mesh,.material=mat,.kind=kind,.frame=g_plat_frames,
+                      .xyz={m[3],m[7],m[11]}};
+    interp_temporal_record_begin(&t);return 1;
+}
+
 void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
     if(albw_neighbour_skip_low&&albw_neighbour_skip_low(G32(elem,0x8C)))return;
     { /* ALBW_TEXPARAM_TRACE: re-read the decoded sampler words once, at platform frame 900 */
@@ -2333,6 +2350,7 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
     }
     const char *nc=render_env(RENV_NO_CULL_LISTS);
     if(nc && nc[0]=='1' && !nc[1] && !getenv("ALBW_DVR_RING_PID")) lists=0;
+    int temporal=bn<=1&&!gateway&&temporal_scope(model,mesh,G32(elem,0x94),1,instance,G32(mesh,0x2C));
     if (G8(model, 0x16B)) {
         if (lists) dvr_mesh_list_skin(mesh,ctx,G32(model,0x24),element_list(elem,model),loc+0x18,correction);
         else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
@@ -2354,6 +2372,7 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
             }
         }
     }
+    if(temporal)interp_temporal_record_end();
     if(bn>1){
         ROp op=op_new(ROP_EXT);op.u.ext.kind=H3D_DVR_BATCH;
         ctx_rec(ctx,&op);
@@ -2404,6 +2423,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
     int32_t n = (int32_t)G32(res, 0x44);
     for (int32_t i = 0; i < n; i++) {
         uint32_t mesh = G32(meshes, 0) + (uint32_t)i * 0x38;
+        int temporal=temporal_scope(model,mesh,0,2,m,modelres);
         if (!G8(model, 0x16B)) {
             float gate_local[12],gate_world[12],ratio=1.f;
             int gateway=dvr_gateway_local(modelres,mesh,gate_local,&ratio);
@@ -2411,6 +2431,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
             func_005681C0(mesh, ctx, 0, 0);
             if(gateway)ctx_mtx34(ctx,G8(loc,0x1A),m);
         } else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
+        if(temporal)interp_temporal_record_end();
     }
 }
 
@@ -2442,7 +2463,9 @@ int32_t func_002C3870(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t res) {
     float delta[12];
     if(dvr_model_incline(G32(res,8),m,delta))dvr_correct_matrix(delta,m);
     ctx_mtx34(ctx, G8(loc, 0x1A), m);
+    int temporal=temporal_scope(obj,G32(G32(res,8),0x40),0,3,m,G32(res,8));
     func_005681C0(G32(G32(res, 8), 0x40), ctx, 0, 0);
+    if(temporal)interp_temporal_record_end();
     return 0;
 }
 
