@@ -56,7 +56,7 @@ def check_private_isolation():
     print("Tree guard descendant:",json.dumps(child),flush=True)
     return 0
 
-def verify_package(source, experiment="ownership", targeted=False):
+def verify_package(source, experiment="ownership", targeted=False, expected_guest=None, binding_trace=False):
     # Prefer the installed, manifest-verified build; shared staging may be
     # rewritten by the compilation thread during a compatibility run.
     src_dir = ROOT / "native-vr-active" if source=="active" else SOURCE
@@ -69,6 +69,8 @@ def verify_package(source, experiment="ownership", targeted=False):
     else:
         sweep.STAGE=src_dir
         build=sweep.stage_package()
+    if expected_guest is not None and build["albw"]!=expected_guest:
+        raise RuntimeError("Sealed guest does not match the authorized acceptance hash")
     # Validate source identity and diagnostic support BEFORE replacing our
     # single test snapshot. Both visibility trace generations are supported.
     guest=(src_dir/"albw").read_bytes()
@@ -98,6 +100,9 @@ def verify_package(source, experiment="ownership", targeted=False):
     if targeted and any(marker not in guest for marker in
             (b"ALBW_DVR_SWEEP_TARGET",b"DVR_SWEEP_TARGET:")):
         raise RuntimeError("Package lacks the explicit inspection camera")
+    if binding_trace and any(marker not in guest for marker in
+            (b"DVR_TREE_COMMON:",b"DVR_TREE_TEX_BIND:",b"DVR_TREE_TEX_DRAW:")):
+        raise RuntimeError("Package lacks the complete regular-tree binding probe")
     PACKAGE.mkdir(exist_ok=True)
     for name in NAMES:
         src,dst=src_dir/name,PACKAGE/name
@@ -324,10 +329,45 @@ def capture_quality(r):
                     and all(im and not (im["dominant_rgb"]==[0,0,0] and im["dominant_fraction"]>.5)
                             for im in eyes))
 
+def placement_acceptance(by_scene,build,hashes,fixture,binding_trace):
+    from dvr_tree_acceptance import exact_positions, placement_audit, texture_audit
+    expected,registered=exact_positions(sweep.ROM)
+    targets=[by_scene[n] for n in ("FieldLight11","FieldDark18")]
+    for scene in targets:
+        if not any(e["point"]==0 and e["flags"]==[0,0,0,0] for e in scene["entries"]):
+            raise RuntimeError("Acceptance entry point is not the original unconditional point0")
+        if (WORK/"evidence"/(scene["scene"]+"-p0-neighbours-authored")).exists():
+            raise RuntimeError("Placement evidence key already exists; preserve the prior result")
+    sweep.BOOT,sweep.CAMERA_START,sweep.CAPTURE,sweep.END=3300,3450,3650,3710
+    if binding_trace:
+        os.environ["DVR_SWEEP_ALBW_DVR_TREE_BIND_TRACE"]="1"
+    receipts=[]
+    for scene in targets:
+        if sum(p.stat().st_size for p in (WORK/"evidence").rglob("*") if p.is_file())>CAP:
+            raise RuntimeError("Tree evidence budget reached")
+        r=sweep.run_case(scene,0,"neighbours","authored",sweep.ROM,build,hashes,fixture,None)
+        if fixture_hashes(fixture)!=hashes:
+            raise RuntimeError("Frozen fixture changed during placement acceptance")
+        audit=placement_audit(r,expected,registered,build["albw"])
+        report=dict(case_key=r["key"],build=build,save_fixture=hashes,
+                    placement_audit=audit,capture_quality=capture_quality(r),visual_review="pending")
+        if binding_trace:
+            report["texture_audit"]=texture_audit(r,build["albw"])
+        sweep.atomic_json(WORK/"evidence"/r["key"]/"acceptance.json",report)
+        receipts.append(report)
+        sweep.atomic_json(WORK/"latest-placement-acceptance.json",receipts)
+        print(json.dumps(report,sort_keys=True),flush=True)
+    return 0 if all(r["placement_audit"]["passed"] and
+                    (not binding_trace or r["texture_audit"]["passed"]) for r in receipts) else 1
+
+
 def run():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true", help="Check receipt validation without launching the game")
     ap.add_argument("--check-isolation", action="store_true", help="Verify actual desktop isolation and ordinary child inheritance without running a test")
+    ap.add_argument("--placement-acceptance",action="store_true",help="Exactly two original point0 authored cases, no A/B duplication")
+    ap.add_argument("--guest-sha256",help="Exact authorized sealed guest hash for placement acceptance")
+    ap.add_argument("--binding-trace",action="store_true",help="Opt-in regular-tree provenance for placement acceptance; requires compiled markers")
     ap.add_argument("--experiment", choices=("ownership","orphan","foliage","gap","scenery","gateway"), default="ownership")
     ap.add_argument("--scenes", nargs="+")
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
@@ -342,6 +382,13 @@ def run():
     args=ap.parse_args()
     if args.self_test:return test_orphan_receipts()
     if args.check_isolation:return check_private_isolation()
+    if args.placement_acceptance:
+        if args.source!="staged" or not re.fullmatch(r"[0-9a-f]{64}",args.guest_sha256 or ""):
+            ap.error("placement acceptance requires --source staged and the authorized --guest-sha256")
+        if args.scenes or args.target is not None or args.distance is not None or args.snapshot_isolation or args.offset or args.views!=["side"] or args.experiment!="ownership" or args.limit!=3:
+            ap.error("placement acceptance uses its fixed two-scene authored fixture")
+    elif args.binding_trace or args.guest_sha256:
+        ap.error("--binding-trace and --guest-sha256 require --placement-acceptance")
     if args.scenes is None:
         args.scenes=(["FieldLight16"] if args.experiment=="gateway" else
                      list(GAP_SCENES) if args.experiment=="gap" else
@@ -375,7 +422,8 @@ def run():
         # Do not inherit experimental overrides from another thread.
         for k in list(os.environ):
             if k.startswith(("ALBW_","DVR_SWEEP_")): os.environ.pop(k)
-        build=verify_package(args.source,args.experiment,args.target is not None)
+        build=verify_package(args.source,"scenery" if args.placement_acceptance else args.experiment,
+                             args.target is not None,args.guest_sha256,args.binding_trace)
         inventory=sweep.catalog(sweep.ROM)
         by_scene={s["scene"]:s for s in inventory["scenes"] if s["debug_warpable"]}
         pairs=[]
@@ -386,6 +434,8 @@ def run():
             hashes=fixture_hashes(fixture)
             if before!=hashes or fixture_hashes(args.fixture_source)!=hashes:
                 raise RuntimeError("Save or layout changed during fixture snapshot")
+            if args.placement_acceptance:
+                return placement_acceptance(by_scene,build,hashes,fixture,args.binding_trace)
             for scene,view in jobs[args.offset:args.offset+args.limit]:
                 if sum(p.stat().st_size for p in (WORK/"evidence").rglob("*") if p.is_file())>CAP:
                     raise RuntimeError("Tree evidence budget reached")

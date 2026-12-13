@@ -5661,6 +5661,36 @@ static const ROp *pool_get(uint32_t token) {
     return &p->op;
 }
 
+/* Tree material provenance only. A CALL without a registered h3d decode
+ * executes live native markers. Inspect a bounded direct texture block
+ * without executing it or refreshing op-pool liveness. Nested calls and
+ * stale tokens are unverified, never interpreted as valid texture state. */
+int dvr_tree_marker_texture_snapshot(uintptr_t addr, uint32_t words, unsigned unit, uint32_t out[3]) {
+    out[0]=out[1]=out[2]=0;
+    if(!addr||words<2||words>256||(addr&3)||((uint64_t)addr+4u*words)>=0x100000000ull)return -1;
+    const uint32_t *w=(const uint32_t *)addr;
+    int count=0;
+    lock();
+    for(uint32_t i=0;i+1<words;i++){
+        if(w[i+1]!=RENDER_MARK)continue;
+        uint32_t token=w[i],slot=(token&0xFFFFF)-1;
+        uint8_t gen=(uint8_t)(token>>20);
+        if(!(token&0xFFFFF)||slot>=g_npool||token_of(slot,gen)!=token||
+           !g_pool[slot].live||g_pool[slot].gen!=gen){count=-1;break;}
+        const ROp *op=&g_pool[slot].op;
+        if(op->type==ROP_CALL){count=-1;break;}
+        if(op->type==ROP_TEXUNIT&&op->unit==unit){
+            out[0]=(uint32_t)op->u.tex.addr;
+            out[1]=(uint32_t)op->u.tex.w|((uint32_t)op->u.tex.h<<16);
+            out[2]=(uint32_t)op->u.tex.fmt|((uint32_t)op->u.tex.max_level<<8)|((uint32_t)op->u.tex.min_level<<12);
+            ++count;
+        }
+        ++i;
+    }
+    unlock();
+    return count;
+}
+
 static uint32_t *rec(uint32_t *p, const ROp *op, int pinned) {
     lock();
     uint32_t tok = pool_put(op, pinned);

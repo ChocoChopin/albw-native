@@ -380,6 +380,36 @@ int h3d_blob_known(uintptr_t addr) {
     pthread_mutex_unlock(&g_mx);
     return k;
 }
+/* Diagnostic only: copy the final decoded texture-address op for this unit
+ * under the same lock used by CALL execution. Never retain a cache pointer. */
+int dvr_tree_texture_snapshot(uintptr_t addr, unsigned unit, uint32_t out[3]) {
+    int count = 0;
+    out[0] = out[1] = out[2] = 0;
+    pthread_mutex_lock(&g_mx);
+    Blob *b = blob_find(addr);
+    for (int i = 0; b && i < b->n; ++i) {
+        const ROp *op = b->ops + i;
+        if(op->type==ROP_CALL){count=-2;break;}
+        if (op->type != ROP_EXT || op->u.ext.kind != H3D_TEXADDR || op->unit != unit) continue;
+        out[0] = op->u.ext.a;
+        out[1] = op->u.ext.b;
+        out[2] = op->u.ext.c;
+        ++count;
+    }
+    if (!b) count = -1;
+    pthread_mutex_unlock(&g_mx);
+    return count;
+}
+/* Match the renderer's CALL precedence: the cache wins when present;
+ * otherwise only valid native marker ops execute. Do not freshly decode
+ * raw words, since that would describe state the renderer may ignore. */
+int dvr_tree_texture_payload(uintptr_t addr, uint32_t words, unsigned unit, uint32_t out[3], int *kind) {
+    int n=dvr_tree_texture_snapshot(addr,unit,out);
+    if(n!=-1){*kind=1;return n;}
+    extern int dvr_tree_marker_texture_snapshot(uintptr_t,uint32_t,unsigned,uint32_t[3]);
+    *kind=2;
+    return dvr_tree_marker_texture_snapshot(addr,words,unit,out);
+}
 void h3d_blob_set(uintptr_t addr, uint32_t bytes, const ROp *ops, int n) {
     if (!addr) return;
     h3d_init();

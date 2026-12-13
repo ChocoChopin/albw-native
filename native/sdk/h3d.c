@@ -1884,7 +1884,7 @@ static int dvr_model_incline(uint32_t res,const float m[12],float delta[12]){
  * (BCH model name, mesh index, material index) to the static material
  * audit. The instance matrix is the original, not the modified palette.
  * A producer record is not a claim that pixels survived rasterization. */
-static void dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const float m[12]){
+static void dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const float m[12],uint32_t draw_mat){
     static int init;static long want[16],last=-1;static unsigned nw,n;
     if(!init){
         const char *e=getenv("ALBW_DVR_SWEEP_DRAW_AT");
@@ -1908,6 +1908,46 @@ static void dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const f
     ++n;
     fprintf(stderr,"DVR_SWEEP_DRAW: f=%ld model=%s mesh=%u material=%u instance=%#x pos=%.4f,%.4f,%.4f up=%.5f,%.5f,%.5f\n",
       g_plat_frames,np?(const char*)GA(np):"?",idx,G16(mesh,0),instance,m[3],m[7],m[11],m[1],m[5],m[9]);
+    static int tree_bind_trace=-1;
+    if(tree_bind_trace<0){const char *e=getenv("ALBW_DVR_TREE_BIND_TRACE");tree_bind_trace=e&&!strcmp(e,"1");}
+    const char *name=np?(const char*)GA(np):"";
+    unsigned mi=G16(mesh,0);
+    if(tree_bind_trace && mi<G32(res,0x38) &&
+       (!strcmp(name,"TreeLight")||!strcmp(name,"TreeDark")||!strcmp(name,"TreeApple"))){
+        /* These audited v0x21 standalone models use 0x2c-byte materials.
+         * Do not dereference a texture pointer here: its lifetime is what
+         * the receipt must establish. Capture the actual decoded cache,
+         * not a fresh decode of the potentially patched guest commands. */
+        extern int dvr_tree_texture_payload(uintptr_t,uint32_t,unsigned,uint32_t[3],int*);
+        uint32_t canonical=G32(res,0x34)+mi*0x2c,mat=draw_mat?draw_mat:canonical;
+        uint32_t blob=G32(mat,0x10),words=G32(mat,0x14),state=0;
+        /* 001708A0 obtains this same per-material state before the mesh
+         * producer runs. Its three unit CALLs follow the material CALL. */
+        if(draw_mat && instance){
+            uint32_t holder=G32(instance,0x20),base=holder?G32(holder,0):0;
+            if(base)state=base+mi*0x154;
+        }
+        for(unsigned u=0;u<3;u++){
+            uint32_t wanted=G32(mat,0x1c+4*u);
+            if(!wanted||!*(const char*)GA(wanted))continue;
+            uint32_t data[3],udata[3]={0},unit_blob=0;
+            int kind,ukind,count=dvr_tree_texture_payload(GA(blob),words,u,data,&kind);
+            int un=0;ukind=0;
+            /* Look for the final write to this texture unit in all three
+             * later CALLs in their native order, rather than assuming the
+             * unit number of a block determines every command it contains. */
+            for(unsigned k=0;state&&k<3;k++){
+                uint32_t b=G32(state,0x13c+8*k),w=G32(state,0x140+8*k),p[3];int pk;
+                if(!b||!w)continue;
+                int n=dvr_tree_texture_payload(GA(b),w,u,p,&pk);
+                if(n<0){unit_blob=b;ukind=pk;un=n;break;}
+                if(n){unit_blob=b;ukind=pk;un=n;memcpy(udata,p,sizeof udata);}
+            }
+            fprintf(stderr,"DVR_TREE_TEX_DRAW: f=%ld model=%s res=%#x mesh=%u material=%u instance=%#x unit=%u wanted=%s tex=%#x mat=%#x canonical=%#x state=%#x blob=%#x payload=%d ops=%d addr=%#x size=%#x fmt=%#x unit_blob=%#x unit_payload=%d unit_ops=%d unit_addr=%#x unit_size=%#x unit_fmt=%#x\n",
+                g_plat_frames,name,res,idx,mi,instance,u,(const char*)GA(wanted),G32(mat,4+4*u),draw_mat,canonical,state,blob,kind,count,data[0],data[1],data[2],
+                unit_blob,ukind,un,udata[0],udata[1],udata[2]);
+        }
+    }
 }
 /* Experimental calibrated correction for the baked-in Kakariko arch.
  * The enclosing field model is otherwise unchanged. Exact model/mesh
@@ -2231,7 +2271,7 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
     uint32_t loc = G32(elem, 0x98), model = G32(elem, 0x8C);
     float instance[12],delta[12];const float *correction=NULL;
     read_mtx(model+0x104,instance,12);
-    dvr_sweep_trace(G32(G32(elem,0x90),0x2C),G32(elem,0x90),model,instance);
+    dvr_sweep_trace(G32(G32(elem,0x90),0x2C),G32(elem,0x90),model,instance,G32(elem,0x94));
     if(dvr_model_incline(G32(G32(elem,0x90),0x2C),instance,delta))correction=delta;
     if (!prev || G32(prev, 0x8C) != model) {
         if (G8(model, 0x16B)) {
@@ -2349,7 +2389,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
     float m[12],delta[12];const float *correction=NULL;
     read_mtx(model+0x104,m,12);
     {uint32_t first=G32(modelres,0x40),count=G32(modelres,0x44);
-     for(uint32_t i=0;i<count&&i<4096;i++)dvr_sweep_trace(modelres,first+i*0x38,model,m);}
+     for(uint32_t i=0;i<count&&i<4096;i++)dvr_sweep_trace(modelres,first+i*0x38,model,m,0);}
     if(dvr_model_incline(modelres,m,delta))correction=delta;
     if (!G8(model, 0x16B)) {
         dvr_correct_matrix(correction,m);
@@ -2400,7 +2440,7 @@ int32_t func_002C3870(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t res) {
     }
     float m[12];
     read_mtx(obj + 0x34, m, 12);
-    dvr_sweep_trace(G32(res,8),G32(G32(res,8),0x40),obj,m);
+    dvr_sweep_trace(G32(res,8),G32(G32(res,8),0x40),obj,m,0);
     float delta[12];
     if(dvr_model_incline(G32(res,8),m,delta))dvr_correct_matrix(delta,m);
     ctx_mtx34(ctx, G8(loc, 0x1A), m);
