@@ -527,6 +527,9 @@ static int sc_create(ScRecord *s){
  * No story-conditioned record is guessed: the active game's observed
  * state can supplement those until its flag evaluator is separated. */
 static const char *sc_authored_name(int course,int type,int id){
+    /* Regular Dark tree: original unconditional grouped placements and
+     * course-common material bindings verified in both producer roles. */
+    if(type==9&&course==1&&id==111)return "TreeDark";
     if(type==9&&course==0&&id==122)return "TreeStumpLight";
     if(type==9&&course==1&&id==123)return "TreeStumpDark";
     if(type==9&&course==1&&id==546)return "TreeDark_Red";
