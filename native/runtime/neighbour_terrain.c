@@ -91,6 +91,13 @@
 #include "../render/dvr_visibility.h"
 #include "dvr_visual_trace.h"
 
+/* Decompiler-derived shadow draw translation uses ghidra_types.h, so keep
+ * the stdlib/environment parser in the native runtime translation unit. */
+int albw_dvr_visual_trace_active(void){
+    extern long g_plat_frames;
+    return dvr_visual_trace_frame(g_plat_frames);
+}
+
 /* ------------------------------------------------------------------ game symbols */
 extern char data_00709DF8[];   /* scene manager (004EECD4): +0x18 s8 course, +0x1C scene, +0x48 s8 pending */
 extern uint32_t data_00715210[]; /* sead::HeapMgr::sInstancePtr ("this" of setCurrentHeap) */

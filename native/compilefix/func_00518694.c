@@ -154,6 +154,8 @@ LAB_00518880:
     if (tr && n++ % 120 == 0) fprintf(stderr, "518694: #%u obj %#x flag150 %u sel %d\n", n, (unsigned)iVar8, *(unsigned char *)(iVar8 + 0x150), (int)uVar13);
   }
   unsigned shadow_count=0,shadow_hash=2166136261u;
+  extern int albw_dvr_visual_trace_active(void);
+  int trace_casters=albw_dvr_visual_trace_active();
   if (*(char *)(iVar8 + 0x150) != '\0') {
     iVar14 = iVar8 + 0x118;
     if (uVar13 < 2) {
@@ -197,6 +199,14 @@ LAB_00518880:
         if (*piVar16 != 0) {
           ++shadow_count;
           shadow_hash=(shadow_hash^(unsigned)(uintptr_t)piVar7)*16777619u;
+          if(trace_casters){
+            extern long g_plat_frames;
+            fprintf(stderr,"DVR_SHADOW_CASTER: f=%ld receiver=%08x pass=%u volume=%08x kind=%u listed=%u slot=%08x pos=%g,%g,%g scale=%g,%g,%g dirty=%u\n",
+                g_plat_frames,(unsigned)(uintptr_t)param_1,(unsigned)param_2,(unsigned)(uintptr_t)piVar7,
+                (unsigned)*(unsigned char *)((int)piVar7+0x18),(unsigned)*(unsigned char *)((int)piVar7+0xa1),(unsigned)*piVar16,
+                (double)*(float *)((int)piVar7+0x88),(double)*(float *)((int)piVar7+0x8c),(double)*(float *)((int)piVar7+0x90),
+                (double)*(float *)((int)piVar7+0x94),(double)*(float *)((int)piVar7+0x98),(double)*(float *)((int)piVar7+0x9c),(unsigned)*(unsigned char *)((int)piVar7+0xa0));
+          }
           /* lost 4th argument: r3 = *piVar16 (the slot just tested, EU 00518938), the model
              holder 002C3870 reads (+8 -> +0x40 first mesh) */
           (**(code **)(*piVar7 + 0x10))(piVar7,param_3,iVar18,*piVar16);

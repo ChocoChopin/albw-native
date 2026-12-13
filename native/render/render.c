@@ -41,6 +41,7 @@
 #include "spec_key.h"
 #include "texdecode.h"
 #include "texpack.h"
+#include "../runtime/dvr_visual_trace.h"
 
 /* the asynchronous texture-pack entry points (texpack.c, T2-4) are weak here: a harness that links render.c
    with stubs of texpack_active / texpack_load only still links, and then the renderer loads synchronously */
@@ -206,6 +207,39 @@ const char *render_env(RenderEnv which) {
     if (!__atomic_load_n(&g_renv_ready, __ATOMIC_ACQUIRE))
         pthread_once(&g_renv_once, renv_load);
     return (unsigned)which < RENV_COUNT ? g_renv[which] : NULL;
+}
+
+/* Keep process-only trace configuration in the host renderer, never a
+ * serialized guest static. Disabled diagnostics must not scan the Windows
+ * CRT environment for each model or caster. */
+static pthread_once_t g_visual_once=PTHREAD_ONCE_INIT;
+static int g_visual_ready,g_visual_legacy;
+static long g_visual_first=1,g_visual_last=0;
+static void visual_config_load(void){
+    const char *p=getenv("ALBW_DVR_VISUAL_FRAMES");
+    if(p&&*p){
+        char *end;
+        long first=strtol(p,&end,10);
+        if(end!=p&&first>=0&&*end==':'){
+            p=end+1;
+            long last=strtol(p,&end,10);
+            if(end!=p&&!*end&&last>=first&&last-first<120){g_visual_first=first;g_visual_last=last;}
+        }
+    }
+    const char *legacy=getenv("ALBW_DVR_SHADOW_RANGE_LEGACY");
+    g_visual_legacy=legacy&&!strcmp(legacy,"1");
+    __atomic_store_n(&g_visual_ready,1,__ATOMIC_RELEASE);
+}
+static void visual_config_ensure(void){
+    if(!__atomic_load_n(&g_visual_ready,__ATOMIC_ACQUIRE))pthread_once(&g_visual_once,visual_config_load);
+}
+int dvr_visual_trace_frame(long frame){
+    visual_config_ensure();
+    return frame>=g_visual_first&&frame<=g_visual_last;
+}
+int albw_dvr_shadow_range_legacy(void){
+    visual_config_ensure();
+    return g_visual_legacy;
 }
 
 static pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -2493,6 +2527,9 @@ static void clear_surface(Surface *s, uint32_t value, int bits) {
     /* no framebuffer (surface_alloc failed): framebuffer 0 is the window's - nothing is cleared (a capture touching
        the surface already failed: rcap_touch) */
     if (!s->fbo) { R.st.fills++; return; }
+    extern long g_plat_frames __attribute__((weak));
+    long vf=&g_plat_frames?g_plat_frames:-1;
+    int visual=dvr_visual_trace_frame(vf);
     bind_fbo(s->fbo);
     glDisable(GL_SCISSOR_TEST);
     g_frag_gl.scissor_en = false;
@@ -2502,6 +2539,8 @@ static void clear_surface(Surface *s, uint32_t value, int bits) {
         if (s->fmt == RDEPTH_D16) depth = (value & 0xFFFF) / 65535.f;
         else depth = (value & 0xFFFFFF) / 16777215.f;
         if (s->fmt == RDEPTH_D24S8) stencil = (int)(value >> 24);
+        if(visual)fprintf(stderr,"DVR_VISUAL_CLEAR: f=%ld kind=depth addr=%08lx fbo=%u size=%dx%d fmt=%d value=%08x bits=%d depth=%g stencil=%d\n",
+            vf,(unsigned long)s->addr,s->fbo,s->w,s->h,s->fmt,value,bits,(double)depth,stencil);
         glDepthMask(GL_TRUE);
         g_frag_gl.depth_write = true;
         rglStencilMask(0xFF);
@@ -2510,6 +2549,8 @@ static void clear_surface(Surface *s, uint32_t value, int bits) {
     } else {
         float c[4];
         fill_color(s->fmt, value, bits, c);
+        if(visual)fprintf(stderr,"DVR_VISUAL_CLEAR: f=%ld kind=color addr=%08lx fbo=%u size=%dx%d fmt=%d value=%08x bits=%d rgba=%g,%g,%g,%g\n",
+            vf,(unsigned long)s->addr,s->fbo,s->w,s->h,s->fmt,value,bits,(double)c[0],(double)c[1],(double)c[2],(double)c[3]);
         rglColorMask(1, 1, 1, 1);
         g_frag_gl.color_mask = 15;
         rglClearBufferfv(GL_COLOR, 0, c);
@@ -2731,6 +2772,12 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
          * it. ALBW_KEEP_AFTER_SCANOUT=1 turns this off. */
         static int keep_scanout = -1;
         if (keep_scanout < 0) keep_scanout = getenv("ALBW_KEEP_AFTER_SCANOUT") != NULL;
+        {
+            extern long g_plat_frames __attribute__((weak));
+            long vf=&g_plat_frames?g_plat_frames:-1;
+            if(dvr_visual_trace_frame(vf)&&d)fprintf(stderr,"DVR_VISUAL_TRANSFER: f=%ld eye_order=%d source=%08lx dest=%08lx source_tex=%u dest_tex=%u source_fbo=%u dest_fbo=%u copied=%d src=%g,%g,%d dst=%g,%g,%d flip=%d post_clear=%d draws=%lu\n",
+                vf,g_dvr_ui_eye,(unsigned long)s->addr,(unsigned long)t->addr,s->tex,t->tex,s->fbo,t->fbo,copied,(double)sy0f,(double)sy1f,bw,(double)dy0f,(double)dy1f,ow,flip,copied&&!keep_scanout,g_render_draws);
+        }
         if (d && copied && !keep_scanout) {
             static const float black[4] = {0, 0, 0, 0};
             bind_fbo(s->fbo);
@@ -4208,6 +4255,30 @@ static void dump_read(uint8_t **buf);
 static void dump_draw_after(const uint8_t *before, const char *kind, uint32_t count);
 static uint8_t *g_ext_before;
 
+/* Only depth-independent and blended/non-opaque top-screen draws need a
+ * detailed state receipt. The underlying native terrain submission trace
+ * supplies individual terrain ownership and effective model alpha. Keep
+ * the render trace bounded, and explicitly report overflow. */
+static void visual_overlay_trace(const char *kind,uint32_t count,int routed){
+    extern long g_plat_frames __attribute__((weak));
+    long f=&g_plat_frames?g_plat_frames:-1;
+    if(!dvr_visual_trace_frame(f)||!R.cur_c||R.cur_c->addr!=0x1f000080u||
+       R.cur_c->w!=240||R.cur_c->h!=400||R.vp[0]||R.vp[1]||R.vp[2]!=240||R.vp[3]!=400)return;
+    const RFragState *s=&R.frag;
+    if(R.prog_id==RPROG_H3D_DEFAULT&&s->depth_test&&s->depth_write&&
+       (!s->blend_enable||(s->src_rgb==1&&s->dst_rgb==0)))return;
+    static long last=-1;static unsigned n;
+    if(last!=f){last=f;n=0;}
+    if(n++>=512){if(n==513)fprintf(stderr,"DVR_VISUAL_OVERLAY_OVERFLOW: f=%ld limit=512\n",f);return;}
+    fprintf(stderr,"DVR_VISUAL_OVERLAY: f=%ld ordinal=%u eye_order=%d kind=%s count=%u routed=%d target=%08lx fbo=%u program=%d/%d depth=%u/%u/%u blend=%u/%u/%u/%u/%u/%u/%u rgba=%u,%u,%u,%u alpha=%u/%u/%u stencil=%u/%u/%u mask=%u tex=%x/%08lx/%08lx/%08lx h3d_alpha=%g tev0=%u,%u,%u,%u tev5=%u,%u,%u,%u\n",
+        f,n-1,g_dvr_ui_eye,kind,count,routed,(unsigned long)R.cur_c->addr,R.cur_fbo,R.prog_id,R.prog_variant,
+        s->depth_test,s->depth_write,s->depth_func,s->blend_enable,s->eq_rgb,s->eq_a,s->src_rgb,s->dst_rgb,s->src_a,s->dst_a,
+        s->blend_color[0],s->blend_color[1],s->blend_color[2],s->blend_color[3],s->alpha_test,s->alpha_func,s->alpha_ref,
+        s->stencil_test,s->stencil_func,s->stencil_ref,s->color_mask,R.tex_enable,(unsigned long)R.unit[0].addr,(unsigned long)R.unit[1].addr,(unsigned long)R.unit[2].addr,
+        (double)R.vsf[21*4+3],R.tev.stage[0].konst[0],R.tev.stage[0].konst[1],R.tev.stage[0].konst[2],R.tev.stage[0].konst[3],
+        R.tev.stage[5].konst[0],R.tev.stage[5].konst[1],R.tev.stage[5].konst[2],R.tev.stage[5].konst[3]);
+}
+
 int render_draw_bind(void) {
     /* External callers (h3d.c ibuf_upload/vtx_upload) may have already changed the bound VAO
      * (leaving VAO 0 bound) before calling render_draw_bind; invalidate BEFORE early returns too. */
@@ -4271,6 +4342,7 @@ int render_draw_bind(void) {
     for (int i = 0; i < 3; i++) bind_unit(i);
     g_cap_units_on = false;
     if (cap) rcap_draw_state(p, INTERP_DRAW_EXT);   /* completed by render_cap_ext_draw */
+    visual_overlay_trace("ext_bind",0,0);
     if (dumping()) { g_ext_before = NULL; dump_read(&g_ext_before); }
     g_in_ext_draw = true;
     /* External drawer (h3d.c) binds its own VAO and writes global generic vertex attributes 0..11. */
@@ -5293,6 +5365,7 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
         uint8_t *before = NULL;
         bool dmp = dumping();
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
+        visual_overlay_trace("arrays",count,routed);
         glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
         if(dvr_panel_restore_draw(routed)){
             glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
@@ -5376,6 +5449,7 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         uint8_t *before = NULL;
         bool dmp = dumping();
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
+        visual_overlay_trace("indexed",count,routed);
         rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                   (const void *)(uintptr_t)o, -(GLint)mn);
         if(dvr_panel_restore_draw(routed)){

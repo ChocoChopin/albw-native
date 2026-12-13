@@ -131,6 +131,7 @@ static void dvr_spatial_probe(uint64_t present) {
     }
 }
 #include "../runtime/runtime.h"
+#include "../runtime/dvr_visual_capture.h"
 #include "../include/gptr.h" /* ALBW_GP: game pointer words (x86-64 low-4GB build) */
 #include "gfx_early.h"       /* render-then-present helpers (sdk/render_early.c) */
 
@@ -2422,6 +2423,10 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
             render_dvr_display_image(mem[1], &tex[1], &w[1], &h[1]) &&
             tex[0] != tex[1] && w[0] == w[1] && h[0] == h[1];
         if (ok) ++paired; else ++missing;
+        {
+            extern long g_plat_frames;
+            dvr_visual_capture_pair(g_plat_frames,frames,ok,top_dbuf_id,right_dbuf_id,serial,tex,w,h,render_dvr_dump_rgba);
+        }
         if (capture_pair) {
             unsigned replay[2]={0,0}; InterpFallback why=INTERP_FB_NO_OUTPUT;
             int sealed=ok && interp_submission_seal_pair((uintptr_t)mem[0],(uintptr_t)mem[1]);
