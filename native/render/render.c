@@ -4281,6 +4281,24 @@ void render_draw_behind(float units) {
     R.frag_dirty = true;
 }
 
+/* Opt-in compatibility experiment: keep original depth, alpha test,
+ * texture and shader state. Never affect HUD, offscreen or shadow targets.
+ * The producer tag is restricted to audited full-detail field tree meshes. */
+int render_dvr_tree_twosided_allowed(void){
+    static int enabled=-1;
+    if(enabled<0){
+        const char *vr=getenv("ALBW_DVR_VR"),*e=getenv("ALBW_DVR_TREE_TWOSIDED");
+        enabled=vr&&*vr&&strcmp(vr,"0")&&e&&!strcmp(e,"1");
+    }
+    return enabled&&R.prog_id==RPROG_H3D_DEFAULT&&R.cur_c&&
+        R.cur_c->addr==0x1f000080u&&R.cur_c->w==240&&R.cur_c->h==400&&
+        R.vp[0]==0&&R.vp[1]==0&&R.vp[2]==240&&R.vp[3]==400&&
+        R.frag.cull==2&&R.frag.depth_test&&R.frag.depth_write&&
+        !R.frag.logic_enable&&R.frag.color_mask==15&&
+        (!R.frag.blend_enable||(R.frag.eq_rgb==0&&R.frag.eq_a==0&&
+          R.frag.src_rgb==1&&R.frag.dst_rgb==0&&R.frag.src_a==1&&R.frag.dst_a==0));
+}
+
 /* Only approve extension of the two original fog effects, with their
  * exact native material/optical state. This function NEVER changes a
  * uniform, transform, texture, blend, depth, or viewport. */
