@@ -37,6 +37,10 @@ enum {
     H3D_DVR_FOG_TAG, /* load-time prefix only; consumed by the BCH decoder */
 };
 
+/* H3D_VTX flags: identity of an audited full-detail field foliage layout.
+ * Independent of H3D_DRAW flags; does not change ROp or saved layouts. */
+#define H3D_VTX_DVR_FOLIAGE 0x10u
+
 /* DefaultShader variant number = skin | light << 3 | program << 5 */
 enum { H3D_SKIN_ANY = 0, H3D_SKIN_RS = 1, H3D_SKIN_SS = 2, H3D_SKIN_S2 = 3, H3D_SKIN_U2 = 4 };
 enum { H3D_LIGHT_ANY = 0, H3D_LIGHT_NL = 1, H3D_LIGHT_HS = 2 };
