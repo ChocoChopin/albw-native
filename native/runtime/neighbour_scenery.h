@@ -271,6 +271,50 @@ static uint8_t *sc_read_archive(const char *archive,const char *name,size_t *siz
     free(arc);
     return out;
 }
+/* Exact original BCH copies with all material textures embedded.
+ * The scenery owner is a spatial tile, not necessarily the archive which
+ * supplied the native actor. If the normal owner/common lookup fails,
+ * these audited original resources can preserve an already observed tree
+ * without inventing an asset or borrowing a different color variant.
+ * Ordinary green and apple trees have external textures and are excluded.
+ * See tools/dvr_tree_resource_audit.py. */
+typedef struct {
+    const char *name,*archive;
+    int course;
+    size_t bytes;
+    uint64_t fingerprint;
+} ScTreeFallback;
+static const ScTreeFallback sc_tree_fallbacks[]={
+    {"TreeStumpDark","FieldDark1",1,15348,UINT64_C(0x6d0d7e5846752a46)},
+    {"TreeDark_Red","FieldDark11",1,93792,UINT64_C(0x15c861361b4270f8)},
+    {"TreeDark_Yellow","FieldDark20",1,93792,UINT64_C(0x8319b6635eac1006)},
+    {"TreeStumpLight","FieldLight1",0,23740,UINT64_C(0x74a29fe4bce8b420)},
+    {"TreeLight_Yellow","FieldLight20",0,90120,UINT64_C(0xf7ab93369dafd7fc)}
+};
+static uint8_t *sc_read_tree_fallback(const char *name,int area,size_t *size){
+    if(!g_sc_tree_compat||area<0||area>=NT_SLOTS)return NULL;
+    for(unsigned i=0;i<sizeof sc_tree_fallbacks/sizeof *sc_tree_fallbacks;i++){
+        const ScTreeFallback *r=sc_tree_fallbacks+i;
+        if(r->course!=field_areas[area].course||strcmp(r->name,name)||
+           !strcmp(r->archive,field_areas[area].archive))continue;
+        size_t n=0;
+        uint8_t *bch=sc_read_archive(r->archive,name,&n);
+        if(!bch)return NULL;
+        uint64_t h=UINT64_C(14695981039346656037);
+        if(n==r->bytes)for(size_t j=0;j<n;j++)h=(h^bch[j])*UINT64_C(1099511628211);
+        if(n!=r->bytes||h!=r->fingerprint){
+            fprintf(stderr,"DVR_SCENERY_TREE_RESOURCE_REJECT: area=%s model=%s archive=%s\n",
+                    field_areas[area].archive,name,r->archive);
+            free(bch);
+            return NULL;
+        }
+        *size=n;
+        fprintf(stderr,"DVR_SCENERY_TREE_RESOURCE: area=%s model=%s archive=%s bytes=%zu\n",
+                field_areas[area].archive,name,r->archive,n);
+        return bch;
+    }
+    return NULL;
+}
 static int sc_common(int kind){
     const char *n=sc_names[kind];
     return !strncmp(n,"Grass",5)||!strncmp(n,"Rock",4);
@@ -286,6 +330,7 @@ static uint32_t sc_resource(const ScRecord *s){
     const char *name=sc_names[s->kind];
     uint8_t *bch=sc_read_archive(area<0?"ActorCommon":field_areas[area].archive,name,&n);
     if(!bch&&area>=0)bch=sc_read_archive("ActorCommon",name,&n);
+    if(!bch)bch=sc_read_tree_fallback(name,area,&n);
     if(!bch||!n||n>2u*1024*1024){
         free(bch);
         g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,area,0,0};
