@@ -17,6 +17,7 @@
 #include "bch.h"
 #include "texdecode.h"
 #include "dvr_replay_range.h"
+#include "dvr_replay_compare.h"
 #include "dvr_cpu_prep_kernels.inc"
 
 enum { MAX_JOBS=8192, MAX_THREADS=4, RAW_CAP=64*1024*1024,
@@ -294,8 +295,9 @@ static void attr_census_selftest(void){
 static struct {
     DvrReplayRangeCache cache;
     uint64_t generation, requests_bytes;
+    uint64_t compare_requested,compare_union,compare_spans,compare_intervals;
     uint8_t *stage[2];
-    size_t len[2], cap[2], submeshes, skipped;
+    size_t len[2], cap[2], submeshes, skipped, compare_meshes, compare_skipped;
 } geometry;
 static int64_t geometry_append(void *ctx,uint32_t kind,const void *p,size_t n){
     (void)ctx;
@@ -314,7 +316,7 @@ static int64_t geometry_append(void *ctx,uint32_t kind,const void *p,size_t n){
     geometry.len[k]=at+n;
     return (int64_t)at;
 }
-static void geometry_stage(uint32_t kind,uint64_t generation,const void *p,
+static size_t geometry_stage(uint32_t kind,uint64_t generation,const void *p,
                            size_t size,size_t off,size_t n){
     unsigned k=kind-1;
     int64_t pos=dvr_replay_range_stage(&geometry.cache,kind,generation,p,size,off,n,
@@ -323,6 +325,40 @@ static void geometry_stage(uint32_t kind,uint64_t generation,const void *p,
             !memcmp(geometry.stage[k]+pos,(const uint8_t *)p+off,n),
             "geometry exact staged bytes");
     geometry.requests_bytes+=n;
+    return (size_t)pos;
+}
+static void geometry_compare(const BchMesh *m,size_t source_size,size_t source_off,
+                             size_t stage_off,uint32_t extent){
+    /* Last assignment per register matches normalized H3D attribute capture.
+     * Compare the exact full interleaved spans, including intervening bytes,
+     * as ip_temporal_geometry does, without inventing a sparse comparison. */
+    const BchAttrib *reg[DVR_COMPARE_SPANS]={0};
+    for(int i=0;i<m->attr_count;i++)if(m->attrs[i].semantic<DVR_COMPARE_SPANS)
+        reg[m->attrs[i].semantic]=&m->attrs[i];
+    static const unsigned widths[]={1,1,2,4};
+    DvrReplayCompareSpan span[DVR_COMPARE_SPANS];unsigned n=0;
+    for(unsigned i=0;i<DVR_COMPARE_SPANS;i++){
+        const BchAttrib *a=reg[i];if(!a||a->fixed)continue;
+        if(a->type>3||!a->components||a->components>4||
+           a->offset+(unsigned)a->components*widths[a->type]>m->stride||
+           source_off+a->offset>UINT32_MAX||stage_off+a->offset>UINT32_MAX){
+            geometry.compare_skipped++;return;
+        }
+        size_t len=(size_t)extent*m->stride+a->components*widths[a->type];
+        span[n++]=(DvrReplayCompareSpan){(uint32_t)(source_off+a->offset),
+                                        (uint32_t)(stage_off+a->offset),len};
+    }
+    for(unsigned i=0;i<n;i++){
+        DvrReplayCompareSpan s=span[i];
+        require(s.a<=source_size&&s.length<=source_size-s.a&&s.b<=geometry.len[0]&&
+                s.length<=geometry.len[0]-s.b&&
+                !memcmp(m->vertices+s.a,geometry.stage[0]+s.b,s.length),"direct real attribute span");
+    }
+    DvrReplayCompareStats st;
+    require(dvr_replay_compare_ranges(m->vertices,source_size,geometry.stage[0],geometry.len[0],span,n,&st),
+            "union real attribute span");
+    geometry.compare_requested+=st.requested;geometry.compare_union+=st.compared;
+    geometry.compare_spans+=n;geometry.compare_intervals+=st.intervals;geometry.compare_meshes++;
 }
 static void geometry_mesh(const BchFile *b,const BchMesh *m){
     uint64_t vertex_size=(uint64_t)m->vertex_count*m->stride;
@@ -354,9 +390,9 @@ static void geometry_mesh(const BchFile *b,const BchMesh *m){
         }
         if(mx>=m->vertex_count){if(!eye)geometry.skipped++;continue;}
         size_t off=(size_t)mn*m->stride,len=(size_t)(mx-mn+1)*m->stride;
-        geometry_stage(DVR_RANGE_VERTEX,vg,m->vertices,(size_t)vertex_size,off,len);
+        size_t pos=geometry_stage(DVR_RANGE_VERTEX,vg,m->vertices,(size_t)vertex_size,off,len);
         geometry_stage(DVR_RANGE_INDEX,ig0+(uint64_t)q+1,sm->indices,(size_t)n,0,(size_t)n);
-        if(!eye)geometry.submeshes++;
+        if(!eye){geometry.submeshes++;geometry_compare(m,(size_t)vertex_size,off,pos,mx-mn);}
     }
 }
 static void load_bch(Input *s,const uint8_t *p,size_t n){
@@ -491,6 +527,13 @@ static void fixture(const char *rom,int bench){
            " staged_vertex_bytes=%zu staged_index_bytes=%zu\n",geometry.submeshes,geometry.skipped,
            geometry.cache.requests,geometry.cache.hits,geometry.cache.bypasses,geometry.requests_bytes,
            geometry.cache.copied_bytes,geometry.cache.reused_bytes,geometry.len[0],geometry.len[1]);
+    require(geometry.compare_meshes+geometry.compare_skipped==geometry.submeshes&&
+            geometry.compare_requested>=geometry.compare_union&&geometry.compare_meshes,
+            "real attribute compare accounting");
+    printf("static_attribute_compare PASS submeshes=%zu skipped=%zu spans=%" PRIu64
+           " union_intervals=%" PRIu64 " direct_bytes=%" PRIu64 " union_bytes=%" PRIu64 "\n",
+           geometry.compare_meshes,geometry.compare_skipped,geometry.compare_spans,
+           geometry.compare_intervals,geometry.compare_requested,geometry.compare_union);
     free(geometry.stage[0]);free(geometry.stage[1]);
     Output a,b;output_init(&a,&src);output_init(&b,&src);
     Pool p2,p4;pool_init(&p2,2);pool_init(&p4,4);
