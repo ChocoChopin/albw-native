@@ -78,7 +78,7 @@ def load_components(path, tiles):
             # for printing. In particular, do not reclassify edge ties.
             own=tail[7]=="1"
             fingerprints={"fine":tail[8],"coarse":tail[9]}
-            assert all(re.fullmatch(r"[0-9a-fA-F]{16}",v) for v in fingerprints.values())
+            assert all(re.fullmatch(r"(?:[0-9a-fA-F]{16}|[0-9a-fA-F]{64})",v) for v in fingerprints.values())
         records.append(dict(area=name,course=tile["course"],asset=asset,model=model,
                             mesh=int(mesh),material=material,group=int(group),
                             lo=world_lo,hi=world_hi,center=center,
