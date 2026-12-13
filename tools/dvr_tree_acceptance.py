@@ -16,6 +16,15 @@ KINDS = {(0, 122): ("TreeStumpLight", 7), (0, 251): ("TreeLight_Yellow", 3),
          (1, 123): ("TreeStumpDark", 11), (1, 545): ("TreeDark_Yellow", 3),
          (1, 546): ("TreeDark_Red", 4)}
 REGULAR = {"TreeLight": "TreeLight", "TreeDark": "TreeDark", "TreeApple": "TreeLight"}
+# Original fld_o/u_Common texture objects: all three unit command blobs
+# agree on these dimensions/formats. Packed size matches H3D_TEXADDR.
+ORIGINAL_TEXTURE_LAYOUT = {
+    "shadow": (32 | (64 << 16), 12),
+    "TreeLight": (128 | (256 << 16), 13),
+    "TreeDark": (128 | (256 << 16), 13),
+    "TreeLight_nrm": (128 | (256 << 16), 12),
+    "TreeDark_nrm": (128 | (256 << 16), 12),
+}
 PAIRS = {(0, 1), (1, 0)}
 EPS = .001
 
@@ -239,7 +248,10 @@ def texture_audit(result, guest):
         # override its stale cache. Never accept an unresolved later CALL.
         effective = texture_payload(r,"unit_" if number(r,"unit_blob") else "")
         source = texture_payload(bound)
-        if source is None or effective != source:
+        if source is None or source[1:] != ORIGINAL_TEXTURE_LAYOUT[wanted]:
+            errors.append("bound texture dimensions/format differ from the original common BCH: " + line)
+            continue
+        if effective != source:
             errors.append("effective producer texture differs from source texture: " + line)
             continue
         samples += 1
