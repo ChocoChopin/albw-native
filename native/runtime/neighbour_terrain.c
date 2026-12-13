@@ -90,6 +90,7 @@
 #include "field_areas.h"
 #include "../render/dvr_visibility.h"
 #include "dvr_visual_trace.h"
+#include "dvr_terrain_light.h"
 
 /* Decompiler-derived shadow draw translation uses ghidra_types.h, so keep
  * the stdlib/environment parser in the native runtime translation unit. */
@@ -161,6 +162,7 @@ static uint32_t g_native_submit_owner[NT_SLOTS],g_native_previous_owner[NT_SLOTS
 static uint32_t g_resident_complete[NT_SLOTS];
 static int g_nt_coverage_probe;
 static int g_nt_light_course=-1,g_nt_light_id=-1;
+static DvrTerrainLight g_nt_submit_light={-1,-1,-1,0};
 
 static uint32_t g_low_models[256];
 static unsigned g_low_count;
@@ -825,15 +827,16 @@ static void nt_refresh_ownership(void){
 /* Use the native environment binding routine (004CE804). It adds each
  * authored material's own light-set offset, rather than replacing the
  * authored diffuse/ambient/texture colours. No invented brightness gain. */
-static void nt_sync_light(NtSlot *slot){
-    if(g_full_course<0||g_nt_light_id<0||slot->area<0||!slot->model)return;
+static int nt_sync_light(NtSlot *slot){
+    if(g_full_course<0||g_nt_light_id<0||slot->area<0||!slot->model)return 0;
     char *m=GPTR_TO(char,slot->model);
     int old=RF(m,0x15c,int32_t);
-    if(old==g_nt_light_id)return;
-    if(env_int("ALBW_DVR_WORLD_LIGHT",1)==0)return;
+    if(old==g_nt_light_id)return 0;
+    if(env_int("ALBW_DVR_WORLD_LIGHT",1)==0)return 0;
     func_004CE804((int)slot->model,g_nt_light_id,0,0,0.f);
     fprintf(stderr,"DVR_WORLD_LIGHT_BIND: f=%ld area=%s old=%d new=%d\n",
             g_plat_frames,field_areas[slot->area].archive,old,RF(m,0x15c,int32_t));
+    return RF(m,0x15c,int32_t)==g_nt_light_id;
 }
 int albw_neighbour_skip_low(uint32_t model){
     if(g_full_course<0||!g_ownership_ready||!model)return 0;
@@ -887,11 +890,14 @@ int albw_neighbour_local_bounds(float box[6]){
 
 void albw_neighbour_begin_submission(const void *packet,int count,int cap){
     if(g_full_course<0)return;
+    char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
+    int course=sm?RF(sm,SM_COURSE,int8_t):-1;
+    int scene=sm?RF(sm,SM_SCENE,int32_t):-1;
+    g_nt_submit_light=dvr_terrain_light_begin(course==g_full_course?course:-1,scene);
     memset(g_native_submit_owner,0,sizeof g_native_submit_owner);
     memset(g_resident_complete,0,sizeof g_resident_complete);
     g_nt_coverage_probe=g_plat_frames%600==0;
     if(dvr_visual_trace_frame(g_plat_frames)){
-        char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
         const float *p=albw_debug_player_pos();
         fprintf(stderr,"DVR_WORLD_VISUAL_FRAME: f=%ld course=%d scene=%d pending=%d env=%d pos=%g,%g,%g count=%d cap=%d\n",
             g_plat_frames,g_full_course,sm?RF(sm,SM_SCENE,int32_t):-1,sm?(int)RF(sm,SM_PENDING,int8_t):-1,g_nt_light_id,
@@ -930,6 +936,13 @@ void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int 
     for(int a=0;a<NT_SLOTS;a++){
         const FieldArea *fa=field_areas+a;
         if(fa->course!=g_full_course||strcmp(name,fa->model)||!nt_same_centre(m,fa))continue;
+        /* Native transition code can rebind all resident materials AFTER
+         * the frame hook. At f3660 (Light11->10) all 37 became env12 even
+         * though the actual incoming terrain submitted env15. Nominate
+         * only enabled, complete native current-area submissions; never
+         * select a low-detail, resident, outgoing or rejected model. */
+        if(!optical_rejected&&RF(m,0x30,uint8_t))
+            dvr_terrain_light_note(&g_nt_submit_light,fa->course,fa->scene,RF(m,0x15c,int32_t));
         /* 00582014 applies the room's transition fade to model+0x154,
          * even when every native mesh is submitted. A translucent native
          * tile is not complete pixel coverage: hiding its resident
@@ -956,6 +969,17 @@ void albw_neighbour_note_native_submission(uint32_t model,int added){
 void albw_neighbour_finish_native_submission(void){
     if(g_full_course<0)return;
     sc_finish();
+    char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
+    int late=sm?dvr_terrain_light_resolve(&g_nt_submit_light,RF(sm,SM_COURSE,int8_t),
+                RF(sm,SM_SCENE,int32_t),RF(sm,SM_PENDING,int8_t)):-1;
+    int late_rebound=0;
+    if(late>=0&&g_nt_submit_light.course==g_full_course){
+        if(late!=g_nt_light_id){
+            fprintf(stderr,"DVR_WORLD_LIGHT_SUBMISSION: f=%ld course=%d scene=%d native_environment=%d previous=%d\n",
+                    g_plat_frames,g_full_course,g_nt_submit_light.scene,late,g_nt_light_id);
+            g_nt_light_id=late;g_nt_light_course=g_full_course;
+        }
+    }else late=-1;
     for(int a=0;a<NT_SLOTS;a++){
         uint32_t owner=g_native_submit_owner[a];
         if(!owner)g_native_ready_frames[a]=0;
@@ -967,6 +991,11 @@ void albw_neighbour_finish_native_submission(void){
     for(int i=0;i<NT_SLOTS;i++){
         NtSlot *slot=&g_slot[i];
         if(slot->area<0||!slot->model)continue;
+        /* The resident pass has not built any draw elements yet. Correct
+         * only our own model's material binding, using the native routine
+         * that preserves its authored per-material light offsets. */
+        if(late>=0&&field_areas[slot->area].course==g_full_course)
+            late_rebound+=nt_sync_light(slot);
         int covered=g_native_covered[slot->area];
         if(covered!=slot->hidden)
             fprintf(stderr,"DVR_WORLD_HANDOFF: f=%ld area=%s owner=%08x native=%d\n",
@@ -979,6 +1008,9 @@ void albw_neighbour_finish_native_submission(void){
          * The render-task selector below omits the current covered copy. */
         RF(GPTR_TO(char,slot->model),M_FLAGS,uint32_t)&=~(uint32_t)M_FLAG_HIDDEN;
     }
+    if(late_rebound)
+        fprintf(stderr,"DVR_WORLD_LIGHT_LATE: f=%ld course=%d scene=%d environment=%d rebound=%d\n",
+                g_plat_frames,g_full_course,g_nt_submit_light.scene,late,late_rebound);
 }
 
 void albw_neighbour_note_resident_submission(uint32_t model,int added){

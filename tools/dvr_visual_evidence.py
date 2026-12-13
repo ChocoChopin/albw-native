@@ -118,6 +118,9 @@ TARGET = re.compile(r'^DVR_SWEEP_DRAW: f=3600 model=(Danpei|PriestGirl) mesh=(\d
 GATE = re.compile(r'^DVR_SHADOW_GATE_STATE: f=3600 actor=([0-9a-f]+) model=([0-9a-f]+) '
                   r'shadow=([0-9a-f]+) volume=([0-9a-f]+) room=(-?\d+) native=(\d+) render=(\d+) '
                   r'transition=(\d+) held=(\d+) listed=(\d+) hide=([^ ]+) native_cull=(\d+) pos=([^ ]+)$')
+TRANSFER = re.compile(r'^DVR_VISUAL_TRANSFER: f=3600 eye_order=(\d+) source=([0-9a-f]+) dest=([0-9a-f]+) '
+                      r'source_tex=(\d+) dest_tex=(\d+) source_fbo=(\d+) dest_fbo=(\d+) copied=(\d+) '
+                      r'src=([^,]+),([^,]+),(\d+) dst=([^,]+),([^,]+),(\d+) flip=(\d+) post_clear=(\d+) draws=(\d+)$')
 
 
 def shadow_receipts(log):
@@ -143,19 +146,45 @@ def shadow_receipts(log):
         geometry[name,mesh,material,pos,up]+=1
     if not geometry:errors.append('target actor geometry not observed')
     # Guest addresses only correlate within a run; they are not A/B keys.
-    caster_draws=collections.Counter()
+    caster_draws=collections.Counter();caster_receivers=collections.defaultdict(set)
     for line in lines:
         if line.startswith('DVR_SHADOW_CASTER: f=3600 '):
             m=re.search(r'\bvolume=([0-9a-f]+)\b',line)
-            if m:caster_draws[int(m[1],16)]+=1
+            if m:
+                volume=int(m[1],16);caster_draws[volume]+=1
+                receiver=re.search(r'\breceiver=([0-9a-f]+)\b',line)
+                if receiver:caster_receivers[volume].add(receiver[1])
     gates=[]
     for line in lines:
         m=GATE.fullmatch(line)
         if not m or int(m[2],16) not in target_models:continue
         gates.append(dict(names=sorted(target_models[int(m[2],16)]),model=m[2],volume=m[4],
                           native=int(m[6]),render=int(m[7]),held=int(m[9]),listed=int(m[10]),
-                          hide=m[11],position=m[13],caster_draws=caster_draws[int(m[4],16)]))
+                          hide=m[11],position=m[13],caster_draws=caster_draws[int(m[4],16)],
+                          caster_receivers=sorted(caster_receivers[int(m[4],16)])))
     return rasters,targets,raster,geometry,gates,errors
+
+
+def shadow_transfer_extents(log,pair,raster):
+    """Match the actual transferred textures; logical dump and physical
+    GL viewport differ in widescreen. Do not equate their dimensions."""
+    matches={};errors=[]
+    for line in log.splitlines():
+        m=TRANSFER.fullmatch(line)
+        if not m:continue
+        eye=int(m[1])
+        if eye not in (0,1) or int(m[5])!=pair[7+eye]:continue
+        if eye in matches:errors.append(f'eye {eye}: duplicate display transfer');continue
+        src=(float(m[9]),float(m[10]),int(m[11]))
+        dst=(float(m[12]),float(m[13]),int(m[14]))
+        extent=src[2]*(src[1]-src[0])
+        if not (m[8]=='1' and src[0]==dst[0]==0 and src[1]>0 and
+                src==dst and extent>0 and any(r['ordinal']==eye and r['pixels']==extent for r in raster)):
+            errors.append(f'eye {eye}: receiver extent does not match actual physical transfer')
+        matches[eye]=dict(logical_dump=[pair[9],pair[10]],physical_source=[src[2],src[1]-src[0]],
+                          physical_destination=[dst[2],dst[1]-dst[0]],texture=int(m[5]))
+    if set(matches)!={0,1}:errors.append('missing matched physical display transfers')
+    return matches,errors
 
 
 def compare_shadow(candidate,legacy):
@@ -175,41 +204,70 @@ def compare_shadow(candidate,legacy):
         av=a.get('visual_options',{}).get(key);bv=b.get('visual_options',{}).get(key)
         if av is None or av!=bv:errors.append(f'unmatched {key}')
     rasters={};targets={};raster_values={};geometry={};gates={};pair_receipts={}
+    extents={};single_dump_frames={}
     for name,p in (('candidate',candidate),('legacy',legacy)):
         log=(p/'visual-trace.txt').read_text(encoding='utf-8',errors='replace')
         rasters[name],targets[name],raster_values[name],geometry[name],gates[name],err=shadow_receipts(log)
         errors.extend(f'{name}: {e}' for e in err)
-        pair_receipts[name]=[tuple(map(int,m.groups())) for line in log.splitlines()
-                             if (m:=PAIR.fullmatch(line)) and int(m[1])==3600]
+        all_pairs=[tuple(map(int,m.groups())) for line in log.splitlines() if (m:=PAIR.fullmatch(line))]
+        pair_receipts[name]=[r for r in all_pairs if r[0]==3600]
         if 'DVR_VISUAL_PAIR:' in log:
             sequence=analyze(p,log,3599,3601)
-            if not (len(pair_receipts[name])==1 and pair_receipts[name][0][1]==3601 and
+            if not (len(pair_receipts[name])==1 and
                     sequence['capture_complete'] and
                     (a if name=='candidate' else b).get('visual_capture',{}).get('capture_complete')):
-                errors.append(f'{name}: missing or invalid exact f3600/pair3601 capture')
+                errors.append(f'{name}: missing or invalid exact f3600 capture')
+            else:
+                extents[name],err=shadow_transfer_extents(log,pair_receipts[name][0],raster_values[name])
+                errors.extend(f'{name}: {e}' for e in err)
+            # The harness's single dump is nominated by submission ID
+            # (3601), which need not equal guest frame 3600. Cross-check
+            # it against its own observed frame, never an assumed offset.
+            dumps=[r[0] for r in all_pairs if r[1]==3601]
+            if len(dumps)==1:single_dump_frames[name]=dumps[0]
     if geometry['candidate']!=geometry['legacy']:errors.append('target actor mesh, pose or draw multiplicity differs')
     if bool(pair_receipts['candidate'])!=bool(pair_receipts['legacy']):errors.append('unmatched pair capture lineage')
+    exact=all(pair_receipts.values())
+    if exact and pair_receipts['candidate'][0][1]!=pair_receipts['legacy'][0][1]:
+        errors.append('unmatched observed submission ID for guest frame 3600')
     eyes={}
     for eye in ('left','right'):
         try:
-            aw,ah,ar=pam(candidate/f'dvr-native-{eye}.pam');bw,bh,br=pam(legacy/f'dvr-native-{eye}.pam')
+            filename=f'dvr-visual-00003600-{eye}.pam' if exact else f'dvr-native-{eye}.pam'
+            aw,ah,ar=pam(candidate/filename);bw,bh,br=pam(legacy/filename)
             if (aw,ah)!=(bw,bh):raise ValueError('different dimensions')
             for name,p,raw in (('candidate',candidate,ar),('legacy',legacy,br)):
-                if any(r['pixels']!=aw*ah for r in raster_values[name]):
-                    errors.append(f'{name}: raster extent differs from native pair')
-                if pair_receipts[name] and pam(p/f'dvr-visual-00003600-{eye}.pam')!=(aw,ah,raw):
-                    errors.append(f'{name} {eye}: single dump differs from exact f3600 image')
+                if not exact and any(r['pixels']!=aw*ah for r in raster_values[name]):
+                    errors.append(f'{name}: single-pair raster extent differs and no transfer lineage is available')
+                if name in single_dump_frames and pam(p/f'dvr-visual-{single_dump_frames[name]:08d}-{eye}.pam')!=pam(p/f'dvr-native-{eye}.pam'):
+                    errors.append(f'{name} {eye}: single dump differs from its observed submission')
             darkened=[]
             for i in range(0,len(ar),4):
                 if sum(br[i:i+3])-sum(ar[i:i+3])>=24:darkened.append(i//4)
             box=[min(i%aw for i in darkened),min(i//aw for i in darkened),max(i%aw for i in darkened),max(i//aw for i in darkened)] if darkened else None
             eyes[eye]=dict(change(ar,br),darkened_pixels=len(darkened),darkened_bbox=box,
-                           candidate_sha256=hashlib.sha256(ar).hexdigest(),legacy_sha256=hashlib.sha256(br).hexdigest())
+                           candidate_sha256=hashlib.sha256(ar).hexdigest(),legacy_sha256=hashlib.sha256(br).hexdigest(),
+                           candidate_image=metrics(ar,None),legacy_image=metrics(br,None))
         except (ValueError,OSError,KeyError) as exc:errors.append(f'{eye}: {exc}')
+    retained=[]
+    for c in gates['candidate']:
+        for l in gates['legacy']:
+            if (c['names'],c['position'],c['hide'])!=(l['names'],l['position'],l['hide']):continue
+            if c['native']==l['native']==0 and c['render']==l['render']==1 and c['hide']=='0/0/0' and (
+                c['held']==c['listed']==1 and len(c['caster_receivers'])>=2 and
+                l['held']==l['listed']==l['caster_draws']==0):
+                retained.append(dict(names=c['names'],position=c['position'],candidate=c,legacy=l))
+    raster_positive=exact and len(raster_values['candidate'])==2 and all(
+        r['before']>0 and r['changed']>0 for r in raster_values['candidate'])
+    darkening_both=len(eyes)==2 and all(e['darkened_pixels']>0 for e in eyes.values())
     return dict(comparison_complete=not errors,errors=errors,raster_receipts=rasters,raster_values=raster_values,
                 target_draws=targets,target_gate_states=gates,
-                capture_lineage='exact consecutive pair' if all(pair_receipts.values()) else 'single-pair diagnostic only',
-                eyes=eyes,visual_acceptance='manual inspection of the actor ground-contact shadow required')
+                matched_range_retention=retained,exact_pair_receipts=pair_receipts,
+                transfer_extents=extents,single_dump_frames=single_dump_frames,
+                capture_lineage='exact consecutive pair' if exact else 'single-pair diagnostic only',
+                raster_positive_both=bool(raster_positive),darkening_both=darkening_both,
+                eyes=eyes,visual_acceptance=('manual inspection of actor ground-contact shadow required'
+                    if not errors and retained and raster_positive and darkening_both else 'not established'))
 
 
 def self_test():
@@ -256,19 +314,30 @@ def self_test():
             r['visual_capture']={'capture_complete':True};(p/'result.json').write_text(json.dumps(r))
             rows=[trace.read_text()]
             for i,f in enumerate((3599,3600,3601)):
-                rows.append(f'DVR_VISUAL_PAIR: f={f} pair={f+1} valid=1 ids=1/4 serial={3*i+1}/{3*i+2} tex=6/7 size=2x1 dump=1/1\n')
+                rows.append(f'DVR_VISUAL_PAIR: f={f} pair={f} valid=1 ids=1/4 serial={3*i+1}/{3*i+2} tex=6/7 size=2x1 dump=1/1\n')
                 for eye in ('left','right'):
                     (p/f'dvr-visual-{f:08d}-{eye}.pam').write_bytes((p/f'dvr-native-{eye}.pam').read_bytes())
-            rows.append('DVR_SHADOW_GATE_STATE: f=3600 actor=1111 model=1234 shadow=2222 volume=3333 room=0 native=0 render=1 transition=0 held=1 listed=1 hide=0/0/0 native_cull=1 pos=-8.6023,0,-56.5460\n')
-            rows.append('DVR_SHADOW_CASTER: f=3600 receiver=4444 pass=0 volume=3333 kind=0 listed=1 slot=5555 pos=0,0,0 scale=1,1,1 dirty=0\n')
-            trace.write_text(''.join(rows))
+            for eye in (0,1):
+                rows.append(f'DVR_VISUAL_TRANSFER: f=3600 eye_order={eye} source=1f000080 dest=1234 source_tex=4 dest_tex={6+eye} source_fbo=3 dest_fbo={6+eye} copied=1 src=0,2,2 dst=0,2,2 flip=0 post_clear=1 draws=10\n')
+            candidate=p==case_dirs[0];held=int(candidate)
+            rows.append(f'DVR_SHADOW_GATE_STATE: f=3600 actor=1111 model=1234 shadow=2222 volume=3333 room=0 native=0 render=1 transition=0 held={held} listed={held} hide=0/0/0 native_cull=1 pos=-8.6023,0,-56.5460\n')
+            if candidate:
+                for receiver in ('4444','5555'):
+                    rows.append(f'DVR_SHADOW_CASTER: f=3600 receiver={receiver} pass=0 volume=3333 kind=0 listed=1 slot=5555 pos=0,0,0 scale=1,1,1 dirty=0\n')
+            trace.write_text(''.join(rows).replace('pixels=2 stencil_before','pixels=4 stencil_before'))
         pair=compare_shadow(*case_dirs)
         assert pair['comparison_complete'] and pair['capture_lineage']=='exact consecutive pair'
-        assert pair['target_gate_states']['candidate'][0]['caster_draws']==1
-        wrong=case_dirs[1]/'dvr-visual-00003600-right.pam'
+        assert pair['target_gate_states']['candidate'][0]['caster_draws']==2 and len(pair['matched_range_retention'])==1
+        assert pair['single_dump_frames']=={'candidate':3601,'legacy':3601}
+        assert pair['transfer_extents']['candidate'][0]['physical_source']==[2,2]
+        wrong=case_dirs[1]/'dvr-visual-00003601-right.pam'
         wrong.write_bytes((case_dirs[0]/'dvr-native-right.pam').read_bytes())
         assert not compare_shadow(*case_dirs)['comparison_complete']
         wrong.write_bytes((case_dirs[1]/'dvr-native-right.pam').read_bytes())
+        trace=case_dirs[0]/'visual-trace.txt';saved=trace.read_text()
+        trace.write_text(saved.replace('stencil_before=2','stencil_before=0').replace('shadow_rgb_changed=2','shadow_rgb_changed=0'))
+        assert compare_shadow(*case_dirs)['visual_acceptance']=='not established'
+        trace.write_text(saved)
         case=json.loads((case_dirs[1]/'result.json').read_text())
         case['fixture_layout_sha256']='different';(case_dirs[1]/'result.json').write_text(json.dumps(case))
         assert not compare_shadow(*case_dirs)['comparison_complete']
