@@ -361,10 +361,10 @@ static int sc_shared_field(int kind){
     return !strcmp(n,"LawnLight")||!strcmp(n,"LawnDark")||
            !strcmp(n,"TileTornado")||!strcmp(n,"TreeLight")||!strcmp(n,"TreeDark");
 }
-/* Only the verified static, unskinned grass/lawn meshes may share a draw.
+/* Only verified static, unskinned authored meshes may share a draw.
  * The native resource and all non-translation state must agree. */
 static int sc_batch_resource_ok(const uint8_t *raw,size_t n,const char *name){
-    if(strcmp(name,"GrassLight")&&strcmp(name,"LawnLight"))return 0;
+    if(strcmp(name,"GrassLight")&&strcmp(name,"LawnLight")&&strcmp(name,"RockSLight")&&strcmp(name,"TileTornado")&&strcmp(name,"TreeLight"))return 0;
     BchFile f;int ok=0;
     if(!bch_load(&f,raw,n)){
         for(int j=0;j<f.model_count;j++){
@@ -637,6 +637,11 @@ void albw_neighbour_detached_prepare(const void *packet){
         ScRecord *s=g_sc_record+i;
         if(!s->copy||!s->authored||!s->detached||!s->batch_ok||
            RF(GPTR_TO(char,s->copy),0x16b,uint8_t)||sc_candidate(s->copy,packet)<=0)continue;
+        /* The inclination adaptation must be identical to the unbatched
+         * path. Restrict batching to upright transforms; tilted authored
+         * objects stay individual even when their rotation matrices match. */
+        const float *w=(const float *)(GPTR_TO(char,s->copy)+M_WORLD);
+        if(w[1]!=0.f||w[9]!=0.f||w[5]<=0.f)continue;
         unsigned g;
         for(g=0;g<f->n;g++)if(sc_batch_equal(s,g_sc_record+f->groups[g].rep))break;
         if(g==f->n){f->groups[g]=(ScBatchGroup){i,0,0,0};f->n++;}
