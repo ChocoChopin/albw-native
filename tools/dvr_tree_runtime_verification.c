@@ -8,6 +8,7 @@
 #define NT_PIECE_MAX 8.0f
 #include "dvr_tree_runtime_helper.inc"
 static unsigned runtime_checks;
+static unsigned orphan_checks;
 
 
 typedef struct { long long x,y,z; unsigned i; } Key;
@@ -131,6 +132,39 @@ static void topology(const char *path,unsigned hash,const BchModel *md,const Bch
             exit(3);
         }
         runtime_checks++;
+        const NtOrphanRule *orphan=nt_orphan_rule(raw,raw_n,area);
+        if(orphan&&(unsigned)mi==orphan->mesh&&!strcmp(md->name,orphan->model)){
+            /* Base clipping was independently verified above. Verify the
+             * production restoration changes only its specified triplets. */
+            unsigned restored=0,ordinal=0;
+            for(int si=0;si<m->submesh_count;si++){
+                const BchSubMesh *sm=&m->submeshes[si];
+                size_t width=sm->index_16bit?2:1;
+                uint8_t *ix=expected+(sm->indices-bf->data);
+                for(unsigned k=0;k<sm->index_count;k+=3,ordinal++){
+                    for(unsigned j=0;j<orphan->count;j++){
+                        if(ordinal<orphan->ranges[j].first||ordinal>=orphan->ranges[j].end)continue;
+                        memcpy(ix+k*width,sm->indices+k*width,3*width);
+                        restored++;
+                    }
+                }
+            }
+            /* A failed preflight must not touch even earlier triplets. */
+            NtOrphanRule bad=*orphan;bad.faces++;
+            uint8_t *before=malloc(raw_n);
+            if(!before)exit(2);
+            memcpy(before,actual,raw_n);
+            if(nt_restore_orphan(actual,raw_n,bf,m,&bad)!=0||memcmp(actual,before,raw_n))exit(3);
+            free(before);
+            if(restored!=orphan->faces||
+               nt_restore_orphan(actual,raw_n,bf,m,orphan)!=(int)orphan->faces||
+               memcmp(actual,expected,raw_n)){
+                fprintf(stderr,"FAIL orphan restore %s mesh %d\n",path,mi);
+                exit(3);
+            }
+            orphan_checks++;
+            fprintf(stderr,"EXACT_ORPHAN_BYTE_CHECK: %s mesh %d restored=%u\n",path,mi,restored);
+        }
         free(actual);free(expected);
     }
     size_t ne=0;unsigned kept=0,dropped=0,deg=0,newkept=0,newdrop=0,restored=0,removed=0,large=0;
@@ -236,6 +270,7 @@ int main(int argc,char **argv){
         meshes_done,canonical_done,unsupported,decode_error,mixed_total,cuts_total,source_open_total);
     printf("candidate_new_open=%llu kept=%llu dropped=%llu restored=%llu removed=%llu components_over_8_units=%llu\n",candidate_cuts,candidate_kept,candidate_dropped,candidate_restored,candidate_removed,candidate_large);
     printf("EXACT_RUNTIME_BYTE_CHECKS=%u\n",runtime_checks);
-    if(runtime_checks!=41||candidate_cuts!=0)return 3;
+    printf("EXACT_ORPHAN_BYTE_CHECKS=%u\n",orphan_checks);
+    if(runtime_checks!=41||candidate_cuts!=0||orphan_checks!=2)return 3;
     return 0;
 }

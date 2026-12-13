@@ -394,7 +394,84 @@ done:
     return result;
 }
 
+/* FieldDark26's missing tree at the Dark18/27 corner. Both authored
+ * sources put it outside their own square; the nominal tile has no matching
+ * canonical tree. Dark27 supplies 360 faces, Dark18 supplies 18 additional
+ * faces (182 overlaps omitted). Keep the original index bytes and attributes.
+ * These ordinal ranges are repair metadata, not replacement geometry.
+ * Restrict to exact audited BCH contents, and to the full-course renderer.
+ * The native model's authored border strips still have draw precedence.
+ * See DVR-TREE-COMPAT.md and tools/dvr_tree_orphan_audit.py. */
+typedef struct { unsigned first,end; } NtOrphanRange;
+static const NtOrphanRange nt_orphan_dark18[]={
+    {4215,4216},{4217,4218},{4221,4225},{4899,4900},
+    {4901,4902},{4904,4905},{4907,4908},{4909,4910},
+    {4911,4912},{4954,4955},{4956,4958},{4961,4964}
+};
+static const NtOrphanRange nt_orphan_dark27[]={
+    {33,281},{393,471},{676,707},{935,938}
+};
+typedef struct {
+    const char *area,*model;
+    size_t bytes;
+    uint64_t fingerprint;
+    unsigned mesh,faces;
+    const NtOrphanRange *ranges;
+    unsigned count;
+} NtOrphanRule;
+static const NtOrphanRule nt_orphan_rules[]={
+    {"FieldDark18","fld_u_1B",1121796,UINT64_C(0x12504cc4295ce07f),16,18,
+     nt_orphan_dark18,sizeof nt_orphan_dark18/sizeof *nt_orphan_dark18},
+    {"FieldDark27","fld_u_2C",326872,UINT64_C(0xc5fe1a5a2c801e0c),3,360,
+     nt_orphan_dark27,sizeof nt_orphan_dark27/sizeof *nt_orphan_dark27}
+};
+/* FNV-1a over the original, unrelocated asset. Not a security checksum;
+ * a version/content guard to avoid applying ordinals to a different mesh. */
+static const NtOrphanRule *nt_orphan_rule(const uint8_t *raw,size_t n,const FieldArea *a){
+    for(unsigned i=0;i<sizeof nt_orphan_rules/sizeof *nt_orphan_rules;i++){
+        const NtOrphanRule *r=&nt_orphan_rules[i];
+        if(n!=r->bytes||strcmp(a->archive,r->area)||strcmp(a->model,r->model))continue;
+        uint64_t h=UINT64_C(14695981039346656037);
+        for(size_t j=0;j<n;j++)h=(h^raw[j])*UINT64_C(1099511628211);
+        return h==r->fingerprint?r:NULL;
+    }
+    return NULL;
+}
+/* First validate every selected face against the completed tree cut.
+ * Only then restore the exact original index triplets. On any discrepancy
+ * leave the ordinary cut intact, never a partially applied correction. */
+static int nt_restore_orphan(uint8_t *raw,size_t n,const BchFile *bf,
+                            const BchMesh *m,const NtOrphanRule *r){
+    for(int pass=0;pass<2;pass++){
+        unsigned ri=0,ordinal=0,restored=0;
+        for(int si=0;si<m->submesh_count;si++){
+            const BchSubMesh *sm=&m->submeshes[si];
+            size_t width=sm->index_16bit?2:1,off=(size_t)(sm->indices-bf->data);
+            if(sm->primitive!=0||sm->skinning!=0||sm->index_count%3||
+               off>n||sm->index_count>(n-off)/width)return 0;
+            for(uint32_t i=0;i<sm->index_count;i+=3,ordinal++){
+                while(ri<r->count&&ordinal>=r->ranges[ri].end)ri++;
+                if(ri>=r->count||ordinal<r->ranges[ri].first)continue;
+                const uint8_t *src=sm->indices+(size_t)i*width;
+                uint8_t *dst=raw+off+(size_t)i*width;
+                if(!pass){
+                    /* Existing cut must have repeated the first index. */
+                    if(memcmp(dst,src,width)||memcmp(dst,dst+width,width)||
+                       memcmp(dst,dst+2*width,width)||
+                       !memcmp(src,src+width,width)||!memcmp(src,src+2*width,width)||
+                       !memcmp(src+width,src+2*width,width))return 0;
+                }else memcpy(dst,src,3*width);
+                restored++;
+            }
+        }
+        if(restored!=r->faces)return 0;
+    }
+    return (int)r->faces;
+}
+
 static int clip_to_square(uint8_t *raw, size_t n, const FieldArea *a, int *kept_out, int *other_out) {
+    const NtOrphanRule *orphan=g_full_course>=0&&!env_int("ALBW_DVR_TREE_ORPHAN_LEGACY",0)?
+                               nt_orphan_rule(raw,n,a):NULL;
     BchFile bf;
     memset(&bf, 0, sizeof bf);
     if (bch_load(&bf, raw, n) != 0) {
@@ -421,6 +498,13 @@ static int clip_to_square(uint8_t *raw, size_t n, const FieldArea *a, int *kept_
                         dropped+=cut;kept+=kkeep;
                         fprintf(stderr,"DVR_TREE_OWNERSHIP: area=%s model=%s mesh=%d material=%s kept=%d dropped=%d\n",
                             a->archive,md->name,k,md->materials[m->material].name,kkeep,cut);
+                        if(orphan&&(unsigned)k==orphan->mesh&&!strcmp(md->name,orphan->model)&&
+                           !strcmp(md->materials[m->material].name,"m_u_TreeDark")){
+                            int restored=nt_restore_orphan(raw,n,&bf,m,orphan);
+                            dropped-=restored;kept+=restored;
+                            fprintf(stderr,"DVR_TREE_ORPHAN_RESTORE: area=%s model=%s mesh=%d restored=%d expected=%u\n",
+                                    a->archive,md->name,k,restored,orphan->faces);
+                        }
                     }else{
                         /* Fail closed to intact original geometry, not fragmented trees. */
                         fprintf(stderr,"DVR_TREE_OWNERSHIP: area=%s model=%s mesh=%d unsupported; kept intact\n",a->archive,md->name,k);

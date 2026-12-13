@@ -255,6 +255,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res.update(key=key,scene=scene["scene"],point=point,mode=mode,view=view,build=build,save_fixture=save_hash,seconds=round(time.monotonic()-start,3),images={})
     res["render_options"]={k:v for k,v in env.items() if k in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH","ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE")}
     res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
+    res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
     res["render_options"]["ALBW_DVR_TREE_LEGACY"]=env["ALBW_DVR_TREE_LEGACY"]
     res["terrain_draw_models"]=dict(collections.Counter(re.findall(r"DVR_SWEEP_DRAW: .*?model=(fld_\S+) ",log)))
     draw_frames={}
@@ -286,7 +287,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if any(x["unique_rgb"]<8 for x in res["images"].values()):
         res["failures"].append("nearly_blank_capture");res["status"]="fail"
     # Bounded log slice, with exact scene/actor/fog/camera evidence.
-    relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_SWEEP_CAMERA:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
+    relevant=[l for l in log.splitlines() if l.startswith(("route:","actor ","DVR_HUD_OFFLINE:","DVR_NATIVE_STEREO:","DVR_FOG_","DVR_WORLD_","DVR_VIEW_VISIBILITY:","DVR_DRAW_CAPACITY:","DVR_SWEEP_CAMERA:","DVR_SWEEP_VISIBILITY:","DVR_SWEEP_DRAW:","DVR_TREE_OWNERSHIP:","DVR_TREE_ORPHAN_RESTORE:","DVR_INCLINE:","DVR_ACTOR_MODEL:","neighbours:","perf:"))]
     if res["failures"]:
         relevant+=["--- final log tail ---"]+log.splitlines()[-40:]
     (evidence/"trace.txt").write_text("\n".join(relevant[-5000:]),encoding="utf-8")
