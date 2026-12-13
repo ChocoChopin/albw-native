@@ -3,7 +3,7 @@
 
 The native System loop is a separate loader, not this factory resolver.
 Read actual EU literals and the existing decompiled initialization table.
-Do not infer missing assignments or negative IDs.
+Do not infer missing assignments; negative IDs have a distinct verified skip.
 """
 import hashlib
 import re
@@ -46,6 +46,14 @@ def factory_map(code):
     for addr, expected in {0x27b090: 'System', 0x27b094: 'ID', 0x27b09c: 'Objs'}.items():
         if string(word(addr)) != expected:
             raise ValueError('Original stage section literal changed')
+    # The full signed ID is tested before UXTH and the factory lookup.
+    # BLT at 0027b040 skips to the next Objs iteration at 0027b078.
+    negative_guard = {0x27b038: 0xe59d0030, 0x27b03c: 0xe3500000,
+                      0x27b040: 0xba00000c, 0x27b044: 0xe6ff0070,
+                      0x27b078: 0xe2844001, 0x27b07c: 0xe1540005,
+                      0x27b080: 0xbaffffde}
+    if any(word(addr) != value for addr, value in negative_guard.items()):
+        raise ValueError('Original signed Objs ID skip changed')
 
     keys = struct.unpack_from('<569H', code, 0x69e248 - 0x100000)
     if len(set(keys)) != len(keys):
@@ -72,6 +80,8 @@ def factory_map(code):
     missing = {keys[i]: i for i in (337, 421)}
     return mapping, dict(executable_sha1=EU_SHA1, direct_branches={hex(k): hex(v) for k, v in branches.items()},
                          table_keys=len(keys), assigned=len(mapping), missing_assignments=missing,
+                         negative_id_guard={hex(k): hex(v) for k, v in negative_guard.items()},
+                         negative_id_skip_target='0x27b078',
                          scope='Objs factory candidate only; native eligibility, actual resource, animation/state, runtime and visual unresolved')
 
 

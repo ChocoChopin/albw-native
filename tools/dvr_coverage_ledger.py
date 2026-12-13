@@ -78,14 +78,23 @@ def exact_record(index, area, section, unq):
 def annotate_sources(rom, code, tiles, stages, index):
     mapping,condition=original_profiles(code.read_bytes())
     factory,factory_evidence=factory_map(code.read_bytes())
+    negative=Counter()
     for stage in stages.values():
         for row in stage['records']['Objs']:
             obj=row['original']; m=factory.get(obj['ID'])
-            if m is not None:
+            if obj['ID']<0:
+                negative[obj['TYP'],obj['ID']]+=1
+                row.update(source_audit='native_negative_id_skipped',
+                           source_evidence='original EU 0027b038-0027b044 -> 0027b078',
+                           factory_exclusion='signed ID < 0 skips this original Objs loader iteration')
+            elif m is not None:
                 row.update(source_audit='native_factory_candidate_resolved',factory_candidate=m,
                            source_evidence='dvr_stage_factory_audit.factory_map')
             else:
-                row['factory_unresolved']='negative ID or missing native factory assignment'
+                row['factory_unresolved']='missing native factory assignment'
+    if negative!=Counter({(8,-1):11,(8,-2):14}):
+        raise ValueError(f'Unexpected original negative Objs ID inventory {negative}')
+    factory_evidence['negative_id_records']={f'{typ}/{ident}':n for (typ,ident),n in sorted(negative.items())}
     prop_mapping,_=original_code(code)
     verified_props=original_props(rom,prop_mapping)
     # Resolve only the specifically audited type-9 families in registered
