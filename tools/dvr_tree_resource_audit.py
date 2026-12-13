@@ -48,13 +48,14 @@ def models(raw):
 
 def select(mult,entries,name):
     """Same priority as sc_read_archive, including hash-only SARC entries."""
-    for path in ("World/Actor/"+name+".bch","Actor/"+name+".bch"):
+    def find(path):
         h=0
         for v in path.encode():h=(h*mult+v)&0xffffffff
-        for hash_,n,raw,ms in entries:
-            if h==hash_ and (n is None or n==path):
-                if name in ms:return raw
-                break
+        return next((entry for entry in entries
+                     if entry[0]==h and (entry[1] is None or entry[1]==path)),None)
+    candidate=find("World/Actor/"+name+".bch")
+    if candidate is None:candidate=find("Actor/"+name+".bch")
+    if candidate is not None and name in candidate[3]:return candidate[2]
     return next((raw for _,_,raw,ms in entries if name in ms),None)
 
 def external_textures(raw,name):
