@@ -355,6 +355,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     for f,name,mesh,material,instance in re.findall(r"DVR_SWEEP_DRAW: f=(\d+) model=(\S+) mesh=(\d+) material=(\d+) instance=(0x[0-9a-fA-F]+)",log):
         draw_frames.setdefault(f,{}).setdefault(name,set()).add((mesh,material,instance))
     res["draw_models_by_frame"]={f:{n:len(v) for n,v in names.items()} for f,names in draw_frames.items()}
+    res["gateway_mesh_submitted"]=any(mesh=="0" and material=="20" for mesh,material,_ in
+        draw_frames.get(str(CAPTURE-1),{}).get("fld_o_18",()))
 
     res["terrain_load_events"]=[l for l in log.splitlines() if l.startswith("neighbours:") and (" load " in l or " unload " in l)]
     res["world_residency"]=[dict(frame=int(f),course=int(c),scene=int(sc),resident=int(n),wanted=int(w),visible=int(v),arena_mib=float(m)) for f,c,sc,n,w,v,m in re.findall(r"DVR_WORLD_RESIDENCY: f=(\d+) course=(\d+) scene=(-?\d+) resident=(\d+) wanted=(\d+) visible_candidates=(\d+) arena_mib=([\d.]+)",log)][-40:]
