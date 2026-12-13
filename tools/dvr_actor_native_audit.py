@@ -69,6 +69,14 @@ def original_code(path):
     for addr,want in retire_words.items():
         if word(addr)!=want:
             raise ValueError(f'Native retirement instruction mismatch at {addr:x}')
+    # The small chest profile is not just a static model. Registration
+    # supplies the exact factory and its vtable uses selective retirement.
+    chest_words={0x005c5078:0x00693420,0x00693420:240,
+                 0x005c507c:0x00606c98,0x00606d24:0x006dc4d4,
+                 0x006dc4f8:0x004ecdc0}
+    for addr,want in chest_words.items():
+        if word(addr)!=want:
+            raise ValueError(f'Native small chest registration mismatch at {addr:x}')
     keys=struct.unpack_from('<569H',b,0x69e248-0x100000)
     source=(REPO/'decomp/src/ghidra_fallback/ghidra_analyzed5_v4/003/func_003C5604.c').read_text()
     literals={int(i,0):int(p,16) for i,p in re.findall(r'puVar1\[(0x[0-9a-f]+|\d+)\] = \*DAT_([0-9a-f]+);',source)}
@@ -84,7 +92,8 @@ def original_code(path):
     return profiles,dict(sha1=EU_SHA1,branches={hex(k):hex(v) for k,v in expected.items()},
                          literals={hex(k):hex(v) for k,v in globals_.items()},
                          retirement_branches={hex(k):hex(v) for k,v in retire_branches.items()},
-                         retirement_words={hex(k):hex(v) for k,v in retire_words.items()})
+                         retirement_words={hex(k):hex(v) for k,v in retire_words.items()},
+                         chest_factory_words={hex(k):hex(v) for k,v in chest_words.items()})
 
 
 # Original resource fingerprints verified before proposing any model copy.
@@ -141,6 +150,22 @@ def original_props(rom,profiles):
         detail=model_detail(raw,name)
         if detail['bones']!=nb or detail['external_textures']:
             raise ValueError(f'Unexpected {area}/{name} resource closure')
+        if name=='TreasureBoxS':
+            b,c,_=geo.relocated(raw)
+            mt=geo.u32(b,c)
+            m=geo.u32(b,mt)
+            mesh=geo.u32(b,m+0x40)
+            nodes=[(geo.u16(b,mesh+i*0x38+4),geo.u16(b,mesh+i*0x38))
+                   for i in range(detail['meshes'])]
+            tables=[geo.u32(b,c+i*12+4) for i in range(15)]
+            mat=geo.u32(b,m+0x34)
+            textures=[geo.cstr(b,geo.u32(b,mat+i*0x2c+0x1c)) for i in range(tables[1])]
+            if nodes!=[(0,0),(1,1),(2,0),(3,1)] or tables!=[1,2,0,2]+[0]*11 or textures!=['TreasureBoxS_Frame','TreasureBoxS_Wood']:
+                raise ValueError('Unexpected small chest model/material/node layout')
+            detail.update(mesh_node_material=nodes,texture_names=textures,
+                          resource_content_counts=tables,
+                          state_dependent_mesh_selection=True,
+                          native_retirement_mode1_base=True)
         # All candidates have gameplay-relevant flags or state. Even an
         # unskinned, texture-contained chest may change its visible mesh.
         pos=list(obj['SRT'][6:]);pos[0]+=tiles[area]['x'];pos[2]+=tiles[area]['z']
