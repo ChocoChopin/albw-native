@@ -31,6 +31,8 @@ CASES = {
                  goto=(-36,26), model="TreeDark",
                  outgoing=[(-11.5,0,8),(11.5,0,8),(23,0,14),(24,0,25)],
                  incoming=[]),
+    "dark-authored": dict(course=1, source="FieldDark18", source_point=4,
+                          dest="FieldDark18", dest_point=4, model="TreeDark"),
 }
 PROBES = (3602, 3820, 3899)
 BOOT, CAMERA_START, CAPTURE, END = 3300, 3500, 3900, 3950
@@ -46,6 +48,9 @@ def case_key(spec):
 
 def route(spec):
     room=scene_index(spec['source'])+1
+    if 'goto' not in spec:
+        return (f"at {BOOT};scene {spec['course']} {room} {spec['source_point']} 0;"
+                f"at 3600;log;at 3800;log;at {CAPTURE-4};log;actors;at {END};quit")
     x,z=spec['goto']
     return (f"at {BOOT};scene {spec['course']} {room} {spec['source_point']} 0;"
             f"at 3600;log;at 3640;goto {x} {z};at 3800;log;"
@@ -57,6 +62,17 @@ def original_plan(name, rom):
     from event_catalog import byaml, romfs_files
     from dvr_tree_boundary_audit import load_tiles, REPO
     s=CASES[name]
+    if name=='dark-authored':
+        from dvr_tree_profile_audit import dark_assets
+        placements,registered=dark_assets(rom)
+        files=dict(romfs_files(str(rom)))
+        stage=byaml(files['World/Byaml/FieldDark18_stage.byaml']())
+        entries=[r for r in stage['System'] if r['ID']==7 and r['ARG'][0]==s['source_point'] and r['FLG']==[0,0,0,0]]
+        if len(entries)!=1 or sum(p['area']==s['dest'] for p in placements)!=4:
+            raise ValueError('Unexpected Dark authored acceptance entry or current-area placements')
+        return dict(case=name,**s,route=route(s),draw_probe_frames=list(PROBES),
+                    placements=placements,registered=list(registered),
+                    expected_evidence_key=case_key(s),plan_launches_game=False)
     tiles=load_tiles(REPO/'native/runtime/field_areas.h')
     files=dict(romfs_files(str(rom)))
     src,dst=s['source'],s['dest']
@@ -191,6 +207,21 @@ def crossing_audit(result, guest, name):
                 visual_review_pending=True,continuous_liveness_unproven=True)
 
 
+def authored_dark_audit(result, guest, plan):
+    from dvr_tree_acceptance import placement_audit
+    place=placement_audit(result,plan['placements'],plan['registered'],guest,point=plan['source_point'])
+    tex=texture_audit(result,guest)
+    errors=place['errors']+tex['errors']
+    if result.get('key')!=plan['expected_evidence_key'] or result.get('draw_probe_frames')!=','.join(map(str,PROBES)):
+        errors.append('wrong authored case or probes')
+    if place.get('verified')!=16 or place.get('unvisited_copies')!=12:
+        errors.append('not all 16 original Dark placements / 12 unvisited copies verified')
+    if set(tex['verified_roles'].get('TreeDark',[]))!={'native','resident'}:
+        errors.append('missing actual Dark native or resident texture producer')
+    return dict(passed=not errors,errors=errors,placement_audit=place,texture_audit=tex,
+                visual_review_pending=True,continuous_liveness_unproven=True)
+
+
 def run_case(name,guest,rom):
     # No alternate guard or package path. Reuse the already accepted runner
     # controls; a hash mismatch or missing probe fails before any game launch.
@@ -225,7 +256,7 @@ def run_case(name,guest,rom):
                 raise RuntimeError('fixture changed during snapshot')
             r=sweep.run_case(dest,spec['source_point'],'neighbours','authored',rom,build,frozen,fixture,None)
             if t.fixture_hashes(fixture)!=frozen:raise RuntimeError('frozen fixture changed')
-        audit=crossing_audit(r,guest,name)
+        audit=authored_dark_audit(r,guest,plan) if name=='dark-authored' else crossing_audit(r,guest,name)
         report=dict(plan=plan,build=build,save_fixture=frozen,audit=audit,capture_quality=t.capture_quality(r))
         sweep.atomic_json(t.WORK/'evidence'/key/'texture-acceptance.json',report)
         print(json.dumps(report,indent=2),flush=True)
@@ -234,6 +265,7 @@ def run_case(name,guest,rom):
 
 def self_test(name):
     """Synthetic controls only; never substitute for real runtime receipts."""
+    if name=='dark-authored':return self_test_authored_dark()
     spec=CASES[name];model=spec['model'];guest='a'*64
     src,dst=spec['source'],spec['dest'];course=spec['course']
     expected=[course,scene_index(dst)]
@@ -286,6 +318,50 @@ def self_test(name):
     return 0
 
 
+def self_test_authored_dark():
+    guest='a'*64;model='TreeDark';scene='FieldDark18';spec=CASES['dark-authored']
+    other='FieldDark29';key=case_key(spec)
+    # Four current and twelve remote placements; exercise the complete
+    # identity/provenance gate without accessing the ROM or launching a game.
+    placements=[dict(area=scene if i<4 else other,model=model,unq=i,pos=[i,0,0]) for i in range(16)]
+    plan=dict(placements=placements,registered=[scene,other],source_point=4,expected_evidence_key=key)
+    r=dict(key=key,scene=scene,point=4,view='authored',build={'albw':guest},status='smoke_pass',exit=0,failures=[],
+           stereo=[3840,3840,0],scene_confirmed=True,actual=[1,17],expected=[1,17],save_fixture={'save':'fixture'},
+           images={f'dvr-native-{eye}.pam':{'sha256':'synthetic'} for eye in ('left','right')},
+           render_options={'ALBW_DVR_TREE_BIND_TRACE':'1'},draw_probe_frames=','.join(map(str,PROBES)),
+           route_scene_receipts=['route: f=3601 course 1 scene 17 (file 18)'],
+           authored_stage_receipts=[f'DVR_AUTHORED_STAGE: f=3351 area={scene} areas=1',f'DVR_AUTHORED_STAGE: f=3352 area={other} areas=2'],
+           tree_texture_receipts=['DVR_TREE_COMMON: f=3340 path=Course/fld_u_Common.bch file=0x10 hdr=0x20'],
+           tree_instance_receipts=[],tree_draw_receipts=[])
+    for i,(mat,unit,wanted) in enumerate(((0,0,'shadow'),(1,0,model),(1,1,model+'_nrm')),1):
+        size,fmt=ORIGINAL_TEXTURE_LAYOUT[wanted]
+        for res in (0x500,0x600):
+            r['tree_texture_receipts'].append(f'DVR_TREE_TEX_BIND: f=3350 model={model} res={res} material={mat} unit={unit} wanted={wanted} actual={wanted} tex={i} file=0x10 hdr=0x20 blob=0x30 payload=1 ops=1 addr={i*4096} size={size} fmt={fmt}')
+    for i,p in enumerate(placements):
+        native=0x1000+i;resident=0x2000+i;local=i<4;pos=f'{i},0,0';area=p['area']
+        if local:r['tree_instance_receipts'].append(f'DVR_SCENERY_TREE_INSTANCE: f=3350 event=observe area={area} model={model} source={native} copy=0 authored=0 observed=1 pos={pos}')
+        r['tree_instance_receipts'].append(f'DVR_SCENERY_TREE_INSTANCE: f=3353 event=copy area={area} model={model} source={native if local else 0} copy={resident} authored=1 observed={int(local)} pos={pos}')
+        for f in PROBES:
+            instance=native if local else resident;res=0x500 if local else 0x600
+            for mesh,mat in PAIRS:
+                r['tree_draw_receipts'].append(f'DVR_SWEEP_DRAW: f={f} model={model} mesh={mesh} material={mat} instance={instance} pos={pos}')
+                for t,unit,wanted in ([(1,0,'shadow')] if mat==0 else [(2,0,model),(3,1,model+'_nrm')]):
+                    size,fmt=ORIGINAL_TEXTURE_LAYOUT[wanted]
+                    r['tree_texture_receipts'].append(f'DVR_TREE_TEX_DRAW: f={f} model={model} res={res} mesh={mesh} material={mat} instance={instance} unit={unit} wanted={wanted} tex={t} mat=0x700 canonical=0x700 state=0x800 blob=0x900 payload=1 ops=1 addr=0xdead size={size} fmt={fmt} unit_blob=0xA00 unit_payload=2 unit_ops=1 unit_addr={t*4096} unit_size={size} unit_fmt={fmt}')
+    positive=authored_dark_audit(r,guest,plan)
+    assert positive['passed'],positive
+    tests=[]
+    b=copy.deepcopy(r);b['tree_instance_receipts'].pop();tests.append(('missing remote copy',b))
+    b=copy.deepcopy(r);b['tree_instance_receipts'][-1]=b['tree_instance_receipts'][-1].replace('observed=0','observed=1');tests.append(('visited remote',b))
+    b=copy.deepcopy(r);b['tree_texture_receipts'][-1]=b['tree_texture_receipts'][-1].replace('unit_ops=1','unit_ops=-1');tests.append(('invalid texture payload',b))
+    b=copy.deepcopy(r);b['tree_draw_receipts'][-1]=b['tree_draw_receipts'][-1].replace('instance=8207','instance=8196');tests.append(('wrong producer',b))
+    for label,b in tests:
+        rejected=authored_dark_audit(b,guest,plan)
+        assert not rejected['passed'],(label,rejected)
+    print(json.dumps(dict(case='dark-authored',synthetic_positive=16,rejected=[label for label,_ in tests],game_launched=False)))
+    return 0
+
+
 def main():
     from dvr_tree_authored_audit import ROM
     ap=argparse.ArgumentParser(description=__doc__)
@@ -299,7 +375,8 @@ def main():
     if not re.fullmatch('[0-9a-f]{64}',a.guest_sha256 or ''):ap.error('exact authorized sealed guest hash required')
     if a.mode=='run':return run_case(a.case,a.guest_sha256,a.rom)
     if a.result is None:ap.error('check requires --result')
-    report=crossing_audit(json.loads(a.result.read_text()),a.guest_sha256,a.case)
+    r=json.loads(a.result.read_text())
+    report=authored_dark_audit(r,a.guest_sha256,original_plan(a.case,a.rom)) if a.case=='dark-authored' else crossing_audit(r,a.guest_sha256,a.case)
     print(json.dumps(report,indent=2));return 0 if report['passed'] else 1
 
 

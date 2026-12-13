@@ -93,12 +93,12 @@ def base_errors(result, guest):
     return errors
 
 
-def placement_audit(result, expected, registered, guest):
+def placement_audit(result, expected, registered, guest, point=0):
     errors = base_errors(result, guest)
     scene = result.get("scene")
     course = "FieldDark" if scene == "FieldDark18" else "FieldLight" if scene == "FieldLight11" else None
-    if course is None or result.get("point") != 0 or result.get("view") != "authored":
-        return dict(passed=False, errors=errors+["expected FieldLight11/FieldDark18 point0 authored case"])
+    if course is None or result.get("point") != point or result.get("view") != "authored":
+        return dict(passed=False, errors=errors+[f"expected FieldLight11/FieldDark18 point{point} authored case"])
     placements = [p for p in expected if p["area"].startswith(course)]
     stages = records(result, "authored_stage_receipts")
     starts = [int(r["f"]) for r in stages if r["areas"] == "1" and r["area"] == scene]

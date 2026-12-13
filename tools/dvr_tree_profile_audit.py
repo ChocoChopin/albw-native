@@ -103,6 +103,45 @@ def apple_asset(rom):
                 reason='Native story predicate must be observed; fruit actors have separate gameplay state')
 
 
+def dark_assets(rom):
+    """Verify only the exact six Dark owner archives and linked stage groups."""
+    from dvr_tree_boundary_audit import load_tiles
+    tiles=load_tiles(REPO/'native/runtime/field_areas.h')
+    files=dict(geo.romfs_files(str(rom)))
+    owners={'FieldDark2':2,'FieldDark17':2,'FieldDark18':4,
+            'FieldDark19':1,'FieldDark28':2,'FieldDark29':5}
+    origins={x['NME']:x['POS'] for x in byaml(files['World/Byaml/FieldDark_course.byaml']())['SET']
+             if 'NME' in x and 'POS' in x}
+    placements=[]
+    for area,tile in tiles.items():
+        if tile['course']!=1:continue
+        stage=byaml(files['World/Byaml/'+area+'_stage.byaml']())
+        rows=[o for o in stage.get('System',[]) if (o.get('TYP'),o.get('ID'))==(9,111)]
+        controllers=[o for o in stage.get('Objs',[]) if (o.get('TYP'),o.get('ID'))==(9,111)]
+        if len(rows)!=owners.get(area,0) or len(controllers)!=bool(rows):
+            raise ValueError(f'Unexpected regular Dark group in {area}')
+        if not rows:continue
+        ctrl,=controllers
+        if ctrl['FLG']!=[0,0,0,0] or any(ctrl['ARG']) or sorted(ctrl['LNK'])!=sorted([o['UNQ'],-1,-1] for o in rows):
+            raise ValueError(f'Conditional/unmatched Dark group {area}')
+        for o in rows:
+            if o['FLG']!=[0,0,0,0] or len(o['SRT'])!=9 or o['SRT'][:6]!=[1,1,1,0,0,0]:
+                raise ValueError(f'Conditional/unsupported Dark placement {area}/{o["UNQ"]}')
+            placements.append(dict(area=area,model='TreeDark',unq=o['UNQ'],
+                                   pos=[a+b for a,b in zip(origins[area],o['SRT'][6:])]))
+        mult,entries=resources.sarc(files['Archive/'+area+'.szs']())
+        entries=[(h,n,raw,resources.models(raw)) for h,n,raw in entries if raw[:4]==b'BCH\0']
+        raw=resources.select(mult,entries,'TreeDark')
+        matching=[r for _,_,r,ms in entries if 'TreeDark' in ms]
+        if raw is None or any(r!=raw for r in matching) or len(raw)!=27248 or \
+           hashlib.sha256(raw).hexdigest()!='ebcfc51344255aa6219481a933c3cefea5b0c7119bf8de25120c1488d8ebe217' or \
+           resources.external_textures(raw,'TreeDark')!=['TreeDark','TreeDark_nrm','shadow']:
+            raise ValueError(f'Unexpected original Dark resource {area}')
+    if len(placements)!=16 or len({tuple(p['pos']) for p in placements})!=16:
+        raise ValueError('Expected 16 distinct registered Dark placements')
+    return placements,tiles
+
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--code',type=Path,required=True,help='Existing original EU eu_code.bin (read only)')
