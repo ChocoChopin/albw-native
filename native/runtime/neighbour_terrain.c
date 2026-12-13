@@ -875,6 +875,19 @@ void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int 
     for(int a=0;a<NT_SLOTS;a++){
         const FieldArea *fa=field_areas+a;
         if(fa->course!=g_full_course||strcmp(name,fa->model)||!nt_same_centre(m,fa))continue;
+        /* 00582014 applies the room's transition fade to model+0x154,
+         * even when every native mesh is submitted. A translucent native
+         * tile is not complete pixel coverage: hiding its resident
+         * backing at that point exposes the blue clear colour. Retain
+         * backing through the fade; the original native materials and
+         * depth ordering still determine the foreground. */
+        float alpha=RF(m,0x154,float);
+        if(!(alpha>=1.f)){
+            if(g_plat_frames%120==0||g_native_covered[a])
+                fprintf(stderr,"DVR_WORLD_FADE_HOLD: f=%ld area=%s owner=%08x alpha=%g\n",
+                        g_plat_frames,fa->archive,model,(double)alpha);
+            break;
+        }
         g_native_submit_owner[a]=model;
         break;
     }

@@ -371,6 +371,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["draw_capacity"]=[l for l in log.splitlines() if l.startswith("DVR_DRAW_CAPACITY:")][-20:]
     res["world_assets"]=[l for l in log.splitlines() if l.startswith("DVR_WORLD_ASSET:")]
     res["view_visibility"]=[l for l in log.splitlines() if l.startswith("DVR_VIEW_VISIBILITY:")][-20:]
+    res["actor_gate"]=[l for l in log.splitlines() if l.startswith("DVR_ACTOR_GATE:")]
+    res["world_fade_hold"]=[l for l in log.splitlines() if l.startswith("DVR_WORLD_FADE_HOLD:")]
 
 
     # Save compact evidence; raw captures and logs are overwritten, not accumulated.
