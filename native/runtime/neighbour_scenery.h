@@ -364,11 +364,17 @@ static int sc_shared_field(int kind){
 static uint32_t sc_resource(const ScRecord *s){
     int common=sc_common(s->kind);
     int area=common?-1:sc_shared_field(s->kind)?-2:s->area;
+    /* Positive shared resources are course-lifetime entries; a missing
+     * archive member is not. Search all successful entries before honoring
+     * a local failure, so a later successful load repairs earlier misses. */
+    int miss_area=area==-2?s->area:area,missed=0;
     for(unsigned i=0;i<g_sc_res_count;i++){
         ScResource *r=g_sc_resource+i;
-        if(r->kind==s->kind&&r->area==area)return r->mres;
+        if(r->kind!=s->kind)continue;
+        if(r->mres&&r->area==area)return r->mres;
+        if(!r->mres&&r->area==miss_area)missed=1;
     }
-    if(g_sc_res_count==SC_MAX_RESOURCES)return 0;
+    if(missed||g_sc_res_count==SC_MAX_RESOURCES)return 0;
     size_t n=0;
     const char *name=sc_names[s->kind];
     uint8_t *bch=sc_read_archive(common?"ActorCommon":field_areas[s->area].archive,name,&n);
@@ -376,8 +382,8 @@ static uint32_t sc_resource(const ScRecord *s){
     if(!bch)bch=sc_read_tree_fallback(name,s->area,&n);
     if(!bch||!n||n>2u*1024*1024){
         free(bch);
-        g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,area,0,0};
-        fprintf(stderr,"DVR_SCENERY_RESOURCE: ROM model unavailable %s area=%d\n",name,area);
+        g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,miss_area,0,0};
+        fprintf(stderr,"DVR_SCENERY_RESOURCE: ROM model unavailable %s area=%d\n",name,miss_area);
         return 0;
     }
     void *heap=GPTR_TO(void,g_sc_heap);
@@ -393,7 +399,7 @@ static uint32_t sc_resource(const ScRecord *s){
     func_0023387C(res,heap);
     route_safestr key=route_safestr_make(name);
     uint32_t mr=func_00533400(res,&key);
-    g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,area,GPTR_OF(res),mr};
+    g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,mr?area:miss_area,GPTR_OF(res),mr};
     if(!mr)fprintf(stderr,"DVR_SCENERY_RESOURCE: missing model %s\n",name);
     return mr;
 }
