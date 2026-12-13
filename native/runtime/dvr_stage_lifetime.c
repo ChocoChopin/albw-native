@@ -22,7 +22,9 @@ extern long g_plat_frames;
 extern void func_004EF004__decomp(char *);
 extern uint64_t func_004EF06C__decomp(char *,char *);
 extern uint32_t func_004EF64C__decomp(char *,char *);
-extern uint32_t func_004EF418__decomp(char *,uint8_t *,int,int);
+extern void func_004EE5AC__decomp(char *);
+extern uint32_t func_00588BE4(void *);
+extern uint32_t data_00729028[];
 extern void func_004EFCE8__decomp(char *);
 extern void func_0052FD7C(void *,void (*)(void *,uint32_t),uint32_t);
 extern void func_004C505C(void *,uint32_t);
@@ -56,6 +58,36 @@ static int valid(char *sm){
         return 0;
     }
     return 1;
+}
+
+/* A retained actor still owns its native model and heap, but only
+ * the actual current stage may execute game logic. Match the exact
+ * stock 004ECDE8 mode-1 retirement predicate, excluding persistent
+ * actors such as Link. No new player entity is instantiated. */
+int albw_dvr_stage_actor_frozen(const void *actor){
+    if(hold.phase!=ST_HELD||!actor)return 0;
+    char *sm=GPTR_TO(char,data_00709DF8[0]);
+    if(!valid(sm))return 0;
+    return RF(actor,0x2d4,uint8_t)==(unsigned)hold.tag&&
+           !(RF(actor,0x2c4,uint32_t)&1u);
+}
+
+static void retire_transition_control(void *actor,uint32_t tag){
+    if(!albw_dvr_stage_actor_frozen(actor)||!RP(actor,0x2d0))return;
+    uint32_t id=func_00588BE4(actor);
+    if(id>=838)return;
+    const char *name=GPTR_TO(const char,data_00729028[id*2+1]);
+    if(!name)return;
+    /* These are control volumes, not the visual scenery. Retire them
+     * at the original end-of-scroll boundary so the player's next
+     * transition cannot resolve an obsolete AreaLoad/AreaChange link. */
+    if(!strcmp(name,"AreaLoad")||!strcmp(name,"AreaChangeScene")||
+       !strcmp(name,"AreaChangeClip")||!strcmp(name,"AreaWarpHole")||
+       !strcmp(name,"AreaWarpTile")){
+        fprintf(stderr,"DVR_NATIVE_STAGE: f=%ld retire control %s tag=%u\n",
+            g_plat_frames,name,tag);
+        func_004C505C(actor,tag);
+    }
 }
 
 /* This is precisely the destructive portion of 004EF004, separated
@@ -106,6 +138,7 @@ void func_004EF004(char *sm){
         hold.course=course;hold.scene=scene;hold.previous=previous;
         /* Preserve the non-destructive half of the original end-scroll
          * routine, including the 004C4FF8 actor generation switch. */
+        func_0052FD7C(actors+0x3dbbc,retire_transition_control,(uint32_t)hold.tag);
         RF(actors,0x3dbec,int32_t)=1-RF(actors,0x3dbec,int32_t);
         func_00297534(GPTR_TO(void,data_00711F50[0]));
         RF(sm,0x80,uint32_t)=0;
@@ -134,15 +167,15 @@ uint64_t func_004EF06C(char *sm,char *target){
     return func_004EF06C__decomp(sm,target);
 }
 
-uint32_t func_004EF418(char *sm,uint8_t *target,int mode,int arg){
-    uint32_t accepted=func_004EF418__decomp(sm,target,mode,arg);
-    if(accepted&&RF(sm,0x48,int8_t)!=-1&&valid(sm))
-        release(sm,"full scene request");
-    return accepted;
+/* The request callback can still be using a transition actor on its
+ * stack. Do not tear down its heap inside 004EF418. The stock FULL
+ * scene teardown already destroys every actor and both stage heaps.
+ * Forget only our ownership metadata at the actual teardown boundary. */
+void func_004EE5AC(char *sm){
+    memset(&hold,0,sizeof hold);
+    func_004EE5AC__decomp(sm);
 }
-
 void func_004EFCE8(char *sm){
-    if(valid(sm))release(sm,"stage shutdown");
     memset(&hold,0,sizeof hold);
     func_004EFCE8__decomp(sm);
 }
