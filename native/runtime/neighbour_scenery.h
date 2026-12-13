@@ -155,7 +155,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
     for(i=0;i<g_sc_count;i++){
         ScRecord *s=g_sc_record+i;
         if(s->source==model&&s->kind==kind&&s->seen+1==g_sc_epoch&&s->area==area)break;
-        if(tree_compat&&s->area>=0&&s->area<NT_SLOTS){
+        if(tree_compat&&s->source==model&&s->kind==kind&&s->area>=0&&s->area<NT_SLOTS){
             const FieldArea *old=field_areas+s->area;
             int inside=old->course==g_full_course&&
                 fabsf(w[3]-old->x)<=old->half_x+.25f&&
@@ -389,8 +389,8 @@ static void sc_frame(void){
         fprintf(stderr,"DVR_SCENERY: f=%ld scene=%d records=%u copies=%u visible_candidates=%u drawn=%u elements=%u\n",
             g_plat_frames,field_areas[g_sc_current].scene,g_sc_count,g_sc_copy_count,visible,g_sc_drawn,g_sc_elements);
         if(g_sc_tree_compat)
-            fprintf(stderr,"DVR_SCENERY_TREE: f=%ld offscreen_records=%u boundary_reuses=%u\n",
-                    g_plat_frames,g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses);
+            fprintf(stderr,"DVR_SCENERY_TREE: f=%ld course=%d scene=%d offscreen_records=%u boundary_reuses=%u\n",
+                    g_plat_frames,g_full_course,field_areas[g_sc_current].scene,g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses);
     }
 }
 static void sc_clear(void){
