@@ -768,7 +768,7 @@ static int dvr_fog_extend(const H3dVtx *v,const Ibuf *ib,const ROp *op){
     glBindBuffer(GL_ARRAY_BUFFER,v->vbo);
     extern unsigned long g_render_draws;g_render_draws++;
     static unsigned reports[2];
-    if(getenv("ALBW_DVR_FOG_PROBE")&&reports[(op->flags&4u)?0:1]++<8)
+    if(render_env(RENV_DVR_FOG_PROBE)&&reports[(op->flags&4u)?0:1]++<8)
         fprintf(stderr,"DVR_FOG_WORLD: name=%s original_vertices=%u extension_triangles=%u original_height=%.4f..%.4f extended_height=%.4f..%.4f original_mesh=unchanged projection=unchanged view=unchanged uv_density=preserved\n",
             name,nv,ni/3,original_min,original_max,extended_min,extended_max);
     return 1;
@@ -1521,11 +1521,11 @@ static void draw(const ROp *op) {
          * BCH bytes; drawn behind, so the game's own area wins wherever both draw (the current
          * area's model reaches a few units past its square, e.g. FieldLight24's southern trees,
          * which the higher desert plateau next to it covered) */
-        static float units = -1;   /* ALBW_NEIGHBOUR_DEPTH: polygon offset units (0: off) */
-        if (units < 0) { const char *e = getenv("ALBW_NEIGHBOUR_DEPTH"); units = e && *e ? (float)atof(e) : 20000.f; }
+        static float units; static int configured=-1; /* ALBW_NEIGHBOUR_DEPTH: polygon offset units (0: off) */
+        if (configured < 0) { const char *e = render_env(RENV_NEIGHBOUR_DEPTH); configured=e!=NULL; units = e && *e ? (float)atof(e) : 20000.f; }
         uint32_t va = h3d_vtx_ext(v) && v->nbuffers ? v->baddr[0] : v->addr;
         float bias=units;
-        if(albw_neighbour_full_course_active&&albw_neighbour_full_course_active()&&!getenv("ALBW_NEIGHBOUR_DEPTH"))
+        if(albw_neighbour_full_course_active&&albw_neighbour_full_course_active()&&!configured)
             bias=32.f; /* don't shift far geometry beyond the optical far plane */
         if (bias > 0 && albw_neighbour_draw(va)) render_draw_behind(bias);
     }
@@ -1655,7 +1655,7 @@ static void draw(const ROp *op) {
     static void (GLPCS *fqgen)(GLsizei,GLuint*), (GLPCS *fqbegin)(GLenum,GLuint),
         (GLPCS *fqend)(GLenum), (GLPCS *fqget)(GLuint,GLenum,GLuint*);
     int fi=(op->flags&4u)?0:1, fq=0;
-    if((op->flags&12u)&&!qon&&getenv("ALBW_DVR_FOG_PROBE")&&fog_sampled[fi]<2){
+    if((op->flags&12u)&&!qon&&render_env(RENV_DVR_FOG_PROBE)&&fog_sampled[fi]<2){
         if(!fqgen){
             fqgen=(void*)SDL_GL_GetProcAddress("glGenQueries");
             fqbegin=(void*)SDL_GL_GetProcAddress("glBeginQuery");

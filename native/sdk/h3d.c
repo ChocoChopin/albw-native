@@ -1593,7 +1593,7 @@ static void h3d_register_file_body(uint32_t resfile) {
         ROp fog_tag=op_new(ROP_EXT);
         fog_tag.u.ext.kind=H3D_DVR_FOG_TAG;
         fog_tag.u.ext.a=fog_flags;
-        if(fog_flags && getenv("ALBW_DVR_FOG_PROBE"))
+        if(fog_flags && render_env(RENV_DVR_FOG_PROBE))
             fprintf(stderr,"DVR_FOG_LOAD: frame=%ld name=%s meshes=%u\n",g_plat_frames,name,nmesh);
         if (render_env(RENV_H3D_MODELMAP)) {
             fprintf(stderr, "h3d-map: file %#x model %u %#x: %u materials, %u meshes\n", (unsigned)hdr, (unsigned)i, (unsigned)m,
@@ -1864,9 +1864,7 @@ static int dvr_model_incline(uint32_t res,const float m[12],float delta[12]){
     if(!strncmp(name,"PE",2)||!strncmp(name,"StoryIllust",11)||
        !strcmp(name,"BlackFilter")||!strcmp(name,"GlassFilter"))return 0;
     int corrected=dvr_incline_delta(m,ratio,delta,&a,&b);
-    static int trace=-1;
-    if(trace<0)trace=getenv("ALBW_DVR_ACTOR_PROBE")!=NULL;
-    if(trace&&corrected){
+    if(corrected&&render_env(RENV_DVR_ACTOR_PROBE)){
         static uint32_t seen[128];static unsigned n;
         unsigned i=0;while(i<n&&seen[i]!=np)i++;
         if(i==n&&n<128){
@@ -1971,7 +1969,7 @@ static int dvr_gateway_local(uint32_t res,uint32_t mesh,float local[12],float *u
     if(!mats)return 0;
     uint32_t mn=G32(mats+20*0x2c,0x28);
     if(!mn||strcmp((const char*)GA(mn),"m_sp_arch"))return 0;
-    const char *mode=getenv("ALBW_DVR_GATEWAY_MODE");
+    const char *mode=render_env(RENV_DVR_GATEWAY_MODE);
     float ratio=albw_dvr_incline_factor();
     if(mode&&*mode){
         if(!strcmp(mode,"authored"))return 0;
@@ -1984,7 +1982,7 @@ static int dvr_gateway_local(uint32_t res,uint32_t mesh,float local[12],float *u
 }
 static void dvr_gateway_receipt(float ratio){
     static int first;static long last=-1;
-    const char *e=getenv("ALBW_DVR_GATEWAY_PROBE_AT");
+    const char *e=render_env(RENV_DVR_GATEWAY_PROBE_AT);
     long at=e?atol(e):-1;
     int probe=at>=0&&g_plat_frames==at;
     if(!first||(probe&&last!=g_plat_frames)){
@@ -2198,7 +2196,7 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
     model_trace(elem);
     /* Compare instance and root-bone up vectors. This separates actor
      * world-matrix tilt from an inclination baked into the skeleton. */
-    if(getenv("ALBW_DVR_ACTOR_PROBE")){
+    if(render_env(RENV_DVR_ACTOR_PROBE)){
         uint32_t model=G32(elem,0x8C),res=G32(G32(elem,0x90),0x2C),np=G32(res,0x84);
         if(np && G8(model,0x16B) && G32(res,0x74)){
             static uint32_t seen[64];static unsigned n;
@@ -2333,7 +2331,7 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
         op.u.ext.ptr=(uintptr_t)batch;op.u.ext.a=bn;ctx_rec(ctx,&op);
         lists=0;
     }
-    const char *nc=getenv("ALBW_NO_CULL_LISTS");
+    const char *nc=render_env(RENV_NO_CULL_LISTS);
     if(nc && nc[0]=='1' && !nc[1] && !getenv("ALBW_DVR_RING_PID")) lists=0;
     if (G8(model, 0x16B)) {
         if (lists) dvr_mesh_list_skin(mesh,ctx,G32(model,0x24),element_list(elem,model),loc+0x18,correction);

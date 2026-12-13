@@ -385,7 +385,9 @@ RStats render_stats(void);
  * (one pthread_once load of every switch); the value is getenv()'s: NULL when unset. */
 #define RENDER_ENV_LIST(X) \
     X(EFT_FOG_OFF) X(EFT_LAYOUT_TRACE) X(FOG_TRACE) X(H3D_CAMTRACE) X(H3D_FRAGTRACE) X(H3D_MATSEL) X(H3D_MODELMAP) \
-    X(H3D_MODELS) X(H3D_SCENE) X(H3D_SCENE_TRAP) X(H3D_TRACE) X(SKEL_TRAP)
+    X(H3D_MODELS) X(H3D_SCENE) X(H3D_SCENE_TRAP) X(H3D_TRACE) X(SKEL_TRAP) \
+    X(DVR_FOG_PROBE) X(NEIGHBOUR_DEPTH) X(DVR_ACTOR_PROBE) X(NO_CULL_LISTS) \
+    X(DVR_GATEWAY_MODE) X(DVR_GATEWAY_PROBE_AT)
 typedef enum {
 #define X(n) RENV_##n,   /* ALBW_<n> */
     RENDER_ENV_LIST(X)

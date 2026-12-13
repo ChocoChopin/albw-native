@@ -188,13 +188,19 @@ static void rlog(const char *fmt, ...) {
 /* render_env (render.h): the switches, read once */
 static const char *g_renv[RENV_COUNT];
 static pthread_once_t g_renv_once = PTHREAD_ONCE_INIT;
+static int g_renv_ready;
 static void renv_load(void) {
 #define X(n) g_renv[RENV_##n] = getenv("ALBW_" #n);
     RENDER_ENV_LIST(X)
 #undef X
+    __atomic_store_n(&g_renv_ready, 1, __ATOMIC_RELEASE);
 }
 const char *render_env(RenderEnv which) {
-    pthread_once(&g_renv_once, renv_load);
+    /* The loader's pthread_once fast path uses a locked compare/exchange.
+     * A published immutable table needs only an acquire load on each
+     * mesh/command. The first caller(s) still use pthread_once. */
+    if (!__atomic_load_n(&g_renv_ready, __ATOMIC_ACQUIRE))
+        pthread_once(&g_renv_once, renv_load);
     return (unsigned)which < RENV_COUNT ? g_renv[which] : NULL;
 }
 
@@ -4578,7 +4584,7 @@ static void upload_uniforms(Program *p) {
     /* Trace the actual top-eye fog/effect passes, not an assumed
      * screen-space overlay. Record distinct material/state families.
      * This is bounded even during lengthy headset play. */
-    if(getenv("ALBW_DVR_FOG_PROBE") && R.cur_c && R.cur_c->addr==0x1f000080u &&
+    if(render_env(RENV_DVR_FOG_PROBE) && R.cur_c && R.cur_c->addr==0x1f000080u &&
        R.cur_c->w==240 && R.cur_c->h==400 &&
        (R.fog.mode==5 || R.prog_id==RPROG_EFT || R.prog_id==RPROG_CLIP)){
         static uint32_t seen[128];static unsigned nseen;
