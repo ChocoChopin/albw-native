@@ -52,7 +52,7 @@ def verify_package(source, experiment="ownership"):
             (b"DVR_TREE_ORPHAN_RESTORE:",b"ALBW_DVR_TREE_ORPHAN_LEGACY")):
         raise RuntimeError("Package lacks the Dark26 restoration and its A/B control")
     if experiment=="foliage" and any(marker not in guest for marker in
-            (b"DVR_TREE_TWOSIDED:",b"ALBW_DVR_TREE_TWOSIDED")):
+            (b"DVR_TREE_TWOSIDED:",b"ALBW_DVR_TREE_TWOSIDED",b"ALBW_DVR_TREE_TWOSIDED_AT")):
         raise RuntimeError("Package lacks the scoped two-sided foliage experiment")
     PACKAGE.mkdir(exist_ok=True)
     for name in NAMES:
@@ -301,7 +301,10 @@ def run():
                     orphan=dict(control=before,restored=after,base_ownership=base_audit)
                 elif args.experiment=="foliage":
                     checks["authored_culling_control"]=not a["tree_twosided"]
-                    checks["tagged_foliage_draw_observed"]=bool(b["tree_twosided"])
+                    checks["tagged_foliage_draw_observed"]=any(
+                        re.fullmatch(r"DVR_TREE_TWOSIDED: f="+str(sweep.CAPTURE-1)+
+                                     r" capture_probe=1 indices=[1-9][0-9]*",line.strip())
+                        for line in b["tree_twosided"])
                     checks["same_base_tree_ownership"]=(
                         collections.Counter(a["tree_ownership"])==collections.Counter(b["tree_ownership"]))
                     checks["same_orphan_restoration"]=(
