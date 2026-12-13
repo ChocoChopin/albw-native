@@ -859,9 +859,9 @@ void albw_neighbour_begin_submission(const void *packet,int count,int cap){
     sc_begin(packet,count,cap);
 }
 
-void albw_neighbour_note_native_submission(uint32_t model,int added){
+void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int optical_rejected){
     if(g_full_course<0||!model)return;
-    sc_note(model,added);
+    sc_note(model,added,optical_rejected);
     if(added<=0)return;
     char *m=GPTR_TO(char,model);
     uint32_t flags=RF(m,M_FLAGS,uint32_t);
@@ -878,6 +878,11 @@ void albw_neighbour_note_native_submission(uint32_t model,int added){
         g_native_submit_owner[a]=model;
         break;
     }
+}
+
+/* Compatibility for callers which have no explicit optical decision. */
+void albw_neighbour_note_native_submission(uint32_t model,int added){
+    albw_neighbour_note_native_submission_optical(model,added,0);
 }
 
 void albw_neighbour_finish_native_submission(void){
