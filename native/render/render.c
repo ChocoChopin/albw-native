@@ -19,6 +19,7 @@
  */
 #define _GNU_SOURCE
 #include "render.h"
+#include "dvr_adapt.h"
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -241,6 +242,20 @@ typedef struct {
  * of such a buffer (the bottom screen draws 240x320 into the shared 0x1F000080 buffer) stay 1:1.
  * A separate static (not a field of R): save states restore static data by symbol. */
 static int g_ws_rows = 400;
+/* Host-side, not part of the guest save-state renderer structure.
+ * Two scratch panels because the native renderer reuses the top target
+ * for its two successive eyes. Pick one complete mono layout. */
+static GLuint g_dvr_ui_tex[2],g_dvr_ui_fbo[2];
+static int g_dvr_ui_w,g_dvr_ui_h,g_dvr_ui_active,g_dvr_ui_eye;
+static unsigned g_dvr_ui_draws[2],g_dvr_ui_rejected;
+static int g_dvr_ui_flip[2];
+/* Bounded evidence: one record per distinct layout state, never per-draw
+ * logging during ordinary play. The address/viewport and rejection reason
+ * are recorded before filtering so missed layouts can be identified. */
+static int g_dvr_ui_trace;
+static unsigned g_dvr_ui_trace_n;
+static uint32_t g_dvr_ui_trace_keys[64];
+static GLint g_dvr_cursor_loc=-1;
 /* portrait 5:3 = the top screen's shape (240x400, and the 480x800 sources of anti-aliased
  * transfers): every projection with the top screen's aspect is widened (0057F6C0), so every target
  * of that shape is drawn wide too */
@@ -2021,9 +2036,11 @@ static const char *SCAN_VS =
     "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
 static const char *SCAN_FS =
     "#version 330 core\n"
-    "in vec2 uv; out vec4 o; uniform sampler2D img; uniform int rot;\n"
-    "void main(){ vec2 t = rot == 0 ? uv : rot == 1 ? vec2(uv.y, 1.0 - uv.x) : vec2(uv.y, uv.x);\n"
-    "  o = vec4(texture(img, t).rgb, 1.0); }\n";
+    "in vec2 uv; out vec4 o; uniform sampler2D img; uniform int rot; uniform vec4 dvr_cursor;\n"
+    "void main(){ vec2 q=rot>=3?vec2(uv.x,1.0-uv.y):uv; int r=rot%3; vec2 t = r == 0 ? q : r == 1 ? vec2(q.y, 1.0 - q.x) : vec2(q.y, q.x);\n"
+    "  if(rot>=9)t.y=1.0-t.y; vec4 v=texture(img,t); o=rot>=6?v:vec4(v.rgb,1.0);\n"
+    "  if(dvr_cursor.z>0.5){vec2 d=abs((uv-dvr_cursor.xy)*vec2(320.0,240.0)); float k=d.x+d.y;\n"
+    "    if(k<7.0)o=vec4(0.12,0.07,0.02,1); if(k<5.0)o=vec4(1.0,0.76,0.22,1); if(k<1.6)o=vec4(1.0,0.98,0.78,1); } }\n";
 
 static void (GLPCS *rgl_depth_rangef)(GLfloat, GLfloat);
 static void *(GLPCS *rgl_map_range)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
@@ -2223,6 +2240,7 @@ int render_ready(void) {
     glUseProgram(R.scan_prog);
     glUniform1i(glGetUniformLocation(R.scan_prog, "img"), 0);
     R.scan_rot = glGetUniformLocation(R.scan_prog, "rot");
+    g_dvr_cursor_loc = glGetUniformLocation(R.scan_prog,"dvr_cursor");
     glGenVertexArrays(1, &R.vao);
     glGenBuffers(1, &R.vbo);
     glGenBuffers(1, &R.ibo);
@@ -2709,7 +2727,16 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
         bind_fbo(R.cur_fbo);
         invalidate_frag_gl();
         R.frag_dirty = true;
-        if (d && copied) d->valid = true;
+        if (d && copied) {
+            d->valid = true;
+            /* The terminal native top-display transfer seals the eye.
+             * Bottom rows of the same framebuffer do not count. */
+            if (g_dvr_ui_active && g_dvr_ui_eye<2 &&
+                dw==240 && dh==400 && off_rows==0 && ow==dw && oh==dh) {
+                g_dvr_ui_flip[g_dvr_ui_eye]=flip!=0;
+                ++g_dvr_ui_eye;
+            }
+        }
         ok = copied;
         R.st.transfers++;
         if (g_trace || dumping()) rlog("transfer %#lx (+%d rows of %#lx) %dx%d -> %s %#lx %dx%d flip %d aa %d", (unsigned long)a,
@@ -2811,6 +2838,16 @@ int render_display_shown(const void *mem) {
     lock();
     Display *d = display_at((uintptr_t)mem);
     int ok = d && d->valid && d->img;
+    unlock();
+    return ok;
+}
+
+int render_dvr_display_image(const void *mem, unsigned *tex, int *w, int *h) {
+    if (!mem || !tex || !w || !h || !render_ready()) return 0;
+    lock();
+    Display *d = display_at((uintptr_t)mem);
+    int ok = d && d->valid && d->img && d->img->tex;
+    if (ok) { *tex = d->img->tex; *w = d->img->w; *h = d->img->h; }
     unlock();
     return ok;
 }
@@ -4244,6 +4281,26 @@ void render_draw_behind(float units) {
     R.frag_dirty = true;
 }
 
+/* Only approve extension of the two original fog effects, with their
+ * exact native material/optical state. This function NEVER changes a
+ * uniform, transform, texture, blend, depth, or viewport. */
+int render_dvr_fog_extension_allowed(unsigned flags){
+    static int enabled=-1;
+    if(enabled<0){
+        const char *vr=getenv("ALBW_DVR_VR"),*e=getenv("ALBW_DVR_FOG_WORLD");
+        enabled=vr&&*vr&&strcmp(vr,"0")&&(!e||strcmp(e,"0"));
+    }
+    if(!enabled||!(flags&12u))return 0;
+    return R.prog_id==RPROG_H3D_DEFAULT&&R.cur_c&&R.cur_c->addr==0x1f000080u&&
+        R.cur_c->w==240&&R.cur_c->h==400&&R.vp[0]==0&&R.vp[1]==0&&R.vp[2]==240&&R.vp[3]==400&&
+        !R.frag.depth_test&&!R.frag.depth_write&&!R.frag.stencil_test&&
+        R.frag.blend_enable&&R.frag.src_rgb==6&&R.frag.dst_rgb==1&&
+        !(R.vsb&((1u<<1)|(1u<<2)))&&
+        (R.vsb&((1u<<9)|(1u<<10)))==((1u<<9)|(1u<<10))&&
+        (R.tex_enable&3)==3&&
+        R.unit[0].wrap_s==2&&R.unit[0].wrap_t==2&&
+        R.unit[1].wrap_s==2&&R.unit[1].wrap_t==2;
+}
 void render_draw_done(void) {
     if (dumping()) {
         dump_draw_after(g_ext_before, "extdraw", 0);
@@ -4475,6 +4532,32 @@ static void upload_uniforms(Program *p) {
             }
         }
         if (SH_CHANGED(sh_at, at)) { rglUniform4iv(p->alpha, 1, at); memcpy(S->sh_at, at, sizeof at); }
+    }
+    /* Trace the actual top-eye fog/effect passes, not an assumed
+     * screen-space overlay. Record distinct material/state families.
+     * This is bounded even during lengthy headset play. */
+    if(getenv("ALBW_DVR_FOG_PROBE") && R.cur_c && R.cur_c->addr==0x1f000080u &&
+       R.cur_c->w==240 && R.cur_c->h==400 &&
+       (R.fog.mode==5 || R.prog_id==RPROG_EFT || R.prog_id==RPROG_CLIP)){
+        static uint32_t seen[128];static unsigned nseen;
+        const uint32_t vals[]={R.prog_id,R.fog.mode,R.fog.flip,
+          R.vp[0],R.vp[1],R.vp[2],R.vp[3],R.scissor,R.sc[0],R.sc[1],R.sc[2],R.sc[3],
+          R.frag.depth_test,R.frag.depth_write,R.frag.depth_func,R.frag.blend_enable,
+          R.frag.src_rgb,R.frag.dst_rgb,R.frag.stencil_test};
+        uint32_t k=2166136261u;for(unsigned i=0;i<sizeof vals/sizeof vals[0];i++)k=(k^vals[i])*16777619u;
+        unsigned i=0;while(i<nseen&&seen[i]!=k)i++;
+        if(i==nseen&&nseen<128){
+            seen[nseen++]=k;
+            fprintf(stderr,"DVR_FOG_PASS: prog=%d fog=%d/%d color=%.3f,%.3f,%.3f vp=%d,%d,%d,%d sc=%d:%d,%d,%d,%d depth=%d/%d/%d blend=%d/%d/%d stencil=%d tex=%#lx\n",
+              R.prog_id,R.fog.mode,R.fog.flip,R.fog.rgb[0],R.fog.rgb[1],R.fog.rgb[2],
+              R.vp[0],R.vp[1],R.vp[2],R.vp[3],R.scissor,R.sc[0],R.sc[1],R.sc[2],R.sc[3],
+              R.frag.depth_test,R.frag.depth_write,R.frag.depth_func,R.frag.blend_enable,
+              R.frag.src_rgb,R.frag.dst_rgb,R.frag.stencil_test,(unsigned long)R.unit[0].addr);
+            if(R.prog_id==RPROG_EFT)for(int row=86;row<=92;row++){
+                const float *v=R.vsf+4*row;
+                fprintf(stderr,"DVR_FOG_EFT: c%d %.5f %.5f %.5f %.5f\n",row,v[0],v[1],v[2],v[3]);
+            }
+        }
     }
     if (p->fog >= 0) {
         /* layout panes (HUD hearts, pause menu: RectDrawer) and blits are never fogged: their draws sit at the near depth, where the
@@ -4733,7 +4816,7 @@ static bool stream(GLenum target, GLuint buf, size_t *off, size_t cap, const voi
                 *out = o;
                 return true;
             }
-            /* GL_FALSE (OpenGL ES 3.2 §6.3.1): the data store became undefined while it was mapped (a display mode
+            /* GL_FALSE (OpenGL ES 3.2 ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§6.3.1): the data store became undefined while it was mapped (a display mode
                change...). Re-specify the whole store (orphan) and upload this range again; draws issued earlier from
                it may have read undefined data - inside a capture window a failure of the frame (gl_fault_note) */
             gl_fault_note();
@@ -5006,6 +5089,143 @@ static void dump_draw_after(const uint8_t *before, const char *kind, uint32_t co
     fraglight_debug_print(stderr); /* lights, ambient, bound LUTs of this draw */
 }
 
+
+void render_dvr_panel_begin(int enabled) {
+    g_dvr_ui_active=0;g_dvr_ui_eye=0;
+    g_dvr_ui_trace=enabled && getenv("ALBW_DVR_HUD_TRACE")!=NULL;
+    g_dvr_ui_draws[0]=g_dvr_ui_draws[1]=g_dvr_ui_rejected=0;
+    g_dvr_ui_flip[0]=g_dvr_ui_flip[1]=0;
+    if(!enabled || !render_ready())return;
+    lock();
+    const int w=240*R.scale,h=g_ws_rows*R.scale;
+    int good=w>0&&h>0;
+    if(w!=g_dvr_ui_w||h!=g_dvr_ui_h||!g_dvr_ui_tex[0]||!g_dvr_ui_tex[1]) {
+        for(int i=0;i<2;++i){
+            if(g_dvr_ui_fbo[i])rglDeleteFramebuffers(1,&g_dvr_ui_fbo[i]);
+            if(g_dvr_ui_tex[i])glDeleteTextures(1,&g_dvr_ui_tex[i]);
+            g_dvr_ui_fbo[i]=g_dvr_ui_tex[i]=0;
+        }
+        g_dvr_ui_w=w;g_dvr_ui_h=h;
+        for(int i=0;i<2&&good;++i){
+            glGenTextures(1,&g_dvr_ui_tex[i]);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D,g_dvr_ui_tex[i]);
+            glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+            glGenFramebuffers(1,&g_dvr_ui_fbo[i]);
+            glBindFramebuffer(GL_FRAMEBUFFER,g_dvr_ui_fbo[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,g_dvr_ui_tex[i],0);
+            good=g_dvr_ui_tex[i]&&g_dvr_ui_fbo[i]&&glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
+        }
+    }
+    if(good){
+        glDisable(GL_SCISSOR_TEST);rglColorMask(1,1,1,1);
+        const float transparent[4]={0,0,0,0};
+        for(int i=0;i<2;++i){
+            glBindFramebuffer(GL_FRAMEBUFFER,g_dvr_ui_fbo[i]);
+            rglClearBufferfv(GL_COLOR,0,transparent);
+        }
+        g_dvr_ui_active=1;
+    }
+    gl_shadow_invalidate_all();R.frag_dirty=true;
+    bind_fbo(R.cur_fbo);
+    unlock();
+}
+void render_dvr_panel_end(void) {g_dvr_ui_active=0;}
+
+/* Redirect only native nw::lyt/font source-over layouts on the shared
+ * top LCD target, not RTT materials, particle shaders, or the bottom
+ * screen's sub-viewport. Native HUD geometry and textures are unchanged.
+ * The LCD stereo uniform is removed for this independent physical plane. */
+static int dvr_panel_route_draw(void){
+    if(!g_dvr_ui_active||g_dvr_ui_eye>=2||R.replaying||interp_capturing()||
+       R.prog_id!=RPROG_FONT_RECT||!R.cur_c)return 0;
+    const RFragState *f=&R.frag;
+    const int top=R.cur_c->addr==0x1f000080u && R.cur_c->w==240 && R.cur_c->h==400 &&
+                  R.vp[0]==0 && R.vp[1]==0 && R.vp[2]==240 && R.vp[3]==400;
+    /* PICA still writes depth when comparisons are disabled. Independent
+     * color can be routed; replay the original draw with color masked
+     * off when depth_write is set, preserving native depth exactly.
+     * Conditional depth tests still require the world attachment. */
+    const int independent_depth=(!f->depth_test || f->depth_func==1);
+    const int independent_stencil=!f->stencil_test ||
+        (f->stencil_func==1 && f->stencil_fail==0 && f->stencil_zfail==0 && f->stencil_zpass==0);
+    /* The observed layouts use straight source-alpha RGB with OVER,
+     * additive glow, or source-color destination modulation. Keep their
+     * RGB blend operation inside the panel. The latter cannot be
+     * represented exactly over an arbitrary scene by a single RGBA quad;
+     * coverage uses source-over (additive glow keeps existing alpha).
+     * Do not silently leave a second eye-baked copy of these panes. */
+    const int source_over=f->blend_enable && !f->logic_enable &&
+        f->eq_rgb==0 && f->src_rgb==6 &&
+        (f->dst_rgb==7 || f->dst_rgb==1 || f->dst_rgb==2) && (f->color_mask&7)==7;
+    const unsigned reason=(!top?1u:0u)|(!independent_depth?2u:0u)|
+        (!independent_stencil?4u:0u)|(!source_over?8u:0u);
+    if(g_dvr_ui_trace && g_dvr_ui_trace_n<64){
+        uint32_t key=2166136261u;
+        const uint32_t vals[]={ (uint32_t)R.cur_c->addr,R.cur_c->w,R.cur_c->h,
+            R.vp[0],R.vp[1],R.vp[2],R.vp[3],f->depth_test,f->depth_write,f->depth_func,
+            f->stencil_test,f->stencil_func,f->stencil_fail,f->stencil_zfail,f->stencil_zpass,
+            f->blend_enable,f->logic_enable,f->logic_op,f->eq_rgb,f->src_rgb,f->dst_rgb,
+            f->color_mask,reason };
+        for(unsigned i=0;i<sizeof vals/sizeof vals[0];++i)key=(key^vals[i])*16777619u;
+        unsigned i=0;
+        while(i<g_dvr_ui_trace_n && g_dvr_ui_trace_keys[i]!=key)++i;
+        if(i==g_dvr_ui_trace_n){
+            g_dvr_ui_trace_keys[g_dvr_ui_trace_n++]=key;
+            fprintf(stderr,"DVR_HUD_LAYOUT: eye=%d addr=%#lx target=%dx%d vp=%d,%d,%d,%d depth=%u/%u/%u stencil=%u/%u/%u/%u/%u blend=%u/%u/%u/%u logic=%u/%u mask=%u reason=%u\n",
+                g_dvr_ui_eye,(unsigned long)R.cur_c->addr,R.cur_c->w,R.cur_c->h,
+                R.vp[0],R.vp[1],R.vp[2],R.vp[3],f->depth_test,f->depth_write,f->depth_func,
+                f->stencil_test,f->stencil_func,f->stencil_fail,f->stencil_zfail,f->stencil_zpass,
+                f->blend_enable,f->eq_rgb,f->src_rgb,f->dst_rgb,f->logic_enable,f->logic_op,f->color_mask,reason);
+        }
+    }
+    if(reason){if(top)++g_dvr_ui_rejected;return 0;}
+    unsigned eye=(unsigned)g_dvr_ui_eye;
+    Program *p=spec_program(cur_program());
+    float stereo[4];memcpy(stereo,R.vsf+16,sizeof stereo);
+    memset(R.vsf+16,0,sizeof stereo);
+    upload_uniforms(p);
+    memcpy(R.vsf+16,stereo,sizeof stereo);
+    bind_fbo(g_dvr_ui_fbo[eye]);
+    RFragState original=R.frag;
+    R.frag.depth_test=R.frag.depth_write=0;
+    R.frag.stencil_test=0;
+    R.frag.color_mask=15;
+    R.frag.eq_a=0;
+    R.frag.src_a=original.dst_rgb==1?0:1;
+    R.frag.dst_a=original.dst_rgb==1?1:7;
+    R.frag_dirty=true;apply_frag();
+    R.frag=original;
+    ++g_dvr_ui_draws[eye];
+    return original.depth_write?3:1;
+}
+/* The original stereo uniforms and native depth attachment are restored.
+ * An independent layout with writes enabled is rendered a second time
+ * with RGB and alpha masked off. This preserves its exact PICA depth
+ * side-effects (including alpha discard, culling, and depth range). */
+static int dvr_panel_restore_draw(int routed){
+    if(!routed)return 0;
+    bind_fbo(R.cur_fbo);
+    Program *p=spec_program(cur_program());
+    upload_uniforms(p);
+    invalidate_frag_gl();R.frag_dirty=true;
+    if(routed&2){
+        RFragState original=R.frag;
+        R.frag.color_mask=0;
+        apply_frag();
+        R.frag=original;
+        return 1;
+    }
+    return 0;
+}
+static void dvr_panel_finish_depth(void){
+    invalidate_frag_gl();R.frag_dirty=true;
+}
+
 void render_draw(int prim, uint32_t first, uint32_t count) {
     if (!count || !render_ready()) return;
     lock();
@@ -5020,7 +5240,12 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
         uint8_t *before = NULL;
         bool dmp = dumping();
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
+        int routed=dmp?0:dvr_panel_route_draw();
         glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
+        if(dvr_panel_restore_draw(routed)){
+            glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
+            dvr_panel_finish_depth();
+        }
         R.st.draws++;
         if (dmp) {
             dump_draw_after(before, "draw", count);
@@ -5097,8 +5322,14 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         uint8_t *before = NULL;
         bool dmp = dumping();
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
+        int routed=dmp?0:dvr_panel_route_draw();
         rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                   (const void *)(uintptr_t)o, -(GLint)mn);
+        if(dvr_panel_restore_draw(routed)){
+            rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
+                                      (const void *)(uintptr_t)o, -(GLint)mn);
+            dvr_panel_finish_depth();
+        }
         R.vsb = prim_vsb;
         R.st.draws++;
         if (dmp) {
@@ -5970,6 +6201,12 @@ static void rcap_state(RRState *st) {
     st->fog.flip = R.fog.flip;
     memcpy(st->fog.rgb, R.fog.rgb, sizeof st->fog.rgb);
     st->fog.key = R.fog.key;
+}
+int render_replay_program_id(const InterpDraw *d, const uint8_t *arena) {
+    if (!d || !arena || !d->blk[INTERP_BLK_STATE]) return -1;
+    RRState st;
+    memcpy(&st, arena + d->blk[INTERP_BLK_STATE], sizeof st);
+    return st.prog_id;
 }
 static void rrp_state_apply(const RRState *st) {
     memcpy(R.vp, st->vp, sizeof R.vp);
@@ -6899,6 +7136,58 @@ static __attribute__((noinline)) int rrp_bind_unit(int i, const InterpUnit *cu, 
     }
 }
 
+/* Only explicitly recognized native layout draws qualify. Do not infer
+   that arbitrary clip-space blits, particles or 3D menus are HUD. */
+int render_dvr_hud_class(const InterpDraw *d, const uint8_t *arena) {
+    if (!d || !arena || !d->blk[INTERP_BLK_STATE]) return -1;
+    RRState s;
+    memcpy(&s, arena + d->blk[INTERP_BLK_STATE], sizeof s);
+    if (s.prog_id != RPROG_FONT_RECT) return 0;
+    const RFragState *f = &s.frag;
+    /* Preserve RGB exactly for source-over blending; accumulate alpha
+       independently as coverage. Reject depth/stencil dependencies,
+       destination-dependent operations and unclassified opacity modes. */
+    if (d->behind || !(d->rw & INTERP_RW_C_WRITE) ||
+        (d->rw & (INTERP_RW_D_WRITE | INTERP_RW_D_READ)) ||
+        f->depth_test || f->stencil_test || f->logic_enable ||
+        !f->blend_enable || f->eq_rgb != 0 || f->src_rgb != 6 ||
+        f->dst_rgb != 7 || (f->color_mask & 7) != 7) return -1;
+    return 1;
+}
+
+uintptr_t render_dvr_hud_begin(const InterpSurfDesc *source) {
+    static int identity;
+    if (!R.replaying || !source || source->depth) return 0;
+    InterpSurfDesc desc = *source;
+    desc.key = (uintptr_t)&identity;
+    desc.depth = desc.display = 0;
+    desc.fmt = RFMT_RGBA8;
+    Surface *s = (Surface *)render_replay_twin(&desc, 0);
+    if (!s) return 0;
+    bind_fbo(s->fbo);
+    glDisable(GL_SCISSOR_TEST);
+    rglColorMask(1, 1, 1, 1);
+    static const GLfloat transparent[4] = {0, 0, 0, 0};
+    rglClearBufferfv(GL_COLOR, 0, transparent);
+    invalidate_frag_gl();
+    R.frag_dirty = true;
+    return gl_err_drain() == GL_NO_ERROR ? (uintptr_t)s : 0;
+}
+unsigned render_dvr_hud_tex(uintptr_t hud) {
+    return hud ? ((Surface *)hud)->tex : 0;
+}
+
+#include "dvr_projection.h"
+int render_dvr_camera_read(const InterpDraw *d, const uint8_t *arena, float view[12], float projection[16]) {
+    if (render_replay_program_id(d, arena) != RPROG_H3D_DEFAULT || !d->blk[INTERP_BLK_VSF]) return 0;
+    const uint8_t *reg = arena + d->blk[INTERP_BLK_VSF] + offsetof(RRVsf, vsf);
+    memcpy(view, reg + 90*4*sizeof(float), 12*sizeof(float));
+    memcpy(projection, reg + 86*4*sizeof(float), 16*sizeof(float));
+    double inv[16];
+    return dvr_inverse_affine_rows(view, inv) && dvr_finite_floats(projection, 16);
+}
+static const float *g_dvr_world_clip;
+static uintptr_t g_dvr_hud_target;
 __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint8_t *arena, const uintptr_t *twins, unsigned vbo, unsigned ibo) {
     if (!R.replaying || !d || !arena) return 0;
     Program *p = (Program *)d->prog;
@@ -6927,15 +7216,42 @@ __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint
         if (!fraglight_replay_apply(arena + d->blk[INTERP_BLK_FL], arena)) return 0;
         g_rrp_blk[INTERP_BLK_FL] = d->blk[INTERP_BLK_FL];
     }
+    if (g_dvr_hud_target) {
+        c = (Surface *)g_dvr_hud_target;
+        z = NULL;
+    }
     R.cur_c = c;
     R.cur_d = z;
     R.cur_fbo = rrp_fbo_for(c, z);
     if (!R.cur_fbo) return 0;   /* incomplete combined FBO */
     bind_fbo(R.cur_fbo);
-    if (d->kind == INTERP_DRAW_EXT && R.prog_id == RPROG_EFT) apply_frag_ex(EFT_FRAG_STENCIL | eft_frag_mask());
+    if (g_dvr_hud_target) {
+        RFragState original = R.frag;
+        R.frag.depth_test = R.frag.depth_write = 0;
+        R.frag.stencil_test = 0;
+        R.frag.color_mask = 15;
+        R.frag.eq_a = 0;
+        R.frag.src_a = 1; R.frag.dst_a = 7;
+        R.frag_dirty = true;
+        apply_frag();
+        /* GL consumes the overridden blend state, but the captured
+           logical state and all shader uniforms remain original. */
+        R.frag = original;
+        R.frag_dirty = true;
+    } else if (d->kind == INTERP_DRAW_EXT && R.prog_id == RPROG_EFT) apply_frag_ex(EFT_FRAG_STENCIL | eft_frag_mask());
     else apply_frag();
     use_program(p->prog);
-    upload_uniforms(p);
+    if (g_dvr_world_clip) {
+        float old[16], replacement[16];
+        if (R.prog_id != RPROG_H3D_DEFAULT ||
+            !dvr_projection_for_target(R.vsf + 90*4, g_dvr_world_clip, replacement)) return 0;
+        memcpy(old, R.vsf + 86*4, sizeof old);
+        memcpy(R.vsf + 86*4, replacement, sizeof replacement);
+        upload_uniforms(p);
+        /* Restore logical uniforms immediately; the real shader draw has
+           the requested per-eye projection and the original view/lighting. */
+        memcpy(R.vsf + 86*4, old, sizeof old);
+    } else upload_uniforms(p);
     for (int i = 0; i < 3; i++)
         if (!rrp_bind_unit(i, &d->unit[i], twins)) return 0;
     if (d->behind) render_draw_behind(d->behind_units);
@@ -6974,6 +7290,222 @@ __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint
     }
     R.frag_dirty = true;   /* render_draw_behind / EFT overrides */
     return 1;
+}
+
+int render_dvr_world_draw(const InterpDraw *d, const uint8_t *arena,
+                         const uintptr_t *twins, unsigned vbo, unsigned ibo,
+                         const float target[16]) {
+    if (!target || g_dvr_world_clip || g_dvr_hud_target) return 0;
+    g_dvr_world_clip = target;
+    int ok = render_replay_draw(d, arena, twins, vbo, ibo);
+    g_dvr_world_clip = NULL;
+    return ok;
+}
+int render_dvr_hud_draw(const InterpDraw *d, const uint8_t *arena,
+                        const uintptr_t *twins, unsigned vbo, unsigned ibo, uintptr_t hud) {
+    if (!hud || g_dvr_hud_target || render_dvr_hud_class(d, arena) != 1) return 0;
+    g_dvr_hud_target = hud;
+    int ok = render_replay_draw(d, arena, twins, vbo, ibo);
+    g_dvr_hud_target = 0;
+    return ok;
+}
+
+
+/* Copy the full-resolution native stereo pair straight into exported GL
+ * textures. Reuse the stock LCD orientation shader, not a second render
+ * of game geometry. This executes on the canonical context owner. */
+int render_dvr_copy_native_pair(const unsigned src[2], const unsigned dst[2],
+                                const uint32_t w[2], const uint32_t h[2]) {
+    if (!src[0] || !src[1] || !dst[0] || !dst[1] || !w[0] || !h[0] || !w[1] || !h[1]) return 0;
+    if (!render_replay_begin()) return 0;
+    static GLuint fbo;
+    if (!fbo) glGenFramebuffers(1, &fbo);
+    int good = fbo != 0;
+    if (good) {
+        glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+        glDisable(GL_SCISSOR_TEST);glDisable(GL_DEPTH_TEST);glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);glDisable(GL_STENCIL_TEST);
+        if (!g_gl_es) glDisable(GL_COLOR_LOGIC_OP);
+        rglColorMask(1,1,1,1);
+        glUseProgram(R.scan_prog);
+        /* Both native LCD buffers are raw portrait textures. */
+        glUniform1i(R.scan_rot,4);
+        glActiveTexture(GL_TEXTURE0);
+        rgl_bind_sampler(0,0);
+        glBindVertexArray(R.vao);
+        for (unsigned i=0;i<2 && good;++i) {
+            glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,dst[i],0);
+            good=glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
+            if (!good) break;
+            glViewport(0,0,w[i],h[i]);
+            glBindTexture(GL_TEXTURE_2D,src[i]);
+            glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        }
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
+        glBindVertexArray(0);
+    }
+    gl_shadow_invalidate_all();
+    if (!render_replay_end()) good=0;
+    return good;
+}
+
+
+/* Third exchange plane: upright top-first RGBA. HUD uses premultiplied
+ * coverage; the bottom screen is opaque and letterboxed to its 4:3
+ * imageRect. Cursor is rendered in the same panel as the touch target. */
+int render_dvr_copy_panel(unsigned dst, uint32_t w,uint32_t h,
+                          int bottom,unsigned bottom_tex,float x,float y) {
+    unsigned eye=g_dvr_ui_draws[0]?0:1;
+    unsigned src=bottom?bottom_tex:g_dvr_ui_tex[eye];
+    /* A sealed, intentionally empty layout is transparent, not a missing
+     * update. Select the left eye unless only the right has layout draws. */
+    if(!bottom && !g_dvr_ui_draws[0] && !g_dvr_ui_draws[1]){eye=0;src=g_dvr_ui_tex[0];}
+    if(!dst||!w||!h||!src||(!bottom&&(g_dvr_ui_eye<=eye ||
+        (!g_dvr_ui_draws[eye] && g_dvr_ui_rejected))))return 0;
+    if(!render_replay_begin())return 0;
+    static GLuint fbo;
+    if(!fbo)glGenFramebuffers(1,&fbo);
+    int good=fbo!=0;
+    if(good){
+        glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,dst,0);
+        good=glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
+        if(good){
+            glDisable(GL_SCISSOR_TEST);glDisable(GL_DEPTH_TEST);glDisable(GL_BLEND);
+            glDisable(GL_CULL_FACE);glDisable(GL_STENCIL_TEST);
+            if(!g_gl_es)glDisable(GL_COLOR_LOGIC_OP);
+            rglColorMask(1,1,1,1);
+            const float clear[4]={0,0,0,0};rglClearBufferfv(GL_COLOR,0,clear);
+            unsigned width=bottom?h*4/3:w;if(width>w)width=w;
+            glViewport((w-width)/2,0,width,h);
+            glUseProgram(R.scan_prog);
+            glUniform1i(R.scan_rot,bottom?4:(g_dvr_ui_flip[eye]?10:7));
+            if(g_dvr_cursor_loc>=0)rglUniform4f(g_dvr_cursor_loc,x/320.f,y/240.f,bottom?1.f:0.f,0.f);
+            glActiveTexture(GL_TEXTURE0);rgl_bind_sampler(0,0);
+            glBindTexture(GL_TEXTURE_2D,src);glBindVertexArray(R.vao);
+            glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+            if(g_dvr_cursor_loc>=0)rglUniform4f(g_dvr_cursor_loc,0,0,0,0);
+            /* Bottom export: sample actual opaque coverage and the visible
+             * stylus pixel in the same top-first byte orientation as the
+             * shared image. Only two readbacks in an explicit offline test. */
+            if(bottom&&getenv("ALBW_DVR_PANEL_PROBE")){
+                extern long g_plat_frames;
+                static unsigned bottom_probes;
+                if((bottom_probes==0&&g_plat_frames>=2000)||
+                   (bottom_probes==1&&g_plat_frames>=3350)){
+                    size_t n=(size_t)w*h;unsigned char *px=malloc(n*4);
+                    if(px){
+                        glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,px);
+                        unsigned occupied=0,rgb=0;
+                        for(size_t i=0;i<n;i++){occupied+=px[i*4+3]!=0;rgb+=(px[i*4]||px[i*4+1]||px[i*4+2])!=0;}
+                        unsigned cx=(w-width)/2+(unsigned)(x*width/320.f),cy=(unsigned)(y*h/240.f);
+                        if(cx>=w)cx=w-1;if(cy>=h)cy=h-1;
+                        const unsigned char *c=px+4*((size_t)cy*w+cx);
+                        fprintf(stderr,"DVR_BOTTOM_PIXELS: f=%ld sample=%u alpha=%u expected=%u rgb=%u cursor=%g,%g pixel=%u,%u,%u,%u gl=%#x\n",
+                           g_plat_frames,bottom_probes,occupied,width*h,rgb,x,y,c[0],c[1],c[2],c[3],gl_err_drain());
+                        char file[80];snprintf(file,sizeof file,"dvr-bottom-probe-%u.pam",bottom_probes);
+                        FILE *f=fopen(file,"wb");
+                        if(f){fprintf(f,"P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",w,h);fwrite(px,4,n,f);fclose(f);}
+                        free(px);bottom_probes++;
+                    }
+                }
+            }
+            /* A real pixel test of the exported panel, not a draw-count
+             * proxy. Bounded, opt-in, never per-frame readback. */
+            static unsigned probes, calls;
+            ++calls;
+            const char *probe=getenv("ALBW_DVR_HUD_PROBE");
+            if(probe && *probe=='1' && !bottom && g_dvr_ui_draws[eye] &&
+               probes<4 && (probes==0 || calls%(getenv("ALBW_DVR_HUD_OFFLINE_PROBE")?5u:300u)==0)){
+                size_t n=(size_t)w*h;
+                unsigned char *rgba=malloc(n*4);
+                if(rgba){
+                    glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+                    unsigned occupied=0,rgb=0,x0=w,y0=h,x1=0,y1=0;
+                    uint32_t hash=2166136261u;
+                    for(size_t i=0;i<n;i++){
+                        unsigned char *q=rgba+4*i;
+                        for(int j=0;j<4;j++)hash=(hash^q[j])*16777619u;
+                        if(q[0]||q[1]||q[2])++rgb;
+                        if(q[3]){
+                            ++occupied;unsigned px=i%w,py=i/w;
+                            if(px<x0)x0=px;if(px>x1)x1=px;
+                            if(py<y0)y0=py;if(py>y1)y1=py;
+                        }
+                    }
+                    GLenum err=gl_err_drain();
+                    fprintf(stderr,"DVR_HUD_PIXELS: sample=%u size=%ux%u draws=%u/%u rejected=%u alpha=%u rgb=%u bbox=%u,%u..%u,%u hash=%08x gl=%#x\n",
+                        probes,w,h,g_dvr_ui_draws[0],g_dvr_ui_draws[1],g_dvr_ui_rejected,occupied,rgb,x0,y0,x1,y1,hash,err);
+                    char path[80];snprintf(path,sizeof path,"dvr-hud-probe-%u.pam",probes);
+                    FILE *out=fopen(path,"wb");
+                    if(out){
+                        fprintf(out,"P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",w,h);
+                        for(int row=(int)h-1;row>=0;--row)fwrite(rgba+(size_t)row*w*4,1,w*4,out);
+                        fclose(out);
+                    }
+                    ++probes;
+                    free(rgba);
+                }
+            }
+        }
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
+        glBindVertexArray(0);
+    }
+    gl_shadow_invalidate_all();
+    if(!render_replay_end())good=0;
+    return good;
+}
+/* Standalone test uses exactly the same panel copy shader and output
+ * extent as the exchange path, without requiring a worn headset. */
+int render_dvr_probe_panel(int bottom,unsigned bottom_tex,float x,float y){
+    if(!bottom&&!g_dvr_ui_draws[0]&&!g_dvr_ui_draws[1])return 0;
+    static GLuint output;
+    if(!output){
+        if(!render_replay_begin())return 0;
+        glGenTextures(1,&output);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,output);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,2560,1440,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        gl_shadow_invalidate_all();
+        if(!render_replay_end())return 0;
+    }
+    return render_dvr_copy_panel(output,2560,1440,bottom,bottom_tex,x,y);
+}
+void render_dvr_panel_counts(unsigned out[3]){
+    out[0]=g_dvr_ui_draws[0];out[1]=g_dvr_ui_draws[1];out[2]=g_dvr_ui_rejected;
+}
+
+int render_dvr_dump_rgba(unsigned tex, int w, int h, const char *path) {
+    if (!tex || w <= 0 || h <= 0 || w > 8192 || h > 8192 || !path) return 0;
+    size_t stride = (size_t)w*4;
+    unsigned char *rgba = malloc(stride*(size_t)h);
+    if (!rgba) return 0;
+    if (!render_replay_begin()) { free(rgba); return 0; }
+    GLuint fbo = 0;
+    int ok = 0;
+    glGenFramebuffers(1, &fbo);
+    if (fbo && fbo_first_bind_ok(fbo)) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            ok = gl_err_drain() == GL_NO_ERROR;
+        }
+    }
+    if (fbo) { invalidate_fbo(); rglDeleteFramebuffers(1, &fbo); }
+    if (!render_replay_end()) ok = 0;
+    if (ok) {
+        FILE *f = fopen(path, "wb");
+        if (!f) ok = 0;
+        else {
+            if (fprintf(f,"P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",w,h)<0) ok = 0;
+            for (int y=h-1; ok && y>=0; --y)
+                ok = fwrite(rgba+(size_t)y*stride,1,stride,f)==stride;
+            if (fclose(f)) ok = 0;
+        }
+    }
+    free(rgba);
+    return ok;
 }
 
 void render_replay_set_output(int screen, uintptr_t twin) { R.replay_disp[screen & 1] = (Surface *)twin; }

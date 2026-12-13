@@ -125,7 +125,7 @@ static void arena_init_locked(void) {
     HDR->free_head = 0;
 }
 
-void *pmem_alloc(size_t n) {
+static void *pmem_alloc_internal(size_t n,size_t reserve) {
     if (!n) n = 1;
     if (n > 0x08000000u) return NULL;
     uint32_t need = (uint32_t)((n + sizeof(Blk) + 15) & ~(size_t)15);
@@ -154,6 +154,10 @@ void *pmem_alloc(size_t n) {
     }
     if (!b) {
         uint32_t off = HDR->top;
+        if(reserve && ((size_t)off+need+reserve>AREA[PMEM_ARENA].size)){
+            pthread_mutex_unlock(&g_am);
+            return NULL;
+        }
         commit_to(off + need);
         HDR->top = off + need;
         b = AT(off);
@@ -164,6 +168,9 @@ void *pmem_alloc(size_t n) {
     pthread_mutex_unlock(&g_am);
     return b + 1;
 }
+
+void *pmem_alloc(size_t n){return pmem_alloc_internal(n,0);}
+void *pmem_try_alloc(size_t n,size_t reserve){return pmem_alloc_internal(n,reserve);}
 
 void *pmem_calloc(size_t a, size_t b) {
     if (b && a > SIZE_MAX / b) return NULL;

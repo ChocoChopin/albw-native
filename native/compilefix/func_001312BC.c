@@ -33,6 +33,9 @@
 #include "../route/route.h"
 float albw_ws_factor(void);   /* render.c: widescreen factor (1 = off) */
 float albw_view_zoom(void);   /* platform.c: zoom out (1 = off) */
+#include "../render/dvr_visibility.h"
+int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,void *optical);
+extern int albw_neighbour_draw_candidate(uint32_t,const void*) __attribute__((weak));
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -122,26 +125,61 @@ static void model_erase(char *sb, int32_t i)
     func_0048C320((int *)arr, i, 1);
 }
 
+enum { DVR_DRAW_QUEUE_MAX=4096 };
+static uint32_t dvr_draw_nodes[DVR_DRAW_QUEUE_MAX];
+static uint32_t dvr_draw_owner,dvr_draw_original;
+static int dvr_draw_original_cap;
+extern int albw_neighbour_full_course_active(void) __attribute__((weak));
+static void prepare_draw_queue(char *sb)
+{
+    char *r6 = sb + 0x1870;
+    int full=albw_neighbour_full_course_active&&albw_neighbour_full_course_active();
+    uint32_t own=GPTR_OF(sb),side=GPTR_OF(dvr_draw_nodes),ptr=RF(r6,8,uint32_t);
+    int cap=RF(r6,4,int32_t);
+    /* The stock PtrArray is embedded in TaskRender, and draw consumers
+     * follow its data pointer (00130334). No overwrite past its storage.
+     * Keep one fixed guest-addressable sidecar and restore stock header
+     * when leaving full-course mode. Select storage BEFORE submit_models:
+     * 0012F880 appends through this header during model submission.
+     * Redirecting afterward loses the already-submitted entries. */
+    if(ptr==side&&own==dvr_draw_owner&&!full){
+        RF(r6,8,uint32_t)=dvr_draw_original;
+        RF(r6,4,int32_t)=dvr_draw_original_cap;
+    }else if(full&&cap==512&&ptr>=own+0x187c&&ptr+512*4<=own+0x207c){
+        dvr_draw_owner=own;dvr_draw_original=ptr;dvr_draw_original_cap=cap;
+        RF(r6,8,uint32_t)=side;RF(r6,4,int32_t)=DVR_DRAW_QUEUE_MAX;
+        fprintf(stderr,"DVR_DRAW_QUEUE: expanded embedded 512 -> %d owner=%08x\n",DVR_DRAW_QUEUE_MAX,own);
+    }
+}
+
 static void collect_nodes(char *sb)
 {
     char *r6 = sb + 0x1870;
     char *head = sb + 0x288C;
     char *n = RP(sb, 0x2890);
+    unsigned dropped=0;
     while (n != head) {
         int32_t cnt = RF(r6, 0, int32_t), cap = RF(r6, 4, int32_t);
         uint32_t v = RF(n, 8, uint32_t);
         if (cnt < cap) {
             GPTR_TO(uint32_t, RF(r6, 8, uint32_t))[cnt] = v;
             RF(r6, 0, int32_t) = RF(r6, 0, int32_t) + 1;
-        }
+        }else dropped++;
         n = RP(n, 4);
     }
+    extern long g_plat_frames;
+    static unsigned last_dropped;
+    if(dropped!=last_dropped||g_plat_frames%600==0)
+        fprintf(stderr,"DVR_DRAW_CAPACITY: f=%ld model_count=%d model_cap=%d nodes=%d capacity=%d dropped=%u\n",
+            g_plat_frames,RF(sb,0x5C,int32_t),RF(sb,0x60,int32_t),RF(r6,0,int32_t),RF(r6,4,int32_t),dropped);
+    last_dropped=dropped;
 }
 
 /* the model submission loop; visible: frustum flag of 00232D34; shadow: r8 */
-static void submit_models(char *sb, int visible, int shadow, float *mtx, float *pos, int mgr)
+static void submit_models(char *sb, int visible, int shadow, float *mtx, float *pos, int mgr,const void *packet)
 {
     int32_t r5 = 0;
+    unsigned static_drawn=0,static_culled=0,native_models=0;
     static int vt = -1; int n_tot = 0, n_ok = 0;
     if (vt < 0) vt = getenv("ALBW_VIS_TRACE") != NULL;
     if (RF(sb, 0x5C, int32_t) <= 0)
@@ -161,6 +199,15 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
         } else {
             uint8_t ok = func_004CEF4C((int *)m, (int)RF(sb, 0x28CC, uint32_t));
             n_tot++; n_ok += ok != 0;
+            int resident=albw_neighbour_draw_candidate?albw_neighbour_draw_candidate(GPTR_OF(m),packet):-1;
+            if(resident==0){
+                /* An invisible or duplicate STATIC terrain instance owns no
+                 * gameplay state. Keep its native frame bookkeeping above,
+                 * but omit registration and expensive draw-element traversal. */
+                RF(m,0x168,uint8_t)=0;
+                static_culled++;r5++;continue;
+            }
+            if(resident>0)static_drawn++;else native_models++;
             if (visible && ok && RF(m, 0x13C, int32_t) >= 0 && (RF(m, 0x164, uint32_t) & 0x1000) == 0) {
                 uint32_t fl = RF(m, 0x164, uint32_t), a = RF(m, 0x13C, uint32_t);
                 if (fl & 0x2000000) {
@@ -177,6 +224,10 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     } while (RF(sb, 0x5C, int32_t) > r5);
     if (vt) { extern long g_plat_frames __attribute__((weak));
               fprintf(stderr, "vis: f=%ld visible=%d models %d ok %d\n", &g_plat_frames ? g_plat_frames : 0L, visible, n_tot, n_ok); }
+    extern long g_plat_frames;
+    if((static_drawn||static_culled)&&g_plat_frames%600==0)
+        fprintf(stderr,"DVR_WORLD_SUBMIT: f=%ld resident_drawn=%u resident_culled=%u native_models=%u\n",
+            g_plat_frames,static_drawn,static_culled,native_models);
 }
 
 int func_001312BC(char *sb, int param_2)
@@ -259,6 +310,11 @@ int func_001312BC(char *sb, int param_2)
                   RF(fpp, 0x10, float), RF(fpp, 0x14, float));
     if (RF(fpp, 0x1A, uint8_t) == 0)
         RF(sb, 0x29E5, uint8_t) = 0;
+    /* Only the DRAW selection packet goes to the room visibility
+       manager. Leave view0 and the game-authored camera logic alone. */
+    DvrVisibility optical={0};
+    int have_optical=albw_dvr_draw_visibility(view1,(const float *)(cam_get(cam,0)+4),
+                                  (const float *)(cam_get(cam,1)+4),&optical);
     int visible = (uint32_t)func_00232D34((int)data_0070B928[0], (uint32_t *)view1, r8) != 0;
     RF(RP(sb, 0x28EC), 0x8C, uint8_t) = (uint8_t)r8;
     cam = RP(sl, 0);
@@ -269,7 +325,8 @@ int func_001312BC(char *sb, int param_2)
     RF(sb, 0x1870, uint32_t) = 0;
     int mgr = (int)data_0070B928[0];
     func_0010C0B8(lock);
-    submit_models(sb, visible, r8, mtx, pos, mgr);
+    prepare_draw_queue(sb);
+    submit_models(sb, visible, r8, mtx, pos, mgr,have_optical?&optical:NULL);
     collect_nodes(sb);
     func_0010EEE0(lock);
 

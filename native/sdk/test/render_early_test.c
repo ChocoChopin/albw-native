@@ -164,6 +164,13 @@ void func_00601658(uint32_t display) {
     }
 }
 int albw_gfx_render_early_enabled(void) { return g_enabled; }
+void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id, uint32_t bottom_dbuf_id) {
+    (void)top_dbuf_id;
+    (void)right_dbuf_id;
+    (void)bottom_dbuf_id;
+    func_00601390();
+    func_00601600();
+}
 int albw_gfx_bound_has_pending(void) {
     return g_sim.active ? (g_sim.list.req_run < g_sim.list.req_used) : g_pending;
 }

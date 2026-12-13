@@ -163,6 +163,15 @@ void render_block_copy(const void *src, void *dst, uint32_t size);
 int render_scanout(int screen, const void *mem);
 /* 1 when render_scanout would draw display buffer `mem` (it has a GL image): save-state pictures */
 int render_display_shown(const void *mem);
+void render_dvr_panel_begin(int enabled);
+void render_dvr_panel_end(void);
+int render_dvr_copy_panel(unsigned dst,uint32_t w,uint32_t h,int bottom,unsigned bottom_tex,float x,float y);
+void render_dvr_panel_counts(unsigned out[3]);
+int render_dvr_probe_panel(int bottom,unsigned bottom_tex,float x,float y);
+int render_dvr_copy_native_pair(const unsigned src[2], const unsigned dst[2], const uint32_t w[2], const uint32_t h[2]);
+/* GL owner only: borrow a valid native LCD texture until the next
+ * renderer operation invalidates it. No pixel readback or transfer. */
+int render_dvr_display_image(const void *mem, unsigned *tex, int *w, int *h);
 
 /* ------------------------------------------------------------------ recording (any thread) */
 
@@ -352,6 +361,9 @@ RTexUnit *render_texunit(int unit);
  * (draw dropped) when there is no render target. */
 int render_draw_bind(void);
 void render_draw_done(void);
+/* Scoped world-plane expansion of verified named additive fog meshes. Called only
+ * between external draw bind/done; no projection/view/depth changes. */
+int render_dvr_fog_extension_allowed(unsigned flags);
 /* inside bind / done: draw this one `units` of polygon offset further back (neighbour terrain) */
 void render_draw_behind(float units);
 

@@ -63,8 +63,7 @@ uint32_t func_0032259C(int32_t *param_1, uint32_t param_2, uint32_t param_3) {
     uint64_t bot_ser0 = want_bot ? albw_gfx_dbuf_serial(cand_bot) : 0;
 
     func_003E35DC(func_0010EE40(), func_001022F4());
-    func_00601390();
-    func_00601600();   /* preserve stopped dispatcher across the unlocked 00322880 wait */
+    albw_gfx_run_early_submission(top_id, ext_id, cand_bot);   /* preserve stopped dispatcher across the unlocked 00322880 wait */
 
     func_005FEF2C(0x400);
     func_005FF5DC(top_id);

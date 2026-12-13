@@ -50,7 +50,7 @@ static uint64_t g_st_t0_ns;
  * Esc menu): applied in the stream callback to every sample the device pulls. Plain atomics: the
  * callback never takes a game lock or waits for the sound thread, so neither can deadlock against
  * albw_ss_host_enter / leave. */
-static int g_gain_milli = 1000;   /* amplitude x 1000 */
+static int g_gain_milli = -1;   /* unconfigured; amplitude x 1000 thereafter */
 static int g_muted;
 static char g_dev_name[128];      /* playback device by name, "" = the system default (g_dev_mu) */
 /* The stream's life (aud_out_open on the game thread that starts the sound, aud_out_set_device from
@@ -82,6 +82,7 @@ static void SDLCALL stream_cb(void *user, SDL_AudioStream *s, int additional, in
     int need = additional / (int)(2 * sizeof(float));
     float tmp[512 * 2];
     int gm = __atomic_load_n(&g_muted, __ATOMIC_RELAXED) ? 0 : __atomic_load_n(&g_gain_milli, __ATOMIC_RELAXED);
+    if (gm < 0) gm = 0; /* no full-volume startup before settings */
     float gain = (float)gm / 1000.0f;
     pthread_mutex_lock(&g_mu);
     g_st_cb++;
@@ -263,6 +264,12 @@ int aud_out_set_device(const char *name) {
         pthread_mutex_unlock(&g_dev_mu);
         return -1;
     }
+    /* VR must never emit a full-gain startup burst while the persistent
+       owner volume is still loading. Stock keeps its original default.
+       Compare-exchange cannot overwrite an already applied user gain. */
+    int unset=-1;
+    int fallback=getenv("ALBW_DVR_RING_PID") ? 0 : 1000;
+    __atomic_compare_exchange_n(&g_gain_milli,&unset,fallback,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
     SDL_ResumeAudioStreamDevice(g_stream);
     __atomic_store_n(&g_open, true, __ATOMIC_RELEASE);
     fprintf(stderr, "audio: playback device %s\n",
@@ -325,6 +332,12 @@ bool aud_out_open(void) {
         pthread_mutex_unlock(&g_dev_mu);
         return false;
     }
+    /* VR must never emit a full-gain startup burst while the persistent
+       owner volume is still loading. Stock keeps its original default.
+       Compare-exchange cannot overwrite an already applied user gain. */
+    int unset=-1;
+    int fallback=getenv("ALBW_DVR_RING_PID") ? 0 : 1000;
+    __atomic_compare_exchange_n(&g_gain_milli,&unset,fallback,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
     SDL_ResumeAudioStreamDevice(g_stream);
     __atomic_store_n(&g_open, true, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_dev_mu);

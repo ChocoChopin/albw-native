@@ -88,6 +88,7 @@
 #include "../assets/sarc.h"
 #include "../assets/bch.h"
 #include "field_areas.h"
+#include "../render/dvr_visibility.h"
 
 /* ------------------------------------------------------------------ game symbols */
 extern char data_00709DF8[];   /* scene manager (004EECD4): +0x18 s8 course, +0x1C scene, +0x48 s8 pending */
@@ -105,13 +106,14 @@ int func_0023387C(void *res, void *heap);         /* BCH resource set-up */
 uint32_t func_00533400(void *res, route_safestr *name); /* model resource by name */
 uint32_t func_002C2D00(void *arg);                /* ModelFactory::create */
 void func_004CEAF0(int model);                    /* model: world matrix from +0x80 */
+void func_004CE804(int model,int environment,int direct,int force,float blend);
 
 typedef void (*vfn_do_create)(void *self, void *data, uint32_t size, void *heap);
 typedef void (*vfn_self)(void *self);
 
 /* ------------------------------------------------------------------ constants */
 enum {
-    NT_SLOTS = 12,
+    NT_SLOTS = sizeof field_areas / sizeof *field_areas,
     COURSE_FIELD_LIGHT = 0, COURSE_FIELD_DARK = 1,
     SM_COURSE = 0x18, SM_SCENE = 0x1C, SM_PENDING = 0x48,      /* scene manager */
     SCENE_MODELS = 0x50,                                       /* *data_0070B960: model list */
@@ -132,6 +134,46 @@ typedef struct {
 static NtSlot g_slot[NT_SLOTS] = {[0 ... NT_SLOTS - 1] = {.area = -1}};
 /* per area: the frame before which a failed load is not tried again */
 static long g_retry_at[sizeof field_areas / sizeof *field_areas];
+static int g_full_course=-1;
+static int g_full_reported=-1;
+/* Immutable, unrelocated terrain bytes survive native scene graph teardown.
+ * The game-address arena and these offsets are both serialized by save states.
+ * No raw host pointer is retained. No actor or simulation object is cached. */
+typedef struct {uint32_t data,size;int cut,kept,dropped,other;} NtAsset;
+static NtAsset g_asset[NT_SLOTS];
+static size_t g_asset_bytes;
+static int g_area_slot[NT_SLOTS],g_native_covered[NT_SLOTS];
+static unsigned char g_native_ready_frames[NT_SLOTS];
+static int g_nt_light_course=-1,g_nt_light_id=-1;
+
+static uint32_t g_low_models[256];
+static unsigned g_low_count;
+typedef struct {uint32_t start,size;} NtRange;
+static NtRange g_ranges[NT_SLOTS];
+static unsigned g_range_count;
+/* Same lifetime as g_slot: changed only between complete game frames.
+ * Render-side provenance tests are now binary searches, rather than
+ * pointer-chasing all resident resources on each mesh draw. */
+static void nt_rebuild_ranges(void){
+    g_range_count=0;
+    for(int i=0;i<NT_SLOTS;i++){
+        uint32_t r=g_slot[i].res;
+        if(g_slot[i].area<0||!r)continue;
+        NtRange q={*(uint32_t *)(uintptr_t)(r+R_DATA),*(uint32_t *)(uintptr_t)(r+R_BUFSIZE)};
+        if(!q.start||!q.size)continue;
+        unsigned j=g_range_count++;
+        while(j&&g_ranges[j-1].start>q.start){g_ranges[j]=g_ranges[j-1];j--;}
+        g_ranges[j]=q;
+    }
+}
+
+static int g_ownership_ready;
+#define NT_ASSET_BUDGET (64u<<20)
+/* Full course: retain every registered tile, including the active one.
+ * A scene teardown can destroy the native model list, so release only
+ * at an actual lifecycle boundary, never based on distance or gaze. */
+int albw_neighbour_full_course_active(void){return g_full_course>=0;}
+
 
 /* ------------------------------------------------------------------ render side */
 /* render/h3d.c, every draw (GL thread): 1 when the draw's vertex data lies in a loaded
@@ -142,14 +184,10 @@ static long g_retry_at[sizeof field_areas / sizeof *field_areas];
  * (read in render/h3d.c: a cached setting must not live in a saved static here). Slots change
  * only at the frame end, between frames; a slot freed there reads as a stale range for at most
  * that moment (no access beyond the arena). */
-int albw_neighbour_draw(uint32_t a) {
-    for (int i = 0; i < NT_SLOTS; i++) {
-        uint32_t res = g_slot[i].res;
-        if (g_slot[i].area < 0 || !res) continue;
-        uint32_t data = *(uint32_t *)(uintptr_t)(res + R_DATA), n = *(uint32_t *)(uintptr_t)(res + R_BUFSIZE);
-        if (a - data < n) return 1;
-    }
-    return 0;
+int albw_neighbour_draw(uint32_t a){
+    unsigned lo=0,hi=g_range_count;
+    while(lo<hi){unsigned mid=lo+(hi-lo)/2;if(g_ranges[mid].start<=a)lo=mid+1;else hi=mid;}
+    return lo&&a-g_ranges[lo-1].start<g_ranges[lo-1].size;
 }
 
 /* ------------------------------------------------------------------ helpers */
@@ -526,6 +564,15 @@ static int clip_to_square(uint8_t *raw, size_t n, const FieldArea *a, int *kept_
 static void *heap_mgr(void) { return GPTR_TO(void, data_00715210[0]); }
 
 /* the game's own terrain model at an area's centre? (its scene model list) */
+static const char *nt_model_name(char *m){
+    char *r=RP(m,0x50);
+    char *mr=r?RP(r,8):NULL;
+    return mr?RP(mr,0x84):NULL;
+}
+static int nt_same_centre(char *m,const FieldArea *a){
+    float x=RF(m,M_WORLD+0x0C,float),z=RF(m,M_WORLD+0x2C,float);
+    return fabsf(x-a->x)<SAME_CENTRE&&fabsf(z-a->z)<SAME_CENTRE;
+}
 static int game_has_terrain_at(const FieldArea *a) {
     extern uint32_t data_0070B960[];
     char *scene = GPTR_TO(char, data_0070B960[0]);
@@ -538,13 +585,158 @@ static int game_has_terrain_at(const FieldArea *a) {
         for (int i = 0; i < NT_SLOTS; i++)
             if (g_slot[i].area >= 0 && GPTR_TO(char, g_slot[i].model) == m) ours = 1;
         if (ours || !(RF(m, M_FLAGS, uint32_t) & M_FLAG_LISTDRAW)) continue;
-        float tx = RF(m, M_WORLD + 0x0C, float), tz = RF(m, M_WORLD + 0x2C, float);
-        if (tx - a->x < SAME_CENTRE && a->x - tx < SAME_CENTRE &&
-            tz - a->z < SAME_CENTRE && a->z - tz < SAME_CENTRE)
-            return 1;
+        if(!nt_same_centre(m,a))continue;
+        return 1;
     }
     return 0;
 }
+
+/* One native list traversal per frame, rather than one traversal (and
+ * nested resident-pointer search) per resident tile and per mesh draw. */
+static void nt_refresh_ownership(void){
+    extern uint32_t data_0070B960[];
+    g_low_count=0;
+    memset(g_native_covered,0,sizeof g_native_covered);
+    char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
+    int current=sm?RF(sm,SM_SCENE,int32_t):-1;
+    if(g_nt_light_course!=g_full_course){g_nt_light_course=g_full_course;g_nt_light_id=-1;}
+    int native_light=-1;
+    for(int i=0;i<NT_SLOTS;i++)g_area_slot[i]=-1;
+    for(int i=0;i<NT_SLOTS;i++)if(g_slot[i].area>=0)g_area_slot[g_slot[i].area]=i;
+    g_ownership_ready=0;
+    char *scene=GPTR_TO(char,data_0070B960[0]);
+    if(!scene)return;
+    char *head=scene+SCENE_MODELS;
+    int guard=0;
+    for(char *n=RP(head,4);n&&n!=head&&guard++<100000;n=RP(n,4)){
+        char *m=n-0x10;
+        if(!(RF(m,M_FLAGS,uint32_t)&M_FLAG_LISTDRAW))continue;
+        const char *name=nt_model_name(m);
+        if(!name||strncmp(name,"fld_",4))continue;
+        size_t len=strlen(name);
+        int low=len>4&&!strcmp(name+len-4,"_low");
+        for(int a=0;a<NT_SLOTS;a++){
+            const FieldArea *fa=field_areas+a;
+            if(fa->course!=g_full_course)continue;
+            int same=low?(strlen(fa->model)==len-4&&!strncmp(name,fa->model,len-4)):!strcmp(name,fa->model);
+            if(!same||!nt_same_centre(m,fa))continue;
+            int si=g_area_slot[a];
+            if(si>=0&&g_slot[si].model==GPTR_OF(m))break;
+            if(!low){
+                /* A native replacement must be actually render-eligible,
+                 * not merely registered. Keep the resident behind it until
+                 * two complete frames agree on ownership. */
+                if(RF(m,0x30,uint8_t)&&RF(m,0x168,uint8_t)&&
+                   !(RF(m,M_FLAGS,uint32_t)&M_FLAG_HIDDEN))g_native_covered[a]=1;
+                int id=RF(m,0x15c,int32_t);
+                if(fa->scene==current&&id>=0&&id<=65535&&RF(m,0x30,uint8_t))native_light=id;
+            }
+            /* Keep native low-detail pieces until the matching resident
+             * model is actually eligible to draw. They are a fallback,
+             * not a reason to suppress unrelated game objects. */
+            else if(si>=0&&g_low_count<sizeof g_low_models/sizeof *g_low_models)
+                g_low_models[g_low_count++]=GPTR_OF(m);
+            break;
+        }
+    }
+    for(int a=0;a<NT_SLOTS;a++){
+        if(g_native_covered[a]){
+            if(g_native_ready_frames[a]<2)g_native_ready_frames[a]++;
+        }else g_native_ready_frames[a]=0;
+        g_native_covered[a]=g_native_ready_frames[a]>=2;
+    }
+    if(native_light>=0&&native_light!=g_nt_light_id){
+        fprintf(stderr,"DVR_WORLD_LIGHT: f=%ld course=%d scene=%d native_environment=%d previous=%d\n",
+                g_plat_frames,g_full_course,current,native_light,g_nt_light_id);
+        g_nt_light_id=native_light;
+    }
+    g_ownership_ready=1;
+}
+/* Use the native environment binding routine (004CE804). It adds each
+ * authored material's own light-set offset, rather than replacing the
+ * authored diffuse/ambient/texture colours. No invented brightness gain. */
+static void nt_sync_light(NtSlot *slot){
+    if(g_full_course<0||g_nt_light_id<0||slot->area<0||!slot->model)return;
+    char *m=GPTR_TO(char,slot->model);
+    int old=RF(m,0x15c,int32_t);
+    if(old==g_nt_light_id)return;
+    if(env_int("ALBW_DVR_WORLD_LIGHT",1)==0)return;
+    func_004CE804((int)slot->model,g_nt_light_id,0,0,0.f);
+    fprintf(stderr,"DVR_WORLD_LIGHT_BIND: f=%ld area=%s old=%d new=%d\n",
+            g_plat_frames,field_areas[slot->area].archive,old,RF(m,0x15c,int32_t));
+}
+int albw_neighbour_skip_low(uint32_t model){
+    if(g_full_course<0||!g_ownership_ready||!model)return 0;
+    unsigned j;
+    for(j=0;j<g_low_count;j++)if(g_low_models[j]==model)break;
+    if(j==g_low_count)return 0;
+    char *m=GPTR_TO(char,model);
+    const char *name=nt_model_name(m);
+    if(!name||strncmp(name,"fld_",4))return 0;
+    size_t n=strlen(name);
+    if(n<=4||strcmp(name+n-4,"_low"))return 0;
+    for(int a=0;a<NT_SLOTS;a++){
+        int si=g_area_slot[a];
+        const FieldArea *fa=field_areas+a;
+        if(si<0||fa->course!=g_full_course||strlen(fa->model)!=n-4||
+           strncmp(name,fa->model,n-4)||!nt_same_centre(m,fa))continue;
+        char *resident=GPTR_TO(char,g_slot[si].model);
+        /* The native render task writes this eligibility byte. A merely
+         * resident/culled model is not sufficient to hide its LOD fallback. */
+        return !g_slot[si].hidden&&RF(resident,0x168,uint8_t)!=0;
+    }
+    return 0;
+}
+/* Static terrain only. The native model's conservative bounding sphere
+ * is tested against the current DRAW packet. No actor is classified here.
+ * Invalid/missing bounds fail open. Keep the native per-mesh culling path
+ * for selected tiles, but don't process invisible tiles' draw elements. */
+/* Exact course/scene bounds, independent of eye position. Used only to
+ * prevent the native local-model registration from rejecting the current
+ * area. The resident-terrain cull uses a separate optical packet. */
+int albw_neighbour_local_bounds(float box[6]){
+    char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
+    if(!sm||g_full_course<0||RF(sm,SM_COURSE,int8_t)!=g_full_course)return 0;
+    int scene=RF(sm,SM_SCENE,int32_t);
+    for(int a=0;a<NT_SLOTS;a++){
+        const FieldArea *fa=field_areas+a;
+        if(fa->course!=g_full_course||fa->scene!=scene)continue;
+        box[0]=fa->x-fa->half_x-8;box[1]=-64;box[2]=fa->z-fa->half_z-8;
+        box[3]=fa->x+fa->half_x+8;box[4]=64;box[5]=fa->z+fa->half_z+8;
+        return 1;
+    }
+    return 0;
+}
+/* Distant models have a stable, registered world tile. Do not use an
+ * authored camera-relative visibility byte to decide whether to submit
+ * them. The clipped tile plus a conservative foliage/height margin is
+ * tested only against the optical packet. A missing packet fails open. */
+int albw_neighbour_draw_candidate(uint32_t model,const void *packet){
+    if(g_full_course<0||!model)return -1;
+    int si=-1;
+    for(int i=0;i<NT_SLOTS;i++)if(g_slot[i].area>=0&&g_slot[i].model==model){si=i;break;}
+    if(si<0)return -1;
+    if(g_slot[si].hidden)return 0;
+    const DvrVisibility *v=packet;
+    if(!v||!v->plane_count||v->plane_count>6)return 1;
+    const FieldArea *a=field_areas+g_slot[si].area;
+    /* Terrain clipping preserves complete crossing trees and steep
+     * surfaces; keep a generous horizontal allowance. Use model bounds
+     * for vertical range, but never rely on an uninitialized sphere. */
+    float bounds[6]={a->x-a->half_x-12,-48,a->z-a->half_z-12,
+                     a->x+a->half_x+12,64,a->z+a->half_z+12};
+    char *m=GPTR_TO(char,model);
+    const float *w=(const float *)(m+M_WORLD),*c=(const float *)(m+0x140);
+    float radius=RF(m,0x14C,float);
+    float cy=w[4]*c[0]+w[5]*c[1]+w[6]*c[2]+w[7];
+    float scale=fmaxf(fabsf(RF(m,0x74,float)),fmaxf(fabsf(RF(m,0x78,float)),fabsf(RF(m,0x7c,float))));
+    if(isfinite(radius)&&radius>0&&radius<512&&isfinite(cy)&&fabsf(cy)<512&&isfinite(scale)&&scale>0&&scale<16){
+        float r=radius*scale+4;
+        bounds[1]=fminf(bounds[1],cy-r);bounds[4]=fmaxf(bounds[4],cy+r);
+    }
+    return dvr_visibility_intersects(v,bounds);
+}
+
 
 static void slot_free(NtSlot *s, const char *why) {
     void *heap = GPTR_TO(void, s->heap);
@@ -562,6 +754,7 @@ static void slot_free(NtSlot *s, const char *why) {
     fprintf(stderr, "neighbours: f=%ld unload %s (%s)\n", g_plat_frames, field_areas[s->area].archive, why);
     memset(s, 0, sizeof *s);
     s->area = -1;
+    nt_rebuild_ranges();
 }
 
 /* create area `ai`'s terrain model in slot s; 0 = ok */
@@ -569,22 +762,39 @@ static int slot_load(NtSlot *s, int ai) {
     const FieldArea *a = &field_areas[ai];
     double t0 = now_ms();
     size_t n = 0;
-    uint8_t *bch = read_terrain(a, &n);
+    int cut=env_int("ALBW_NEIGHBOUR_CUT",1);
+    NtAsset *asset=&g_asset[ai];
+    int cached=0,cache_hit=0,kept=0,other=0,dropped=0;
+    uint8_t *bch=NULL;
+    if(g_full_course>=0&&asset->data&&asset->cut==cut){
+        n=asset->size;bch=GPTR_TO(uint8_t,asset->data);cached=cache_hit=1;
+        kept=asset->kept;other=asset->other;dropped=asset->dropped;
+    }else bch=read_terrain(a,&n);
     if (!bch) {
         fprintf(stderr, "neighbours: %s: cannot read World/MapActor/%s.bch from the ROM\n", a->archive, a->model);
         return -1;
     }
-    int kept = 0, other = 0, dropped = env_int("ALBW_NEIGHBOUR_CUT", 1) ? clip_to_square(bch, n, a, &kept, &other) : 0;
+    if(!cached){
+        dropped=cut?clip_to_square(bch,n,a,&kept,&other):0;
+        if(g_full_course>=0&&!asset->data&&n<=NT_ASSET_BUDGET-g_asset_bytes){
+            void *raw=pmem_try_alloc(n,48u<<20);
+            if(raw){
+                memcpy(raw,bch,n);
+                *asset=(NtAsset){GPTR_OF(raw),(uint32_t)n,cut,kept,dropped,other};
+                g_asset_bytes+=n;free(bch);bch=raw;cached=1;
+            }
+        }
+    }
     /* the heap: BCH bytes + their relocated tables, the resource and the model objects
      * (measured need about 1.3x the file; 2x + 1 MiB leaves room) */
     uint32_t size = (uint32_t)((n * 2 + 0x100000 + 0xFFFF) & ~0xFFFFu);
-    void *block = pmem_alloc(size);
+    void *block = g_full_course>=0 ? pmem_try_alloc(size,40u<<20) : pmem_alloc(size);
     route_safestr hn = route_safestr_make("NeighbourTerrain");
     void *heap = block ? func_0010CC7C(block, size, &hn, 0) : NULL;
     if (!heap) {
         fprintf(stderr, "neighbours: %s: no memory for a %u-byte heap\n", a->archive, size);
         if (block) pmem_free(block);
-        free(bch);
+        if(!cached)free(bch);
         return -1;
     }
     s->area = ai;
@@ -633,14 +843,22 @@ static int slot_load(NtSlot *s, int ai) {
         l[11] = a->z;
         RF(m, M_FLAGS, uint32_t) |= M_FLAG_DIRTY;
         func_004CEAF0((int)model);
+        if(g_full_course>=0&&g_ownership_ready&&g_native_covered[ai]){
+            RF(m,M_FLAGS,uint32_t)|=M_FLAG_HIDDEN;
+            s->hidden=1;
+        }
     }
     func_0010983C(heap_mgr(), prev);
-    free(bch);
+    if(!cached)free(bch);
     if (!model) {
         fprintf(stderr, "neighbours: %s: %s failed\n", a->archive, res ? "model" : "resource");
         slot_free(s, "failed");
         return -1;
     }
+    nt_rebuild_ranges();
+    nt_sync_light(s);
+    if(g_full_course>=0)
+        fprintf(stderr,"DVR_WORLD_ASSET: f=%ld area=%s source=%s cached_mib=%.2f\n",g_plat_frames,a->archive,cache_hit?"resident":"rom",g_asset_bytes/1048576.0);
     fprintf(stderr, "neighbours: f=%ld load %s (%s, %zu bytes, heap %u KiB) at %.0f %.0f, %d of %d triangles outside "
             "its %.0fx%.0f square cut%s in %.1f ms\n", g_plat_frames, a->archive, a->model, n, size >> 10, a->x, a->z,
             dropped, dropped + kept, 2 * a->half_x, 2 * a->half_z, other ? " (+ strips / fans kept whole)" : "", now_ms() - t0);
@@ -648,6 +866,9 @@ static int slot_load(NtSlot *s, int ai) {
 }
 
 static void free_all(const char *why) {
+    g_ownership_ready=0;g_low_count=0;
+    memset(g_native_ready_frames,0,sizeof g_native_ready_frames);
+    g_nt_light_course=g_nt_light_id=-1;
     for (int i = 0; i < NT_SLOTS; i++)
         if (g_slot[i].area >= 0) slot_free(&g_slot[i], why);
 }
@@ -662,17 +883,29 @@ static int cand_cmp(const void *x, const void *y) {
 void albw_neighbour_terrain_frame(void) {
     char *sm = GPTR_TO(char, *(uint32_t *)data_00709DF8);
     float zoom = albw_view_zoom();
+    int vr = env_int("ALBW_DVR_NEIGHBOUR", 0) == 1;
     const float *pp = albw_debug_player_pos();
     int course = sm ? RF(sm, SM_COURSE, int8_t) : -1;
-    if (env_int("ALBW_NEIGHBOURS", 1) == 0 || zoom <= 1.0f || !sm || !pp ||
+    int full=vr&&env_int("ALBW_DVR_FULL_COURSE",1);
+    int parked=pp&&(!isfinite(pp[0])||!isfinite(pp[2])||fabsf(pp[0])>512.f||fabsf(pp[2])>512.f);
+    if (env_int("ALBW_NEIGHBOURS", 1) == 0 || (!vr && zoom <= 1.0f) || !sm || !pp ||
         (course != COURSE_FIELD_LIGHT && course != COURSE_FIELD_DARK) || RF(sm, SM_PENDING, int8_t) != -1) {
         free_all(!sm || RF(sm, SM_PENDING, int8_t) != -1 ? "scene change" : "off");
+        g_full_course=g_full_reported=-1;
         return;
     }
+    if(full&&parked)return; /* do not prefetch an entire world under title UI */
     int scene = RF(sm, SM_SCENE, int32_t);
-    int max = env_int("ALBW_NEIGHBOUR_MAX", 8);
+    if(full&&g_full_course!=course){
+        if(g_full_course>=0)free_all("course changed");
+        g_full_course=course;g_full_reported=-1;
+    }else if(!full)g_full_course=g_full_reported=-1;
+    int max = full ? NT_SLOTS : env_int("ALBW_NEIGHBOUR_MAX", vr ? 12 : 8);
+    if (max < 0) max = 0;
     if (max > NT_SLOTS) max = NT_SLOTS;
-    float reach = (float)env_int("ALBW_NEIGHBOUR_REACH", 16) * zoom;
+    float reach = vr ? (float)env_int("ALBW_DVR_NEIGHBOUR_REACH", 128) :
+                        (float)env_int("ALBW_NEIGHBOUR_REACH", 16) * zoom;
+    if (reach < 0) reach = 0;
     const char *only = getenv("ALBW_NEIGHBOUR_ONLY");   /* debug: this archive's area only */
 
     /* wanted: the other areas of this course whose square reaches into the view square around
@@ -682,14 +915,14 @@ void albw_neighbour_terrain_frame(void) {
     int nc = 0;
     for (int i = 0; i < N_AREAS; i++) {
         const FieldArea *a = &field_areas[i];
-        if (a->course != course || a->scene == scene) continue;
+        if (a->course != course || (!full&&a->scene == scene)) continue;
         if (only && *only) {   /* a list: "FieldLight25,FieldLight32" */
             const char *h = strstr(only, a->archive);
             size_t l = strlen(a->archive);
             if (!h || (h[l] && h[l] != ',')) continue;
         }
         float dx = a->x - pp[0], dz = a->z - pp[2];
-        if (dx >= reach + a->half_x || -dx >= reach + a->half_x || dz >= reach + a->half_z || -dz >= reach + a->half_z)
+        if (!full&&(dx >= reach + a->half_x || -dx >= reach + a->half_x || dz >= reach + a->half_z || -dz >= reach + a->half_z))
             continue;
         c[nc].area = i;
         c[nc++].d = dx * dx + dz * dz;
@@ -701,8 +934,8 @@ void albw_neighbour_terrain_frame(void) {
     /* drop what is no longer wanted (another course, or out of reach) */
     for (int i = 0; i < NT_SLOTS; i++) {
         if (g_slot[i].area < 0) continue;
-        int keep = field_areas[g_slot[i].area].course == course && field_areas[g_slot[i].area].scene != scene;
-        if (keep) {
+        int keep = field_areas[g_slot[i].area].course == course && (full||field_areas[g_slot[i].area].scene != scene);
+        if (keep&&!full) {
             keep = 0;
             for (int k = 0; k < nw; k++) keep |= want[k] == g_slot[i].area;
         }
@@ -716,15 +949,17 @@ void albw_neighbour_terrain_frame(void) {
      * FieldLight11 / 13 / 19), which reach only a few units into them - skipping those areas
      * left them blue past that (user, slot 2). Only with ALBW_NEIGHBOUR_DEPTH=0 (debug) is an
      * area the game draws skipped, and a loaded one hidden, to avoid two copies z-fighting. */
+    if(full)nt_refresh_ownership();
     const char *dv = getenv("ALBW_NEIGHBOUR_DEPTH");
     int depth_push = !dv || !*dv || atof(dv) > 0;
     for (int i = 0; i < NT_SLOTS; i++) {
         if (g_slot[i].area < 0) continue;
-        int covered = !depth_push && game_has_terrain_at(&field_areas[g_slot[i].area]);
+        int covered = full?g_native_covered[g_slot[i].area]:(!depth_push&&game_has_terrain_at(&field_areas[g_slot[i].area]));
         char *m = GPTR_TO(char, g_slot[i].model);
         if (covered) RF(m, M_FLAGS, uint32_t) |= M_FLAG_HIDDEN;
         else RF(m, M_FLAGS, uint32_t) &= ~(uint32_t)M_FLAG_HIDDEN;
         g_slot[i].hidden = covered;
+        if(full)nt_sync_light(&g_slot[i]);
     }
 
     /* load the nearest wanted area that is neither loaded nor drawn by the game (one per frame) */
@@ -736,13 +971,24 @@ void albw_neighbour_terrain_frame(void) {
         }
         long wait = g_retry_at[want[k]] - g_plat_frames;   /* restored from a state, the frame */
         if (wait > 600) g_retry_at[want[k]] = 0, wait = 0;  /* counter is not: never > 10 s */
-        if (loaded || free_i < 0 || wait > 0 || (!depth_push && game_has_terrain_at(&field_areas[want[k]])))
+        if (loaded || free_i < 0 || wait > 0 || (!full&&!depth_push && game_has_terrain_at(&field_areas[want[k]])))
             continue;
         if (slot_load(&g_slot[free_i], want[k]) != 0)
             g_retry_at[want[k]] = g_plat_frames + 600;   /* failed: not again for 10 s */
         break;
     }
 
+    if(full){
+        int resident=0,visible=0;
+        for(int i=0;i<NT_SLOTS;i++)if(g_slot[i].area>=0&&field_areas[g_slot[i].area].course==course){
+            resident++;visible+=!g_slot[i].hidden;
+        }
+        if(resident!=g_full_reported||g_plat_frames%600==0){
+            fprintf(stderr,"DVR_WORLD_RESIDENCY: f=%ld course=%d scene=%d resident=%d wanted=%d visible_candidates=%d arena_mib=%.2f\n",
+                g_plat_frames,course,scene,resident,nw,visible,pmem_arena_used()/1048576.0);
+            g_full_reported=resident;
+        }
+    }
     if (env_int("ALBW_NEIGHBOUR_LOG", 0) >= 2 && g_plat_frames % 60 == 0) {
         /* every list-drawn (terrain) model of the scene with its world matrix (3x4 rows) */
         extern uint32_t data_0070B960[];

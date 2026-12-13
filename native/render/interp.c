@@ -821,6 +821,31 @@ void interp_reset(void) {
     ip_retire_process();
 }
 
+int interp_dvr_classes(InterpDvrClasses *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    const Frame *f = g_curr >= 0 ? &g_fr[g_curr] : NULL;
+    if (!f || f->state != FR_SEALED || !f->eligible || f->out_node < 0) return 0;
+    InterpBlit blit;
+    memcpy(&blit, f->arena + f->node[f->out_node].rec, sizeof blit);
+    int top = blit.src;
+    if (top < 0 || (uint32_t)top >= f->nsurf) return 0;
+    out->top_width = (uint32_t)f->surf[top].d.w;
+    out->top_height = (uint32_t)f->surf[top].d.h;
+    for (uint32_t i = 0; i < f->nnode; ++i) {
+        const Node *n = &f->node[i];
+        if (!n->keep || n->type != REC_DRAW) continue;
+        InterpDraw d;
+        memcpy(&d, f->arena + n->rec, sizeof d);
+        int prog = render_replay_program_id(&d, f->arena);
+        int direct = d.surf_c == top;
+        if (prog == RPROG_FONT_RECT) { ++out->layout; out->direct_layout += direct; }
+        else if (prog == RPROG_H3D_DEFAULT) { ++out->world; out->direct_world += direct; }
+        else { ++out->other; out->direct_other += direct; }
+    }
+    return 1;
+}
+
 /* ================================================================== replay */
 
 static uintptr_t *g_twins; static size_t g_captwins;
@@ -856,6 +881,86 @@ static InterpFallback ip_gens_check(const Frame *f) {
     return INTERP_FB_NONE;
 }
 
+/* The top display is produced by its last complete transfer. Extract
+   only terminal layout writes on that transfer's source. A later
+   dependency on those writes, or a later non-layout write, makes the
+   split ambiguous and rejects the entire diagnostic output. */
+static int g_dvr_split;
+static unsigned g_dvr_hud_tex;
+static const float *g_dvr_eye_clip;
+static InterpDvrOutput g_dvr_output;
+typedef struct { int32_t source; uint32_t transfer, first, count; } DvrHudPlan;
+static int ip_dvr_hud_plan(const Frame *f, DvrHudPlan *p) {
+    *p = (DvrHudPlan){ .source = -1, .first = UINT32_MAX };
+    for (uint32_t i = 0; i < f->nnode; ++i) {
+        const Node *n = &f->node[i];
+        if (!n->keep) continue;
+        if (n->type == REC_BLIT) {
+            InterpBlit b; memcpy(&b, f->arena + n->rec, sizeof b);
+            if (b.dst == f->out_surf && b.full_dst && b.kind == INTERP_BLIT_TRANSFER) {
+                p->source = b.src; p->transfer = i;
+            }
+        }
+    }
+    if (p->source < 0 || (uint32_t)p->source >= f->nsurf) return 0;
+    const InterpSurfDesc *sd = &f->surf[p->source].d;
+    InterpBlit final; memcpy(&final, f->arena + f->node[p->transfer].rec, sizeof final);
+    if (final.s[0] || final.s[1] || final.s[2] != sd->w*sd->scale ||
+        final.s[3] != sd->ph*sd->scale) return 0;
+    for (uint32_t i = 0; i < f->nnode; ++i) {
+        const Node *n = &f->node[i];
+        if (!n->keep) continue;
+        int writes = 0, reads = 0, out_writes = 0;
+        for (unsigned k = 0; k < n->nw; ++k) {
+            writes |= n->w[k].surf == p->source;
+            out_writes |= n->w[k].surf == f->out_surf;
+        }
+        for (unsigned k = 0; k < n->nr; ++k) reads |= n->r[k].surf == p->source;
+        if (i > p->transfer && out_writes) return 0;
+        if (i == p->transfer) continue;
+        if (i < p->transfer && writes && n->type == REC_DRAW) {
+            InterpDraw d; memcpy(&d, f->arena + n->rec, sizeof d);
+            int cls = render_dvr_hud_class(&d, f->arena);
+            if (cls < 0) return 0;
+            if (cls == 1 && d.surf_c == p->source && !reads) {
+                if (p->first == UINT32_MAX) p->first = i;
+                ++p->count;
+                continue;
+            }
+        }
+        if (p->first != UINT32_MAX && (reads || writes)) return 0;
+    }
+    return 1;
+}
+
+/* All direct H3D draws must use one coherent captured camera for the
+   initial stereo integration. Other pass matrices remain untouched. */
+static int ip_dvr_camera(const Frame *f, int top, InterpDvrCamera *out) {
+    InterpDvrCamera cam = {0};
+    if (top < 0 || (uint32_t)top >= f->nsurf) return 0;
+    cam.raw_w = f->surf[top].d.w; cam.raw_h = f->surf[top].d.ph;
+    for (uint32_t i=0; i<f->nnode; ++i) {
+        const Node *n=&f->node[i];
+        if (!n->keep || n->type!=REC_DRAW) continue;
+        InterpDraw d; memcpy(&d,f->arena+n->rec,sizeof d);
+        if (d.surf_c != top || render_replay_program_id(&d,f->arena)!=RPROG_H3D_DEFAULT) continue;
+        float v[12], p[16];
+        if (!render_dvr_camera_read(&d,f->arena,v,p)) return 0;
+        if (!cam.draws) { memcpy(cam.view,v,sizeof v); memcpy(cam.projection,p,sizeof p); }
+        else if (memcmp(cam.view,v,sizeof v) || memcmp(cam.projection,p,sizeof p)) return 0;
+        ++cam.draws;
+    }
+    if (!cam.draws) return 0;
+    *out=cam;
+    return 1;
+}
+int interp_dvr_source_camera(InterpDvrCamera *out) {
+    const Frame *f=g_curr>=0?&g_fr[g_curr]:NULL;
+    if (!out || !f || f->state!=FR_SEALED || !f->eligible || ip_gens_check(f) || f->out_node<0) return 0;
+    InterpBlit b; memcpy(&b,f->arena+f->node[f->out_node].rec,sizeof b);
+    return ip_dvr_camera(f,b.src,out);
+}
+
 __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_w, int out_h, InterpFallback *why) {
     ip_cfg_load();
     uint64_t t0 = ip_now_ns();
@@ -870,6 +975,13 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
     if (!f->eligible) return ip_replay_fail(f->why ? f->why : INTERP_FB_NO_FRAME, why);
     InterpFallback g = ip_gens_check(f);
     if (g) return ip_replay_fail(g, why);
+    DvrHudPlan hud_plan;
+    uintptr_t hud = 0;
+    if (g_dvr_split && !ip_dvr_hud_plan(f, &hud_plan))
+        return ip_replay_fail(INTERP_FB_UNCAPTURED_DRAW, why);
+    InterpDvrCamera camera = {0};
+    if (g_dvr_eye_clip && (!g_dvr_split || !ip_dvr_camera(f,hud_plan.source,&camera)))
+        return ip_replay_fail(INTERP_FB_UNCAPTURED_DRAW, why);
     if (!render_replay_begin()) return ip_replay_fail(INTERP_FB_NO_GL, why);
     g_replaying = 1;
     ip_gl_load();
@@ -893,6 +1005,10 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
         g_twins[s] = render_replay_twin(&f->surf[s].d, f->surf[s].need0 ? f->surf[s].seed : 0);
         if (!g_twins[s]) r = INTERP_FB_MISSING_RESOURCE;
     }
+    if (g_dvr_split && !r && hud_plan.count) {
+        hud = render_dvr_hud_begin(&f->surf[hud_plan.source].d);
+        if (!hud) r = INTERP_FB_MISSING_RESOURCE;
+    }
     uint32_t draws = 0, ext_draws = 0;
     for (uint32_t i = 0; i < f->nnode && !r; i++) {
         const Node *n = &f->node[i];
@@ -905,7 +1021,13 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
         case REC_DRAW: {
             InterpDraw d;
             memcpy(&d, f->arena + n->rec, sizeof d);
-            ok = render_replay_draw(&d, f->arena, g_twins, f->vbo, f->ibo);
+            if (g_dvr_split && i >= hud_plan.first && i < hud_plan.transfer &&
+                d.surf_c == hud_plan.source && render_dvr_hud_class(&d, f->arena) == 1)
+                ok = render_dvr_hud_draw(&d, f->arena, g_twins, f->vbo, f->ibo, hud);
+            else if (g_dvr_eye_clip && d.surf_c == hud_plan.source &&
+                     render_replay_program_id(&d,f->arena)==RPROG_H3D_DEFAULT)
+                ok = render_dvr_world_draw(&d,f->arena,g_twins,f->vbo,f->ibo,g_dvr_eye_clip);
+            else ok = render_replay_draw(&d, f->arena, g_twins, f->vbo, f->ibo);
             draws++;
             if (ok && d.kind == INTERP_DRAW_EXT) ext_draws++;
             break;
@@ -968,12 +1090,41 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
     f->replayed_ext_draws = r ? 0 : ext_draws;
     if (r) return ip_replay_fail(r, why);
     g_out_tex = out_w > 0 && out_h > 0 ? render_replay_screen_tex(0) : 0;
+    if (g_dvr_split) {
+        g_dvr_hud_tex = render_dvr_hud_tex(hud);
+        const InterpSurfDesc *sd=&f->surf[hud_plan.source].d;
+        g_dvr_output=(InterpDvrOutput){g_out_tex,g_dvr_hud_tex,out_w,out_h,
+            hud ? sd->w*sd->scale : 0,hud ? sd->ph*sd->scale : 0,camera.draws,hud_plan.count};
+    }
     g_perf.replayed++;
     g_perf.draws_replayed += draws;
     return INTERP_REPLAYED;
 }
 
 unsigned interp_replay_output_tex(void) { return g_out_tex; }
+int interp_replay_dvr_hud(int out_w, int out_h, unsigned *hud, InterpFallback *why) {
+    if (!hud || g_dvr_split || out_w <= 0 || out_h <= 0) return 0;
+    *hud = 0;
+    g_dvr_hud_tex = 0;
+    g_dvr_split = 1;
+    InterpStatus status = interp_replay_frame(1.0f, out_w, out_h, why);
+    g_dvr_split = 0;
+    if (status != INTERP_REPLAYED || !g_out_tex) return 0;
+    *hud = g_dvr_hud_tex;
+    return 1;
+}
+
+int interp_replay_dvr_view(const float target[16], int out_w, int out_h,
+                           InterpDvrOutput *out, InterpFallback *why) {
+    if (!target || !out || g_dvr_eye_clip || g_dvr_split) return 0;
+    memset(out,0,sizeof *out);
+    g_dvr_eye_clip=target;
+    unsigned hud=0;
+    int ok=interp_replay_dvr_hud(out_w,out_h,&hud,why);
+    g_dvr_eye_clip=NULL;
+    if (ok) *out=g_dvr_output;
+    return ok;
+}
 
 /* ================================================================== maintenance / telemetry */
 

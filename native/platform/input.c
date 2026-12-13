@@ -443,6 +443,10 @@ static void in_add_fallback_mapping(SDL_JoystickID id) {
     SDL_CloseJoystick(j);
     for (char *c = name; *c; c++)
         if (*c == ',') *c = ' ';
+    if (nb >= 64 && na == 0 && nh == 0) {
+        fprintf(stderr,"input: ignoring button-only HID collection %s (%d buttons)\n",name,nb);
+        return;
+    }
     if (nb < 2 && na < 2 && nh < 1) return;      /* not a game pad */
     size_t len = 0;
     if (g_input_cfg.fallback_mapping[0]) {
@@ -890,13 +894,18 @@ int input_update(PlatInput *in, uint32_t *kb_out, uint32_t *gp_out, uint32_t *cp
         for (int i = 0; i < in_npads; i++) {
             const in_Pad *p = &in_pads[i];
             in_Consumed pc = {{0}, in_suppressed.btn};
-            int m = in_bind_held(&p->p.bind[IN_MENU], p, NULL, &in_suppressed, &pc);
+            in_Consumed vr_suppressed=in_suppressed;
+            if(getenv("ALBW_DVR_RING_PID")) {
+                vr_suppressed.btn|=(1ull<<SDL_GAMEPAD_BUTTON_LEFT_STICK)|(1ull<<SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+                pc.btn|=vr_suppressed.btn;
+            }
+            int m = in_bind_held(&p->p.bind[IN_MENU], p, NULL, &vr_suppressed, &pc);
             menu |= m;
             quit |= in_bind_held(&p->p.bind[IN_QUIT], p, NULL, &in_suppressed, &pc);
             menu_any |= m;
             /* not inside the menu combo; suppressed buttons are not held, but a button merely
              * shared with a held MENU / QUIT chord still is (it is spoiled below instead) */
-            screen |= !m && in_bind_held(&p->p.bind[IN_SCREEN], p, NULL, &in_suppressed, &pc);
+            screen |= !m && in_bind_held(&p->p.bind[IN_SCREEN], p, NULL, &vr_suppressed, &pc);
             if (!g_input_cfg.multi && p->id != in_active_id) continue;
             for (int a = 0; a <= IN_DRIGHT; a++)
                 if (in_bind_held(&p->p.bind[a], p, NULL, &pc, NULL)) gp |= in_ACTION_BITS[a];
@@ -960,6 +969,46 @@ int input_update(PlatInput *in, uint32_t *kb_out, uint32_t *gp_out, uint32_t *cp
     *cp_out = (in->cpad_x > 40 ? KEY_CPAD_RIGHT : 0) | (in->cpad_x < -40 ? KEY_CPAD_LEFT : 0) |
               (in->cpad_y > 40 ? KEY_CPAD_UP : 0) | (in->cpad_y < -40 ? KEY_CPAD_DOWN : 0);
     return !quit_now;
+}
+
+/* Read stick and clicks from the SAME physical controller. A duplicate
+ * HID collection (for example the 8BitDo's 256-button, zero-axis
+ * interface) can win the normal active-device arbitration, but cannot
+ * be the source of spatial controls. Prefer the active real pad. */
+int input_dvr_control(DvrPadControl *out) {
+    if (!out) return 0;
+    memset(out,0,sizeof *out);
+    int found=0; float best=-1.f;
+    pthread_mutex_lock(&in_mu);
+    in_ensure_cfg();
+    if (!in_bg_blocked) {
+        for (int i=0;i<in_npads;++i) {
+            const in_Pad *p=&in_pads[i];
+            SDL_Gamepad *g=p->gp;
+            if (!SDL_GamepadHasAxis(g,SDL_GAMEPAD_AXIS_RIGHTX) ||
+                !SDL_GamepadHasAxis(g,SDL_GAMEPAD_AXIS_RIGHTY)) continue;
+            float a=SDL_clamp(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTX)/32767.f,-1.f,1.f);
+            float b=SDL_clamp(-SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTY)/32767.f,-1.f,1.f);
+            int m=SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_LEFT_STICK);
+            int r=SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+            int toggle=SDL_GamepadHasAxis(g,SDL_GAMEPAD_AXIS_LEFT_TRIGGER) &&
+                SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)>16383;
+            /* Use the game's existing configured A/B bindings, not the
+             * printed controller labels. Positional Zelda A is Xbox B. */
+            int confirm=in_bind_held(&p->p.bind[IN_A],p,NULL,&in_suppressed,NULL);
+            int cancel=in_bind_held(&p->p.bind[IN_B],p,NULL,&in_suppressed,NULL);
+            int up=SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_DPAD_UP);
+            int down=SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+            float score=a*a+b*b+4.f*(m||r||toggle||confirm||cancel||up||down)+
+                ((!g_input_cfg.multi && p->id==in_active_id)?16.f:0.f);
+            if(!found||score>best){
+                *out=(DvrPadControl){a,b,m,r,toggle,confirm,cancel,up,down};
+                found=1;best=score;
+            }
+        }
+    }
+    pthread_mutex_unlock(&in_mu);
+    return found;
 }
 
 /* ------------------------------------------------------------------ config file */
@@ -1527,3 +1576,6 @@ int input_key_is_bound(int scancode) {
     pthread_mutex_unlock(&in_mu);
     return hit;
 }
+
+/* Dedicated VR panel switch, independent of remapped guest C-stick axes.
+ * Honor the active-pad and focus policy already used by input_update. */

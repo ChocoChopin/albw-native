@@ -358,6 +358,15 @@ static inline int pace_env_flag(const char *v, int dflt) {
     return *v != '0';
 }
 
+/* Opt-in VR policy: desktop refresh is not a simulation clock.
+ * Do not revive the legacy, independent vblank grid or quantize missed
+ * software deadlines to a second refresh. Stock settings remain unchanged.
+ * Disabling swap interval is a request to the driver, not a guarantee that
+ * a mirror swap cannot block; the presentation adapter must measure it. */
+static inline int pace_vr_swap_interval(int vr, int interval) { return vr ? 0 : interval; }
+static inline int pace_vr_legacy(int vr, int legacy) { return !vr && legacy; }
+static inline int pace_vr_late_now(int vr, int late_now) { return vr || late_now; }
+
 /* ALBW_PACE_SPIN_US: microseconds, default PACE_SPIN_US_DEFAULT, at most PACE_SPIN_US_MAX, 0 = no spin;
  * anything but digits gives the default */
 static inline int pace_parse_spin_us(const char *v) {

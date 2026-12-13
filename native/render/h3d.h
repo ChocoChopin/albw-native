@@ -34,6 +34,7 @@ enum {
     H3D_FRAGLIGHT_UNUSED, /* (was the fragment-lighting stand-in; see render/fraglight.h) */
     H3D_BLENDCOLOR,  /* a: blend constant colour RGBA (R low byte), rest of the blend state kept */
     H3D_TEXBORDER,   /* unit; a: border colour RGBA (R low byte) */
+    H3D_DVR_FOG_TAG, /* load-time prefix only; consumed by the BCH decoder */
 };
 
 /* DefaultShader variant number = skin | light << 3 | program << 5 */

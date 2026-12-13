@@ -116,6 +116,26 @@ void interp_submission_abort(void);
 InterpStatus interp_replay_frame(float alpha, int out_w, int out_h, InterpFallback *why);
 /* replay_screen[0]'s texture after INTERP_REPLAYED (0 after a fallback) */
 unsigned interp_replay_output_tex(void);
+/* Diagnostic split: replays a proven terminal top-screen layout pass to
+   a transparent premultiplied raw-orientation texture, and the remaining
+   scene to the usual upright output. Both are valid only on success.
+   Never changes canonical draw state or publishes a partial split. */
+int interp_replay_dvr_hud(int out_w, int out_h, unsigned *hud, InterpFallback *why);
+typedef struct {
+    float view[12], projection[16]; /* native row-major shader matrices */
+    int raw_w, raw_h;
+    uint32_t draws;
+} InterpDvrCamera;
+typedef struct {
+    unsigned world_tex, hud_tex;
+    int world_w, world_h, hud_w, hud_h;
+    uint32_t h3d_draws, hud_draws;
+} InterpDvrOutput;
+int interp_dvr_source_camera(InterpDvrCamera *);
+int interp_replay_dvr_view(const float raw_world_to_gl_clip[16], int out_w, int out_h,
+                          InterpDvrOutput *, InterpFallback *);
+/* Sparse test-only pixel capture, never part of live presentation. */
+int render_dvr_dump_rgba(unsigned tex, int w, int h, const char *path);
 
 /* GL thread, once per host frame (render_frame_end): fence polling, deferred retirement,
  * ALBW_INTERP_PERF report */
@@ -123,6 +143,13 @@ void interp_frame_maintenance(void);
 /* GL thread: drop every captured frame (their retained resources go to the retirement queue) */
 void interp_reset(void);
 
+/* Diagnostic classification of the actual top-output dependency closure.
+ * Counts are for the pinned current frame, not for all commands in the game. */
+typedef struct {
+    uint32_t world, layout, other, direct_world, direct_layout, direct_other;
+    uint32_t top_width, top_height;
+} InterpDvrClasses;
+int interp_dvr_classes(InterpDvrClasses *);
 /* ------------------------------------------------------------------ invalidation (any thread, lock-free) */
 
 /* loader / memory invalidation: h3d_forget_range, h3d_register_file_body (through h3d_forget_range and
@@ -292,6 +319,7 @@ typedef struct {
     InterpAttr attr[RENDER_MAX_ATTRIBS];
     InterpUnit unit[3];
 } InterpDraw;
+int render_replay_program_id(const InterpDraw *, const uint8_t *arena);
 
 typedef struct {
     int32_t src, dst;
@@ -313,6 +341,17 @@ typedef struct {
 } InterpClear;
 
 typedef struct { const void *src; uint32_t bytes; } InterpVSrc;
+
+/* Inspect captured state, not current game registers. 0 non-layout,
+   1 safe source-over layout, -1 layout with unsupported dependencies. */
+int render_dvr_hud_class(const InterpDraw *, const uint8_t *arena);
+uintptr_t render_dvr_hud_begin(const InterpSurfDesc *);
+int render_dvr_hud_draw(const InterpDraw *, const uint8_t *, const uintptr_t *,
+                        unsigned vbo, unsigned ibo, uintptr_t hud);
+unsigned render_dvr_hud_tex(uintptr_t hud);
+int render_dvr_camera_read(const InterpDraw *, const uint8_t *, float view[12], float projection[16]);
+int render_dvr_world_draw(const InterpDraw *, const uint8_t *, const uintptr_t *,
+                         unsigned vbo, unsigned ibo, const float target[16]);
 
 /* -- capture hooks (interp.c; render.c / render/h3d.c call them) */
 int interp_capturing(void);

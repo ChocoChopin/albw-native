@@ -166,3 +166,39 @@ quads, not categorically UI. Classify by actual pass/dependencies and
 source blend/order, never flatten the entire title or 3D world. Need
 full source build, real packet capture, transparent surface and GPU
 presentation handoff; no claim that game HUD or right stick already works.
+
+## Native stereo and world-rendering integration
+
+The native renderer can publish a coherent stereo pair and independently
+composited HUD or lower-screen surface to the Vulkan/OpenXR presenter using
+the versioned GL ring. Version 3 adds panel placement and recenter controls.
+Keep the stereo eye matrices and projection derived from the same tracked
+pose. Screen transfer alone does not establish a newly rendered world.
+
+The overworld residency policy retains terrain independently of simulation.
+Native local visibility registration and conservative optical tile selection
+have separate bounds. Preserve original indexed mesh traversal. Expand the
+bounded native draw-pointer array before any producer writes to it; changing
+the data pointer after model submission invalidates the sort input. A local
+model is not a ready replacement for resident geometry merely because its
+resource is registered. Bind resident materials through the native lighting
+environment routine rather than introducing an arbitrary brightness gain.
+
+The accepted fog method retains the authored mesh and extends its boundary,
+preserving original height, material, UV density, blend and projection.
+The delayed timing probe measures native and extension GPU costs independently.
+Do not make fog head-relative or substitute a post-process overlay.
+
+Keep the native world simulation paused in gear/item menus; continuing
+tracked stereo rendering while paused remains an open integration issue.
+The current candidate includes focused relative mouse routing to the lower
+screen. Panel placement is stored independently from global stage alignment.
+Windows audio-session scalar/mute persistence must not alter the native
+game volume scale. Background controller input is supported for VR.
+
+Build policy: use a single incremental staging package, verify imports and
+hashes, run an isolated smoke test, then replace and launch the active
+installation. Preserve saves, preferences, previous verified binaries and
+an independent compatibility-test workload. Record exact source revisions,
+build inputs and package hashes. An accepted binary is not necessarily
+reproducible from an earlier published source checkpoint.

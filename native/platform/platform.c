@@ -433,7 +433,7 @@ static __attribute__((noinline)) void plat_rumble_focus_sync(void) {
     SDL_WindowFlags bf = win_bottom ? SDL_GetWindowFlags(win_bottom) : 0;
     int focused = ((wf & SDL_WINDOW_INPUT_FOCUS) && !(wf & SDL_WINDOW_MINIMIZED)) ||
                   ((bf & SDL_WINDOW_INPUT_FOCUS) && !(bf & SDL_WINDOW_MINIMIZED));
-    plat_rumble_pause_set(RMB_PAUSE_FOCUS, !focused);
+    plat_rumble_pause_set(RMB_PAUSE_FOCUS, !focused && !getenv("ALBW_DVR_RING_PID"));
 }
 static __attribute__((noinline)) void plat_rumble_frame(void) {
     uint64_t now = plat_ticks_ns();
@@ -1195,7 +1195,9 @@ sdl_ok:
 void texpack_shutdown_bounded(void) __attribute__((weak));
 static __attribute__((noinline)) void ui_gl_reset(void);
 
+static void dvr_panel_flush(void);
 void plat_shutdown(void) {
+    dvr_panel_flush();
     perf_shutdown();   /* the "perf: total" line */
     if (texpack_shutdown_bounded) texpack_shutdown_bounded();
     plat_qol_shutdown();   /* recording flushed, controller light back to rest */
@@ -1378,7 +1380,8 @@ static void plat_apply_vsync(void) {
     SDL_Window *primary = plat_vsync_window();
     int mode = cfg.vsync ? g_layout_cfg.vsync : LAYOUT_VSYNC_OFF;
     float hz = plat_refresh_hz(primary);
-    int want = mode == LAYOUT_VSYNC_OFF ? 0 : mode == LAYOUT_VSYNC_ON ? 1 : vsync_multiple(hz);
+    int vr = pace_env_flag(getenv("ALBW_DVR_VR"), 0);
+    int want = pace_vr_swap_interval(vr, mode == LAYOUT_VSYNC_OFF ? 0 : mode == LAYOUT_VSYNC_ON ? 1 : vsync_multiple(hz));
     int got = 0, adaptive = 0;
     SDL_Window *ws[2] = {win, win_bottom};
     for (int i = 0; i < 2; i++) {
@@ -1394,7 +1397,12 @@ static void plat_apply_vsync(void) {
                 got = actual < 0 ? -actual : actual;
             }
         } else {
-            SDL_GL_SetSwapInterval(0);
+            int disabled = SDL_GL_SetSwapInterval(0);
+            if (vr) {
+                int actual = 0;
+                if (!disabled || !SDL_GL_GetSwapInterval(&actual) || actual != 0)
+                    fprintf(stderr, "DVR_TIMING: mirror swap interval 0 not confirmed (window %d, reported %d)\n", i, actual);
+            }
         }
     }
     SDL_GL_MakeCurrent(win, ctx);
@@ -2728,8 +2736,216 @@ static void plat_ss_reset_ui(void) {
     sel_ss_loaded();
 }
 
+#include "../../windows/diorama/spatial.h"
+
+static DvrGlSpatial g_dvr_spatial = {
+    DVR_GL_ABI, sizeof(DvrGlSpatial), 1.35f, 0.0f,
+    {0.0f, .16f, -1.20f}, {0, 0, 0, 1}, .72f, 5.0f/3.0f
+};
+static uint64_t g_dvr_input_last,g_dvr_panel_dirty_ns;
+static int g_dvr_bottom,g_dvr_panel_held,g_dvr_mouse_relative;
+static int g_dvr_mouse_needs_release;
+static int g_dvr_reset_held,g_dvr_modifier_held,g_dvr_title_phase=-1;
+static int g_dvr_panel_initialized,g_dvr_panel_dirty,g_dvr_pointer_active;
+static uint32_t g_dvr_recenter_serial;
+/* Global seated-stage alignment is separate from the saved per-panel
+ * placements. Positive X is right and positive Y is up in seated metres. */
+static float g_dvr_pan_x,g_dvr_pan_y;
+#define DVR_STAGE_BASE_Y (-.15f)
+void plat_dvr_pan_snapshot(float *x,float *y){
+    if(x)*x=g_dvr_pan_x;
+    if(y)*y=DVR_STAGE_BASE_Y+g_dvr_pan_y;
+}
+typedef struct { float width,x,y; } DvrPanelPlacement;
+static const DvrPanelPlacement g_dvr_panel_defaults[2]={{1.30f,0,.10f},{.975f,0,.10f}};
+static DvrPanelPlacement g_dvr_placement[2]={{1.30f,0,.10f},{.975f,0,.10f}};
+static float g_dvr_cursor_x=160.f,g_dvr_cursor_y=120.f;
+static int dvr_panel_enabled(void) {
+    const char *v=getenv("ALBW_DVR_PANEL");
+    return (getenv("ALBW_DVR_RING_PID") || getenv("ALBW_DVR_PANEL_TEST")) && (!v || strcmp(v,"0"));
+}
+static float dvr_control_axis(float x) {
+    const float mag = x < 0 ? -x : x;
+    if (mag <= .18f) return 0;
+    float v = (mag - .18f) / .82f;
+    return x < 0 ? -v : v;
+}
+static float dvr_control_clamp(float x, float a, float b) {
+    return x < a ? a : x > b ? b : x;
+}
+static const char *dvr_panel_name(int i){return i?"bottom":"hud";}
+static int dvr_panel_path(char path[1200]){
+    const char *base=layout_default_path(),*sep=strrchr(base,'/');
+    const char *back=strrchr(base,92);
+    if(back&&(!sep||back>sep))sep=back;
+    int n=snprintf(path,1200,"%.*sdvr-panels.cfg",sep?(int)(sep-base+1):0,base);
+    return n>0&&n<1200;
+}
+static void dvr_panel_load(void){
+    if(g_dvr_panel_initialized)return;
+    g_dvr_panel_initialized=1;
+    char path[1200],line[160],name[32];int w,x,y;
+    FILE *f=dvr_panel_path(path)?fopen(path,"r"):NULL;
+    if(f){
+        while(fgets(line,sizeof line,f)){
+            if(sscanf(line,"%31s %d %d %d",name,&w,&x,&y)!=4)continue;
+            int i=!strcmp(name,"hud")?0:!strcmp(name,"bottom")?1:-1;
+            if(i<0||w<400||w>2500||x< -1100||x>1100||y< -1100||y>1100)continue;
+            g_dvr_placement[i]=(DvrPanelPlacement){w/1000.f,x/1000.f,y/1000.f};
+        }
+        fclose(f);
+    }
+    for(int i=0;i<2;i++)fprintf(stderr,"DVR_PANEL_PLACEMENT: loaded %s width=%.3f x=%.3f y=%.3f\n",dvr_panel_name(i),g_dvr_placement[i].width,g_dvr_placement[i].x,g_dvr_placement[i].y);
+}
+static void dvr_panel_flush(void){
+    if(!g_dvr_panel_dirty)return;
+    char path[1200],tmp[1300];
+    if(!dvr_panel_path(path)||mkdirs_for(path))return;
+    FILE *f=layout_open_tmp(path,tmp,sizeof tmp);
+    if(!f)return;
+    fprintf(f,"# DioramaVR panel placement in millimetres: width x y\n");
+    for(int i=0;i<2;i++){
+        DvrPanelPlacement p=g_dvr_placement[i];
+        int w=(int)(p.width*1000.f+.5f),x=(int)(p.x*1000.f+(p.x<0?-.5f:.5f)),y=(int)(p.y*1000.f+(p.y<0?-.5f:.5f));
+        fprintf(f,"%s %d %d %d\n",dvr_panel_name(i),w,x,y);
+    }
+    int bad=ferror(f)||fflush(f);
+    if(!bad){int fd=fileno(f);if(fd<0||(fsync(fd)&&errno!=EINVAL&&errno!=ENOTSUP))bad=1;}
+    bad|=fclose(f);
+    if(bad||rename(tmp,path)){remove(tmp);fprintf(stderr,"DVR_PANEL_PLACEMENT: save failed\n");return;}
+    layout_sync_parent_dir(path);
+    g_dvr_panel_dirty=0;
+    for(int i=0;i<2;i++)fprintf(stderr,"DVR_PANEL_PLACEMENT: saved %s width=%.3f x=%.3f y=%.3f\n",dvr_panel_name(i),g_dvr_placement[i].width,g_dvr_placement[i].x,g_dvr_placement[i].y);
+}
+/* The VR mirror owns relative capture only while the lower panel is
+ * active AND the game has keyboard focus. Alt-tab, Escape, layout edit
+ * and switching to HUD release it. Never grab another application's
+ * mouse, and keep the controller virtual stylus independent. */
+static void dvr_mouse_release(void){
+    if(g_dvr_mouse_relative){
+        SDL_SetWindowRelativeMouseMode(win,false);
+        g_dvr_mouse_relative=0;g_dvr_mouse_needs_release=1;
+        fprintf(stderr,"DVR_PANEL_MOUSE: f=%ld capture=0\n",g_plat_frames);
+    }
+}
+static void dvr_mouse_sync(int active){
+    int want=active&&getenv("ALBW_DVR_RING_PID")&&win&&SDL_GetKeyboardFocus()==win&&
+        !g_menu_open&&!g_layout_editing&&g_layout_edit.mode==LAYOUT_EDIT_NONE;
+    if(!want){dvr_mouse_release();return;}
+    if(!g_dvr_mouse_relative&&SDL_SetWindowRelativeMouseMode(win,true)){
+        g_dvr_mouse_relative=1;g_dvr_mouse_needs_release=1;
+        fprintf(stderr,"DVR_PANEL_MOUSE: f=%ld capture=1\n",g_plat_frames);
+    }
+}
+static void dvr_panel_switch(int bottom,const char *why){
+    if(bottom==g_dvr_bottom)return;
+    dvr_panel_flush();
+    g_dvr_bottom=bottom;
+    if(!bottom)dvr_mouse_release();
+    g_dvr_pointer_active=0;
+    fprintf(stderr,"DVR_PANEL_SWITCH: f=%ld panel=%s reason=%s\n",g_plat_frames,dvr_panel_name(bottom),why);
+}
+void plat_dvr_panel_snapshot(int *bottom, float *x, float *y) {
+    if (bottom) *bottom=g_dvr_bottom && dvr_panel_enabled();
+    if (x) *x=g_dvr_cursor_x;
+    if (y) *y=g_dvr_cursor_y;
+}
+static uint32_t dvr_panel_quant(float v,float lo,float hi){
+    return (uint32_t)(dvr_control_clamp((v-lo)/(hi-lo),0,1)*1023.f+.5f);
+}
+void plat_dvr_controls_snapshot(uint32_t *packed,uint32_t *reset) {
+    dvr_panel_load();
+    /* Existing ABI v3 word: bit15 marks extended position. 10 bits each
+     * width, X, Y, with bit31 identifying the panel. Old widths never
+     * used bit15. Host keeps the two profiles separately across repeats. */
+    DvrPanelPlacement p=g_dvr_placement[g_dvr_bottom];
+    uint32_t w=dvr_panel_quant(p.width,.40f,2.50f);
+    uint32_t x=dvr_panel_quant(p.x+g_dvr_pan_x,-1.10f,1.10f);
+    uint32_t y=dvr_panel_quant(p.y+DVR_STAGE_BASE_Y+g_dvr_pan_y,-1.10f,1.10f);
+    if(packed)*packed=w|((x&31u)<<10)|0x8000u|((x>>5)<<16)|(y<<21)|((uint32_t)g_dvr_bottom<<31);
+    if(reset)*reset=g_dvr_recenter_serial;
+}
+void plat_dvr_spatial_snapshot(DvrGlSpatial *out) {
+    if (out) *out = g_dvr_spatial;
+}
+static void plat_dvr_camera_input(int field,DvrPadControl *p){
+    static int enabled=-1;
+    if(enabled<0){
+        const char *e=getenv("ALBW_DVR_CAMERA");
+        enabled=e?*e&&strcmp(e,"0"):getenv("ALBW_DVR_RING_PID")!=NULL;
+    }
+    if(!enabled)return;
+    uint64_t now=plat_ticks_ns();
+    float dt=g_dvr_input_last&&now>=g_dvr_input_last?(float)((now-g_dvr_input_last)*1e-9):0;
+    g_dvr_input_last=now;
+    dt=dvr_control_clamp(dt,0,.1f);
+    if(getenv("ALBW_DVR_CONTROL_PROBE")&&getenv("ALBW_DVR_PANEL_TEST"))dt=1.f/60.f;
+    if(!field){if(g_dvr_modifier_held)dvr_panel_flush();g_dvr_modifier_held=0;return;}
+    if(dvr_panel_enabled()){
+        dvr_panel_load();
+        /* Boot briefly constructs Link before parking him off-world.
+         * Only the observed parked player establishes title/file select;
+         * wait for sustained real coordinates before returning to HUD. */
+        const float *pos=albw_debug_player_pos();
+        int parked=pos&&pos[0]==1000.f&&pos[1]==1000.f&&pos[2]==1000.f;
+        static unsigned live_frames;
+        if(g_dvr_title_phase<0&&parked){
+            g_dvr_title_phase=1;live_frames=0;dvr_panel_switch(1,"title");
+        }
+        if(g_dvr_title_phase==1){
+            if(pos&&!parked&&isfinite(pos[0])&&isfinite(pos[1])&&isfinite(pos[2]))++live_frames;
+            else live_frames=0;
+            if(live_frames>=30){g_dvr_title_phase=0;dvr_panel_switch(0,"game-entered");}
+        }
+        const bool *keys=SDL_GetKeyboardState(NULL);
+        int held=p->toggle||(keys&&(keys[SDL_SCANCODE_F8]||keys[SDL_SCANCODE_TAB]));
+        if(held&&!g_dvr_panel_held)dvr_panel_switch(!g_dvr_bottom,"toggle");
+        g_dvr_panel_held=held;
+    }
+    float x=dvr_control_axis(p->x),y=dvr_control_axis(p->y);
+    if(getenv("ALBW_DVR_INPUT_TRACE")){
+        static int last_mod=-1,last_toggle=-1,last_reset=-1;
+        if(last_mod!=p->modifier||last_toggle!=p->toggle||last_reset!=p->reset){
+            fprintf(stderr,"DVR_INPUT: f=%ld L3=%d LT=%d R3=%d panel=%s right=%.3f,%.3f\n",g_plat_frames,p->modifier,p->toggle,p->reset,dvr_panel_name(g_dvr_bottom),p->x,p->y);
+            last_mod=p->modifier;last_toggle=p->toggle;last_reset=p->reset;
+        }
+    }
+    if(p->reset&&!g_dvr_reset_held){
+        if(p->modifier&&dvr_panel_enabled()){
+            g_dvr_placement[g_dvr_bottom]=g_dvr_panel_defaults[g_dvr_bottom];
+            g_dvr_panel_dirty=1;g_dvr_panel_dirty_ns=now;
+        }else{
+            g_dvr_spatial.world_distance_m=1.35f;g_dvr_spatial.world_pitch_rad=0;
+            g_dvr_pan_x=g_dvr_pan_y=0.f;
+            g_dvr_cursor_x=160.f;g_dvr_cursor_y=120.f;g_dvr_pointer_active=0;
+            if(!++g_dvr_recenter_serial)++g_dvr_recenter_serial;
+            fprintf(stderr,"DVR_STAGE_RESET: f=%ld serial=%u distance=1.350 pitch=0 pan=0,0 baseline_y=%.3f\n",g_plat_frames,g_dvr_recenter_serial,DVR_STAGE_BASE_Y);
+        }
+    }
+    g_dvr_reset_held=p->reset;
+    if(p->modifier&&dvr_panel_enabled()){
+        DvrPanelPlacement *q=&g_dvr_placement[g_dvr_bottom],old=*q;
+        q->x=dvr_control_clamp(q->x+.65f*x*dt,-1.10f,1.10f);
+        q->y=dvr_control_clamp(q->y+.65f*y*dt,-1.10f,1.10f);
+        q->width=dvr_control_clamp(q->width+.75f*(p->scale_up-p->scale_down)*dt,.40f,2.50f);
+        if(q->x!=old.x||q->y!=old.y||q->width!=old.width){
+            g_dvr_panel_dirty=1;g_dvr_panel_dirty_ns=now;
+        }
+    }else if(g_dvr_bottom&&dvr_panel_enabled()){
+        if(x||y)g_dvr_pointer_active=1;
+        g_dvr_cursor_x=dvr_control_clamp(g_dvr_cursor_x+180.f*x*dt,0,319);
+        g_dvr_cursor_y=dvr_control_clamp(g_dvr_cursor_y-180.f*y*dt,0,239);
+    }else{
+        g_dvr_spatial.world_distance_m=dvr_control_clamp(g_dvr_spatial.world_distance_m+.60f*x*dt,.35f,3.5f);
+        g_dvr_spatial.world_pitch_rad=dvr_control_clamp(g_dvr_spatial.world_pitch_rad+.80f*y*dt,-1.0471975512f,1.0471975512f);
+    }
+    if(g_dvr_panel_dirty&&((g_dvr_modifier_held&&!p->modifier)||now-g_dvr_panel_dirty_ns>500000000ull))dvr_panel_flush();
+    g_dvr_modifier_held=p->modifier;
+}
+
 int plat_poll(void) {
-    if (g_quit_req) return 0;   /* "Quit game" in the Esc menu */
+    if (g_quit_req){dvr_mouse_release();return 0;}   /* "Quit game" in the Esc menu */
+    if(g_dvr_mouse_relative&&SDL_GetKeyboardFocus()!=win)dvr_mouse_release();
     uint32_t prev = in.held;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
@@ -2737,11 +2953,29 @@ int plat_poll(void) {
             e.type == SDL_EVENT_WINDOW_MINIMIZED || e.type == SDL_EVENT_WINDOW_RESTORED)
             plat_rumble_focus_sync();
         plat_qol_event(&e);   /* focus / background: pause, mute, toggles; controller light on hotplug */
+        if(e.type==SDL_EVENT_WINDOW_FOCUS_LOST&&SDL_GetKeyboardFocus()!=win)dvr_mouse_release();
+        if(g_dvr_mouse_relative&&g_dvr_bottom&&!g_menu_open){
+            if(e.type==SDL_EVENT_MOUSE_MOTION){
+                if(e.motion.xrel||e.motion.yrel)g_dvr_pointer_active=1;
+                g_dvr_cursor_x=dvr_control_clamp(g_dvr_cursor_x+.65f*e.motion.xrel,0,319);
+                g_dvr_cursor_y=dvr_control_clamp(g_dvr_cursor_y+.65f*e.motion.yrel,0,239);
+                continue;
+            }
+            if((e.type==SDL_EVENT_MOUSE_BUTTON_DOWN||e.type==SDL_EVENT_MOUSE_BUTTON_UP)&&
+                e.button.button==SDL_BUTTON_LEFT)continue;
+        }
+        if(getenv("ALBW_DVR_RING_PID")&&e.type==SDL_EVENT_MOUSE_MOTION&&
+           (e.motion.state&SDL_BUTTON_MMASK)&&!g_menu_open&&
+           (SDL_GetKeyboardFocus()==win|| (win_bottom&&SDL_GetKeyboardFocus()==win_bottom))){
+            g_dvr_pan_x=dvr_control_clamp(g_dvr_pan_x+.0015f*e.motion.xrel,-.9f,.9f);
+            g_dvr_pan_y=dvr_control_clamp(g_dvr_pan_y-.0015f*e.motion.yrel,-.9f,.9f);
+            continue;
+        }
 #ifdef ALBW_ANDROID
         if (vpad_event(&e)) continue;   /* fingers: on-screen controls and the stylus */
 #endif
         if (plat_layout_event(&e)) continue;  /* layout keys (F2-F4) and layout editing with the mouse */
-        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return 0;  /* either window */
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED){dvr_mouse_release();return 0;}
         input_handle_event(&e);  /* controller hotplug, MENU/QUIT keys, binding capture */
     }
     /* buttons (keyboard kb, controllers gp), circle pad (+ its direction bits cp), C-stick,
@@ -2795,6 +3029,38 @@ int plat_poll(void) {
         if (layout_save(&g_layout_cfg, NULL)) fprintf(stderr, "layout: cannot save %s\n", layout_default_path());
     }
 
+    DvrPadControl dvr_pad={0};
+    int dvr_have_pad=0,dvr_title=at_title(),dvr_modal=0;
+    if(dvr_panel_enabled()){
+        dvr_have_pad=input_dvr_control(&dvr_pad);
+        if(getenv("ALBW_DVR_PANEL_TEST")&&getenv("ALBW_DVR_CONTROL_PROBE")){
+            memset(&dvr_pad,0,sizeof dvr_pad);dvr_have_pad=1;
+            long f=g_plat_frames;
+            dvr_pad.confirm=(f>=1800&&f<1806)||(f>=2200&&f<2206)||(f>=2700&&f<2706)||(f>=3390&&f<3396);
+            if(f>=600&&f<660){dvr_pad.modifier=1;dvr_pad.x=.4f;dvr_pad.y=.7f;dvr_pad.scale_up=1;}
+            if(f==3200||f==3500)dvr_pad.toggle=1;
+            if(f>=3050&&f<3110){dvr_pad.modifier=1;dvr_pad.x=-.6f;dvr_pad.y=.4f;dvr_pad.scale_down=1;}
+            if(f>=3260&&f<3320){dvr_pad.modifier=1;dvr_pad.x=.3f;dvr_pad.y=-.5f;dvr_pad.scale_up=1;}
+            if(f>=3350&&f<3380){dvr_pad.x=-.6f;dvr_pad.y=.6f;}
+        }
+        plat_dvr_camera_input(!replaying&&!g_menu_open,&dvr_pad);
+        dvr_modal=!replaying&&!g_menu_open&&(dvr_title||g_dvr_bottom);
+        if(dvr_have_pad&&!replaying&&!g_menu_open){
+            if(dvr_pad.toggle)gp&=~KEY_ZL;
+            /* Real A/B always come from input_update's existing mapping.
+             * Only the isolated probe injects the resulting guest keys. */
+            if(getenv("ALBW_DVR_PANEL_TEST")&&getenv("ALBW_DVR_CONTROL_PROBE")){
+                if(dvr_pad.confirm)gp|=KEY_A;
+                if(dvr_pad.cancel)gp|=KEY_B;
+            }
+            if(dvr_pad.modifier)gp&=~(KEY_DUP|KEY_DDOWN|KEY_A|KEY_B);
+            if(g_dvr_bottom||dvr_pad.modifier){in.cstick_x=0;in.cstick_y=0;}
+        }
+    }else{
+        input_dvr_control(&dvr_pad);
+        plat_dvr_camera_input(!replaying&&!g_menu_open,&dvr_pad);
+    }
+
     /* touch: left mouse button on the bottom screen, wherever the layout draws it (separate: in
      * the bottom window, in its own coordinates). A touch starts inside the screen and, while held,
      * follows the pointer clamped to the screen's edges (SDL captures the mouse while a button is
@@ -2824,6 +3090,41 @@ int plat_poll(void) {
         plat_lease_touch(&pressed, &inside, &tx, &ty);
     }
 #endif
+    /* Physical lower-screen panel is a virtual stylus surface.
+     * Native title/file-select A remains A until the pointer is moved.
+     * Once in the field, A on the lower panel taps the visible cursor.
+     * A focused lower panel also owns the relative mouse; its cursor
+     * lives in the 320x240 guest touch surface, not the mirror window. */
+    if(dvr_panel_enabled()){
+        dvr_mouse_sync(g_dvr_bottom&&dvr_modal&&!dvr_pad.modifier);
+        if(g_dvr_bottom&&dvr_modal){
+            if(g_dvr_mouse_relative){
+                int down=(SDL_GetMouseState(NULL,NULL)&SDL_BUTTON_LMASK)!=0;
+                if(!down)g_dvr_mouse_needs_release=0;
+                tx=(int)g_dvr_cursor_x;ty=(int)g_dvr_cursor_y;
+                inside=1;pressed=down&&!g_dvr_mouse_needs_release;
+                if(pressed)g_dvr_pointer_active=1;
+            }
+            int click=(gp&KEY_A)||(kb&KEY_A);
+            /* Native confirmation remains native until the player moves
+             * the virtual stylus. B exits stylus mode; no forced touch
+             * event on title or native menu controls. */
+            if((gp|kb)&KEY_B)g_dvr_pointer_active=0;
+            int virtual_touch=!dvr_pad.modifier&&g_dvr_pointer_active;
+            if(virtual_touch&&click){
+                tx=(int)g_dvr_cursor_x;ty=(int)g_dvr_cursor_y;
+                inside=pressed=1;gp&=~KEY_A;kb&=~KEY_A;
+            }
+            if(click&&getenv("ALBW_DVR_INPUT_TRACE")){
+                static long last=-100;
+                if(g_plat_frames-last>10){
+                    fprintf(stderr,"DVR_MENU_CONFIRM: f=%ld title=%d touch=%d x=%d y=%d\n",g_plat_frames,dvr_title,virtual_touch,(int)g_dvr_cursor_x,(int)g_dvr_cursor_y);
+                    last=g_plat_frames;
+                }
+            }
+        }
+        if(dvr_pad.modifier){pressed=inside=0;touching=0;}
+    }else dvr_mouse_release();
     touching = pressed && (inside || touching);
     in.touch = touching;
     if (in.touch) {
@@ -2875,6 +3176,12 @@ int plat_poll(void) {
     static long field_frame = -100000;
     if (&albw_dbg_player && albw_dbg_player) { field_frame = g_plat_frames; albw_dbg_player = NULL; }
     int in_field = g_plat_frames - field_frame < 600;
+    /* Require a recently updated player, not the broad single-screen
+       menu grace period; modal menus retain ordinary input behavior. */
+    /* Physical camera controls remain available during authored dialogue,
+       cutscenes, pause, title, and bottom-screen interaction. Only the
+       port's own configuration menu/replay gates external input. */
+    /* VR spatial controls were applied before the virtual stylus. */
     /* File select: the save list ("Select a file") is on the bottom screen, the top only previews
      * the highlighted file. In single-screen mode, Start or A at the title (no player yet)
      * brings the bottom screen up; the top comes back once the player update runs (a save was
@@ -3114,7 +3421,8 @@ static void plat_composite(const Layout *l) {
 /* settings (environment, read once by the pacer's first call) */
 static struct { int init, legacy, low_latency, trace, late_now; uint64_t spin_ns; } g_pcfg;
 static __attribute__((noinline)) void pace_cfg_load(void) {
-    g_pcfg.legacy = pace_env_flag(getenv("ALBW_PACING_LEGACY"), 0);
+    int vr = pace_env_flag(getenv("ALBW_DVR_VR"), 0);
+    g_pcfg.legacy = pace_vr_legacy(vr, pace_env_flag(getenv("ALBW_PACING_LEGACY"), 0));
     g_pcfg.low_latency = pace_env_flag(getenv("ALBW_LOW_LATENCY"), 1);
     g_pcfg.trace = pace_env_flag(getenv("ALBW_PACE_TRACE"), 0);
     g_pcfg.spin_ns = (uint64_t)pace_parse_spin_us(getenv("ALBW_PACE_SPIN_US")) * 1000u;
@@ -3127,7 +3435,9 @@ static __attribute__((noinline)) void pace_cfg_load(void) {
 #else
     g_pcfg.late_now = pace_env_flag(getenv("ALBW_PACE_LATE_NOW"), 0);
 #endif
+    g_pcfg.late_now = pace_vr_late_now(vr, g_pcfg.late_now);
     g_pcfg.init = 1;
+    if (vr) fprintf(stderr, "DVR_TIMING: exact software game clock, desktop vsync disabled by policy, no extra late-frame wait\n");
     if (g_pcfg.legacy) fprintf(stderr, "platform: pacing: legacy (ALBW_PACING_LEGACY): no late start\n");
     else if (!g_pcfg.low_latency) fprintf(stderr, "platform: pacing: no late start (ALBW_LOW_LATENCY=0)\n");
 }

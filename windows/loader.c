@@ -46,6 +46,7 @@
 #include <tlhelp32.h>
 #include "update_check.h"
 #include "update_install.h"
+#include "dvr_mixer.h"
 
 /* ------------------------------------------------------------------ small helpers */
 
@@ -227,6 +228,28 @@ static int unload_blockers(uintptr_t base, size_t size) {
    then, no DLL has loaded - reserves the ranges inside that copy with VirtualAllocEx, and lets it
    run. Windows places every later DLL around them. The copy knows it was started this way from
    ALBW_LAUNCHED. If anything fails, this process carries on as before (reserve_fixed below). */
+
+/* DVR: register only this loader's successfully reserved child with the
+   host-created private mapping. No new global mapping name or DLL search. */
+static int dvr_register_reserved_child(DWORD pid) {
+    const char *hp = getenv("ALBW_DVR_RING_PID"), *mh = getenv("ALBW_DVR_RING_HANDLE");
+    if (!hp || !mh) return 1;
+    DWORD host = (DWORD)strtoul(hp, NULL, 10);
+    uintptr_t handle = (uintptr_t)strtoul(mh, NULL, 10);
+    HANDLE process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, host), mapping = NULL;
+    int ok = 0;
+    if (process && DuplicateHandle(process,(HANDLE)handle,GetCurrentProcess(),&mapping,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+        uint32_t *words = (uint32_t*)MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,1840);
+        if (words) {
+            if (words[0] == 3 && words[1] == 1840 && words[2] && words[4] == host && !words[5])
+                ok = InterlockedCompareExchange((volatile LONG*)&words[3],(LONG)pid,(LONG)GetCurrentProcessId()) == (LONG)GetCurrentProcessId();
+            UnmapViewOfFile(words);
+        }
+        CloseHandle(mapping);
+    }
+    if (process) CloseHandle(process);
+    return ok;
+}
 static int g_launched;   /* this process was started by launch_reserved(): the ranges are already reserved */
 static void launch_reserved(const char *cur_ver) {
     char exe[MAX_PATH];
@@ -274,6 +297,9 @@ static void launch_reserved(const char *cur_ver) {
         for (size_t i = 0; i < sizeof g_fixed / sizeof *g_fixed && ok; i++)
             ok = VirtualAllocEx(pi.hProcess, (void *)g_fixed[i].base, g_fixed[i].size, MEM_RESERVE, PAGE_NOACCESS) != NULL;
         if (ok) {
+            if (!dvr_register_reserved_child(pi.dwProcessId)) {
+                fprintf(stderr,"DVR: private transport registration failed; no XR attachment\n");
+            }
             if (ResumeThread(pi.hThread) != (DWORD)-1) {
                 CloseHandle(pi.hThread);
                 /* stay until the game ends and pass its exit code on, so a script, "start /wait" or another
@@ -2018,8 +2044,60 @@ static void SDLCALL_audio(void *ud, void *stream, int add, int total) {
 }
 static void *lx_SDL_OpenAudioDeviceStream(uint32_t dev, const void *spec, void *cb, void *ud) {
     g_audio_cb = cb;
-    return real_OpenAudioDeviceStream(dev, spec, cb ? (void *)SDLCALL_audio : NULL, ud);
+    void *stream=real_OpenAudioDeviceStream(dev, spec, cb ? (void *)SDLCALL_audio : NULL, ud);
+    if(stream&&!dvr_mix_attach(stream,(DvrStreamGain)GetProcAddress(g_sdl,"SDL_SetAudioStreamGain"))){
+        void (*destroy)(void*)=(void*)GetProcAddress(g_sdl,"SDL_DestroyAudioStream");
+        if(destroy)destroy(stream);
+        fprintf(stderr,"DVR_MIXER: cannot secure startup level; refusing unsafe audio open\n");
+        return NULL;
+    }
+    return stream;
 }
+
+static void lx_SDL_DestroyAudioStream(void *stream){
+    dvr_mix_detach(stream);
+    void (*destroy)(void*)=(void*)GetProcAddress(g_sdl,"SDL_DestroyAudioStream");
+    if(destroy)destroy(stream);
+}
+
+/* Record actual OS foreground transfers, not just SDL focus flags.
+ * No focus grabbing, keyboard monitoring, or window titles. Only log
+ * transfers into or out of this game's foreground window. */
+static DWORD dvr_focus_previous;
+static HWND dvr_focus_hwnd;
+static void CALLBACK dvr_focus_event(HWINEVENTHOOK hook,DWORD event,HWND hwnd,LONG obj,LONG child,DWORD tid,DWORD tick){
+    (void)hook;(void)event;(void)obj;(void)child;(void)tid;(void)tick;
+    DWORD pid=0,me=GetCurrentProcessId();
+    GetWindowThreadProcessId(hwnd,&pid);
+    if(hwnd==dvr_focus_hwnd&&pid==dvr_focus_previous)return;
+    if(pid==me||dvr_focus_previous==me){
+        char exe[MAX_PATH]="unknown",cls[128]="unknown";
+        HANDLE h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+        if(h){
+            DWORD n=sizeof exe;
+            if(!QueryFullProcessImageNameA(h,0,exe,&n))strcpy(exe,"unknown");
+            CloseHandle(h);
+        }
+        const char *base=strrchr(exe,92);base=base?base+1:exe;
+        GetClassNameA(hwnd,cls,sizeof cls);
+        fprintf(stderr,"DVR_OS_FOCUS: t=%llu from_pid=%lu to_pid=%lu exe=%s class=%s hwnd=%p\n",
+                (unsigned long long)GetTickCount64(),(unsigned long)dvr_focus_previous,(unsigned long)pid,base,cls,(void*)hwnd);
+    }
+    dvr_focus_previous=pid;dvr_focus_hwnd=hwnd;
+}
+static DWORD WINAPI dvr_focus_thread(void *arg){
+    (void)arg;
+    HWND hwnd=GetForegroundWindow();
+    GetWindowThreadProcessId(hwnd,&dvr_focus_previous);dvr_focus_hwnd=hwnd;
+    HWINEVENTHOOK hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,NULL,dvr_focus_event,0,0,WINEVENT_OUTOFCONTEXT);
+    if(!hook){fprintf(stderr,"DVR_OS_FOCUS: hook failed %lu\n",(unsigned long)GetLastError());return 1;}
+    MSG msg;while(GetMessageA(&msg,NULL,0,0)>0){TranslateMessage(&msg);DispatchMessageA(&msg);}
+    UnhookWinEvent(hook);return 0;
+}
+
+/* Math adapters for the i386 ELF ABI, independent of MSVCRT float exports. */
+static float lx_atan2f(float y,float x){return (float)atan2((double)y,(double)x);}
+static float lx_hypotf(float x,float y){return (float)_hypot((double)x,(double)y);}
 
 /* ------------------------------------------------------------------ import table */
 
@@ -2030,12 +2108,12 @@ static const Imp g_imports[] = {
     I("mmap", lx_mmap), I("munmap", lx_munmap), I("mprotect", lx_mprotect), I("madvise", lx_madvise),
     I("memchr", memchr), I("memcpy", memcpy), I("memmove", memmove), I("memset", memset), I("bcmp", memcmp),
     I("memmem", lx_memmem), I("strchr", strchr), I("strcspn", strcspn), I("strlen", strlen), I("strncmp", strncmp),
-    I("strnlen", strnlen), I("strrchr", strrchr), I("strstr", strstr), I("strtod", strtod), I("strtol", strtol),
+    I("strnlen", strnlen), I("strrchr", strrchr), I("strstr", strstr), I("strtod", strtod), I("strtof", strtof), I("strtol", strtol),
     I("strtoul", strtoul), I("strtok_r", lx_strtok_r), I("strcasecmp", _stricmp), I("strncasecmp", _strnicmp),
     I("strerror", strerror), I("atoi", atoi), I("getenv", getenv), I("qsort", lx_qsort), I("rand", lx_rand),
     I("__ctype_tolower_loc", lx_ctype_tolower_loc), I("__errno_location", lx_errno_location),
-    I("cos", cos), I("pow", pow), I("powf", powf), I("expf", expf), I("sqrt", sqrt), I("sqrtf", sqrtf), I("fmodf", fmodf), I("lrintf", lrintf),
-    I("sinf", sinf), I("cosf", cosf), I("floorf", floorf), I("ceilf", ceilf),   /* assets/bch.c, runtime/neighbour_terrain.c */
+    I("sin", sin), I("cos", cos), I("pow", pow), I("powf", powf), I("expf", expf), I("sqrt", sqrt), I("sqrtf", sqrtf), I("fminf", fminf), I("fmaxf", fmaxf), I("fabsf", fabsf), I("fmodf", fmodf), I("lrintf", lrintf),
+    I("atan2f", lx_atan2f), I("hypot", _hypot), I("hypotf", lx_hypotf), I("sinf", sinf), I("cosf", cosf), I("tanf", tanf), I("floorf", floorf), I("ceilf", ceilf),   /* assets/bch.c, runtime/neighbour_terrain.c */
     I("fopen", lx_fopen), I("fdopen", lx_fdopen), I("freopen", freopen), I("setvbuf", setvbuf), I("putenv", _putenv), I("setenv", lx_setenv), I("strncat", strncat), I("fclose", fclose), I("fread", fread), I("fwrite", fwrite), I("fseek", fseek), I("ftell", ftell),
     I("fflush", fflush), I("fgets", fgets), I("fputc", fputc), I("ferror", ferror), I("fprintf", fprintf),
     I("vfprintf", vfprintf), I("snprintf", snprintf), I("vsnprintf", vsnprintf), I("__isoc99_sscanf", sscanf),
@@ -2069,6 +2147,7 @@ static const Imp g_imports[] = {
     I("pthread_once", lx_once), I("sched_yield", lx_sched_yield),
     I("compress2", lx_compress2), I("compressBound", lx_compressBound), I("uncompress", lx_uncompress),
     I("SDL_GL_GetProcAddress", lx_SDL_GL_GetProcAddress), I("SDL_OpenAudioDeviceStream", lx_SDL_OpenAudioDeviceStream),
+    I("SDL_DestroyAudioStream", lx_SDL_DestroyAudioStream),
     I("SDL_GetGamepadGUIDForID", lx_SDL_GetGamepadGUIDForID), I("SDL_GetJoystickGUID", lx_SDL_GetJoystickGUID),
     I("stderr", &lx_stderr_value),
     /* weak / glibc start-up symbols the loader does not use */
@@ -2488,6 +2567,10 @@ int main(int argc, char **argv) {
     pick_rom();
     fprintf(stderr, "albw: stage: starting the game\n");
     prof_start();   /* ALBW_PROFILE: here, not in launch_reserved()'s outer process (it never gets this far) */
+    if(getenv("ALBW_DVR_RING_PID")){
+        HANDLE ft=CreateThread(NULL,0,dvr_focus_thread,NULL,0,NULL);
+        if(ft)CloseHandle(ft);
+    }
     if (!getenv("ALBW_NO_WATCHDOG")) {
         DWORD wtid = 0;
         HANDLE wt = CreateThread(NULL, 256 << 10, watchdog_main, NULL, 0, &wtid);

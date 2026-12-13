@@ -46,6 +46,7 @@
 /* runtime/neighbour_terrain.c (weak: the render tests link without the runtime): 1 when the vertex
  * data at game address `a` belongs to zoom-out neighbour terrain */
 __attribute__((weak)) int albw_neighbour_draw(uint32_t a) { (void)a; return 0; }
+extern int albw_neighbour_full_course_active(void) __attribute__((weak));
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -58,6 +59,7 @@ __attribute__((weak)) int albw_neighbour_draw(uint32_t a) { (void)a; return 0; }
 #include "../platform/platform.h"
 #include "fraglight.h"
 #include "interp.h"
+#include "dvr_adapt.h"
 
 const char RENDER_VS_H3D[] =
     "layout(location = 0) in vec4 v0; layout(location = 1) in vec4 v1; layout(location = 2) in vec4 v2;\n"
@@ -532,6 +534,207 @@ static int gl_ok(void) {
 
 static const GLenum ATYPE[4] = {GL_BYTE_, GL_UNSIGNED_BYTE, GL_SHORT_, GL_FLOAT};
 static const GLenum PRIM[3] = {GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN_};
+
+/* Sample native and extended fog GPU cost separately. The queries are
+ * consumed only after GL reports availability; no synchronous readback,
+ * no visual/material/projection changes, and at most two eye passes
+ * sampled every 120 game frames. */
+typedef struct { GLuint q[2]; long frame; unsigned pending,extended; uint64_t cpu_ns; } DvrFogTimer;
+static DvrFogTimer dvr_fog_timers[8];
+static SDL_GLContext dvr_fog_context;
+static void (GLPCS *dvr_ft_gen)(GLsizei,GLuint*);
+static void (GLPCS *dvr_ft_begin)(GLenum,GLuint);
+static void (GLPCS *dvr_ft_end)(GLenum);
+static void (GLPCS *dvr_ft_ready)(GLuint,GLenum,GLuint*);
+static void (GLPCS *dvr_ft_result)(GLuint,GLenum,uint64_t*);
+static DvrFogTimer *dvr_fog_timing_begin(unsigned flags,int probe){
+    static int enabled=-1;
+    if(enabled<0)enabled=getenv("ALBW_DVR_FOG_TIMING")!=NULL;
+    if(!enabled||!(flags&12u)||probe)return NULL;
+    SDL_GLContext ctx=SDL_GL_GetCurrentContext();
+    if(!ctx)return NULL;
+    if(dvr_fog_context!=ctx){
+        dvr_fog_context=ctx;memset(dvr_fog_timers,0,sizeof dvr_fog_timers);
+        dvr_ft_gen=(void*)SDL_GL_GetProcAddress("glGenQueries");
+        dvr_ft_begin=(void*)SDL_GL_GetProcAddress("glBeginQuery");
+        dvr_ft_end=(void*)SDL_GL_GetProcAddress("glEndQuery");
+        dvr_ft_ready=(void*)SDL_GL_GetProcAddress("glGetQueryObjectuiv");
+        dvr_ft_result=(void*)SDL_GL_GetProcAddress("glGetQueryObjectui64v");
+    }
+    if(!dvr_ft_gen||!dvr_ft_begin||!dvr_ft_end||!dvr_ft_ready||!dvr_ft_result)return NULL;
+    DvrFogTimer *free_slot=NULL;
+    for(unsigned i=0;i<8;i++){
+        DvrFogTimer *t=dvr_fog_timers+i;
+        if(t->pending){
+            GLuint a=0,b=0;
+            dvr_ft_ready(t->q[0],0x8867,&a);
+            dvr_ft_ready(t->q[1],0x8867,&b);
+            if(a&&b){
+                uint64_t n=0,e=0;
+                dvr_ft_result(t->q[0],0x8866,&n);
+                dvr_ft_result(t->q[1],0x8866,&e);
+                fprintf(stderr,"DVR_FOG_COST: f=%ld extended=%u native_gpu_ms=%.4f extension_gpu_ms=%.4f extension_cpu_ms=%.4f\n",
+                        t->frame,t->extended,n/1e6,e/1e6,t->cpu_ns/1e6);
+                t->pending=0;
+            }
+        }
+        if(!t->pending&&!free_slot)free_slot=t;
+    }
+    extern long g_plat_frames;
+    static long sampled_frame=-1;
+    static unsigned sampled_count;
+    if(sampled_frame!=g_plat_frames){sampled_frame=g_plat_frames;sampled_count=0;}
+    if(g_plat_frames%120||sampled_count>=2||!free_slot)return NULL;
+    if(!free_slot->q[0])dvr_ft_gen(2,free_slot->q);
+    if(!free_slot->q[0]||!free_slot->q[1])return NULL;
+    free_slot->frame=g_plat_frames;sampled_count++;
+    dvr_ft_begin(0x88bf,free_slot->q[0]); /* GL_TIME_ELAPSED */
+    return free_slot;
+}
+
+
+/* Extend the verified rectangular *boundary* of the original fog mesh.
+ * Draw the original indices and vertices first, unchanged. The additional
+ * eight cells meet its boundary exactly, without covering its interior.
+ * Extrapolate the existing vertex UVs (both animated texture matrices
+ * remain untouched). Clamp extension altitude to the nearest original
+ * edge: the native fog is tilted ~7.5 degrees, so coplanar expansion over
+ * an entire course would lift its far edge tens of world units into the sky.
+ * No view/headset transform enters this construction. */
+static int dvr_fog_extend(const H3dVtx *v,const Ibuf *ib,const ROp *op){
+    if(!render_dvr_fog_extension_allowed(op->flags)||interp_capturing())return 0;
+    const char *name=(op->flags&4u)?"PEMorningFog":"PEForestFog";
+    const H3dAttr *pa=NULL,*uv=NULL;
+    unsigned nv=ib->max_index+1,st=v->stride;
+    if(nv<4||nv>256||st<20||st>128||v->nbuffers>1)return 0;
+    for(unsigned i=0;i<v->nattr&&i<12;i++){
+        const H3dAttr *a=v->attr+i;
+        if(a->reg==0)pa=a;
+        if(a->reg==4)uv=a;
+        if(!a->fixed&&a->reg>=12)return 0;
+    }
+    if(!pa||!uv||pa->fixed||uv->fixed||pa->type!=RATTR_FLOAT||uv->type!=RATTR_FLOAT||
+       pa->comps!=3||uv->comps!=2||pa->offset+12>st||uv->offset+8>st)return 0;
+    const unsigned char *src=(const unsigned char *)(uintptr_t)v->addr;
+    float xyz[256][3],tc[256][2],lo[2]={1e20f,1e20f},hi[2]={-1e20f,-1e20f};
+    for(unsigned i=0;i<nv;i++){
+        memcpy(xyz[i],src+i*st+pa->offset,12);
+        memcpy(tc[i],src+i*st+uv->offset,8);
+        for(int j=0;j<3;j++)if(!isfinite(xyz[i][j]))return 0;
+        for(int j=0;j<2;j++){
+            if(!isfinite(tc[i][j]))return 0;
+            lo[j]=fminf(lo[j],xyz[i][j]);hi[j]=fmaxf(hi[j],xyz[i][j]);
+        }
+    }
+    float dx=hi[0]-lo[0],dy=hi[1]-lo[1];
+    if(fabsf(dx-.1f)>1e-5f||fabsf(dy-.06f)>1e-5f)return 0;
+    int corners[4]={-1,-1,-1,-1};
+    for(unsigned i=0;i<nv;i++){
+        int x=fabsf(xyz[i][0]-lo[0])<1e-6f?0:fabsf(xyz[i][0]-hi[0])<1e-6f?1:-1;
+        int y=fabsf(xyz[i][1]-lo[1])<1e-6f?0:fabsf(xyz[i][1]-hi[1])<1e-6f?1:-1;
+        if(x>=0&&y>=0)corners[x+2*y]=i;
+    }
+    for(int i=0;i<4;i++)if(corners[i]<0)return 0;
+    int ref=corners[0];float z=xyz[ref][2],du[2],dv[2];
+    for(int j=0;j<2;j++){du[j]=tc[corners[1]][j]-tc[ref][j];dv[j]=tc[corners[2]][j]-tc[ref][j];}
+    /* The four corners and every original edge vertex must agree with a
+     * planar rectangular boundary and affine UVs. Other attributes must
+     * be constant there. Forest fog's curved interior stays untouched. */
+    for(unsigned i=0;i<nv;i++){
+        if(fabsf(xyz[i][0]-lo[0])>1e-6f&&fabsf(xyz[i][0]-hi[0])>1e-6f&&
+           fabsf(xyz[i][1]-lo[1])>1e-6f&&fabsf(xyz[i][1]-hi[1])>1e-6f)continue;
+        if(fabsf(xyz[i][2]-z)>1e-6f)return 0;
+        float x=(xyz[i][0]-lo[0])/dx,y=(xyz[i][1]-lo[1])/dy;
+        for(int j=0;j<2;j++)if(fabsf(tc[i][j]-(tc[ref][j]+du[j]*x+dv[j]*y))>2e-5f)return 0;
+        for(unsigned j=0;j<v->nattr&&j<12;j++){
+            const H3dAttr *a=v->attr+j;
+            if(a==pa||a==uv||a->fixed)continue;
+            unsigned bytes=a->comps*(a->type==RATTR_FLOAT?4:a->type==2?2:1);
+            if(a->offset+bytes>st||memcmp(src+i*st+a->offset,src+ref*st+a->offset,bytes))return 0;
+        }
+    }
+    const float *c=render_vs_floats(NULL),*m=c+25*4;
+    float pos_scale=c[7*4],offset[3]={c[6*4],c[6*4+1],c[6*4+2]};
+    double inv[12];
+    if(!isfinite(pos_scale)||fabsf(pos_scale)<1e-6f||!dvr_inv34(m,inv))return 0;
+    float bx=hypotf(m[0],m[8])*fabsf(pos_scale),by=hypotf(m[1],m[9])*fabsf(pos_scale);
+    if(!isfinite(bx)||!isfinite(by)||bx*dx<.1f||by*dy<.1f)return 0;
+    /* Cover the complete course, without changing the height/UVs of any
+     * original vertex. This is world geometry, not a camera-space filter. */
+    float ex=fmaxf(0,384.f/bx-dx*.5f),ey=fmaxf(0,384.f/by-dy*.5f);
+    if(ex>dx*64||ey>dy*64)return 0;
+    float gx[4]={lo[0]-ex,lo[0],hi[0],hi[0]+ex},gy[4]={lo[1]-ey,lo[1],hi[1],hi[1]+ey};
+    unsigned char verts[16*128];
+    float original_min=1e20f,original_max=-1e20f,extended_min=1e20f,extended_max=-1e20f;
+    for(int j=0;j<4;j++)for(int i=0;i<4;i++){
+        unsigned char *dst=verts+(j*4+i)*st;
+        memcpy(dst,src+ref*st,st);
+        float x=gx[i],y=gy[j],clx=fminf(hi[0],fmaxf(lo[0],x)),cly=fminf(hi[1],fmaxf(lo[1],y));
+        float p[3]={x,y,z},t[2],u=(x-lo[0])/dx,w=(y-lo[1])/dy;
+        double hdelta=(double)pos_scale*(m[4]*(clx-x)+m[5]*(cly-y));
+        for(int k=0;k<3;k++)p[k]+=(float)(inv[k*4+1]*hdelta/pos_scale);
+        for(int k=0;k<2;k++)t[k]=tc[ref][k]+du[k]*u+dv[k]*w;
+        memcpy(dst+pa->offset,p,12);memcpy(dst+uv->offset,t,8);
+        float h=m[7];
+        for(int k=0;k<3;k++)h+=m[4+k]*(pos_scale*p[k]+offset[k]);
+        if(!isfinite(h))return 0;
+        extended_min=fminf(extended_min,h);extended_max=fmaxf(extended_max,h);
+        if(i>0&&i<3&&j>0&&j<3){original_min=fminf(original_min,h);original_max=fmaxf(original_max,h);}
+    }
+    if(extended_min<original_min-.001f||extended_max>original_max+.001f)return 0;
+    /* Derive triangle winding from the original indexed draw. */
+    unsigned count=op->u.ext.b,primitive=op->u.ext.c%3;
+    int winding=0;
+    const unsigned char *idx=(const unsigned char *)ib->addr;
+    for(unsigned i=0;i+2<count;i+=primitive==0?3:1){
+        unsigned e[3]={primitive==2?0:i,i+1,i+2},q[3];
+        if(primitive==1&&(i&1)){e[0]=i+1;e[1]=i;}
+        for(int k=0;k<3;k++)q[k]=ib->u16?(unsigned)idx[2*e[k]]+256u*idx[2*e[k]+1]:idx[e[k]];
+        if(q[0]>=nv||q[1]>=nv||q[2]>=nv)return 0;
+        float d=(xyz[q[1]][0]-xyz[q[0]][0])*(xyz[q[2]][1]-xyz[q[0]][1])-
+                (xyz[q[2]][0]-xyz[q[0]][0])*(xyz[q[1]][1]-xyz[q[0]][1]);
+        if(fabsf(d)>1e-9f){winding=d>0?1:-1;break;}
+    }
+    if(!winding)return 0;
+    uint16_t ix[48];unsigned ni=0;
+    for(unsigned y=0;y<3;y++)for(unsigned x=0;x<3;x++){
+        if(x==1&&y==1)continue;
+        unsigned a=4*y+x,b=a+1,d=a+4,e=d+1;
+        unsigned q[6]={a,b,d,b,e,d};
+        for(unsigned j=0;j<6;j+=3){
+            ix[ni++]=(uint16_t)q[j];ix[ni++]=(uint16_t)q[j+(winding>0?1:2)];
+            ix[ni++]=(uint16_t)q[j+(winding>0?2:1)];
+        }
+    }
+    static SDL_GLContext context;
+    static GLuint vao,vbo,ebo;
+    SDL_GLContext current=SDL_GL_GetCurrentContext();
+    if(!current)return 0;
+    if(context!=current||!vao){context=current;glGenVertexArrays(1,&vao);glGenBuffers(1,&vbo);glGenBuffers(1,&ebo);}
+    if(!vao||!vbo||!ebo)return 0;
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER,vbo);
+    glBufferData(GL_ARRAY_BUFFER,(GLsizeiptr)(16*st),verts,GL_STREAM_DRAW);
+    for(GLuint r=0;r<12;r++)pDisableVertexAttribArray(r);
+    for(unsigned j=0;j<v->nattr&&j<12;j++){
+        const H3dAttr *a=v->attr+j;
+        if(a->fixed||a->reg>=12)continue;
+        glVertexAttribPointer(a->reg,a->comps,ATYPE[a->type&3],GL_FALSE,st,(const void *)(uintptr_t)a->offset);
+        glEnableVertexAttribArray(a->reg);
+    }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,(GLsizeiptr)sizeof ix,ix,GL_STREAM_DRAW);
+    glDrawElements(GL_TRIANGLES,(GLsizei)ni,GL_UNSIGNED_SHORT,0);
+    glBindVertexArray(v->vao);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,ib->ibo);
+    glBindBuffer(GL_ARRAY_BUFFER,v->vbo);
+    extern unsigned long g_render_draws;g_render_draws++;
+    static unsigned reports[2];
+    if(getenv("ALBW_DVR_FOG_PROBE")&&reports[(op->flags&4u)?0:1]++<8)
+        fprintf(stderr,"DVR_FOG_WORLD: name=%s original_vertices=%u extension_triangles=%u original_height=%.4f..%.4f extended_height=%.4f..%.4f original_mesh=unchanged projection=unchanged view=unchanged uv_density=preserved\n",
+            name,nv,ni/3,original_min,original_max,extended_min,extended_max);
+    return 1;
+}
+
 
 static size_t ihash(uintptr_t a, uint32_t n, size_t cap) { return (size_t)(((a >> 1) ^ n * 0x9E3779B1u) * 2654435761u) & (cap - 1); }
 
@@ -1123,7 +1326,10 @@ static void draw(const ROp *op) {
         static float units = -1;   /* ALBW_NEIGHBOUR_DEPTH: polygon offset units (0: off) */
         if (units < 0) { const char *e = getenv("ALBW_NEIGHBOUR_DEPTH"); units = e && *e ? (float)atof(e) : 20000.f; }
         uint32_t va = h3d_vtx_ext(v) && v->nbuffers ? v->baddr[0] : v->addr;
-        if (units > 0 && albw_neighbour_draw(va)) render_draw_behind(units);
+        float bias=units;
+        if(albw_neighbour_full_course_active&&albw_neighbour_full_course_active()&&!getenv("ALBW_NEIGHBOUR_DEPTH"))
+            bias=32.f; /* don't shift far geometry beyond the optical far plane */
+        if (bias > 0 && albw_neighbour_draw(va)) render_draw_behind(bias);
     }
     glBindVertexArray(v->vao);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->ibo);
@@ -1244,7 +1450,111 @@ static void draw(const ROp *op) {
     if (interp_capturing())
         h3d_interp_capture(v, ib, op, u16, white || skipv >= 0 || nod >= 0 || noa >= 0 || qon || noat >= 0 ||
                                                getenv("ALBW_H3D_NOCULL") || getenv("ALBW_H3D_DFUNC_VAR"));
+    int fog=0;
+    /* One bounded actual rasterization query per named fog asset. */
+    static unsigned fog_sampled[2];
+    static GLuint fog_q;
+    static void (GLPCS *fqgen)(GLsizei,GLuint*), (GLPCS *fqbegin)(GLenum,GLuint),
+        (GLPCS *fqend)(GLenum), (GLPCS *fqget)(GLuint,GLenum,GLuint*);
+    int fi=(op->flags&4u)?0:1, fq=0;
+    if((op->flags&12u)&&!qon&&getenv("ALBW_DVR_FOG_PROBE")&&fog_sampled[fi]<2){
+        if(!fqgen){
+            fqgen=(void*)SDL_GL_GetProcAddress("glGenQueries");
+            fqbegin=(void*)SDL_GL_GetProcAddress("glBeginQuery");
+            fqend=(void*)SDL_GL_GetProcAddress("glEndQuery");
+            fqget=(void*)SDL_GL_GetProcAddress("glGetQueryObjectuiv");
+        }
+        if(fqgen&&fqbegin&&fqend&&fqget){
+            if(!fog_q)fqgen(1,&fog_q);
+            fqbegin(0x8914,fog_q);fq=1;
+        }
+    }
+    /* Actual colour contribution, not an occlusion-query surrogate.
+     * Scoped to at most two named fog draws at each requested frame.
+     * Read from the framebuffer which the draw actually modifies. */
+    static long fog_at=-2,fog_last=-1;
+    static unsigned fog_color_samples;
+    if(fog_at==-2){const char *e=getenv("ALBW_DVR_FOG_COLOR_AT");fog_at=e?atol(e):-1;}
+    extern long g_plat_frames;
+    if(fog_last!=g_plat_frames){fog_last=g_plat_frames;fog_color_samples=0;}
+    GLint fog_vp[4]={0},fog_read=0,fog_draw=0,fog_pbo=0;
+    unsigned char *fog_before=NULL,*fog_native=NULL,*fog_after=NULL;
+    size_t fog_pixels=0;
+    static void (GLPCS *fog_bind)(GLenum,GLuint);
+    static void (GLPCS *fog_read_pixels)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*);
+    if((op->flags&12u)&&fog_at>=0&&g_plat_frames==fog_at&&fog_color_samples<2){
+        if(!fog_read_pixels)fog_read_pixels=(void*)SDL_GL_GetProcAddress("glReadPixels");
+        if(!fog_bind)fog_bind=(void*)SDL_GL_GetProcAddress("glBindFramebuffer");
+        glGetIntegerv(0x0BA2 /* GL_VIEWPORT */,fog_vp);
+        glGetIntegerv(0x8CAA,&fog_read);glGetIntegerv(0x8CA6,&fog_draw);
+        glGetIntegerv(0x88ED,&fog_pbo); /* GL_PIXEL_PACK_BUFFER_BINDING */
+        if(fog_read_pixels&&fog_bind&&!fog_pbo&&fog_vp[2]>0&&fog_vp[3]>0&&
+           fog_vp[2]<=4096&&fog_vp[3]<=4096){
+            fog_pixels=(size_t)fog_vp[2]*fog_vp[3];
+            fog_before=malloc(fog_pixels*4);fog_native=malloc(fog_pixels*4);fog_after=malloc(fog_pixels*4);
+            if(fog_before&&fog_native&&fog_after){
+                fog_bind(0x8CA8,(GLuint)fog_draw);
+                fog_read_pixels(fog_vp[0],fog_vp[1],fog_vp[2],fog_vp[3],GL_RGBA,GL_UNSIGNED_BYTE,fog_before);
+                fog_bind(0x8CA8,(GLuint)fog_read);
+            }else{free(fog_before);free(fog_native);free(fog_after);fog_before=fog_native=fog_after=NULL;}
+        }
+    }
+    DvrFogTimer *ft=dvr_fog_timing_begin(op->flags,fog_before!=NULL||fq||qon);
     glDrawElements(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, 0);
+    if(ft){dvr_ft_end(0x88bf);dvr_ft_begin(0x88bf,ft->q[1]);ft->cpu_ns=SDL_GetTicksNS();}
+    if(fog_before){
+        fog_bind(0x8CA8,(GLuint)fog_draw);
+        fog_read_pixels(fog_vp[0],fog_vp[1],fog_vp[2],fog_vp[3],GL_RGBA,GL_UNSIGNED_BYTE,fog_native);
+        fog_bind(0x8CA8,(GLuint)fog_read);
+    }
+    if(op->flags&12u)fog=dvr_fog_extend(v,ib,op);
+    if(ft){ft->cpu_ns=SDL_GetTicksNS()-ft->cpu_ns;dvr_ft_end(0x88bf);ft->extended=fog;ft->pending=1;}
+    if(fog_before){
+        fog_bind(0x8CA8,(GLuint)fog_draw);
+        fog_read_pixels(fog_vp[0],fog_vp[1],fog_vp[2],fog_vp[3],GL_RGBA,GL_UNSIGNED_BYTE,fog_after);
+        fog_bind(0x8CA8,(GLuint)fog_read);
+        size_t changed=0,positive=0,native_changed=0,extension_changed=0,overlap=0;
+        uint64_t sum=0,bright=0,native_sum=0,extension_sum=0;
+        unsigned max_delta=0,cells[16]={0};
+        for(size_t i=0;i<fog_pixels;i++){
+            int dm=0,pm=0,nm=0,em=0;
+            for(int c=0;c<3;c++){
+                int nd=abs((int)fog_native[i*4+c]-(int)fog_before[i*4+c]);
+                int ed=abs((int)fog_after[i*4+c]-(int)fog_native[i*4+c]);
+                native_sum+=nd;extension_sum+=ed;
+                if(nd>nm)nm=nd;
+                if(ed>em)em=ed;
+                int d=(int)fog_after[i*4+c]-(int)fog_before[i*4+c];
+                int ad=abs(d);sum+=(unsigned)ad;
+                if(d>0)bright+=(unsigned)d;
+                if(ad>dm)dm=ad;
+                if(d>pm)pm=d;
+            }
+            if(nm>1)native_changed++;
+            if(em>1)extension_changed++;
+            if(nm>1&&em>1)overlap++;
+            if(dm>1)changed++;
+            if(pm>1){positive++;cells[(i/(size_t)fog_vp[2])*4/fog_vp[3]*4+(i%(size_t)fog_vp[2])*4/fog_vp[2]]++;}
+            if((unsigned)dm>max_delta)max_delta=dm;
+        }
+        unsigned occupied=0;for(int k=0;k<16;k++)occupied+=cells[k]>0;
+        uint16_t b;
+        const float *u=render_vs_floats(&b);
+        fprintf(stderr,"DVR_FOG_COLOR: f=%ld name=%s expanded=%d pixels=%zu changed=%zu positive=%zu mean_abs=%.5f mean_positive=%.5f max=%u cells=%u/16 c21=%.5f,%.5f,%.5f,%.5f vsb=%x\n",
+            g_plat_frames,fi?"PEForestFog":"PEMorningFog",fog,fog_pixels,changed,positive,
+            (double)sum/(3*fog_pixels),(double)bright/(3*fog_pixels),max_delta,occupied,
+            u[84],u[85],u[86],u[87],b);
+        fprintf(stderr,"DVR_FOG_EXTENSION_COLOR: f=%ld name=%s original_pixels=%zu extension_pixels=%zu overlap=%zu original_mean=%.5f extension_mean=%.5f\n",
+            g_plat_frames,fi?"PEForestFog":"PEMorningFog",native_changed,extension_changed,overlap,
+            (double)native_sum/(3*fog_pixels),(double)extension_sum/(3*fog_pixels));
+        free(fog_before);free(fog_native);free(fog_after);fog_color_samples++;
+    }
+    if(fq){
+        GLuint samples=0;fqend(0x8914);fqget(fog_q,0x8866,&samples);
+        fprintf(stderr,"DVR_FOG_RASTER: name=%s samples=%u\n",fi?"PEForestFog":"PEMorningFog",samples);
+        ++fog_sampled[fi];
+    }
+
     if (qon) {
         pEndQ(0x8914);
         GLuint r = 0;

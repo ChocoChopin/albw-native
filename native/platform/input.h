@@ -186,6 +186,14 @@ int input_pad_count(void);                              /* controllers connected
 struct PlatInput;
 int input_update(struct PlatInput *in, uint32_t *kb, uint32_t *gp, uint32_t *cp);
 
+/* Physical right stick for the spatial adapter. Active-pad policy and focus
+ * gating are identical to input_update; axes in [-1,1], Y positive up. */
+typedef struct {
+    float x,y;
+    int modifier,reset,toggle,confirm,cancel,scale_up,scale_down;
+} DvrPadControl;
+int input_dvr_control(DvrPadControl *out);
+
 /* ---- configuration */
 const char *input_config_path(void);                    /* the file used when path == NULL */
 void input_defaults(InputConfig *c);

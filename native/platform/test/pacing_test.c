@@ -769,7 +769,32 @@ static void test_f7_work_clamp(void) {
 }
 
 
+static void test_vr_timing_policy(void) {
+    for (int interval = -8; interval <= 8; ++interval) {
+        CHECK(pace_vr_swap_interval(0, interval) == interval, "desktop setting preserved");
+        CHECK(pace_vr_swap_interval(1, interval) == 0, "VR never requests desktop vsync");
+    }
+    for (int flag = 0; flag <= 1; ++flag) {
+        CHECK(pace_vr_legacy(0, flag) == flag, "desktop legacy setting");
+        CHECK(pace_vr_late_now(0, flag) == flag, "desktop late policy");
+        CHECK(!pace_vr_legacy(1, flag), "VR must use shared clock");
+        CHECK(pace_vr_late_now(1, flag), "VR must not add a full frame sleep on miss");
+    }
+    CHECK(!pace_vsync_lockable(1, pace_vr_swap_interval(1,1), 60), "no VR lock even if a driver reports vsync");
+    PaceClock c = {0,0,100};
+    uint64_t frame = 0;
+    int ev = -1;
+    uint64_t now = pace_grid_ns(1,100) + 2000000ull;
+    uint64_t target = pace_soft_step(&c,&frame,now,100,&ev);
+    CHECK(ev == PACE_SOFT_LATE && target == pace_grid_ns(2,100), "stock late deadline");
+    if (pace_vr_late_now(1,0)) target = pace_soft_late_now(&c,&frame,now,ev,target);
+    CHECK(target == 0 && frame == 1, "VR avoids waiting another refresh on miss");
+    CHECK(pace_soft_step(&c,&frame,now+1000000ull,100,&ev)==pace_grid_ns(2,100),
+          "subsequent frame retains original grid");
+}
+
 int main(void) {
+    test_vr_timing_policy();
     test_grid();
     test_clock();
     test_soft();

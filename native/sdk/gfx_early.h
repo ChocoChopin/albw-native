@@ -14,6 +14,9 @@ int albw_gfx_render_early_enabled(void);
 /* 1 when the bound command list still has requests that have not run (req_run < req_used) */
 int albw_gfx_bound_has_pending(void);
 
+/* Execute the bound frame list, optionally capturing its resolved render graph. */
+void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id, uint32_t bottom_dbuf_id);
+
 /* transfer serial of display buffer `dbuf_id` (0 if unknown or never written) */
 uint64_t albw_gfx_dbuf_serial(uint32_t dbuf_id);
 

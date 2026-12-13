@@ -172,9 +172,13 @@ static __attribute__((noinline)) void qol_cursor_event(const SDL_Event *e) {
 /* ------------------------------------------------------------------ background */
 static __attribute__((noinline)) void plat_qol_bg_sync(void) {
     int focused = qol_app_focused();
-    int bg_input = g_layout_cfg.bg_input ? 1 : 0;
+    /* The VR headset is the primary display. Its controller must work
+     * even when the auxiliary desktop mirror loses keyboard focus. */
+    int vr=getenv("ALBW_DVR_RING_PID")!=NULL;
+    int bg_input = vr || g_layout_cfg.bg_input;
     if (bg_input != g_qol.hint_bg_input) {
-        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, bg_input ? "1" : "0");
+        SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,
+                                bg_input ? "1" : "0",vr?SDL_HINT_OVERRIDE:SDL_HINT_NORMAL);
         g_qol.hint_bg_input = bg_input;
     }
     input_set_bg_blocked(!focused && !bg_input);
@@ -184,10 +188,12 @@ static __attribute__((noinline)) void plat_qol_bg_sync(void) {
         g_qol.muted = mute;
     }
     if (!focused) plat_qol_cursor_show();
-    if (!focused && g_qol.focused) {   /* focus lost: no latch keeps a button down, light to rest */
+    if (!focused && g_qol.focused && !vr) {   /* desktop focus lost: no latched input */
         input_toggle_reset();
         qol_led_to_rest();
     }
+    if(vr&&focused!=g_qol.focused)
+        fprintf(stderr,"DVR_FOCUS: f=%ld focused=%d controller_background=%d\n",g_plat_frames,focused,bg_input);
     g_qol.focused = focused;
 }
 
@@ -1160,7 +1166,7 @@ static __attribute__((noinline)) void plat_qol_slot_preview(const UiWorkspaceLay
     ui_round_rect(card, 10.0f * dp, UI_COL_SURFACE);
     ui_round_rect_outline(card, 10.0f * dp, 1.0f * dp, UI_COL_BORDER);
 
-    /* badge: SLOT n · date (older build), measured and clipped to the card */
+    /* badge: SLOT n Ã‚Â· date (older build), measured and clipped to the card */
     char badge_txt[128];
     int has = g_ssp.state == QSP_OK || g_ssp.state == QSP_NOPNG || g_ssp.state == QSP_STALE || g_ssp.state == QSP_HASHING;
     if (has && g_ssp.info[0]) snprintf(badge_txt, sizeof badge_txt, "SLOT %d \xc2\xb7 %s", slot + 1, g_ssp.info);
@@ -1438,6 +1444,7 @@ static __attribute__((noinline)) void plat_qol_init(void) {
     if (g_layout_cfg.audio_device[0]) aud_out_set_device(g_layout_cfg.audio_device);
     qol_led_reset(&g_qol.led);
     g_qol.focused = 1;
+    if(getenv("ALBW_DVR_RING_PID"))g_layout_cfg.bg_input=1;
     plat_qol_bg_sync();
     qol_record_replay_init();
 }

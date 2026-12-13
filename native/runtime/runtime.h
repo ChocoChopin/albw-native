@@ -56,6 +56,8 @@ void *pmem_area(int area, size_t *size);    /* reserved (PROT_NONE) area base */
 int pmem_stack_slots(void);
 void *pmem_stack_slot(int slot, void **lo, void **data);  /* stack top of a thread slot (NULL: none) */
 void *pmem_alloc(size_t n);
+/* Fallible optional allocation, leaving a tail reserve for required objects. */
+void *pmem_try_alloc(size_t n,size_t reserve);
 void *pmem_calloc(size_t a, size_t b);
 void *pmem_realloc(void *p, size_t n);      /* p from pmem_alloc (or malloc: plain realloc) */
 void pmem_free(void *p);

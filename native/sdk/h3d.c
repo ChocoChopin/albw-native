@@ -80,6 +80,7 @@ static void ss_free(void *p) { if (pmem_free) pmem_free(p); else free(p); }
 #include "../render/fogcmd.h"
 #include "../render/fraglight.h"
 #include "../render/h3d.h"
+#include "../render/dvr_adapt.h"
 #include "../render/render.h"
 #include "../render/texdecode.h"
 
@@ -1362,12 +1363,20 @@ static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int
     bargs_put(addr, words, prefix, nprefix, mapper);
     Dec *d = calloc(1, sizeof *d);
     if (!d) abort();
-    for (int i = 0; i < nprefix; i++) ol_push(&d->ops, &prefix[i]);
+    unsigned fog_flags=0;
+    for (int i = 0; i < nprefix; i++){
+        if(prefix[i].type==ROP_EXT && prefix[i].u.ext.kind==H3D_DVR_FOG_TAG)
+            fog_flags=prefix[i].u.ext.a;
+        else ol_push(&d->ops, &prefix[i]);
+    }
     if (dec_walk(d, addr, words)) {
         g_blob_errors++;
     } else {
         apply_mapper(d, mapper);
         dec_finish(d);
+        if(fog_flags)for(int i=0;i<d->ops.n;i++)
+            if(d->ops.v[i].type==ROP_EXT && d->ops.v[i].u.ext.kind==H3D_DRAW)
+                d->ops.v[i].flags|=fog_flags;
         h3d_blob_set(GA(addr), words * 4, d->ops.v, d->ops.n);
         g_blobs++;
     }
@@ -1570,6 +1579,14 @@ static void h3d_register_file_body(uint32_t resfile) {
             }
         }
         uint32_t meshes = G32(m, 0x40), nmesh = G32(m, 0x44);
+        uint32_t nameptr=G32(m,0x84);
+        const char *name=nameptr?(const char *)GA(nameptr):"";
+        unsigned fog_flags=!strcmp(name,"PEMorningFog")?4u:!strcmp(name,"PEForestFog")?8u:0u;
+        ROp fog_tag=op_new(ROP_EXT);
+        fog_tag.u.ext.kind=H3D_DVR_FOG_TAG;
+        fog_tag.u.ext.a=fog_flags;
+        if(fog_flags && getenv("ALBW_DVR_FOG_PROBE"))
+            fprintf(stderr,"DVR_FOG_LOAD: frame=%ld name=%s meshes=%u\n",g_plat_frames,name,nmesh);
         if (render_env(RENV_H3D_MODELMAP)) {
             fprintf(stderr, "h3d-map: file %#x model %u %#x: %u materials, %u meshes\n", (unsigned)hdr, (unsigned)i, (unsigned)m,
                     (unsigned)nmat, (unsigned)nmesh);
@@ -1590,7 +1607,8 @@ static void h3d_register_file_body(uint32_t resfile) {
             convert_blob(G32(me, 0x08), G32(me, 0x0C), NULL, 0);
             convert_blob(G32(me, 0x18), G32(me, 0x1C), NULL, 0);
             uint32_t subs = G32(me, 0x10), nsub = G32(me, 0x14);
-            for (uint32_t s = 0; s < nsub && s < 4096; s++) convert_blob(G32(subs + s * 0x34, 0x2C), G32(subs + s * 0x34, 0x30), NULL, 0);
+            for (uint32_t s = 0; s < nsub && s < 4096; s++)
+                convert_blob(G32(subs + s * 0x34, 0x2C), G32(subs + s * 0x34, 0x30), fog_flags?&fog_tag:NULL, fog_flags?1:0);
         }
     }
     uint32_t stbl = G32(cont, 2 * 12), scnt = G32(cont, 2 * 12 + 4);
@@ -1780,6 +1798,68 @@ static void mtx34_mul(const float *a, const float *b, float *o) {
     }
 }
 
+/* Compute once per drawn model instance. The original game matrices,
+ * including collision, animation, actor position and skeleton state,
+ * remain untouched. Only copied GPU uniform palettes are corrected. */
+extern float albw_dvr_incline_factor(void);
+static int dvr_model_incline(uint32_t res,const float m[12],float delta[12]){
+    float ratio=albw_dvr_incline_factor(),a=0,b=0;
+    if(fabsf(ratio-1.f)<1e-5f)return 0;
+    const uint32_t np=res?G32(res,0x84):0;
+    const char *name=np?(const char*)GA(np):"";
+    /* Screen overlays have their own screen-space adaptation. Do not
+     * change their authored transform based on world elevation. */
+    if(!strncmp(name,"PE",2)||!strncmp(name,"StoryIllust",11)||
+       !strcmp(name,"BlackFilter")||!strcmp(name,"GlassFilter"))return 0;
+    int corrected=dvr_incline_delta(m,ratio,delta,&a,&b);
+    static int trace=-1;
+    if(trace<0)trace=getenv("ALBW_DVR_ACTOR_PROBE")!=NULL;
+    if(trace&&corrected){
+        static uint32_t seen[128];static unsigned n;
+        unsigned i=0;while(i<n&&seen[i]!=np)i++;
+        if(i==n&&n<128){
+            seen[n++]=np;
+            float out[12];dvr_mtx34_mul(delta,m,out);
+            float measured=atan2f(hypotf(out[1],out[9]),out[5]);
+            fprintf(stderr,"DVR_INCLINE: name=%s authored=%.3f target=%.3f actual=%.3f ratio=%.4f origin_error=%.7f\n",
+                name,a*57.2957795f,b*57.2957795f,measured*57.2957795f,ratio,
+                fabsf(out[3]-m[3])+fabsf(out[7]-m[7])+fabsf(out[11]-m[11]));
+        }
+    }
+    return corrected;
+}
+/* Exact draw-producer inventory near the selected capture frame. Match
+ * (BCH model name, mesh index, material index) to the static material
+ * audit. The instance matrix is the original, not the modified palette.
+ * A producer record is not a claim that pixels survived rasterization. */
+static void dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const float m[12]){
+    static int init;static long want[16],last=-1;static unsigned nw,n;
+    if(!init){
+        const char *e=getenv("ALBW_DVR_SWEEP_DRAW_AT");
+        while(e&&*e&&nw<16){
+            char *end=NULL;long f=strtol(e,&end,10);
+            if(end==e||f<0)break;
+            want[nw++]=f;
+            e=*end==','?end+1:NULL;
+        }
+        init=1;
+    }
+    unsigned j;
+    for(j=0;j<nw;j++)if(want[j]==g_plat_frames)break;
+    if(j==nw||!res||!mesh)return;
+    if(last!=g_plat_frames){last=g_plat_frames;n=0;}
+    if(n>=8192)return;
+    uint32_t np=G32(res,0x84),first=G32(res,0x40);
+    if(mesh<first||(mesh-first)%0x38)return;
+    unsigned idx=(mesh-first)/0x38;
+    if(idx>=G32(res,0x44))return;
+    ++n;
+    fprintf(stderr,"DVR_SWEEP_DRAW: f=%ld model=%s mesh=%u material=%u instance=%#x pos=%.4f,%.4f,%.4f up=%.5f,%.5f,%.5f\n",
+      g_plat_frames,np?(const char*)GA(np):"?",idx,G16(mesh,0),instance,m[3],m[7],m[11],m[1],m[5],m[9]);
+}
+static void dvr_correct_matrix(const float *delta,float m[12]){
+    if(delta)dvr_mtx34_mul(delta,m,m);
+}
 /* 3x4 matrix (12 floats) -> 3 registers */
 static void ctx_mtx34(uint32_t *ctx, int reg, const float *m) { ctx_floats(ctx, reg, m, 3); }
 
@@ -1801,15 +1881,20 @@ static void list_draws(uint32_t *ctx, uint32_t list) {
  * of the mesh's culling entry (flags +0x1A) -> UnivReg, bools = culling flags (+0x18), one
  * draw per list entry (index word = offset | 16-bit flag, as 0x227), CALL disable blob. Caller
  * 00170558. High. */
-void func_00568224(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t *list, uint32_t loc) {
+static void dvr_mesh_list_skin(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t *list, uint32_t loc,const float *delta) {
     func_003CC090(ctx, G32(mesh, 0x08), G32(mesh, 0x0C) << 2, GPTR_OF(list));
     uint32_t cull = mesh_cull(mesh);
     float m[12];
     read_mtx(G32(skel, 0x14) + (uint32_t)G16(cull, 0x1A) * 0x30, m, 12);
+    dvr_correct_matrix(delta,m);
     ctx_mtx34(ctx, G8(loc, 2), m);
     ctx_bools(ctx, G16(cull, 0x18));
     if (list) list_draws(ctx, GPTR_OF(list));
     func_003CC090(ctx, G32(mesh, 0x18), G32(mesh, 0x1C) << 2, GPTR_OF(list));
+}
+
+void func_00568224(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t *list,uint32_t loc){
+    dvr_mesh_list_skin(mesh,ctx,skel,list,loc,NULL);
 }
 
 /* USA 00568798  unskinned mesh from a visible index-buffer list (mesh, ctx, list, x): like
@@ -1827,7 +1912,7 @@ void func_00568798(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x) {
  * skeleton, 0x64 per bone, +0x2C) (00114E74), bit 1 (rigid): world[bone], none: world[palette[0]]
  * -> UnivReg (3 registers per bone), then CALL the sub-mesh blob (bools + draw); CALL disable
  * blob. Callers 00170558, 00387E58. High. */
-void func_005683D0(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t loc) {
+static void dvr_mesh_skin(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc,const float *delta) {
     func_003CC090(ctx, G32(mesh, 0x08), G32(mesh, 0x0C) << 2, loc);
     uint32_t subs = G32(mesh, 0x10), nsub = G32(mesh, 0x14);
     uint32_t world = G32(skel, 0x14), bones = G32(G32(mesh, 0x2C), 0x70);
@@ -1855,11 +1940,16 @@ void func_005683D0(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t loc) {
                 }
             }
         }
+        if(delta)for(uint32_t i=0;i<nb;i++)dvr_correct_matrix(delta,pal+12*i);
         if (nb) ctx_floats(ctx, reg, pal, (int)nb * 3);
         uint32_t blob = G32(sm, 0x2C);
         if (blob) func_003CC090(ctx, blob, G32(sm, 0x30) << 2, 0);
     }
     func_003CC090(ctx, G32(mesh, 0x18), G32(mesh, 0x1C) << 2, 0);
+}
+
+void func_005683D0(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc){
+    dvr_mesh_skin(mesh,ctx,skel,loc,NULL);
 }
 
 /* EU data addresses (USA and EU data layouts are identical, native/sdk/memory.c convention) */
@@ -1945,7 +2035,9 @@ static void model_trace(uint32_t elem) {
 
 volatile float *g_skel_watch; /* ALBW_SKEL_TRAP (debug) */
 volatile uint32_t g_model_watch; /* ALBW_MODEL_TRAP (debug) */
+extern int albw_neighbour_skip_low(uint32_t model) __attribute__((weak));
 void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
+    if(albw_neighbour_skip_low&&albw_neighbour_skip_low(G32(elem,0x8C)))return;
     { /* ALBW_TEXPARAM_TRACE: re-read the decoded sampler words once, at platform frame 900 */
         extern long g_plat_frames;
         static int done;
@@ -1967,6 +2059,26 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
         }
     }
     model_trace(elem);
+    /* Compare instance and root-bone up vectors. This separates actor
+     * world-matrix tilt from an inclination baked into the skeleton. */
+    if(getenv("ALBW_DVR_ACTOR_PROBE")){
+        uint32_t model=G32(elem,0x8C),res=G32(G32(elem,0x90),0x2C),np=G32(res,0x84);
+        if(np && G8(model,0x16B) && G32(res,0x74)){
+            static uint32_t seen[64];static unsigned n;
+            unsigned i=0;while(i<n&&seen[i]!=np)i++;
+            if(i==n&&n<64){
+                seen[n++]=np;
+                uint32_t skel=G32(model,0x24),world=G32(skel,0x14);
+                const float *m=(const float *)GA(model+0x104);
+                if(world){
+                    const float *b=(const float *)GA(world);
+                    fprintf(stderr,"DVR_ACTOR_MODEL: %s model=%#x up=%.5f %.5f %.5f root_up=%.5f %.5f %.5f\n",
+                        (const char *)GA(np),model,m[1],m[5],m[9],b[1],b[5],b[9]);
+                }
+            }
+        }
+    }
+
     { /* ALBW_MODEL_TRAP=<name>: once, SIGTRAP with g_model_watch = that model instance (gdb) */
         static const char *mt = (const char *)1;
         static int done;
@@ -2020,6 +2132,10 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
         if (!fn(prev, &data_00725BD0)) prev = 0;
     }
     uint32_t loc = G32(elem, 0x98), model = G32(elem, 0x8C);
+    float instance[12],delta[12];const float *correction=NULL;
+    read_mtx(model+0x104,instance,12);
+    dvr_sweep_trace(G32(G32(elem,0x90),0x2C),G32(elem,0x90),model,instance);
+    if(dvr_model_incline(G32(G32(elem,0x90),0x2C),instance,delta))correction=delta;
     if (!prev || G32(prev, 0x8C) != model) {
         if (G8(model, 0x16B)) {
             if (!(data_007270F4 & 1) && func_00100174(&data_007270F4)) {
@@ -2028,9 +2144,8 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
             }
             ctx_mtx34(ctx, G8(loc, 0x0A), data_007AF2A4);
         } else {
-            float m[12];
-            read_mtx(model + 0x104, m, 12);
-            ctx_mtx34(ctx, G8(loc, 0x1A), m);
+            dvr_correct_matrix(correction,instance);
+            ctx_mtx34(ctx, G8(loc, 0x1A), instance);
         }
     }
     uint32_t mesh = G32(elem, 0x90);
@@ -2058,14 +2173,15 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
             }
         }
     }
-    { /* experiment: ALBW_NO_CULL_LISTS=1 draws every mesh of list-drawn (room) models */
-        static int nc = -1;
-        if (nc < 0) nc = getenv("ALBW_NO_CULL_LISTS") != NULL;
-        if (nc) lists = 0;
-    }
+    /* Keep the native list-drawn room path in VR. The visibility packet
+       is corrected upstream; a raw mesh draw is NOT an equivalent
+       replacement for the indexed room submesh traversal.
+       Never cache environment flags in guest save-state data. */
+    const char *nc=getenv("ALBW_NO_CULL_LISTS");
+    if(nc && nc[0]=='1' && !nc[1] && !getenv("ALBW_DVR_RING_PID")) lists=0;
     if (G8(model, 0x16B)) {
-        if (lists) func_00568224(mesh, ctx, G32(model, 0x24), element_list(elem, model), loc + 0x18);
-        else func_005683D0(mesh, ctx, G32(model, 0x24), loc + 0x18);
+        if (lists) dvr_mesh_list_skin(mesh,ctx,G32(model,0x24),element_list(elem,model),loc+0x18,correction);
+        else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
     } else {
         if (lists) func_00568798(mesh, ctx, element_list(elem, model), 0);
         else func_005681C0(mesh, ctx, 0, y);
@@ -2086,6 +2202,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
     (void)x;
     uint32_t model = G32(obj, 0xA8);
     if (!model || !G8(model, 0x30)) return;
+    if(albw_neighbour_skip_low&&albw_neighbour_skip_low(model))return;
     {
         static int tr = -1; static unsigned n;
         if (tr < 0) tr = getenv("ALBW_H3D_387E58_TRACE") != NULL;
@@ -2094,9 +2211,14 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
             fprintf(stderr, "h3d: 00387E58 #%u model %#x res %s skinned %u\n", n, model, np ? (const char *)GA(np) : "?", G8(model, 0x16B));
         }
     }
+    uint32_t modelres=G32(G32(model,0x50),8);
+    float m[12],delta[12];const float *correction=NULL;
+    read_mtx(model+0x104,m,12);
+    {uint32_t first=G32(modelres,0x40),count=G32(modelres,0x44);
+     for(uint32_t i=0;i<count&&i<4096;i++)dvr_sweep_trace(modelres,first+i*0x38,model,m);}
+    if(dvr_model_incline(modelres,m,delta))correction=delta;
     if (!G8(model, 0x16B)) {
-        float m[12];
-        read_mtx(model + 0x104, m, 12);
+        dvr_correct_matrix(correction,m);
         ctx_mtx34(ctx, G8(loc, 0x1A), m);
     } else {
         if (!(data_007270F4 & 1) && func_00100174(&data_007270F4)) {
@@ -2111,7 +2233,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
     for (int32_t i = 0; i < n; i++) {
         uint32_t mesh = G32(meshes, 0) + (uint32_t)i * 0x38;
         if (!G8(model, 0x16B)) func_005681C0(mesh, ctx, 0, 0);
-        else func_005683D0(mesh, ctx, G32(model, 0x24), loc + 0x18);
+        else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
     }
 }
 
@@ -2139,6 +2261,9 @@ int32_t func_002C3870(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t res) {
     }
     float m[12];
     read_mtx(obj + 0x34, m, 12);
+    dvr_sweep_trace(G32(res,8),G32(G32(res,8),0x40),obj,m);
+    float delta[12];
+    if(dvr_model_incline(G32(res,8),m,delta))dvr_correct_matrix(delta,m);
     ctx_mtx34(ctx, G8(loc, 0x1A), m);
     func_005681C0(G32(G32(res, 8), 0x40), ctx, 0, 0);
     return 0;
