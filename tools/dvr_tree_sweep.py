@@ -135,7 +135,7 @@ def ownership_audit(lines):
         if not m:
             bad.append(line);continue
         k=tuple(m.groups()[:4]);a,b=map(int,m.groups()[4:])
-        if k in seen:continue
+        repeated=k in seen
         seen.add(k)
         if k not in expected or k not in degenerate:
             bad.append(dict(key=k,observed=[a,b],reason="missing candidate row"))
@@ -145,9 +145,12 @@ def ownership_audit(lines):
         # triangles; the runtime counts all triangles, even zero-area ones.
         if a<c or b<d or a+b!=c+d+g:
             bad.append(dict(key=k,observed=[a,b],expected=[c,d],degenerate=g))
-        else:
+        elif not repeated:
             ignored+=g
-    return dict(available=True,matched=len(seen)-len(bad),unique=len(seen),
+    # Count unique valid meshes; a bad repeated receipt invalidates its
+    # mesh too. A malformed receipt still fails the whole audit.
+    invalid_keys={tuple(row["key"]) for row in bad if isinstance(row,dict)}
+    return dict(available=True,matched=len(seen-invalid_keys),unique=len(seen),
                 source_degenerate_triangles=ignored,mismatches=bad,
                 candidate_sha256=sweep.digest(path))
 
@@ -183,6 +186,25 @@ def orphan_audit(lines, enabled):
                     if enabled and k in ORPHAN_EXPECTED
                     and all(x==(ORPHAN_EXPECTED[k],)*2 for x in v)))
 
+def test_orphan_receipts():
+    def receipt(key, restored, expected):
+        a,m,i=key
+        return f"DVR_TREE_ORPHAN_RESTORE: area={a} model={m} mesh={i} restored={restored} expected={expected}"
+    keys=list(ORPHAN_EXPECTED)
+    good=[receipt(k,ORPHAN_EXPECTED[k],ORPHAN_EXPECTED[k]) for k in keys]
+    assert orphan_audit([],False)["passed"]
+    assert not orphan_audit(good,False)["passed"]
+    assert not orphan_audit([],True)["passed"]
+    assert not orphan_audit(good[:1],True)["passed"]
+    assert not orphan_audit(good+["bad receipt"],True)["passed"]
+    assert not orphan_audit(good+[receipt(keys[0],0,18)],True)["passed"]
+    assert not orphan_audit(good+[receipt(keys[1],360,359)],True)["passed"]
+    assert not orphan_audit(good+[receipt(("other","model",1),1,1)],True)["passed"]
+    result=orphan_audit(good+good,True)
+    assert result["passed"] and result["restored_unique_faces"]==378
+    print("PASS: nine orphan receipt cases; repeated loads do not inflate recovered geometry.")
+    return 0
+
 def capture_quality(r):
     eyes=[r["images"].get("dvr-native-"+eye+".pam") for eye in ("left","right")]
     fractions=[(im["alpha_occupied"]/(im["width"]*im["height"])
@@ -197,6 +219,7 @@ def capture_quality(r):
 
 def run():
     ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--self-test", action="store_true", help="Check receipt validation without launching the game")
     ap.add_argument("--experiment", choices=("ownership","orphan"), default="ownership")
     ap.add_argument("--scenes", nargs="+")
     ap.add_argument("--views", nargs="+", choices=sweep.VIEWS, default=["side"])
@@ -205,6 +228,7 @@ def run():
     ap.add_argument("--fixture-source", type=Path, default=sweep.PROFILE)
     ap.add_argument("--source", choices=("active","staged"), default="active")
     args=ap.parse_args()
+    if args.self_test:return test_orphan_receipts()
     if args.scenes is None:
         args.scenes=["FieldDark26","FieldDark18","FieldDark27"] if args.experiment=="orphan" else ["FieldLight25","FieldLight26","FieldLight27"]
     assert 1<=args.limit<=6 and args.offset>=0
