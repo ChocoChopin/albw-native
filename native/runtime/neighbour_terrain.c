@@ -139,7 +139,8 @@ static int g_full_reported=-1;
 /* Immutable, unrelocated terrain bytes survive native scene graph teardown.
  * The game-address arena and these offsets are both serialized by save states.
  * No raw host pointer is retained. No actor or simulation object is cached. */
-typedef struct {uint32_t data,size;int cut,kept,dropped,other;} NtAsset;
+/* policy occupies the original cut field: preserve the saved layout. */
+typedef struct {uint32_t data,size;int policy,kept,dropped,other;} NtAsset;
 static NtAsset g_asset[NT_SLOTS];
 static size_t g_asset_bytes;
 static int g_area_slot[NT_SLOTS],g_native_covered[NT_SLOTS];
@@ -841,16 +842,33 @@ static void slot_free(NtSlot *s, const char *why) {
     nt_rebuild_ranges();
 }
 
+/* A clipped cache entry is specific to the geometry algorithm and its
+ * controls, not merely to whether clipping was enabled. The old saved
+ * cut=1 value intentionally cannot match a versioned policy.
+ * Increment the revision when the resident geometry algorithm changes.
+ * Uncut bytes are independent of the tree policy. */
+static int nt_asset_policy(int cut){
+    if(!cut)return 0;
+    enum { NT_CLIP_POLICY_REV=0x100, NT_CLIP_ENABLED=1,
+           NT_CLIP_TREE_LEGACY=2, NT_CLIP_ORPHAN_LEGACY=4 };
+    const char *legacy=getenv("ALBW_DVR_TREE_LEGACY");
+    int policy=NT_CLIP_POLICY_REV|NT_CLIP_ENABLED;
+    if(legacy&&!strcmp(legacy,"1"))return policy|NT_CLIP_TREE_LEGACY;
+    if(env_int("ALBW_DVR_TREE_ORPHAN_LEGACY",0))policy|=NT_CLIP_ORPHAN_LEGACY;
+    return policy;
+}
+
 /* create area `ai`'s terrain model in slot s; 0 = ok */
 static int slot_load(NtSlot *s, int ai) {
     const FieldArea *a = &field_areas[ai];
     double t0 = now_ms();
     size_t n = 0;
     int cut=env_int("ALBW_NEIGHBOUR_CUT",1);
+    int policy=nt_asset_policy(cut);
     NtAsset *asset=&g_asset[ai];
     int cached=0,cache_hit=0,kept=0,other=0,dropped=0;
     uint8_t *bch=NULL;
-    if(g_full_course>=0&&asset->data&&asset->cut==cut){
+    if(g_full_course>=0&&asset->data&&asset->policy==policy){
         n=asset->size;bch=GPTR_TO(uint8_t,asset->data);cached=cache_hit=1;
         kept=asset->kept;other=asset->other;dropped=asset->dropped;
     }else bch=read_terrain(a,&n);
@@ -860,11 +878,23 @@ static int slot_load(NtSlot *s, int ai) {
     }
     if(!cached){
         dropped=cut?clip_to_square(bch,n,a,&kept,&other):0;
-        if(g_full_course>=0&&!asset->data&&n<=NT_ASSET_BUDGET-g_asset_bytes){
+        /* The cache owns unrelocated bytes; every live slot has a separate
+         * heap copy. Replace only a stale cache entry after a successful
+         * fresh read/cut. No live model or GL resource refers to this cache. */
+        if(g_full_course>=0&&dropped>=0&&asset->data&&asset->policy!=policy&&
+           asset->size<=g_asset_bytes){
+            fprintf(stderr,"DVR_WORLD_ASSET_POLICY: f=%ld area=%s old=%d new=%d\n",
+                    g_plat_frames,a->archive,asset->policy,policy);
+            pmem_free(GPTR_TO(void,asset->data));
+            g_asset_bytes-=asset->size;
+            memset(asset,0,sizeof *asset);
+        }
+        if(g_full_course>=0&&dropped>=0&&!asset->data&&
+           g_asset_bytes<=NT_ASSET_BUDGET&&n<=NT_ASSET_BUDGET-g_asset_bytes){
             void *raw=pmem_try_alloc(n,48u<<20);
             if(raw){
                 memcpy(raw,bch,n);
-                *asset=(NtAsset){GPTR_OF(raw),(uint32_t)n,cut,kept,dropped,other};
+                *asset=(NtAsset){GPTR_OF(raw),(uint32_t)n,policy,kept,dropped,other};
                 g_asset_bytes+=n;free(bch);bch=raw;cached=1;
             }
         }
@@ -942,7 +972,7 @@ static int slot_load(NtSlot *s, int ai) {
     nt_rebuild_ranges();
     nt_sync_light(s);
     if(g_full_course>=0)
-        fprintf(stderr,"DVR_WORLD_ASSET: f=%ld area=%s source=%s cached_mib=%.2f\n",g_plat_frames,a->archive,cache_hit?"resident":"rom",g_asset_bytes/1048576.0);
+        fprintf(stderr,"DVR_WORLD_ASSET: f=%ld area=%s source=%s cached_mib=%.2f policy=%d\n",g_plat_frames,a->archive,cache_hit?"resident":"rom",g_asset_bytes/1048576.0,policy);
     fprintf(stderr, "neighbours: f=%ld load %s (%s, %zu bytes, heap %u KiB) at %.0f %.0f, %d of %d triangles outside "
             "its %.0fx%.0f square cut%s in %.1f ms\n", g_plat_frames, a->archive, a->model, n, size >> 10, a->x, a->z,
             dropped, dropped + kept, 2 * a->half_x, 2 * a->half_z, other ? " (+ strips / fans kept whole)" : "", now_ms() - t0);
