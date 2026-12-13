@@ -30,4 +30,14 @@ static inline int dvr_tree_scenery_seed(int enabled,int submitted,
         (submitted==0&&tree_compat&&optical_rejected&&current_area&&node_enabled));
 }
 
+/* Shared field key -2 is valid only for a successful resource. Failures
+ * in that lookup mode belong to the particular spatial source area. */
+static inline int dvr_scenery_miss_area(int key,int local_area){
+    return key==-2?local_area:key;
+}
+static inline int dvr_scenery_resource_match(int key,int local_area,
+                                              int cached_area,uint32_t mres){
+    if(mres)return cached_area==key?1:0;
+    return cached_area==dvr_scenery_miss_area(key,local_area)?-1:0;
+}
 #endif
