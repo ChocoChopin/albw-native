@@ -36,9 +36,10 @@ float albw_view_zoom(void);   /* platform.c: zoom out (1 = off) */
 #include "../render/dvr_visibility.h"
 int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,void *optical);
 extern int albw_neighbour_draw_candidate(uint32_t,const void*) __attribute__((weak));
-extern void albw_neighbour_begin_submission(void) __attribute__((weak));
+extern void albw_neighbour_begin_submission(const void *,int,int) __attribute__((weak));
 extern void albw_neighbour_note_native_submission(uint32_t,int) __attribute__((weak));
 extern void albw_neighbour_finish_native_submission(void) __attribute__((weak));
+extern void albw_neighbour_note_resident_submission(uint32_t,int) __attribute__((weak));
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -193,7 +194,7 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     int full=albw_neighbour_full_course_active&&albw_neighbour_full_course_active()
         &&albw_neighbour_draw_candidate&&albw_neighbour_begin_submission
         &&albw_neighbour_note_native_submission&&albw_neighbour_finish_native_submission;
-    if(full)albw_neighbour_begin_submission();
+    if(full)albw_neighbour_begin_submission(packet,RF(sb,0x5c,int32_t),RF(sb,0x60,int32_t));
     for(int pass=0;pass<(full?2:1);pass++){
     r5=0;
     if(RF(sb,0x5C,int32_t)<=0)break;
@@ -240,6 +241,8 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
             func_004D033C((int)GPTR_OF(m), mtx, pos, RF(sb, 0x2C1D, uint8_t) == 0 ? 1 : 0, 0.0f, 0.0f, 0.0f);
             if(full&&pass==0)
                 albw_neighbour_note_native_submission(GPTR_OF(m),RF(sb,0x1870,int32_t)-before);
+            else if(full&&albw_neighbour_note_resident_submission)
+                albw_neighbour_note_resident_submission(GPTR_OF(m),RF(sb,0x1870,int32_t)-before);
             r5++;
         }
     } while (RF(sb, 0x5C, int32_t) > r5);

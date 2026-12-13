@@ -791,13 +791,18 @@ int albw_neighbour_local_bounds(float box[6]){
  * complete current-frame submission by the matching full-detail terrain may
  * claim a tile; two consecutive submissions by the same model are required.
  * A missing, partially culled, or just-replaced model cannot leave a hole. */
-void albw_neighbour_begin_submission(void){
+#include "neighbour_scenery.h"
+
+void albw_neighbour_begin_submission(const void *packet,int count,int cap){
     if(g_full_course<0)return;
     memset(g_native_submit_owner,0,sizeof g_native_submit_owner);
+    sc_begin(packet,count,cap);
 }
 
 void albw_neighbour_note_native_submission(uint32_t model,int added){
-    if(g_full_course<0||!model||added<=0)return;
+    if(g_full_course<0||!model)return;
+    sc_note(model,added);
+    if(added<=0)return;
     char *m=GPTR_TO(char,model);
     uint32_t flags=RF(m,M_FLAGS,uint32_t);
     if(!(flags&M_FLAG_LISTDRAW)||(flags&M_FLAG_HIDDEN)||!RF(m,0x168,uint8_t))return;
@@ -817,6 +822,7 @@ void albw_neighbour_note_native_submission(uint32_t model,int added){
 
 void albw_neighbour_finish_native_submission(void){
     if(g_full_course<0)return;
+    sc_finish();
     for(int a=0;a<NT_SLOTS;a++){
         uint32_t owner=g_native_submit_owner[a];
         if(!owner)g_native_ready_frames[a]=0;
@@ -840,8 +846,16 @@ void albw_neighbour_finish_native_submission(void){
     }
 }
 
+void albw_neighbour_note_resident_submission(uint32_t model,int added){
+    if(added>0&&sc_proxy_index(model)>=0){
+        ++g_sc_drawn;
+        g_sc_elements+=(unsigned)added;
+    }
+}
 int albw_neighbour_draw_candidate(uint32_t model,const void *packet){
     if(g_full_course<0||!model)return -1;
+    int scenery=sc_candidate(model,packet);
+    if(scenery>=0)return scenery;
     int si=-1;
     for(int i=0;i<NT_SLOTS;i++)if(g_slot[i].area>=0&&g_slot[i].model==model){si=i;break;}
     if(si<0)return -1;
@@ -1020,6 +1034,7 @@ static int slot_load(NtSlot *s, int ai) {
 }
 
 static void free_all(const char *why) {
+    sc_clear();
     g_ownership_ready=0;g_low_count=0;
     memset(g_native_ready_frames,0,sizeof g_native_ready_frames);
     memset(g_native_covered,0,sizeof g_native_covered);
@@ -1140,6 +1155,7 @@ void albw_neighbour_terrain_frame(void) {
     }
 
     if(full){
+        sc_frame();
         int resident=0,visible=0;
         for(int i=0;i<NT_SLOTS;i++)if(g_slot[i].area>=0&&field_areas[g_slot[i].area].course==course){
             resident++;visible+=!g_slot[i].hidden;
