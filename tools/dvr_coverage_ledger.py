@@ -25,6 +25,7 @@ from dvr_room_slot_audit import annotate as annotate_room_slots
 from dvr_special_route_audit import annotate as annotate_special_routes
 from dvr_entry_slot_audit import annotate as annotate_entry_slots
 from dvr_event_resource_audit import audit as audit_event_resources
+from dvr_challenge_flow_audit import audit as audit_challenge_flow
 from dvr_tree_acceptance import exact_positions, placement_audit, records, close
 from dvr_tree_texture_cases import CASES, case_key, crossing_audit, authored_dark_audit
 
@@ -285,6 +286,7 @@ def build_ledger(rom,code,root):
     special_route_evidence=annotate_special_routes(files,code.read_bytes(),stages,courses)
     entry_slot_evidence=annotate_entry_slots(code.read_bytes(),stages)
     event_resource_evidence=audit_event_resources(files,code.read_bytes())
+    challenge_flow_evidence=audit_challenge_flow(files,code.read_bytes())
     rows=[r for s in stages.values() for records_ in s['records'].values() for r in records_]
     statuses=Counter(r['source_audit'] for r in rows)
     runtime=Counter(x['kind'] for r in rows for x in r['runtime'])
@@ -304,6 +306,7 @@ def build_ledger(rom,code,root):
                  event_source_members=event_resource_evidence['counts'].get('source_member_verified',0),
                  event_entry_references=event_resource_evidence['counts']['verified_entry_references'],
                  event_indexed_entries_without_source_label=event_resource_evidence['counts']['indexed_entries_without_verified_label'],
+                 challenge_scene_request_nodes=challenge_flow_evidence['counts']['scene_request_nodes'],
                  rails=sum(len(s['rails']) for s in stages.values()),record_families=len(families),record_source_status=dict(statuses),exact_runtime_samples=dict(runtime),
                  records_with_exact_runtime=len([r for r in rows if r['runtime']]),records_visual_certified=0,
                  profile_members=len(profiles['archive_members']),registry_slots=len(profiles['native_registry']),
@@ -317,7 +320,7 @@ def build_ledger(rom,code,root):
         raise ValueError('Coverage families do not partition exact stage record identities')
     return dict(schema=1,scope='Original inventory and historical sampled evidence; no inferred visual or current-build certification',
                 summary=summary,courses=courses,stages=stages,record_families={f'{s}/{t}/{i}':ids for (s,t,i),ids in sorted(families.items())},
-                actor_profiles=profiles,stage_factory_evidence=factory_evidence,map_actor_evidence=map_actor_evidence,room_slot_evidence=room_slot_evidence,special_route_evidence=special_route_evidence,entry_slot_evidence=entry_slot_evidence,event_resource_evidence=event_resource_evidence,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
+                actor_profiles=profiles,stage_factory_evidence=factory_evidence,map_actor_evidence=map_actor_evidence,room_slot_evidence=room_slot_evidence,special_route_evidence=special_route_evidence,entry_slot_evidence=entry_slot_evidence,event_resource_evidence=event_resource_evidence,challenge_flow_evidence=challenge_flow_evidence,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
 
 
 def main():
