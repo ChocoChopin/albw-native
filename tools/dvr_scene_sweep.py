@@ -215,8 +215,21 @@ def inspection_receipt(log, camera):
         if CAMERA_START<=int(m[1])<CAPTURE:
             targets.append([float(m[i]) for i in (2,3,4,5)])
     xyz=camera["target"]
-    return not targets if xyz is None else bool(targets) and all(
+    target_ok = not targets if xyz is None else bool(targets) and all(
         close(t,xyz+[camera["pose"][2]],.0001) for t in targets)
+    if not target_ok:return False
+    if camera.get("snapshot_isolation"):
+        # The optical packet must exist before the destination's first
+        # native submission, not just when the final image is captured.
+        first=[int(m[1]) for m in re.finditer(
+            r"(?m)^DVR_SWEEP_CAMERA: f=(\d+) pitch=",log)]
+        if not first or min(first)<camera["from_frame"] or min(first)>=BOOT:return False
+        if not any(camera["from_frame"]<=int(m[1])<BOOT and
+                   close([float(m[i]) for i in (2,3,4,5)],xyz+[camera["pose"][2]],.0001)
+                   for m in re.finditer(
+                     r"(?m)^DVR_SWEEP_TARGET: f=(\d+) xyz=([^,]+),([^,]+),([^ ]+) distance=([^\s]+)",log)):
+            return False
+    return True
 
 def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story, camera=None):
     key=scene["scene"]+"-p"+str(point)+"-"+mode+"-"+view+("-"+story if story else "")
@@ -273,7 +286,13 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if VIEWS[view] is not None:
         pose=camera["pose"] if camera is not None else VIEWS[view]
         env["ALBW_DVR_SWEEP_CAMERA"]=",".join(map(str,pose))
-        env["ALBW_DVR_SWEEP_FROM"]=str(CAMERA_START)
+        env["ALBW_DVR_SWEEP_FROM"]=str(camera.get("from_frame",CAMERA_START) if camera else CAMERA_START)
+    if camera is not None and camera.get("snapshot_isolation"):
+        if not mode.startswith("tree-scenery-") or camera["target"] is None:
+            raise ValueError("Snapshot isolation requires a targeted scenery pair")
+        # Private diagnostic only. Both A/B members retain identical
+        # terrain/actor policy; authored pre-seeding cannot mask the path.
+        env["ALBW_DVR_AUTHORED_SCENERY"]="0"
     if camera is not None and camera["target"] is not None:
         env["ALBW_DVR_SWEEP_TARGET"]=",".join(map(str,camera["target"]))
     # Regression processes must not acquire the owner's physical gamepad.
@@ -314,7 +333,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res.update(key=key,scene=scene["scene"],point=point,mode=mode,view=view,build=build,save_fixture=save_hash,seconds=round(time.monotonic()-start,3),images={})
     res["render_options"]={k:v for k,v in env.items() if k in ("ALBW_DVR_NEIGHBOUR_REACH","ALBW_NEIGHBOUR_MAX","ALBW_NEIGHBOUR_DEPTH","ALBW_NEIGHBOUR_CUT","ALBW_DVR_VISIBILITY","ALBW_DVR_FOG_COVERAGE","ALBW_DVR_FOG_WORLD","ALBW_DVR_FULL_COURSE")}
     for name in ("ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM","ALBW_DVR_SWEEP_TARGET",
-                 "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY"):
+                 "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY",
+                 "ALBW_DVR_AUTHORED_SCENERY","ALBW_DVR_SCENERY_BATCH"):
         if name in env:res["render_options"][name]=env[name]
     res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
     res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
