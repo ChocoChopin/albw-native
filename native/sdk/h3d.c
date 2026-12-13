@@ -1363,10 +1363,10 @@ static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int
     bargs_put(addr, words, prefix, nprefix, mapper);
     Dec *d = calloc(1, sizeof *d);
     if (!d) abort();
-    unsigned fog_flags=0;
+    unsigned draw_tags=0;
     for (int i = 0; i < nprefix; i++){
         if(prefix[i].type==ROP_EXT && prefix[i].u.ext.kind==H3D_DVR_FOG_TAG)
-            fog_flags=prefix[i].u.ext.a;
+            draw_tags=prefix[i].u.ext.a;
         else ol_push(&d->ops, &prefix[i]);
     }
     if (dec_walk(d, addr, words)) {
@@ -1374,9 +1374,16 @@ static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int
     } else {
         apply_mapper(d, mapper);
         dec_finish(d);
-        if(fog_flags)for(int i=0;i<d->ops.n;i++)
-            if(d->ops.v[i].type==ROP_EXT && d->ops.v[i].u.ext.kind==H3D_DRAW)
-                d->ops.v[i].flags|=fog_flags;
+        /* The prefix is consumed at decode, never executed as an op.
+         * Fog retains its original draw flags. Foliage attaches only to
+         * vertex selection so direct visible-index-list draws inherit it. */
+        if(draw_tags)for(int i=0;i<d->ops.n;i++){
+            ROp *op=&d->ops.v[i];
+            if(op->type!=ROP_EXT)continue;
+            if(op->u.ext.kind==H3D_DRAW)op->flags|=draw_tags&12u;
+            if(op->u.ext.kind==H3D_VTX&&op->u.ext.ptr)
+                op->flags|=draw_tags&H3D_VTX_DVR_FOLIAGE;
+        }
         h3d_blob_set(GA(addr), words * 4, d->ops.v, d->ops.n);
         g_blobs++;
     }
@@ -1604,9 +1611,26 @@ static void h3d_register_file_body(uint32_t resfile) {
         }
         for (uint32_t k = 0; k < nmesh && k < 65536; k++) {
             uint32_t me = meshes + k * 0x38;
-            convert_blob(G32(me, 0x08), G32(me, 0x0C), NULL, 0);
-            convert_blob(G32(me, 0x18), G32(me, 0x1C), NULL, 0);
             uint32_t subs = G32(me, 0x10), nsub = G32(me, 0x14);
+            /* Independent ROM audit: the 21 Light and 20 Dark canonical
+             * foliage meshes are v0x21 visible-list meshes with these
+             * exact material names. Do not tag low-detail, stumps, actors
+             * or similarly named materials outside the field models. */
+            unsigned tree_tag=0;
+            unsigned mi=G16(me,0);
+            if(version==0x21&&!nsub&&mi<nmat&&strlen(name)==8&&
+               (!strncmp(name,"fld_o_",6)||!strncmp(name,"fld_u_",6))){
+                uint32_t mat=mats+mi*msz,np=G32(mat,0x28);
+                const char *mn=np?(const char *)GA(np):"";
+                if((!strncmp(name,"fld_o_",6)&&!strcmp(mn,"m_o_TreeLight"))||
+                   (!strncmp(name,"fld_u_",6)&&!strcmp(mn,"m_u_TreeDark")))
+                    tree_tag=H3D_VTX_DVR_FOLIAGE;
+            }
+            ROp tree_prefix=op_new(ROP_EXT);
+            tree_prefix.u.ext.kind=H3D_DVR_FOG_TAG;
+            tree_prefix.u.ext.a=tree_tag;
+            convert_blob(G32(me, 0x08), G32(me, 0x0C), tree_tag?&tree_prefix:NULL,tree_tag?1:0);
+            convert_blob(G32(me, 0x18), G32(me, 0x1C), NULL, 0);
             for (uint32_t s = 0; s < nsub && s < 4096; s++)
                 convert_blob(G32(subs + s * 0x34, 0x2C), G32(subs + s * 0x34, 0x30), fog_flags?&fog_tag:NULL, fog_flags?1:0);
         }
