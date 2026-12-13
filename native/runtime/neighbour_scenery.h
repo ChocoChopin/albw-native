@@ -164,6 +164,19 @@ static void sc_begin(const void *packet,int count,int cap){
     g_sc_have_view=packet!=NULL;
     if(packet)memcpy(&g_sc_view,packet,sizeof g_sc_view);
 }
+/* Existing sweep-only diagnostics: correlate the observed native tree
+ * with its render-only instance and original position across scene exit.
+ * These are opaque instance identities, never saved actor dereferences.
+ * Normal gameplay does not emit or collect this trace. */
+static void sc_trace_tree(const ScRecord *s,const char *event,int added,int optical){
+    static int probe=-1;
+    if(probe<0)probe=getenv("ALBW_DVR_SWEEP_DRAW_AT")!=NULL;
+    if(!probe||strncmp(sc_names[s->kind],"Tree",4))return;
+    fprintf(stderr,"DVR_SCENERY_TREE_INSTANCE: f=%ld event=%s area=%s model=%s record=%u source=%#x copy=%#x authored=%u observed=%u enabled=%u added=%d optical=%d pos=%.4f,%.4f,%.4f\n",
+        g_plat_frames,event,field_areas[s->area].archive,sc_names[s->kind],
+        (unsigned)(s-g_sc_record),s->source,s->copy,s->authored,s->observed,
+        s->enabled,added,optical,s->world[3],s->world[7],s->world[11]);
+}
 static void sc_note(uint32_t model,int added,int optical_rejected){
     if(!g_sc_enabled||g_sc_current<0||!model)return;
     char *m=GPTR_TO(char,model);
@@ -219,6 +232,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
     }
     ScRecord *s=g_sc_record+i;
     int already_submitted=tree_compat&&s->seen==g_sc_epoch&&s->submitted;
+    int first_observation=!s->observed||s->source!=model;
     s->source=model;s->seen=g_sc_epoch;s->submitted=already_submitted||added>0;
     /* At teardown the game disables its old actors. That is a lifetime
      * operation, not a cut/break event. Keep the last real state outside
@@ -234,6 +248,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         s->pass_mask=pass;
         s->mask_bytes=n;
         if(n)memcpy(s->mask,RP(m,0x28),n);
+        if(first_observation)sc_trace_tree(s,"observe",added,optical_rejected);
     }
 }
 static void sc_finish(void){
@@ -499,6 +514,7 @@ static int sc_create(ScRecord *s){
             ++g_sc_copy_count;
             fprintf(stderr,"DVR_SCENERY_CREATE: f=%ld area=%s model=%s count=%u\n",
                 g_plat_frames,field_areas[s->area].archive,sc_names[s->kind],g_sc_copy_count);
+            sc_trace_tree(s,"copy",0,0);
         }
     }
     func_0010983C(heap_mgr(),prev);
