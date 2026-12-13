@@ -145,6 +145,7 @@ static NtAsset g_asset[NT_SLOTS];
 static size_t g_asset_bytes;
 static int g_area_slot[NT_SLOTS],g_native_covered[NT_SLOTS];
 static unsigned char g_native_ready_frames[NT_SLOTS];
+static uint32_t g_native_submit_owner[NT_SLOTS],g_native_previous_owner[NT_SLOTS];
 static int g_nt_light_course=-1,g_nt_light_id=-1;
 
 static uint32_t g_low_models[256];
@@ -681,7 +682,6 @@ static int game_has_terrain_at(const FieldArea *a) {
 static void nt_refresh_ownership(void){
     extern uint32_t data_0070B960[];
     g_low_count=0;
-    memset(g_native_covered,0,sizeof g_native_covered);
     char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
     int current=sm?RF(sm,SM_SCENE,int32_t):-1;
     if(g_nt_light_course!=g_full_course){g_nt_light_course=g_full_course;g_nt_light_id=-1;}
@@ -708,11 +708,8 @@ static void nt_refresh_ownership(void){
             int si=g_area_slot[a];
             if(si>=0&&g_slot[si].model==GPTR_OF(m))break;
             if(!low){
-                /* A native replacement must be actually render-eligible,
-                 * not merely registered. Keep the resident behind it until
-                 * two complete frames agree on ownership. */
-                if(RF(m,0x30,uint8_t)&&RF(m,0x168,uint8_t)&&
-                   !(RF(m,M_FLAGS,uint32_t)&M_FLAG_HIDDEN))g_native_covered[a]=1;
+                /* Ownership is now decided from the current draw submission,
+                 * not a render-eligibility byte left over from the last frame. */
                 int id=RF(m,0x15c,int32_t);
                 if(fa->scene==current&&id>=0&&id<=65535&&RF(m,0x30,uint8_t))native_light=id;
             }
@@ -723,12 +720,6 @@ static void nt_refresh_ownership(void){
                 g_low_models[g_low_count++]=GPTR_OF(m);
             break;
         }
-    }
-    for(int a=0;a<NT_SLOTS;a++){
-        if(g_native_covered[a]){
-            if(g_native_ready_frames[a]<2)g_native_ready_frames[a]++;
-        }else g_native_ready_frames[a]=0;
-        g_native_covered[a]=g_native_ready_frames[a]>=2;
     }
     if(native_light>=0&&native_light!=g_nt_light_id){
         fprintf(stderr,"DVR_WORLD_LIGHT: f=%ld course=%d scene=%d native_environment=%d previous=%d\n",
@@ -796,6 +787,59 @@ int albw_neighbour_local_bounds(float box[6]){
  * authored camera-relative visibility byte to decide whether to submit
  * them. The clipped tile plus a conservative foliage/height margin is
  * tested only against the optical packet. A missing packet fails open. */
+/* During full-course rendering, native models are submitted first. Only a
+ * complete current-frame submission by the matching full-detail terrain may
+ * claim a tile; two consecutive submissions by the same model are required.
+ * A missing, partially culled, or just-replaced model cannot leave a hole. */
+void albw_neighbour_begin_submission(void){
+    if(g_full_course<0)return;
+    memset(g_native_submit_owner,0,sizeof g_native_submit_owner);
+}
+
+void albw_neighbour_note_native_submission(uint32_t model,int added){
+    if(g_full_course<0||!model||added<=0)return;
+    char *m=GPTR_TO(char,model);
+    uint32_t flags=RF(m,M_FLAGS,uint32_t);
+    if(!(flags&M_FLAG_LISTDRAW)||(flags&M_FLAG_HIDDEN)||!RF(m,0x168,uint8_t))return;
+    int n0=RF(m,0x5c,int32_t),n1=RF(m,0x68,int32_t);
+    /* 004D033C appends one element for each eligible entry in these two
+     * arrays. Partial submission is not proof of full terrain coverage. */
+    if(n0<0||n1<0||n0>4096||n1>4096||added!=n0+n1)return;
+    const char *name=nt_model_name(m);
+    if(!name||strncmp(name,"fld_",4))return;
+    for(int a=0;a<NT_SLOTS;a++){
+        const FieldArea *fa=field_areas+a;
+        if(fa->course!=g_full_course||strcmp(name,fa->model)||!nt_same_centre(m,fa))continue;
+        g_native_submit_owner[a]=model;
+        break;
+    }
+}
+
+void albw_neighbour_finish_native_submission(void){
+    if(g_full_course<0)return;
+    for(int a=0;a<NT_SLOTS;a++){
+        uint32_t owner=g_native_submit_owner[a];
+        if(!owner)g_native_ready_frames[a]=0;
+        else if(owner!=g_native_previous_owner[a])g_native_ready_frames[a]=1;
+        else if(g_native_ready_frames[a]<2)g_native_ready_frames[a]++;
+        g_native_previous_owner[a]=owner;
+        g_native_covered[a]=g_native_ready_frames[a]>=2;
+    }
+    for(int i=0;i<NT_SLOTS;i++){
+        NtSlot *slot=&g_slot[i];
+        if(slot->area<0||!slot->model)continue;
+        int covered=g_native_covered[slot->area];
+        if(covered!=slot->hidden)
+            fprintf(stderr,"DVR_WORLD_HANDOFF: f=%ld area=%s owner=%08x native=%d\n",
+                g_plat_frames,field_areas[slot->area].archive,
+                g_native_submit_owner[slot->area],covered);
+        slot->hidden=covered;
+        /* Never set the native hidden flag from a previous frame's decision.
+         * The render-task selector below omits the current covered copy. */
+        RF(GPTR_TO(char,slot->model),M_FLAGS,uint32_t)&=~(uint32_t)M_FLAG_HIDDEN;
+    }
+}
+
 int albw_neighbour_draw_candidate(uint32_t model,const void *packet){
     if(g_full_course<0||!model)return -1;
     int si=-1;
@@ -957,10 +1001,6 @@ static int slot_load(NtSlot *s, int ai) {
         l[11] = a->z;
         RF(m, M_FLAGS, uint32_t) |= M_FLAG_DIRTY;
         func_004CEAF0((int)model);
-        if(g_full_course>=0&&g_ownership_ready&&g_native_covered[ai]){
-            RF(m,M_FLAGS,uint32_t)|=M_FLAG_HIDDEN;
-            s->hidden=1;
-        }
     }
     func_0010983C(heap_mgr(), prev);
     if(!cached)free(bch);
@@ -982,6 +1022,9 @@ static int slot_load(NtSlot *s, int ai) {
 static void free_all(const char *why) {
     g_ownership_ready=0;g_low_count=0;
     memset(g_native_ready_frames,0,sizeof g_native_ready_frames);
+    memset(g_native_covered,0,sizeof g_native_covered);
+    memset(g_native_submit_owner,0,sizeof g_native_submit_owner);
+    memset(g_native_previous_owner,0,sizeof g_native_previous_owner);
     g_nt_light_course=g_nt_light_id=-1;
     for (int i = 0; i < NT_SLOTS; i++)
         if (g_slot[i].area >= 0) slot_free(&g_slot[i], why);
@@ -1068,12 +1111,16 @@ void albw_neighbour_terrain_frame(void) {
     int depth_push = !dv || !*dv || atof(dv) > 0;
     for (int i = 0; i < NT_SLOTS; i++) {
         if (g_slot[i].area < 0) continue;
-        int covered = full?g_native_covered[g_slot[i].area]:(!depth_push&&game_has_terrain_at(&field_areas[g_slot[i].area]));
         char *m = GPTR_TO(char, g_slot[i].model);
-        if (covered) RF(m, M_FLAGS, uint32_t) |= M_FLAG_HIDDEN;
-        else RF(m, M_FLAGS, uint32_t) &= ~(uint32_t)M_FLAG_HIDDEN;
-        g_slot[i].hidden = covered;
-        if(full)nt_sync_light(&g_slot[i]);
+        if(full){
+            RF(m,M_FLAGS,uint32_t)&=~(uint32_t)M_FLAG_HIDDEN;
+            nt_sync_light(&g_slot[i]);
+        }else{
+            int covered=!depth_push&&game_has_terrain_at(&field_areas[g_slot[i].area]);
+            if(covered)RF(m,M_FLAGS,uint32_t)|=M_FLAG_HIDDEN;
+            else RF(m,M_FLAGS,uint32_t)&=~(uint32_t)M_FLAG_HIDDEN;
+            g_slot[i].hidden=covered;
+        }
     }
 
     /* load the nearest wanted area that is neither loaded nor drawn by the game (one per frame) */

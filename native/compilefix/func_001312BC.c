@@ -36,6 +36,9 @@ float albw_view_zoom(void);   /* platform.c: zoom out (1 = off) */
 #include "../render/dvr_visibility.h"
 int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,void *optical);
 extern int albw_neighbour_draw_candidate(uint32_t,const void*) __attribute__((weak));
+extern void albw_neighbour_begin_submission(void) __attribute__((weak));
+extern void albw_neighbour_note_native_submission(uint32_t,int) __attribute__((weak));
+extern void albw_neighbour_finish_native_submission(void) __attribute__((weak));
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -184,12 +187,23 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     if (vt < 0) vt = getenv("ALBW_VIS_TRACE") != NULL;
     if (RF(sb, 0x5C, int32_t) <= 0)
         return;
+    /* A resident tile must be selected after its native counterpart has
+     * actually submitted this frame, not by the order in the model list.
+     * Keep the original single pass outside full-course mode. */
+    int full=albw_neighbour_full_course_active&&albw_neighbour_full_course_active()
+        &&albw_neighbour_draw_candidate&&albw_neighbour_begin_submission
+        &&albw_neighbour_note_native_submission&&albw_neighbour_finish_native_submission;
+    if(full)albw_neighbour_begin_submission();
+    for(int pass=0;pass<(full?2:1);pass++){
+    r5=0;
+    if(RF(sb,0x5C,int32_t)<=0)break;
     do {
         char *e = (uint32_t)RF(sb, 0x5C, int32_t) > (uint32_t)r5
                       ? GPTR_TO(char, GPTR_TO(uint32_t, RF(sb, 0x64, uint32_t))[r5])
                       : 0;
         uint8_t dead = RF(e, 4, uint8_t);
         char *m = RP(e, 0);
+        if(pass==1&&(dead||!m)){r5++;continue;}
         if (dead) {
             if (m)
                 RF(m, 0x4C, uint32_t) = 0;
@@ -197,6 +211,10 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
         } else if (!m) {
             model_erase(sb, r5);
         } else {
+            if(full){
+                int resident=albw_neighbour_draw_candidate(GPTR_OF(m),NULL)>=0;
+                if(resident!=(pass==1)){r5++;continue;}
+            }
             uint8_t ok = func_004CEF4C((int *)m, (int)RF(sb, 0x28CC, uint32_t));
             n_tot++; n_ok += ok != 0;
             int resident=albw_neighbour_draw_candidate?albw_neighbour_draw_candidate(GPTR_OF(m),packet):-1;
@@ -218,10 +236,15 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
                     else func_00233450(mgr, (int)GPTR_OF(m), a);
                 }
             }
+            int before=RF(sb,0x1870,int32_t);
             func_004D033C((int)GPTR_OF(m), mtx, pos, RF(sb, 0x2C1D, uint8_t) == 0 ? 1 : 0, 0.0f, 0.0f, 0.0f);
+            if(full&&pass==0)
+                albw_neighbour_note_native_submission(GPTR_OF(m),RF(sb,0x1870,int32_t)-before);
             r5++;
         }
     } while (RF(sb, 0x5C, int32_t) > r5);
+    if(full&&pass==0)albw_neighbour_finish_native_submission();
+    }
     if (vt) { extern long g_plat_frames __attribute__((weak));
               fprintf(stderr, "vis: f=%ld visible=%d models %d ok %d\n", &g_plat_frames ? g_plat_frames : 0L, visible, n_tot, n_ok); }
     extern long g_plat_frames;
