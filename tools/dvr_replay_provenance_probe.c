@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "interp.h"
+#include "dvr_replay_range.h"
+#include "dvr_temporal_index.h"
 
 void render_replay_seed_free(uintptr_t seed) { assert(!seed); }
 #include "dvr_capture_exact.inc"
@@ -18,13 +20,13 @@ static const uint8_t lut_row[8] = {1,2,3,4,5,6,7,8};
 static void provenance(int full, uint32_t serial) {
     Frame *f = ip_building();
     if (f->failed) return;
-    if (full) interp_cap_chunk(0x1000u + serial*16, 16);
+    if (full || DVR_PROBE_RAW_SWITCH) interp_cap_chunk(0x1000u + serial*16, 16);
     const unsigned kinds[] = {ROP_VS_FLOAT, ROP_EXT, ROP_FL, ROP_DRAW};
     for (unsigned j=0;j<sizeof kinds/sizeof *kinds;j++) {
         ROp op = {0};
         op.type = kinds[j];
         op.unit = 16;
-        if (full) interp_cap_op(&op, op_len(&op));
+        if (full || DVR_PROBE_RAW_SWITCH) interp_cap_op(&op, op_len(&op));
         else if (!f->failed) f->ops++; /* retain lightweight count */
     }
 }
@@ -67,6 +69,10 @@ static Frame *build(int slot,int full,int seed_missing,size_t cap) {
     f->alen=8; f->state=FR_BUILDING; g_build=slot; g_cap_on=1;
     f->temporal_frame=17; f->temporal_area=25;
     g_arena_max=g_stage_max=cap;
+#if DVR_PROBE_RAW_SWITCH
+    g_raw_on=full;
+    dvr_replay_range_reset(&g_capture_ranges);
+#endif
     /* Same registration and capture state whether the raw entry is retained
      * or omitted. Real renderer error/seed/foreign-sampler checks remain. */
     for (unsigned i=0;i<6;i++) {
@@ -75,7 +81,7 @@ static Frame *build(int slot,int full,int seed_missing,size_t cap) {
         assert(interp_cap_surface(&d)==(int)i);
     }
     RREntry e={0}; e.version=1;
-    if (full) interp_cap_entry(&e,sizeof e,1,-1);
+    if (full || DVR_PROBE_RAW_SWITCH) interp_cap_entry(&e,sizeof e,1,-1);
     if (!seed_missing) fill(0,0x12345678);
     fill(1,0); fill(2,0); fill(5,0);
     for (unsigned i=0;i<16;i++) draw(full,1,0,i);
@@ -116,6 +122,9 @@ static void compare(const Frame *a,const Frame *b) {
     for (unsigned i=0;i<a->nnode;i++) {
         const Node *x=&a->node[i],*y=&b->node[i];
         assert(x->type==y->type&&x->keep==y->keep&&x->nw==y->nw&&x->nr==y->nr);
+#if DVR_PROBE_EYE_MASKS
+        assert(x->eye_mask==y->eye_mask);
+#endif
         for (unsigned j=0;j<x->nw;j++)
             assert(x->w[j].surf==y->w[j].surf&&x->w[j].ver==y->w[j].ver&&x->w[j].load==y->w[j].load);
         for (unsigned j=0;j<x->nr;j++)
@@ -135,13 +144,74 @@ static void compare(const Frame *a,const Frame *b) {
     }
 }
 
+#if DVR_PROBE_EYE_MASKS
+/* Independent graph traversal: for each output, recursively locate the
+ * producer of every consumed version. No reverse bitmap or source order
+ * assumption beyond the actual graph edges. Version zero is a seed. */
+static void dfs_node(const Frame *f,unsigned node,unsigned char bit,unsigned char *mask);
+static void dfs_version(const Frame *f,int32_t surf,uint32_t ver,unsigned char bit,unsigned char *mask){
+    if(!ver)return;
+    for(unsigned i=0;i<f->nnode;i++)for(unsigned k=0;k<f->node[i].nw;k++)
+        if(f->node[i].w[k].surf==surf&&f->node[i].w[k].ver==ver){dfs_node(f,i,bit,mask);return;}
+    assert(!"missing graph version");
+}
+static void dfs_node(const Frame *f,unsigned node,unsigned char bit,unsigned char *mask){
+    assert(node<f->nnode);
+    if(mask[node]&bit)return;
+    mask[node]|=bit;const Node *n=&f->node[node];
+    for(unsigned k=0;k<n->nr;k++)dfs_version(f,n->r[k].surf,n->r[k].ver,bit,mask);
+    for(unsigned k=0;k<n->nw;k++)if(n->w[k].load)
+        dfs_version(f,n->w[k].surf,n->w[k].ver-1,bit,mask);
+}
+static void compare_eye_masks(const Frame *a,const Frame *b){
+    unsigned char *mask=calloc(a->nnode,1);assert(mask);
+    dfs_node(a,(unsigned)a->out_node,1,mask);dfs_node(a,(unsigned)a->right_out_node,2,mask);
+    unsigned left=0,right=0,shared=0,pruned=0;
+    const Node *ln=NULL,*rn=NULL;InterpDraw lx={0},rx={0};
+    for(unsigned i=0;i<a->nnode;i++){
+        const Node *n=&a->node[i];assert(n->eye_mask==mask[i]&&n->keep==(mask[i]!=0));
+        switch(mask[i]){case 1:left++;break;case 2:right++;break;case 3:shared++;break;default:pruned++;break;}
+        if(n->type!=REC_DRAW||!n->keep)continue;
+        InterpDraw d,e;memcpy(&d,a->arena+n->rec,sizeof d);memcpy(&e,b->arena+b->node[i].rec,sizeof e);
+        assert(ip_temporal_eye(a,n,&d)==mask[i]);
+        assert(ip_temporal_pass(a,n,&d,b,&b->node[i],&e));
+        if(mask[i]==1&&!ln){ln=n;lx=d;}if(mask[i]==2&&!rn){rn=n;rx=d;}
+    }
+    assert(left&&right&&shared&&pruned&&ln&&rn);
+    assert(!ip_temporal_pass(a,ln,&lx,a,rn,&rx));
+    Node secondary=*ln;InterpDraw alt=lx;alt.surf_c=0;
+    assert(!ip_temporal_eye(a,&secondary,&alt));
+    secondary.eye_mask=3;assert(!ip_temporal_eye(a,&secondary,&lx));
+    secondary=*ln;alt=lx;alt.rw^=INTERP_RW_C_WRITE;
+    assert(!ip_temporal_pass(a,ln,&lx,a,&secondary,&alt));
+    alt=lx;alt.surf_d=0;assert(!ip_temporal_pass(a,ln,&lx,a,&secondary,&alt));
+    /* Compare semantic addresses, not frame-local surface ordinals. */
+    Frame renumbered=*a;Surf *surfs=malloc(a->nsurf*sizeof *surfs);assert(surfs);
+    memcpy(surfs,a->surf,a->nsurf*sizeof *surfs);renumbered.surf=surfs;
+    uint8_t *arena=malloc(a->alen);assert(arena);memcpy(arena,a->arena,a->alen);renumbered.arena=arena;
+    Surf swap=surfs[1];surfs[1]=surfs[2];surfs[2]=swap;
+    InterpBlit bl;memcpy(&bl,arena+a->node[a->out_node].rec,sizeof bl);assert(bl.src==1);
+    bl.src=2;memcpy(arena+a->node[a->out_node].rec,&bl,sizeof bl);
+    alt=lx;alt.surf_c=2;assert(ip_temporal_pass(a,ln,&lx,&renumbered,ln,&alt));
+    surfs[2].d.addr++;assert(!ip_temporal_pass(a,ln,&lx,&renumbered,ln,&alt));
+    free(arena);free(surfs);free(mask);
+    printf("eye-mask closure PASS: independent reachability left=%u right=%u shared=%u pruned=%u; semantic pass/address, wrong-eye, shared and secondary exclusions\n",left,right,shared,pruned);
+}
+#endif
+
 int main(void) {
     size_t cap=64u<<20;
     Frame *full=build(0,1,0,cap),*lean=build(1,0,0,cap);
     assert(full->eligible&&lean->eligible&&full->kept_draws==32&&full->draws==33);
     compare(full,lean);
+#if DVR_PROBE_EYE_MASKS
+    compare_eye_masks(full,lean);
+#endif
     size_t full_size=full->alen,lean_size=lean->alen;
     assert(full_size>lean_size);
+#if DVR_PROBE_RAW_SWITCH
+    assert(!full->raw_bytes_omitted&&lean->raw_bytes_omitted==full_size-lean_size);
+#endif
     printf("abi32 ROp=%zu InterpDraw=%zu RRState=%zu RRVsf=%zu RREntry=%zu RecHdr=%zu Node=%zu\n",
            sizeof(ROp),sizeof(InterpDraw),sizeof(RRState),sizeof(RRVsf),sizeof(RREntry),sizeof(RecHdr),sizeof(Node));
     printf("provenance A/B PASS: kept=%u draws=%u raw_ops=%u full_arena=%zu lean_arena=%zu removed=%zu\n",

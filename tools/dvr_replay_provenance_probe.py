@@ -20,7 +20,11 @@ def segment(s, start, end):
 def production():
     interp = (ROOT / "native/render/interp.c").read_text(encoding="utf-8")
     render = (ROOT / "native/render/render.c").read_text(encoding="utf-8")
+    integrated = "int interp_cap_raw_enabled(void)" in interp
+    eye_masks = "static int ip_temporal_eye(" in interp
     parts = [
+        "#define DVR_PROBE_RAW_SWITCH " + str(int(integrated)),
+        "#define DVR_PROBE_EYE_MASKS " + str(int(eye_masks)),
         segment(interp, "static void *xrealloc(", "static const char *const FB_NAME"),
         segment(interp, "enum { REC_ENTRY", "static unsigned g_out_tex;"),
         "#define DVR_PROBE_TEMPORAL 1\n" + segment(interp, "static DvrTemporalTag g_temporal_exec;", "typedef struct { uintptr_t address;"),
@@ -32,6 +36,10 @@ def production():
         segment(render, "typedef struct {\n    int32_t vp[4], sc[4];", "static void rcap_state("),
         segment(render, "typedef struct {\n    uintptr_t ptr;\n    int32_t type, count, stride, array;", "/* Never waits: the render lock"),
     ]
+    if integrated:
+        parts.insert(5, "static int g_raw_on,g_range_on=1; static void ip_cfg_load(void) {}")
+    if eye_masks:
+        parts.append(segment(interp, "static int ip_temporal_eye(", "int interp_replay_temporal_pair("))
     return "\n".join(parts)
 
 
