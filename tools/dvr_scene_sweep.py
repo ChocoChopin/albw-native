@@ -1104,6 +1104,9 @@ def run_main():
 
 def main():
     global STAGE
+    if os.environ.get("DVR_SWEEP_DESKTOP_COMPAT"):
+        from dvr_desktop_compat import run
+        return run(sys.modules[__name__])
     if not ACCEPTED_BASELINE:
         return run_main()
     source=ROOT/"native-vr-active"
