@@ -162,6 +162,15 @@ static void perf_env_notice(const char *name, const char *v, const char *want) {
 static FILE *dvr_trace;
 static size_t dvr_trace_bytes;
 static char dvr_trace_buf[64 * 1024];
+/* Desktop latency observation is explicitly opt-in. This is pad-read and
+ * swap lineage, not a claim that the sampled input changed these pixels or
+ * that SwapWindow's return is physical scanout. */
+static struct {
+    int enabled;
+    uint64_t seq, sample_ns, snap_seq, snap_ns;
+    long sample_frame, snap_frame;
+} g_pad_timing;
+extern void albw_input_set_pad_observer(void (*)(uint32_t, int, int)) __attribute__((weak));
 static struct {
     GLuint q[2];
     long frame;
@@ -186,11 +195,17 @@ static void dvr_trace_open(void) {
         "# T epoch serial prev_tick curr_tick alpha_q16 mode area pose_epoch pose_serial pose_time_ns\n"
         "# G frame gpu_timestamp_span_ns (includes idle gaps, not GPU busy time)\n"
         "# M frame missing_gpu_reason (1=pool_busy, 2=unavailable/no_start)\n";
+    static const char pad_header[] =
+        "# I observed_pad_seq prior_present_frame sample_ns held stick_x stick_y\n"
+        "# V frame observed_pad_seq prior_present_frame sample_ns swap_submit_ns swap_return_ns\n";
     dvr_trace = fopen(DVR_TRACE_PATH, "wb");
     if (!dvr_trace) { perf_note("DVR_TRACE: cannot open guest trace"); return; }
     setvbuf(dvr_trace, dvr_trace_buf, _IOFBF, sizeof dvr_trace_buf);
     dvr_trace_bytes = fwrite(header, 1, sizeof header - 1, dvr_trace);
-    if (dvr_trace_bytes != sizeof header - 1) dvr_trace_close();
+    if (dvr_trace_bytes != sizeof header - 1 ||
+        fwrite(pad_header, 1, sizeof pad_header - 1, dvr_trace) != sizeof pad_header - 1) {
+        dvr_trace_close();
+    } else dvr_trace_bytes += sizeof pad_header - 1;
 }
 static void dvr_trace_write(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void dvr_trace_write(const char *fmt, ...) {
@@ -213,6 +228,17 @@ static void dvr_trace_write(const char *fmt, ...) {
             perf_note("DVR_TRACE: guest write failed"); dvr_trace_close();
         } else dvr_trace_bytes += (size_t)n;
     }
+}
+static void dvr_pad_observe(uint32_t held, int x, int y) {
+    if (!PERF_MAIN() || !dvr_trace || g_pad_timing.seq == UINT64_MAX) return;
+    uint64_t t = plat_ticks_ns();
+    ++g_pad_timing.seq;
+    g_pad_timing.sample_ns = t;
+    g_pad_timing.sample_frame = g_plat_frames;
+    dvr_trace_write("I\t%llu\t%ld\t%llu\t%u\t%d\t%d\n",
+        (unsigned long long)g_pad_timing.seq, g_pad_timing.sample_frame,
+        (unsigned long long)t, held, x, y);
+    ps_self_add(&g_pself, plat_ticks_ns() - t);
 }
 static void dvr_trace_init(void) {
     const char *e = getenv("ALBW_DVR_FRAME_TRACE");
@@ -323,6 +349,7 @@ static void perf_init(void) {
     long fm = ps_env_long(e, 0, 100000, -1, &bad);
     if (bad) perf_env_notice("ALBW_FRAME_MS", e, "milliseconds 0..100000");
     memset(&g_perf, 0, sizeof g_perf);
+    memset(&g_pad_timing, 0, sizeof g_pad_timing);
     g_perf.summary = mode != 0;
     g_perf.every = mode == 2;
     g_perf.frame_ms_lim = fm;
@@ -338,6 +365,12 @@ static void perf_init(void) {
     memset(&g_ppol, 0, sizeof g_ppol);
     memset(&g_psess, 0, sizeof g_psess);
     ps_self_init(&g_pself, g_perf.on ? perf_hook_ns() : 0.0);
+    const char *pad_trace = getenv("ALBW_DVR_NATIVE_LATENCY_TRACE");
+    if (dvr_trace && pad_trace && !strcmp(pad_trace, "1") && albw_input_set_pad_observer) {
+        g_pad_timing.enabled = 1;
+        albw_input_set_pad_observer(dvr_pad_observe);
+        perf_note("DVR_TRACE: pad sample/swap observation enabled (not physical scanout)");
+    }
     if (!g_perf.summary) perf_note("platform: perf: summary off (ALBW_PERF=0)");
     else if (g_perf.every) perf_note("platform: perf: every summary window printed (ALBW_PERF=2)");
     if (g_perf.summary && iv != 10) perf_note("platform: perf: summary window %ld s (ALBW_PERF_INTERVAL)", iv);
@@ -353,6 +386,11 @@ static void perf_present_snap(void) {
     uint64_t t = plat_ticks_ns();
     perf_counters(&g_perf.c_snap);
     g_perf.area_snap = perf_area();
+    if (g_pad_timing.enabled) {
+        g_pad_timing.snap_seq = g_pad_timing.seq;
+        g_pad_timing.snap_ns = g_pad_timing.sample_ns;
+        g_pad_timing.snap_frame = g_pad_timing.sample_frame;
+    }
     dvr_gpu_end();
     ps_self_add(&g_pself, plat_ticks_ns() - t);
 }
@@ -380,6 +418,11 @@ static void perf_present_end(uint64_t t) {
     PsFrame fr;
     ps_frame_present(&g_pf, g_perf.t_pres, &in, &fr);
     ps_frame_swapped(&g_pf, t);
+    if (g_pad_timing.enabled && g_pad_timing.snap_seq)
+        dvr_trace_write("V\t%ld\t%llu\t%ld\t%llu\t%llu\t%llu\n", g_plat_frames,
+            (unsigned long long)g_pad_timing.snap_seq, g_pad_timing.snap_frame,
+            (unsigned long long)g_pad_timing.snap_ns, (unsigned long long)g_perf.t_pres,
+            (unsigned long long)t);
     dvr_trace_frame(&fr);
     char line[PS_LINE_MAX];
     if (fr.flags & PF_A) {   /* every area change, whatever the frame time: a suite windows the frames after it */
@@ -447,6 +490,10 @@ static void perf_ss_loaded(void) {
 }
 /* plat_shutdown (window close, quit, ALBW_ROUTE ...;quit, the update handoff, Reset game): the session */
 static void perf_shutdown(void) {
+    if (g_pad_timing.enabled && albw_input_set_pad_observer) {
+        albw_input_set_pad_observer(NULL);
+        g_pad_timing.enabled = 0;
+    }
     dvr_gpu_collect();
     dvr_trace_close();
     if (!g_perf.summary || g_perf.done) return;
