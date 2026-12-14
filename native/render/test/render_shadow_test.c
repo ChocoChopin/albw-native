@@ -346,7 +346,11 @@ static GLboolean m_IsEnabled(GLenum c) { (void)c; return 0; }
 /* ================================================================== SDL3 / platform / texpack stubs */
 
 void *SDL_GL_GetCurrentContext(void) { return (void *)(uintptr_t)1; }
-uint64_t SDL_GetTicksNS(void) { static uint64_t t = 1000000; t += 1000; return t; }
+static uint64_t mock_clock = 1000000;
+static uint64_t mock_end_hook_ns;
+long g_plat_frames;
+void plat_frame_end_hook(void) { mock_clock += mock_end_hook_ns; }
+uint64_t SDL_GetTicksNS(void) { mock_clock += 1000; return mock_clock; }
 uint64_t plat_ticks_ns(void) { return SDL_GetTicksNS(); }
 int plat_prewarm_progress(int done, int total) { (void)done; (void)total; return 0; }
 void plat_screen_size(int screen, int *w, int *h) { *w = screen == 0 ? 400 : 320; *h = 240; }
@@ -855,6 +859,60 @@ static void test_spec_startup_only(void) {
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
     unlink(path);
+}
+
+/* Verify the production slow-frame record, including the previous-present
+ * identity and accounting for the platform hook before the renderer lock. */
+static void test_frame_end_trace(void) {
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        setenv("ALBW_DVR_FRAME_END_TRACE", "1", 1);
+        setenv("ALBW_NO_PROGRAM_CACHE", "1", 1);
+        setenv("ALBW_NO_PROGRAM_BIN", "1", 1);
+        setenv("ALBW_NO_PREWARM", "1", 1);
+        init_mock_gl();
+        CHECK(render_ready() == 1);
+        FILE *capture = tmpfile();
+        CHECK(capture != NULL);
+        if (!capture) _exit(1);
+        fflush(stderr);
+        int saved = dup(STDERR_FILENO);
+        CHECK(saved >= 0 && dup2(fileno(capture), STDERR_FILENO) >= 0);
+        if (saved < 0) _exit(1);
+        g_plat_frames = 123;
+        mock_end_hook_ns = 0;
+        render_frame_end();
+        g_plat_frames = 124;
+        mock_end_hook_ns = 9000000;
+        render_frame_end();
+        mock_end_hook_ns = 0;
+        fflush(stderr);
+        CHECK(dup2(saved, STDERR_FILENO) >= 0);
+        close(saved);
+        rewind(capture);
+        char line[512];
+        int found = 0;
+        while (fgets(line, sizeof line, capture)) {
+            if (!strstr(line, "DVR_FRAME_END:")) continue;
+            unsigned long long total, hook, view, lock_ns, setup, shader, pack, prewarm, dead, retire, gc, unlock_ns;
+            long prior;
+            int n = sscanf(line, "DVR_FRAME_END: prior=%ld total_ns=%llu hook=%llu view=%llu lock=%llu setup=%llu shader=%llu pack=%llu prewarm=%llu dead=%llu retire=%llu gc=%llu unlock=%llu", &prior, &total, &hook, &view, &lock_ns, &setup, &shader, &pack, &prewarm, &dead, &retire, &gc, &unlock_ns);
+            CHECK(n == 13);
+            if (n == 13) {
+                CHECK(prior == 124 && hook == 9001000);
+                CHECK(total == hook + view + lock_ns + setup + shader + pack + prewarm + dead + retire + gc + unlock_ns);
+            }
+            found++;
+        }
+        CHECK(found == 1);
+        fclose(capture);
+        _exit(g_failures ? 1 : 0);
+    }
+    if (pid < 0) return;
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static void test_spec_memo_and_async_activation(void) {
@@ -1808,6 +1866,7 @@ int main(void) {
     test_no_glshadow_kill_switch();
     test_no_w2opt_kill_switches();
     test_spec_startup_only();
+    test_frame_end_trace();
 
     /* Ensure clean env (no disk cache I/O, specialization enabled) */
     setenv("ALBW_NO_PROGRAM_CACHE", "1", 1);
