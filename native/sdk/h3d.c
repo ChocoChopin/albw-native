@@ -2047,22 +2047,24 @@ static const DvrGatewaySpec *dvr_gateway_local(uint32_t model,uint32_t res,uint3
      * The centre and layout guard also excludes unrelated revisions. */
     if(!res||!mesh)return NULL;
     unsigned mat=G16(mesh,0);
-    if(mat!=20&&mat!=12&&mat!=10)return NULL;
+    if(mat!=20&&mat!=12&&mat!=10&&mat!=19&&mat!=11)return NULL;
     uint32_t first=G32(res,0x40),nm=G32(res,0x44),nmat=G32(res,0x38);
     if(!first||mesh<first||(mesh-first)%0x38)return NULL;
     unsigned idx=(mesh-first)/0x38;
-    /* Integer layout and exact names precede the floating-point boundary.
-     * All three candidate shapes have distinct mesh/material counts. */
-    unsigned id;
-    if(idx==0&&mat==20&&nm==34&&nmat==32)id=DVR_GATEWAY_PRIMARY;
-    else if(idx==1&&mat==12&&nm==15&&nmat==15)id=DVR_GATEWAY_PAIR_HIGH;
-    else if(idx==1&&mat==10&&nm==11&&nmat==11)id=DVR_GATEWAY_PAIR_LOW;
-    else return NULL;
+    /* Integer layout and exact names precede the floating-point boundary. */
+    if(!dvr_gateway_layout(idx,mat,nm,nmat))return NULL;
     if(G32(res,0x74)||G32(mesh,0x14)||G32(mesh,0x2C)!=res)return NULL;
-    const DvrGatewaySpec *spec=&dvr_gateway_specs[id];
     if(!albw_neighbour_full_course_active||!albw_neighbour_full_course_active())return NULL;
     uint32_t np=G32(res,0x84);
-    if(!np||strcmp((const char*)GA(np),spec->name))return NULL;
+    if(!np)return NULL;
+    const char *name=(const char*)GA(np);
+    const DvrGatewaySpec *spec=NULL;
+    unsigned id;
+    for(id=0;id<DVR_GATEWAY_COUNT;id++){
+        const DvrGatewaySpec *s=&dvr_gateway_specs[id];
+        if(s->mesh==idx&&s->material==mat&&s->meshes==nm&&s->materials==nmat&&!strcmp(name,s->name)){spec=s;break;}
+    }
+    if(!spec)return NULL;
     uint32_t mats=G32(res,0x34);
     if(!mats)return NULL;
     uint32_t mn=G32(mats+mat*0x2c,0x28);
@@ -2070,7 +2072,10 @@ static const DvrGatewaySpec *dvr_gateway_local(uint32_t model,uint32_t res,uint3
     const char *mode=render_env(RENV_DVR_GATEWAY_MODE);
     uint32_t state=albw_dvr_incline_state();
     uint32_t bits=dvr_incline_selected_bits(state,0);
-    if(id!=DVR_GATEWAY_PRIMARY){
+    if(mode&&!strcmp(mode,"world-upright"))bits=0;
+    else if(mode&&!strcmp(mode,"world-dynamic"))bits=dvr_incline_selected_bits(state,1);
+    else if(id>=DVR_GATEWAY_DARK_PRIMARY)return NULL;
+    else if(id!=DVR_GATEWAY_PRIMARY){
         /* The matched high/low source geometry is proven, but actual
          * live placement and raster continuity are still unverified.
          * Isolate its A/B from the existing primary experiment. */
@@ -2093,8 +2098,8 @@ static const DvrGatewaySpec *dvr_gateway_local(uint32_t model,uint32_t res,uint3
      * the existing ABI guard; all neutral and unrelated paths return. */
     albw_x87_guard("diorama gateway inclination",__builtin_return_address(0));
     const float centre[3]={GF(mesh,0x20),GF(mesh,0x24),GF(mesh,0x28)};
-    if(dvr_gateway_shape(idx,mat,nm,nmat,centre)!=spec)return NULL;
-    if(id!=DVR_GATEWAY_PRIMARY){
+    if(dvr_gateway_shape(name,idx,mat,nm,nmat,centre)!=spec)return NULL;
+    {
         static const float identity[12]={1,0,0,0,0,1,0,0,0,0,1,0};
         float resource[12],world[12];read_mtx(res+4,resource,12);read_mtx(model+0x104,world,12);
         if(G32(res,0)!=4||memcmp(resource,identity,sizeof resource)||!dvr_gateway_world_match(spec,world))return NULL;
@@ -2122,8 +2127,8 @@ static void dvr_gateway_receipt(const DvrGatewaySpec *spec,float ratio,unsigned 
      * report the two raw producer routes separately. Neither proves raster. */
     if(positive&&dvr_gateway_report_once(&list_last[id],probe)){
         fprintf(stderr,"DVR_GATEWAY_INCLINE: f=%ld capture_probe=%d model=%s mesh=%u authored=%.5f target=%.5f ratio=%.5f\n",
-            g_plat_frames,probe,spec->name,spec->mesh,DVR_GATEWAY_LEAN_RAD*57.2957795f,
-            DVR_GATEWAY_LEAN_RAD*57.2957795f*ratio,ratio);
+            g_plat_frames,probe,spec->name,spec->mesh,spec->lean*57.2957795f,
+            spec->lean*57.2957795f*ratio,ratio);
     }
     if(dvr_gateway_report_once(&last[id][route],probe)){
         float err=0;
