@@ -545,6 +545,16 @@ static const NtOrphanRule nt_source_only_rules[]={
     {"FieldLight16","fld_o_18",1886968,UINT64_C(0x5e4d3ec60f12a291),13,541,nt_source_only_light16,sizeof nt_source_only_light16/sizeof *nt_source_only_light16},
     {"FieldLight23","fld_o_28",241608,UINT64_C(0xd1f6ae382280c801),0,216,nt_source_only_light23,sizeof nt_source_only_light23/sizeof *nt_source_only_light23},
 };
+/* The complete upper layers of two authored boundary trees are in Light9,
+ * but their centres sit 0.0367 units across the nominal Light10 boundary.
+ * Their lower/middle layers survive the ordinary cut. Intact translated
+ * source templates and exact subsets in Light9's own low LOD establish their
+ * source; no other canonical or adjacent Light10 low surface replaces them.
+ * Keep the independent source-only rules and controls unchanged. */
+static const NtOrphanRange nt_crown_light9[]={{10937,11046},{11895,11910},{12076,12176}};
+static const NtOrphanRule nt_crown_rules[]={
+    {"FieldLight9","fld_o_11",718364,UINT64_C(0x1012fe837929da5a),0,224,nt_crown_light9,sizeof nt_crown_light9/sizeof *nt_crown_light9},
+};
 /* FNV-1a over the original, unrelocated asset. Not a security checksum;
  * a version/content guard to avoid applying ordinals to a different mesh. */
 static const NtOrphanRule *nt_find_recovery_rule(const uint8_t *raw,size_t n,const FieldArea *a,
@@ -603,6 +613,8 @@ static int clip_to_square(uint8_t *raw, size_t n, const FieldArea *a, int *kept_
                             nt_gap_rule(raw,n,a):NULL;
     const NtOrphanRule *source_only=g_full_course>=0&&!env_int("ALBW_DVR_TREE_SOURCE_ONLY_LEGACY",0)?
         nt_find_recovery_rule(raw,n,a,nt_source_only_rules,sizeof nt_source_only_rules/sizeof *nt_source_only_rules):NULL;
+    const NtOrphanRule *crown=g_full_course>=0&&!env_int("ALBW_DVR_TREE_CROWN_LEGACY",0)?
+        nt_find_recovery_rule(raw,n,a,nt_crown_rules,sizeof nt_crown_rules/sizeof *nt_crown_rules):NULL;
     BchFile bf;
     memset(&bf, 0, sizeof bf);
     if (bch_load(&bf, raw, n) != 0) {
@@ -649,6 +661,13 @@ static int clip_to_square(uint8_t *raw, size_t n, const FieldArea *a, int *kept_
                             dropped-=restored;kept+=restored;
                             fprintf(stderr,"DVR_TREE_SOURCE_ONLY_RESTORE: area=%s model=%s mesh=%d restored=%d expected=%u\n",
                                     a->archive,md->name,k,restored,source_only->faces);
+                        }
+                        if(crown&&(unsigned)k==crown->mesh&&!strcmp(md->name,crown->model)&&
+                           !strcmp(md->materials[m->material].name,"m_o_TreeLight")){
+                            int restored=nt_restore_orphan(raw,n,&bf,m,crown);
+                            dropped-=restored;kept+=restored;
+                            fprintf(stderr,"DVR_TREE_CROWN_RESTORE: area=%s model=%s mesh=%d restored=%d expected=%u\n",
+                                    a->archive,md->name,k,restored,crown->faces);
                         }
                     }else{
                         /* Fail closed to intact original geometry, not fragmented trees. */
@@ -1322,15 +1341,16 @@ static void slot_free(NtSlot *s, const char *why) {
  * Uncut bytes are independent of the tree policy. */
 static int nt_asset_policy(int cut){
     if(!cut)return 0;
-    enum { NT_CLIP_POLICY_REV=0x300, NT_CLIP_ENABLED=1,
+    enum { NT_CLIP_POLICY_REV=0x400, NT_CLIP_ENABLED=1,
            NT_CLIP_TREE_LEGACY=2, NT_CLIP_ORPHAN_LEGACY=4, NT_CLIP_GAP_LEGACY=8,
-           NT_CLIP_SOURCE_ONLY_LEGACY=16 };
+           NT_CLIP_SOURCE_ONLY_LEGACY=16, NT_CLIP_CROWN_LEGACY=32 };
     const char *legacy=getenv("ALBW_DVR_TREE_LEGACY");
     int policy=NT_CLIP_POLICY_REV|NT_CLIP_ENABLED;
     if(legacy&&!strcmp(legacy,"1"))return policy|NT_CLIP_TREE_LEGACY;
     if(env_int("ALBW_DVR_TREE_ORPHAN_LEGACY",0))policy|=NT_CLIP_ORPHAN_LEGACY;
     if(env_int("ALBW_DVR_TREE_GAP_LEGACY",0))policy|=NT_CLIP_GAP_LEGACY;
     if(env_int("ALBW_DVR_TREE_SOURCE_ONLY_LEGACY",0))policy|=NT_CLIP_SOURCE_ONLY_LEGACY;
+    if(env_int("ALBW_DVR_TREE_CROWN_LEGACY",0))policy|=NT_CLIP_CROWN_LEGACY;
     return policy;
 }
 
