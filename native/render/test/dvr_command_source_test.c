@@ -75,6 +75,86 @@ static void continuity_test(void) {
     puts("source: exact candidate continuity, immutable prior lease, 19 rejected admission/lineage/placement cases PASS");
 }
 
+static void normal_fixture_ops(DvrCmdSource *s) {
+    const uint32_t raw[]={1,RENDER_MARK};
+    const ROp op={.type=ROP_VS_BOOL,.u.vsb.mask=5};
+    DvrCmdObservation o={.kind=DVR_CMD_OBS_REGISTRY_BEGIN};
+    dvr_cmd_source_observation(s,&o,0);
+    o.kind=DVR_CMD_OBS_TARGET;dvr_cmd_source_observation(s,&o,0);
+    o.kind=DVR_CMD_OBS_REGISTRY_END;dvr_cmd_source_observation(s,&o,0);
+    dvr_cmd_source_raw(s,0x1000,raw,sizeof raw);
+    dvr_cmd_source_marker(s,0,1,1,&op);dvr_cmd_source_leave(s);
+    for(unsigned i=0;i<2;i++) {
+        o=(DvrCmdObservation){.kind=DVR_CMD_OBS_SCANOUT,.flags=DVR_CMD_OBS_EXECUTED,
+            .u.surface={.start=present.display[i],.slot=i,.count=2}};
+        dvr_cmd_source_observation(s,&o,present.display[i]);
+    }
+}
+static void normal_continuity_test(void) {
+    /* The fixtures assert the caller's independent closure, not a native
+     * frame. Consumer proof is exercised separately by the strict OBS GL
+     * gate; this source gate checks lineage and current token ownership. */
+    for(unsigned scenario=0;scenario<17;scenario++) {
+        DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){32,8192,64,32768},32);assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);
+        DvrCmdTick p=tick(1,0),c=tick(2,1),n=tick(3,2);
+        assert(dvr_cmd_source_begin(s,p));
+        if(scenario!=1)normal_fixture_ops(s);
+        if(scenario==2)assert(dvr_cmd_source_finish_candidate(s,&present,1100));
+        else assert(dvr_cmd_source_finish(s,&present,1100,1));
+        if(scenario==3)dvr_cmd_source_cut(s);
+        if(scenario==2||scenario==3) {
+            assert(!dvr_cmd_source_begin(s,c));assert(dvr_cmd_source_destroy(s));continue;
+        }
+        assert(dvr_cmd_source_begin(s,c));
+        DvrCmdObservation o={.kind=DVR_CMD_OBS_CONTINUITY,.flags=DVR_CMD_OBS_CONTINUITY_COVERED,
+            .u.continuity={p,c,1100,9}};
+        uint64_t key=0;
+        switch(scenario) {
+        case 4:o.u.continuity.previous.base_tick=1;break;
+        case 5:o.u.continuity.current.base_tick=0;break;
+        case 6:o.u.continuity.previous_seal_ns=1099;break;
+        case 7:o.u.continuity.mutation_epoch=0;break;
+        case 8:o.request=1;break;
+        case 9:key=0x1000;break;
+        case 10:normal_fixture_ops(s);break; /* late receipt */
+        case 11:dvr_cmd_source_observation(s,&o,0);break; /* duplicate */
+        default:break;
+        }
+        if(scenario!=12)dvr_cmd_source_observation(s,&o,key);
+        if(scenario!=10)normal_fixture_ops(s);
+        if(scenario==13) {
+            DvrCmdObservation missing={.kind=DVR_CMD_OBS_MISSING,.u.missing.reason=DVR_CMD_MISSING_OTHER};
+            dvr_cmd_source_observation(s,&missing,0);
+        }
+        if(scenario==14)assert(!dvr_cmd_source_finish_candidate(s,&present,2100));
+        else if(scenario==15)assert(!dvr_cmd_source_finish(s,&present,2100,0));
+        else if(scenario!=0&&scenario!=16)assert(!dvr_cmd_source_finish(s,&present,2100,1));
+        else {
+            assert(dvr_cmd_source_finish(s,&present,2100,1));
+            DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));
+            assert(l.previous&&l.previous->tick.tick==1&&l.current->tick.base_tick==1&&!l.current->flags);
+            assert(l.current->events[0].location.kind==DVR_CMD_OBSERVATION&&l.current->events[0].location.occurrence==1);
+            assert(dvr_cmd_source_stats(s).definitions==2); /* current token redefined */
+            dvr_cmd_release(j,&l);
+            assert(dvr_cmd_source_begin(s,n));
+            o.u.continuity.previous=c;o.u.continuity.current=n;o.u.continuity.previous_seal_ns=2100;
+            if(scenario==16)o.u.continuity.mutation_epoch=10;
+            dvr_cmd_source_observation(s,&o,0);normal_fixture_ops(s);
+            if(scenario==16)assert(!dvr_cmd_source_finish(s,&present,3100,1));
+            else {
+                assert(dvr_cmd_source_finish(s,&present,3100,1));
+                assert(dvr_cmd_acquire(j,&l)&&l.previous&&l.previous->tick.base_tick==1&&l.current->tick.base_tick==2);
+                assert(dvr_cmd_source_stats(s).definitions==3);dvr_cmd_release(j,&l);
+            }
+            assert(dvr_cmd_source_destroy(s));continue;
+        }
+        /* A failed observed delta cannot authorize another base. */
+        assert(!dvr_cmd_source_begin(s,n));assert(dvr_cmd_source_destroy(s));
+    }
+    puts("source: strict observed normal root/delta/delta, current token definitions and 16 negative lineage/admission cases PASS");
+}
+
 int main(void) {
     DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){32,2048,32,16384},32);
     assert(s);
@@ -152,5 +232,6 @@ int main(void) {
     assert(dvr_cmd_source_destroy(s));
     puts("source: exact nested cursor/return range, immutable selected resource, token revision reuse, delta and fail-closed rebase PASS");
     continuity_test();
+    normal_continuity_test();
     return 0;
 }

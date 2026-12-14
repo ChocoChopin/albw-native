@@ -336,6 +336,7 @@ static FLSnap g_fl_saved;     /* canonical state while replaying */
 static bool g_fl_saved_rows_dirty;
 
 void fraglight_reset(void) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     uint32_t g = S.gen;
     GLuint tex = S.tex, rtex = S.replay_tex;
     uint32_t tb[24];
@@ -394,6 +395,7 @@ void fraglight_debug_print(FILE *f) {
 }
 
 void fraglight_exec(const ROp *op) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     const void *d = op->u.fl.data;
     switch (op->u.fl.kind) {
     case FL_ENV: memcpy(&S.env, d, sizeof S.env); break;

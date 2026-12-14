@@ -2753,6 +2753,7 @@ int render_fill(const void *start, uint32_t size, uint32_t value, int bits) {
     }
     lock();
     if (rrp_guard()) { unlock(); return 0; }
+    dvr_native_gap_write(DVR_NATIVE_GAP_FILL);
     const int observe=dvr_native_observing();
     if(observe)dvr_surface_registry();
     invalidate_fbo();
@@ -2800,6 +2801,7 @@ static Display *display_at(uintptr_t a) {
  * never accept output for a display that was already invalid. */
 void render_display_register(const void *mem, size_t bytes, int w, int h, int fmt) {
     lock();
+    dvr_native_gap_write(DVR_NATIVE_GAP_DISPLAY);
     uint64_t observed=0;
     if (dvr_native_observing()) {
         dvr_surface_registry();
@@ -2844,6 +2846,7 @@ void render_display_unregister(const void *mem) {
     int found=0;
     for (size_t i = 0; i < R.ndisp; i++)
         if (R.disp[i].mem == (uintptr_t)mem) {
+            dvr_native_gap_write(DVR_NATIVE_GAP_DISPLAY);
             found=1;
             Surface *img = R.disp[i].img;
             if(dvr_native_observing())dvr_display_event(DVR_CMD_OBS_DISPLAY_UNREGISTER,&R.disp[i]);
@@ -2908,6 +2911,7 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
     }
     lock();
     if (rrp_guard()) { unlock(); return 0; }
+    dvr_native_gap_write(DVR_NATIVE_GAP_TRANSFER);
     const int observe=dvr_native_observing();
     if(observe)dvr_surface_registry();
     invalidate_fbo();
@@ -3087,6 +3091,7 @@ void render_block_copy(const void *src, void *dst, uint32_t size) {
     }
     lock();
     if (rrp_guard()) { unlock(); return; }
+    dvr_native_gap_write(DVR_NATIVE_GAP_COPY);
     const int observe=dvr_native_observing();
     if(observe)dvr_surface_registry();
     invalidate_fbo();
@@ -4243,6 +4248,7 @@ static void bind_unit(int i) {
 /* ================================================================== pipeline state */
 
 static void reset_state(void) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     memset(&R.frag, 0, sizeof R.frag);
     R.frag.color_mask = 15;
     R.frag.depth_func = 1;
@@ -4589,6 +4595,7 @@ void render_set_widescreen(int rows) {
 void render_set_target(uintptr_t color, int cfmt, uintptr_t depth, int dfmt, int w, int h) {
     if (!render_ready()) return;
     lock();
+    dvr_native_gap_write(DVR_NATIVE_GAP_TARGET);
     const int observe=dvr_native_observing();
     if(observe)dvr_surface_registry();
     Surface *c = color ? surface_get(color, w, h, cfmt, false) : R.cur_c;
@@ -4603,29 +4610,34 @@ void render_set_target(uintptr_t color, int cfmt, uintptr_t depth, int dfmt, int
 }
 
 void render_set_viewport(int x, int y, int w, int h) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     R.vp[0] = x; R.vp[1] = y; R.vp[2] = w; R.vp[3] = h;
     R.frag_dirty = true;
 }
 
 void render_set_scissor(int enable, int x, int y, int w, int h) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     R.scissor = enable != 0;
     R.sc[0] = x; R.sc[1] = y; R.sc[2] = w > 0 ? w : 0; R.sc[3] = h > 0 ? h : 0;
     R.frag_dirty = true;
 }
 
-RFragState *render_frag_state(void) { return &R.frag; }
+RFragState *render_frag_state(void) { dvr_native_gap_write(DVR_NATIVE_GAP_MUTABLE_ACCESS); return &R.frag; }
 void render_frag_dirty(void) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     R.frag_dirty = true;
     if (g_in_ext_draw) invalidate_frag_gl();
 }
 
 void render_set_texunit(int unit, const RTexUnit *t) {
     if (unit < 0 || unit > 2) return;
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     R.unit[unit] = *t;
 }
 void render_set_texconfig(int enable_mask, int tex2_from_tc1) {
     int en = enable_mask & 7, t2 = tex2_from_tc1 != 0;
     if (R.tex_enable != en || R.tex2_tc1 != t2) {
+        dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
         R.tex_enable = en;
         R.tex2_tc1 = t2;
         g_spec_state_gen++;
@@ -4633,6 +4645,7 @@ void render_set_texconfig(int enable_mask, int tex2_from_tc1) {
 }
 void render_set_tev(const RTev *t) {
     if (!memcmp(&R.tev, t, sizeof R.tev)) return;
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     bool spec_changed = (R.tev.buf_update_rgb != t->buf_update_rgb ||
                          R.tev.buf_update_a != t->buf_update_a);
     if (!spec_changed) {
@@ -4648,11 +4661,13 @@ void render_set_tev(const RTev *t) {
     if (spec_changed) g_spec_state_gen++;
 }
 void render_set_tev_const(int mask, const uint8_t rgba[4]) {
+    if(mask&0x3f)dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     for (int i = 0; i < 6; i++)
         if (mask >> i & 1) memcpy(R.tev.stage[i].konst, rgba, 4);
     R.tev_dirty = true;
 }
 void render_set_tev_stages(int mask, const RTev *t, int flags) {
+    if((mask&0x3f)||(flags&3))dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     bool changed = false, spec_changed = false;
     for (int i = 0; i < 6; i++) {
         if (mask >> i & 1) {
@@ -4688,6 +4703,7 @@ void render_set_program(int prog) { render_set_program_variant(prog, 0); }
 void render_set_program_variant(int prog, int variant) {
     if (prog < 0 || prog >= RPROG_COUNT) prog = RPROG_CLIP;
     if (prog != R.prog_id || variant != R.prog_variant) {
+        dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
         R.prog_id = prog;
         R.prog_variant = variant;
         R.tev_dirty = R.vsf_dirty = true;
@@ -4721,11 +4737,12 @@ static bool alias_get(uintptr_t key, int *prog, int *variant) {
 
 void render_set_ext(const RenderExt *ext) {
     lock();
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     R.ext = *ext;
     unlock();
 }
 
-RTexUnit *render_texunit(int unit) { return &R.unit[unit < 0 || unit > 2 ? 0 : unit]; }
+RTexUnit *render_texunit(int unit) { dvr_native_gap_write(DVR_NATIVE_GAP_MUTABLE_ACCESS); return &R.unit[unit < 0 || unit > 2 ? 0 : unit]; }
 
 static bool dumping(void);
 static void dump_read(uint8_t **buf);
@@ -4809,6 +4826,7 @@ static int render_draw_bind_external(bool tracked_attributes) {
     if (!tracked_attributes) g_gl_attr_val_valid = 0;
     g_gl_rvao_enabled_valid = false;
     if (!R.cur_fbo) { WARN_ONCE("draw without a render target (dropped)"); unlock(); return 0; }
+    dvr_native_gap_write(DVR_NATIVE_GAP_DRAW);
     bool cap = interp_capturing();
     if (cap) rcap_pre_draw();   /* first touches (seed snapshots) before any of this draw's state is applied */
     if (glshadow_disabled()) { gl_shadow_invalidate_all(); g_gl_rvao_enabled_valid = false; }
@@ -5004,10 +5022,11 @@ void render_draw_done_h3d(uint16_t arrays) { render_draw_done_external(arrays); 
 void render_set_vs_float(int reg, const float *v, int count) {
     if (reg < 0 || reg >= RENDER_VS_FLOATS) return;
     if (reg + count > RENDER_VS_FLOATS) count = RENDER_VS_FLOATS - reg;
+    if(count>0)dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     memcpy(&R.vsf[reg * 4], v, (size_t)count * 4 * sizeof(float));
     R.vsf_dirty = true;
 }
-void render_set_vs_bool(uint16_t mask) { R.vsb = mask; R.vsf_dirty = true; }
+void render_set_vs_bool(uint16_t mask) { dvr_native_gap_write(DVR_NATIVE_GAP_STATE); R.vsb = mask; R.vsf_dirty = true; }
 /* debug readback of the vertex-shader float / bool registers (render/h3d.c ALBW_H3D_DUMP) */
 const RTev *render_tev_state(void) { return &R.tev; }
 const float *render_vs_floats(uint16_t *bools) {
@@ -5016,6 +5035,7 @@ const float *render_vs_floats(uint16_t *bools) {
 }
 void render_set_attrib(int reg, const void *ptr, int type, int count, int stride) {
     if (reg < 0 || reg >= RENDER_MAX_ATTRIBS) return;
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     R.attr[reg].ptr = (uintptr_t)ptr;
     R.attr[reg].type = type & 3;
     R.attr[reg].count = count < 1 ? 1 : count > 4 ? 4 : count;
@@ -5024,10 +5044,12 @@ void render_set_attrib(int reg, const void *ptr, int type, int count, int stride
 }
 void render_set_attrib_const(int reg, const float v[4]) {
     if (reg < 0 || reg >= RENDER_MAX_ATTRIBS) return;
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     R.attr[reg].array = false;
     memcpy(R.attr[reg].k, v, sizeof R.attr[reg].k);
 }
 void render_disable_attribs(void) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     for (int i = 0; i < RENDER_MAX_ATTRIBS; i++) R.attr[i].array = false;
 }
 
@@ -5777,6 +5799,7 @@ static void dump_draw_after(const uint8_t *before, const char *kind, uint32_t co
 
 
 void render_dvr_panel_begin(int enabled) {
+    if(enabled||g_dvr_ui_active)dvr_native_gap_write(DVR_NATIVE_GAP_REPLAY);
     g_dvr_ui_active=0;g_dvr_ui_eye=0;
     g_dvr_ui_trace=enabled && getenv("ALBW_DVR_HUD_TRACE")!=NULL;
     g_dvr_ui_draws[0]=g_dvr_ui_draws[1]=g_dvr_ui_rejected=0;
@@ -5820,7 +5843,7 @@ void render_dvr_panel_begin(int enabled) {
     bind_fbo(R.cur_fbo);
     unlock();
 }
-void render_dvr_panel_end(void) {g_dvr_ui_active=0;}
+void render_dvr_panel_end(void) {if(g_dvr_ui_active)dvr_native_gap_write(DVR_NATIVE_GAP_REPLAY);g_dvr_ui_active=0;}
 
 /* Redirect only native nw::lyt/font source-over layouts on the shared
  * top LCD target, not RTT materials, particle shaders, or the bottom
@@ -5916,6 +5939,7 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
     if (!count || !render_ready()) return;
     lock();
     if (rrp_guard()) { unlock(); return; }
+    dvr_native_gap_write(DVR_NATIVE_GAP_DRAW);
     bool ok = draw_setup(first, first + count - 1);
     if (!ok) g_cap_pending = false;   /* dropped: nothing drawn, nothing captured */
     int routed=ok&&!dumping()?dvr_panel_route_draw():0;
@@ -5963,6 +5987,7 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         unlock();
         return;
     }
+    dvr_native_gap_write(DVR_NATIVE_GAP_DRAW);
     uint32_t mn = 0xFFFFFFFFu, mx = 0;
     if (vtx_opt()) idx_scan(indices, index_u16, count, &mn, &mx);   /* T2-2: branchless scan */
     else
@@ -6665,6 +6690,7 @@ static int exec_depth;
 
 void render_exec_op(const ROp *op) {
     if (rrp_guard()) return;   /* replay never executes ops (it replays resolved packets) */
+    if(op&&op->type!=ROP_NONE)dvr_native_gap_write(DVR_NATIVE_GAP_COMMAND);
     if (op && op->type != ROP_CALL && interp_capturing()) interp_cap_op(op, op_len(op));
     if (dumping() && op->type != ROP_DRAW) {
         if (op->type == ROP_TARGET)
@@ -7909,6 +7935,7 @@ __attribute__((noinline)) int render_replay_begin(void) {
         !rgl_get_tex_param_iv || !rgl_get_vattr_fv || !lock_try())
         return 0;
     if (R.replaying) { unlock(); return 0; }
+    dvr_native_gap_write(DVR_NATIVE_GAP_REPLAY);
     /* canonical errors before the replay are not its own (no capture window is open): taken BEFORE any GL work of
        the replay, so the final drain (render_replay_end) judges every error the replay raised - its allocations too */
     (void)gl_err_drain();

@@ -30,6 +30,28 @@ void dvr_native_present(const DvrCmdPresent *present, uint64_t seal_ns);
  * other threads set an atomic discontinuity latch, never write the journal. */
 void dvr_native_discontinuity(void);
 void dvr_native_unproven(void); /* missing source dependency, keep observing */
+/* Owner-only seal-to-next-begin diagnostic. These flags identify actual
+ * canonical mutation boundaries, not pixel/state equality or frame closure.
+ * The watch is off both in the disabled renderer and within active ticks. */
+enum {
+    DVR_NATIVE_GAP_COMMAND=1u<<0, DVR_NATIVE_GAP_FILL=1u<<1,
+    DVR_NATIVE_GAP_TRANSFER=1u<<2, DVR_NATIVE_GAP_COPY=1u<<3,
+    DVR_NATIVE_GAP_DISPLAY=1u<<4, DVR_NATIVE_GAP_TARGET=1u<<5,
+    DVR_NATIVE_GAP_STATE=1u<<6, DVR_NATIVE_GAP_DRAW=1u<<7,
+    DVR_NATIVE_GAP_MUTABLE_ACCESS=1u<<8, DVR_NATIVE_GAP_REPLAY=1u<<9,
+    DVR_NATIVE_GAP_CUT=1u<<10, DVR_NATIVE_GAP_PRESENT=1u<<11,
+    DVR_NATIVE_GAP_LINEAGE=1u<<12
+};
+typedef struct {
+    DvrCmdTick previous,current;
+    uint64_t previous_seal_ns,epoch;
+    unsigned mutations,previous_structure,clean;
+} DvrNativeGapAudit;
+extern unsigned dvr_native_gap_watch;
+void dvr_native_gap_note(unsigned mutations);
+static inline void dvr_native_gap_write(unsigned mutations) {
+    if (__atomic_load_n(&dvr_native_gap_watch,__ATOMIC_RELAXED)) dvr_native_gap_note(mutations);
+}
 /* One registry snapshot per independently rooted candidate, at its first
  * already locked native renderer operation. No additional lock. */
 int dvr_native_registry_begin(void);
@@ -78,6 +100,7 @@ int dvr_native_test_begin(DvrCmdLimits limits,uint64_t tick);
 int dvr_native_test_finish(uint64_t seal_ns,int closure_proven);
 DvrCmdJournal *dvr_native_test_journal(void);
 DvrCmdSourceStats dvr_native_test_stats(void);
+DvrNativeGapAudit dvr_native_test_gap(void);
 void dvr_native_test_stop(void);
 #endif
 #endif

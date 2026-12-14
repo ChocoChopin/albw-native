@@ -12,9 +12,10 @@ struct DvrCmdSource {
     uint32_t pass, depth;
     Invocation stack[SOURCE_DEPTH];
     int active, bad;
-    DvrCmdTick current_tick,previous_candidate;
-    uint64_t previous_seal_ns;
-    int previous_valid,continuity_recorded;
+    DvrCmdTick current_tick,previous_tick;
+    uint64_t previous_seal_ns,previous_mutation_epoch,current_mutation_epoch;
+    int previous_valid,previous_candidate,previous_observed;
+    int observed,observed_missing,continuity_recorded;
     DvrCmdSourceStats stats;
 };
 static int ready(const DvrCmdSource *s) { return s && s->active && !s->bad; }
@@ -57,7 +58,8 @@ int dvr_cmd_source_begin(DvrCmdSource *s,DvrCmdTick tick) {
     if (s->active) { dvr_cmd_source_reject(s); return 0; }
     if (!dvr_cmd_begin(s->journal,tick)) { s->previous_valid=0; epoch(s); ++s->stats.rejected; return 0; }
     if (!tick.base_tick) epoch(s);
-    s->current_tick=tick; s->continuity_recorded=0;
+    s->current_tick=tick; s->continuity_recorded=s->observed=s->observed_missing=0;
+    s->current_mutation_epoch=0;
     s->active=1; s->bad=0; s->depth=0; s->occurrence=0;
     s->world=s->camera=0; s->pass=0; return 1;
 }
@@ -196,14 +198,19 @@ static int same_tick(DvrCmdTick a,DvrCmdTick b) {
 }
 static int valid_continuity(const DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key) {
     DvrCmdTick p=o->u.continuity.previous,c=o->u.continuity.current;
+    uint64_t mutation_epoch=o->u.continuity.mutation_epoch;
+    /* Candidate diagnostics and strict observed normal deltas are separate
+     * lineages. A legacy non-observed delta never supplies this receipt. */
+    int mode=c.base_tick ? (!s->previous_candidate&&s->previous_observed&&c.base_tick==p.tick)
+                         : (s->previous_candidate&&!p.base_tick);
     return !key && !o->request && o->flags==DVR_CMD_OBS_CONTINUITY_COVERED &&
-        !s->depth && !s->occurrence && !s->continuity_recorded && s->previous_valid &&
-        same_tick(p,s->previous_candidate) && same_tick(c,s->current_tick) &&
-        !p.base_tick && !c.base_tick && c.tick>p.tick && c.tick-p.tick==1 &&
+        !s->depth && !s->occurrence && !s->continuity_recorded && s->previous_valid && mode &&
+        same_tick(p,s->previous_tick) && same_tick(c,s->current_tick) &&
+        c.tick>p.tick && c.tick-p.tick==1 && c.time_ns>p.time_ns &&
         p.scene==c.scene && p.cut==c.cut &&
         o->u.continuity.previous_seal_ns==s->previous_seal_ns &&
         p.time_ns<=s->previous_seal_ns && s->previous_seal_ns<=c.time_ns &&
-        o->u.continuity.mutation_epoch!=0;
+        mutation_epoch!=0 && (!s->previous_mutation_epoch||s->previous_mutation_epoch==mutation_epoch);
 }
 void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key) {
     if (!ready(s)) return;
@@ -216,7 +223,15 @@ void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint6
     l.kind=DVR_CMD_OBSERVATION; l.source=key;
     if(append(s,l,o,sizeof *o,DVR_CMD_NO_REF)) {
         ++s->stats.observations;
-        if(o->kind==DVR_CMD_OBS_CONTINUITY)s->continuity_recorded=1;
+        s->observed=1;
+        if(o->kind==DVR_CMD_OBS_MISSING)s->observed_missing=1;
+        if(o->kind==DVR_CMD_OBS_CONTINUITY) {
+            s->continuity_recorded=1;s->current_mutation_epoch=o->u.continuity.mutation_epoch;
+            /* The strict observed consumer resets the command dictionary
+             * on every linked tick. Existing immutable token bytes may be
+             * retained, but definitions must be emitted in this frame. */
+            if(s->current_tick.base_tick)epoch(s);
+        }
     }
 }
 void dvr_cmd_source_leave(DvrCmdSource *s) {
@@ -231,14 +246,23 @@ void dvr_cmd_source_cut(DvrCmdSource *s) {
 }
 static int finish(DvrCmdSource *s,const DvrCmdPresent *present,uint64_t seal,int closure_proven,int candidate) {
     if (!s || !s->active) return 0;
-    if (s->depth || !present || (s->continuity_recorded&&!candidate)) dvr_cmd_source_reject(s);
+    int delta=s->current_tick.base_tick!=0;
+    int observed_delta=delta&&(s->observed||(s->previous_valid&&s->previous_observed));
+    if (s->depth || !present || (candidate&&delta) ||
+        (s->continuity_recorded&&!candidate&&!delta) ||
+        (!candidate&&(s->observed_missing||(observed_delta&&!s->continuity_recorded))))
+        dvr_cmd_source_reject(s);
     if (!s->bad) append(s,root(s,DVR_CMD_PRESENT,0),present,sizeof *present,DVR_CMD_NO_REF);
     int ok=0;
     if (!closure_proven) ++s->stats.incomplete;
     if (s->bad || (!closure_proven&&!candidate)) dvr_cmd_abort(s->journal);
     else ok=candidate?dvr_cmd_commit_candidate(s->journal,seal):dvr_cmd_commit(s->journal,seal);
-    s->previous_valid=ok&&candidate;
-    if(s->previous_valid) { s->previous_candidate=s->current_tick; s->previous_seal_ns=seal; }
+    s->previous_valid=ok;
+    if(ok) {
+        s->previous_tick=s->current_tick;s->previous_seal_ns=seal;
+        s->previous_candidate=candidate;s->previous_observed=s->observed;
+        s->previous_mutation_epoch=s->current_mutation_epoch;
+    }
     if (!ok || candidate) epoch(s);
     s->active=s->bad=0; s->depth=0; return ok;
 }

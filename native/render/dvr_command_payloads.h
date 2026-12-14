@@ -131,11 +131,13 @@ typedef struct {
         } surface;
         struct { uint32_t reason; DvrCmdResourceBinding binding; } missing;
         DvrCmdAuthoredCall authored;
-        /* First root event of a diagnostic candidate only. The producer
-         * must independently prove the complete interval from the actual
-         * previous seal to this tick begin has no unrepresented mutations.
-         * A nonzero epoch names that proof, not a surface content version.
-         * Exact adjacency alone never authorizes this receipt. */
+        /* First root event of a linked diagnostic candidate (both base=0)
+         * or strict observed normal delta (current.base_tick=previous.tick,
+         * previous may itself be a normal delta). Never cross the modes.
+         * The producer must independently prove the complete interval from
+         * the actual previous seal to this tick begin has no unrepresented
+         * mutations. A nonzero epoch names that proof, not a surface content
+         * version. Exact adjacency alone never authorizes this receipt. */
         struct {
             DvrCmdTick previous,current;
             uint64_t previous_seal_ns,mutation_epoch;

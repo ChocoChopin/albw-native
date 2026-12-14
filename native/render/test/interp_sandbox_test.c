@@ -1681,6 +1681,83 @@ static void test_native_definition_alias(void) {
     if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
 }
 
+/* Exercise the real gap boundaries, not a synthetic dirty-bit setter. A
+ * clean gap after full registry/scanout structure still supplies no proof
+ * of pixels or initial pipeline state, so it must remain candidate-only. */
+static void *native_gap_foreign_display(void *p) {
+    render_display_register(p,8*8*4,8,8,RFMT_RGBA8);return NULL;
+}
+static void test_native_mutation_gap(void) {
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid==0) {
+        int failures=g_failures;
+        interp_set_enabled(0);
+        const uintptr_t a=0x35200000u,d=a+0x400,b=a+0x1000,disp=a+0x2000;
+        DvrCmdLimits limits={512,131072,256,1u<<20};
+        render_set_target(a,RFMT_RGBA8,d,RDEPTH_D24S8,8,8);
+        render_display_register((void *)disp,8*8*4,8,8,RFMT_RGBA8);
+        uint32_t *raw=(uint32_t *)(void *)(g_low+0x1c00);
+        ROp op={.type=ROP_VS_BOOL,.u.vsb.mask=17};render_rec(raw,&op);
+        DvrCmdPresent p={.display={disp,0},.valid_mask=1};
+        DvrCmdJournal *j=NULL;uint64_t prior_epoch=0;
+        const unsigned expect[]={0,0,DVR_NATIVE_GAP_FILL,DVR_NATIVE_GAP_TRANSFER,
+            DVR_NATIVE_GAP_COPY,DVR_NATIVE_GAP_DISPLAY,DVR_NATIVE_GAP_TARGET,
+            DVR_NATIVE_GAP_STATE,DVR_NATIVE_GAP_COMMAND,DVR_NATIVE_GAP_MUTABLE_ACCESS,
+            DVR_NATIVE_GAP_DRAW,DVR_NATIVE_GAP_STATE,DVR_NATIVE_GAP_CUT|DVR_NATIVE_GAP_LINEAGE,
+            DVR_NATIVE_GAP_PRESENT,0,DVR_NATIVE_GAP_CUT|DVR_NATIVE_GAP_LINEAGE};
+        for(unsigned i=0;i<sizeof expect/sizeof *expect;i++) {
+            uint64_t t=i+1;
+            CHECK(dvr_native_test_begin(limits,t));
+            CHECK(!__atomic_load_n(&dvr_native_gap_watch,__ATOMIC_RELAXED));
+            DvrNativeGapAudit audit=dvr_native_test_gap();
+            if(i) {
+                CHECK(audit.previous.tick==t-1&&audit.current.tick==t&&audit.previous_seal_ns==(t-1)*1000+100);
+                CHECK((audit.mutations&expect[i])==expect[i]);
+                if(!expect[i]&&i!=14) {CHECK(audit.clean&&audit.previous_structure&&!audit.mutations);if(prior_epoch)CHECK(audit.epoch==prior_epoch);}
+                else {CHECK(!audit.clean&&audit.epoch>prior_epoch);if(i==14)CHECK(!audit.previous_structure&&!audit.mutations);}
+                prior_epoch=audit.epoch;
+            }
+            render_set_target(a,RFMT_RGBA8,d,RDEPTH_D24S8,8,8);
+            CHECK(render_fill((void *)a,8*8*4,0x123456ff,32));
+            CHECK(render_transfer((void *)a,8,8,RFMT_RGBA8,(void *)disp,8,8,RFMT_RGBA8,0,0));
+            CHECK(render_scanout(0,(void *)disp));
+            if(i!=13)CHECK(!render_scanout(1,NULL)); /* incomplete prior structure at i=14 */
+            dvr_native_present(&p,t*1000+100);
+            if(!j)j=dvr_native_test_journal();
+            DvrCmdLease lease=DVR_CMD_LEASE_INIT;
+            CHECK(!dvr_cmd_acquire(j,&lease));if(!dvr_cmd_acquire_candidate(j,&lease))_exit(1);
+            CHECK(lease.current->tick.tick==t&&!lease.previous&&!dvr_cmd_can_apply(lease.current,NULL));
+            for(uint32_t k=0;k<lease.current->event_count;k++) {
+                const DvrCmdEvent *e=&lease.current->events[k];if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+                DvrCmdObservation o;memcpy(&o,lease.current->bytes+e->offset,sizeof o);CHECK(o.kind!=DVR_CMD_OBS_CONTINUITY);
+            }
+            dvr_cmd_release(j,&lease);
+            CHECK(__atomic_load_n(&dvr_native_gap_watch,__ATOMIC_RELAXED));
+            switch(i) {
+            case 0:render_frame_end();break; /* real housekeeping is not a logical mutation */
+            case 1:CHECK(render_fill((void *)a,8*8*4,0x112233ff,32));break;
+            case 2:CHECK(render_transfer((void *)a,8,8,RFMT_RGBA8,(void *)disp,8,8,RFMT_RGBA8,0,0));break;
+            case 3:render_block_copy((void *)a,(void *)b,8*8*4);break;
+            case 4:render_display_unregister((void *)disp);render_display_register((void *)disp,8*8*4,8,8,RFMT_RGBA8);break;
+            case 5:render_set_target(b,RFMT_RGBA8,0,0,8,8);break;
+            case 6:render_set_vs_bool(31);break;
+            case 7:CHECK(render_exec_cmds(raw,8)==1);break;
+            case 8:render_texunit(0)->border[0]=9;break;
+            case 9:render_draw(0,0,3);break;
+            case 10:{FLEnv e={.enable=1};ROp f=fraglight_op(FL_ENV,&e,sizeof e);fraglight_exec(&f);break;}
+            case 11:render_set_widescreen(427);break;
+            case 12:dvr_native_present(&p,t*1000+200);break;
+            case 14:{pthread_t thread;int ok=pthread_create(&thread,NULL,native_gap_foreign_display,(void *)disp);CHECK(!ok);if(!ok)CHECK(!pthread_join(thread,NULL));break;}
+            default:break;
+            }
+        }
+        dvr_native_test_stop();CHECK(!__atomic_load_n(&dvr_native_gap_watch,__ATOMIC_RELAXED));
+        if(g_failures==failures)printf("native mutation gap: real housekeeping, fill/transfer/copy/display/target/state/raw/draw/cut/extra present/foreign mutations, incomplete scanout, diagnostic only PASS\n");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
 /* Exercise the production executor's actual marker/return/decoded upload
  * hooks, not a synthetic replacement dispatcher. The test-only closure
  * switch permits inspection of ownership, not an assertion of a full
@@ -5620,6 +5697,7 @@ static int run_suite(void) {
     test_native_command_registry();
     test_native_resource_collision();
     test_native_definition_alias();
+    test_native_mutation_gap();
     test_native_surface_outcomes();
     test_native_missing_generation();
     test_native_fractional_post_clear();
