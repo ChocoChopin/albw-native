@@ -263,9 +263,21 @@ static void clear_target(DvrStreamGl *c,Target *t,uint32_t value){
 static Target *target(DvrStreamGl *c,uint64_t key,unsigned w,unsigned h,unsigned fmt,unsigned depth,unsigned display){
     if(!key||!w||!h||w>4096||h>4096||(!depth&&fmt>RFMT_RGBA4))return NULL;
     Target *t=find_target(c,key,depth,display,0);
-    if(t&&t->tex&&t->w==w&&t->h==h&&t->fmt==fmt)return t;
+    /* display_image reuses an existing image on equal dimensions even if
+     * a later request names another format. surface_get does not. */
+    if(t&&t->tex&&t->w==w&&t->h==h&&(display||t->fmt==fmt))return t;
+    int recreated=t&&t->tex;
     uint64_t regbytes=t&&display?t->bytes:0;
-    if(t)target_drop(c,t);
+    if(t){
+        /* Native fbo_forget clears current attachment pointers when a
+         * surface changes shape, including a reshape by transfer/copy.
+         * Do not resurrect the discarded allocation at the next draw. */
+        if(recreated&&!display){
+            DvrStreamTarget *selected=depth?&c->state.depth:&c->state.color;
+            if(selected->key==key)*selected=(DvrStreamTarget){0};
+        }
+        target_drop(c,t);
+    }
     else{for(unsigned i=0;i<c->ns;i++)if(!c->targets[i].key){t=&c->targets[i];break;}if(!t){if(c->ns==c->opt.max_surfaces)return NULL;t=&c->targets[c->ns++];}}
     unsigned ph=physical_rows(c,w,h),scale=c->opt.scale;
     uint64_t gpu=(uint64_t)w*ph*scale*scale*4;
@@ -274,16 +286,22 @@ static Target *target(DvrStreamGl *c,uint64_t key,unsigned w,unsigned h,unsigned
         .bytes=regbytes?regbytes:(uint64_t)w*h*(depth?(fmt==RDEPTH_D16?2:fmt==RDEPTH_D24?3:4):color_bytes(fmt)),.gpu_bytes=(size_t)gpu};
     c->resource_bytes+=t->gpu_bytes;
     if(!new_tex(c,&t->tex,depth,fmt,w*scale,ph*scale)||(t->fbo=make_fbo(c,t->tex,depth))==0){target_drop(c,t);return NULL;}
-    uint32_t v=depth?0x00ffffffu:0x000000ffu;
-    for(unsigned i=1;!c->diagnostic&&i<=16&&i<=c->np;i++){PendingFill *p=&c->pending[(c->np-i)%16];if(key>=p->start&&key<p->end){
-        v=p->value;t->known=1;break;}}
-    /* Allocation does not establish the contents of a possible preexisting
-     * native surface. A fill before its observed target selection may have
-     * been consumed by a different native surface or a prior shape instead
-     * of entering the pending ring. Only a fill of an observed target (or
-     * a proven full overwrite) establishes diagnostic contents. */
-    if(!c->diagnostic||t->known)clear_target(c,t,v);
+    /* surface_get clears only a genuinely NEW surface, never a reshape;
+     * display_image allocates without clearing. A complete independent
+     * base must prove the registry and pending-fill lineage. Candidates
+     * cannot infer a new native surface from a first observed selection. */
+    if(!c->diagnostic&&!display&&!recreated){
+        uint32_t v=depth?0x00ffffffu:0x000000ffu;
+        for(unsigned i=1;i<=16&&i<=c->np;i++){PendingFill *p=&c->pending[(c->np-i)%16];if(key>=p->start&&key<p->end){v=p->value;break;}}
+        clear_target(c,t,v);t->known=1;
+    }
     return t;
+}
+
+static Target *selected_target(DvrStreamGl *c,const DvrStreamTarget *s,unsigned depth){
+    if(!s->key)return NULL;
+    Target *t=find_target(c,s->key,depth,0,0);
+    return t&&t->tex&&t->w==s->w&&t->h==s->h&&t->fmt==s->fmt?t:NULL;
 }
 
 static GLuint bind_targets(DvrStreamGl *c,Target *a,Target *b){
@@ -515,19 +533,36 @@ static void sampler(DvrStreamGl *c,unsigned i,const RTexUnit *u,unsigned levels)
     G(SamplerParameterf)(s,0x813B,(float)(levels-1));G(BindSampler)(i,s);
 }
 static int bind_unit(DvrStreamGl *c,unsigned i,const DvrStreamState *s,DvrStreamUVProof *proof){
-    const RTexUnit *u=&s->unit[i];if(!(s->tex_enable&(1u<<i))||!u->addr||u->type==5){bind_tex(c,i,GL_TEXTURE_2D,0);G(BindSampler)(i,0);return 1;}
+    const RTexUnit *u=&s->unit[i];
     int cube=u->type==1||u->type==4;
+    if(!(s->tex_enable&(1u<<i))||!u->addr||!u->w||!u->h||u->type==5){
+        if((s->tex_enable&(1u<<i))&&cube)return missing(c,"unproved retained cube binding",u->addr,i);
+        bind_tex(c,i,GL_TEXTURE_2D,0);G(BindSampler)(i,0);return 1;
+    }
     if(cube&&i!=0)return fail(c,"unsupported cube unit");
-    if(!cube){Target *t=find_target(c,u->addr,0,0,0);if(t&&t->tex&&t->w==u->w&&t->h==u->h){
-        if(c->diagnostic&&!t->known)return missing(c,"unknown render-to-texture contents",u->addr,i);
-        bind_tex(c,i,GL_TEXTURE_2D,t->tex);sampler(c,i,u,1);return 1;}}
+    if(!cube){
+        /* Match native bind_unit: a containing COLOR surface suppresses the
+         * depth lookup, and an exact start selects the surface irrespective
+         * of texture-unit width/height/format. No memory-texture fallback
+         * after an exact surface selection. */
+        Target *t=find_target(c,u->addr,0,0,1);
+        if(!t)t=find_target(c,u->addr,1,0,1);
+        if(t&&t->key==u->addr){
+            if(c->diagnostic&&t->depth)return missing(c,"unproved depth render-to-texture selection",u->addr,i);
+            if(!t->tex||!t->known)return missing(c,"unknown render-to-texture contents",u->addr,i);
+            if((t->depth?s->depth.key:s->color.key)==t->key)return missing(c,"unproved render-target feedback",u->addr,i);
+            bind_tex(c,i,GL_TEXTURE_2D,t->tex);sampler(c,i,u,1);return 1;
+        }
+    }
     Texture *t=NULL;for(unsigned k=0;k<c->nt;k++){Texture *q=&c->textures[k];const DvrCmdResourceBinding *b=&q->b;
         if(!q->tex||b->u.texture.base!=u->addr||b->u.texture.w!=u->w||b->u.texture.h!=u->h||b->u.texture.fmt!=u->fmt||b->u.texture.cube!=(unsigned)cube)continue;
         if(cube){int same=1;for(unsigned f=0;f<6;f++)if(b->u.texture.faces[f]!=u->cube[f])same=0;if(!same)continue;}
         if(t)return fail(c,"ambiguous texture tuple");
         t=q;}
     if(!t)return missing(c,"missing texture version",u->addr,i);
-    unsigned levels=t->b.u.texture.levels;unsigned wanted=(unsigned)u->max_level+1;if(wanted<levels)levels=wanted;
+    unsigned levels=t->b.u.texture.levels;
+    unsigned wanted=(u->min==0||u->min==3)?1u:(unsigned)u->max_level+1;
+    if(wanted<levels)levels=wanted;
     if(!levels||levels>16)return fail(c,"texture levels");
     unsigned mask=(1u<<levels)-1;
     for(unsigned f=0;f<(cube?6u:1u);f++)if((t->levels[f]&mask)!=mask){
@@ -727,14 +762,11 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     if(!count)return 1;
     if(count>INT_MAX)return fail(c,"draw count");
     if(c->diagnostic&&!draw_closure(c,s,op))return 0;
-    Target *a=s->color.key?target(c,s->color.key,s->color.w,s->color.h,s->color.fmt,0,0):NULL;
-    Target *b=s->depth.key?target(c,s->depth.key,s->depth.w,s->depth.h,s->depth.fmt,1,0):NULL;
+    Target *a=selected_target(c,&s->color,0),*b=selected_target(c,&s->depth,1);
     if((s->color.key&&!a)||(s->depth.key&&!b)||(!a&&!b))return fail(c,"draw target");
-    if(c->diagnostic){
-        if(s->frag.color_mask&&(!a||!a->known))return missing(c,"unknown color attachment contents",s->color.key,0);
-        if((s->frag.depth_test||s->frag.depth_write||s->frag.stencil_test)&&(!b||!b->known))
-            return missing(c,"unknown depth/stencil attachment contents",s->depth.key,0);
-    }
+    if(s->frag.color_mask&&(!a||!a->known))return missing(c,"unknown color attachment contents",s->color.key,0);
+    if((s->frag.depth_test||s->frag.depth_write||s->frag.stencil_test)&&(!b||!b->known))
+        return missing(c,"unknown depth/stencil attachment contents",s->depth.key,0);
     GLuint f=bind_targets(c,a,b);if(!f)return fail(c,"combined framebuffer");G(BindFramebuffer)(GL_FRAMEBUFFER,f);
     Program *p=program(c,s->program,s->variant);if(!p)return fail(c,"shader program");G(UseProgram)(p->name);
     unsigned off=ext&&s->program==RPROG_EFT?c->opt.eft_frag_mask|16u:0;
@@ -775,10 +807,14 @@ static const DvrStreamStateOps state_ops={alias,lighting_op,draw};
 static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
     DvrStreamGl *c=ctx;
     if(c->diagnostic)observe(c,op);
+    /* Allocate only the attachments explicitly selected by this original
+     * command, before updating state. A reshape may clear an old selection;
+     * the current ROP_TARGET then selects the newly created object. */
+    if(op->type==ROP_TARGET){
+        if(op->u.target.has_color&&op->u.target.color&&!target(c,op->u.target.color,op->u.target.w,op->u.target.h,op->u.target.cfmt,0,0))return fail(c,"color target");
+        if(op->u.target.has_depth&&op->u.target.depth&&!target(c,op->u.target.depth,op->u.target.w,op->u.target.h,op->u.target.dfmt,1,0))return fail(c,"depth target");
+    }
     if(!dvr_stream_state_op(&c->state,locn,op,&state_ops,c))return fail(c,"ROp state");
-    if(op->type==ROP_TARGET){const DvrStreamState *s=&c->state;
-        if(s->color.key&&!target(c,s->color.key,s->color.w,s->color.h,s->color.fmt,0,0))return fail(c,"color target");
-        if(s->depth.key&&!target(c,s->depth.key,s->depth.w,s->depth.h,s->depth.fmt,1,0))return fail(c,"depth target");}
     return 1;
 }
 static int fill(DvrStreamGl *c,uint64_t start,uint32_t size,uint32_t value,unsigned bits){
@@ -806,7 +842,7 @@ static int transfer(DvrStreamGl *c,const DvrCmdGraphicsRequest *q){
     Target *s=find_target(c,addr,0,0,1);int off=0;
     if(s&&s->key!=addr){uint64_t row=(uint64_t)s->w*color_bytes(s->fmt),d=addr-s->key;if(d%row||d/row>=s->h)s=NULL;else off=(int)(d/row);}
     if(!s)s=target(c,addr,sw,sh,q->u.transfer.sfmt,0,0);
-    if(c->diagnostic&&(!s||!s->known))return missing(c,"unknown transfer source contents",addr,0);
+    if(!s||!s->known)return missing(c,"unknown transfer source contents",addr,0);
     Target *d=find_target(c,dst,0,1,1);
     if(c->diagnostic&&!d)return missing(c,"unknown transfer destination classification",dst,0);
     Target *t=target(c,d?d->key:dst,dw,dh,q->u.transfer.dfmt,0,d!=NULL);
@@ -818,7 +854,7 @@ static int transfer(DvrStreamGl *c,const DvrCmdGraphicsRequest *q){
     if(bw>(int)s->w)bw=(int)s->w;
     if(bh>(int)s->h-off)bh=(int)s->h-off;
     int ow=bw/ax,oh=bh/ay,z=(int)c->opt.scale;
-    if(c->diagnostic&&!t->known&&(ow!=(int)t->w||oh!=(int)t->h))
+    if(!t->known&&(ow!=(int)t->w||oh!=(int)t->h))
         return missing(c,"unknown partial transfer destination contents",dst,0);
     float sy1=(float)s->h-off,sy0=sy1-bh,dy1=(float)dh,dy0=dy1-oh;
     if(!off&&s->ph!=s->h){float k=(float)s->ph/s->h;sy0*=k;sy1*=k;}
@@ -833,8 +869,9 @@ static int transfer(DvrStreamGl *c,const DvrCmdGraphicsRequest *q){
 }
 static int copy(DvrStreamGl *c,const DvrCmdGraphicsRequest *q){
     Target *s=find_target(c,q->u.copy.src,0,0,0);
-    if(c->diagnostic&&(!s||!s->known))return missing(c,"unknown block-copy source contents",q->u.copy.src,0);
+    if(c->diagnostic&&!s)return missing(c,"unknown block-copy source classification",q->u.copy.src,0);
     if(!s||q->u.copy.size<s->bytes/2)return 1;
+    if(!s->known)return missing(c,"unknown block-copy source contents",q->u.copy.src,0);
     Target *d=find_target(c,q->u.copy.dst,0,1,1);
     if(c->diagnostic&&!d)return missing(c,"unknown block-copy destination classification",q->u.copy.dst,0);
     Target *t=target(c,d?d->key:q->u.copy.dst,s->w,s->h,s->fmt,0,d!=NULL);
@@ -856,9 +893,19 @@ static int request(DvrStreamGl *c,const DvrCmdGraphicsRequest *q){
     case DVR_CMD_REQ_COPY:return copy(c,q);
     case DVR_CMD_REQ_DISPLAY_REGISTER:{
         uint64_t addr=q->u.display.addr;if(!addr||!q->u.display.bytes)return fail(c,"display register");
-        Target *t=find_target(c,addr,0,1,1);
+        uint64_t bytes=q->u.display.bytes;
+        if(bytes>UINT64_MAX-addr)return fail(c,"display range overflow");
+        Target *t=find_target(c,addr,0,1,0);
+        for(unsigned i=0;i<c->ns;i++){
+            Target *other=&c->targets[i];
+            if(other!=t&&other->key&&other->display&&addr<other->key+other->bytes&&other->key<addr+bytes)
+                return missing(c,"unproved overlapping display registration",addr,0);
+        }
+        /* Native register invalidates scanout but preserves the existing
+         * image. A later partial transfer can retain its established pixels. */
+        if(t){t->bytes=bytes;t->valid=0;return 1;}
         if(!t){for(unsigned i=0;i<c->ns;i++)if(!c->targets[i].key){t=&c->targets[i];break;}if(!t){if(c->ns==c->opt.max_surfaces)return fail(c,"display capacity");t=&c->targets[c->ns++];}}
-        target_drop(c,t);*t=(Target){.key=addr,.bytes=q->u.display.bytes,.display=1};return 1;}
+        *t=(Target){.key=addr,.bytes=bytes,.display=1};return 1;}
     case DVR_CMD_REQ_DISPLAY_UNREGISTER:{Target *t=find_target(c,q->u.display.addr,0,1,0);if(t)target_drop(c,t);return 1;}
     default:return fail(c,"unknown graphics request");
     }
@@ -878,7 +925,7 @@ static int present(DvrStreamGl *c,const DvrCmdPresent *p){
     }
     for(unsigned i=0;i<2;i++){
         Target *t=NULL;unsigned w=(i?320:c->opt.wide_rows)*c->opt.scale,h=240*c->opt.scale;
-        if(p->valid_mask&(1u<<i)){t=find_target(c,p->display[i],0,1,1);if(!t||!t->valid||!t->tex)return fail(c,"missing selected display");}
+        if(p->valid_mask&(1u<<i)){t=find_target(c,p->display[i],0,1,1);if(!t||!t->valid||!t->tex||!t->known)return fail(c,"missing selected display");}
         if(!new_tex(c,&c->staged.texture[i],0,RFMT_RGBA8,w,h))return fail(c,"output texture");
         c->staged.width[i]=w;c->staged.height[i]=h;
         G(BindFramebuffer)(GL_FRAMEBUFFER,c->scan_fbo);G(FramebufferTexture2D)(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,c->staged.texture[i],0);

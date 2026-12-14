@@ -3,6 +3,7 @@
 #include "../dvr_stream_gl.h"
 #include "../dvr_stream_semantics.h"
 #include "../dvr_command_payloads.h"
+#include "../dvr_command_source.h"
 #include "../../platform/dvr_desktop_composite.h"
 #include "../../platform/gl.h"
 #include <EGL/egl.h>
@@ -95,7 +96,9 @@ static void frame(DvrCmdJournal *j,unsigned tick,int h3d,int independent,float t
         if(h3d==2){
             rows(&ops[n++],10,3,vs+10*4);
             ops[n++]=(ROp){.type=ROP_VS_BOOL,.u.vsb.mask=1u<<9};
-            ops[n++]=(ROp){.type=ROP_TEXUNIT,.u.tex={.addr=0x800000,.w=4,.h=1,.fmt=TEXFMT_RGBA8}};
+            /* A nearest non-mip sampler reads only level zero even if the
+             * native texture cache has been requested with three levels. */
+            ops[n++]=(ROp){.type=ROP_TEXUNIT,.u.tex={.addr=0x800000,.w=4,.h=1,.fmt=TEXFMT_RGBA8,.max_level=2}};
             ops[n++]=(ROp){.type=ROP_TEXCONFIG,.u.texcfg.enable_mask=1};
             ROp tev={.type=ROP_TEV};for(unsigned k=0;k<6;k++)tev.u.tev.stage[k].src_rgb[0]=tev.u.tev.stage[k].src_a[0]=k?15:3;
             ops[n++]=tev;
@@ -132,7 +135,7 @@ static void frame(DvrCmdJournal *j,unsigned tick,int h3d,int independent,float t
                 if(h3d==2){
                     const unsigned char rgba[]={255,0,0,255,0,255,0,255,0,0,255,255,255,255,0,255};
                     resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_TEXTURE_LEVEL,.source=0x800000,
-                        .u.texture={.base=0x800000,.w=4,.h=1,.level_w=4,.level_h=1,.fmt=TEXFMT_RGBA8,.levels=1,.encoding=DVR_CMD_TEX_RGBA8}},rgba,sizeof rgba);
+                        .u.texture={.base=0x800000,.w=4,.h=1,.level_w=4,.level_h=1,.fmt=TEXFMT_RGBA8,.levels=3,.encoding=DVR_CMD_TEX_RGBA8}},rgba,sizeof rgba);
                 }
             }else resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_STREAM,.source=0x500000},xyz,sizeof xyz);
         }
@@ -254,6 +257,123 @@ static void candidate_test(void){
     dvr_stream_gl_destroy(c);assert(dvr_cmd_destroy(j));
     puts("candidate-only diagnostic: explicit complete fixture and eight first-read failures PASS");
 }
+
+/* Exercise the actual native source bridge (range ownership, marker
+ * definitions, original resource cursor, request ordering and sealing),
+ * rather than assembling a second consumer-side journal representation. */
+static unsigned source_token;
+static void source_ops(DvrCmdSource *s,const ROp *ops,unsigned n){
+    uint32_t raw[64];assert(n&&n<=32);
+    for(unsigned i=0;i<n;i++){raw[2*i]=++source_token;raw[2*i+1]=RENDER_MARK;}
+    dvr_cmd_source_raw(s,0x410000,raw,n*8);
+    for(unsigned i=0;i<n;i++){
+        dvr_cmd_source_raw_word(s,i*8,1,raw[2*i]);
+        dvr_cmd_source_marker(s,i*8,raw[2*i],raw[2*i],ops+i);
+        if(ops[i].type==ROP_DRAW){
+            static const float xyz[]={-.5f,-.5f,-.5f,.5f,-.5f,-.5f,0,.5f,-.5f};
+            DvrCmdResourceBinding b={.kind=DVR_CMD_RES_STREAM,.source=0x500000,.bytes=sizeof xyz};
+            DvrCmdJournal *j=dvr_cmd_source_journal(s);
+            DvrCmdRef ref=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,b.source,xyz,sizeof xyz);assert(ref.generation);
+            dvr_cmd_source_resource(s,&b,b.source,ref);assert(dvr_cmd_version_release(j,ref));
+        }
+    }
+    dvr_cmd_source_leave(s);
+}
+static void source_select(DvrCmdSource *s,uint64_t addr,unsigned w,unsigned h){
+    ROp op={.type=ROP_TARGET,.u.target={.color=addr,.w=w,.h=h,.cfmt=RFMT_RGBA8,.has_color=1}};
+    source_ops(s,&op,1);
+}
+static void source_fill(DvrCmdSource *s,uint64_t addr,uint32_t bytes,uint32_t value){
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_FILL,.u.fill={.start={addr},.size={bytes},.value={value},.bits={32}}};
+    dvr_cmd_source_request(s,&q);
+}
+static void source_display(DvrCmdSource *s,uint64_t addr){
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_DISPLAY_REGISTER,.u.display={.addr=addr,.bytes=240*400*4,.w=240,.h=400,.fmt=RFMT_RGBA8}};
+    dvr_cmd_source_request(s,&q);
+}
+static void source_transfer(DvrCmdSource *s,unsigned sw){
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_TRANSFER,.u.transfer={.src=0x100000,.dst=0x300000,.sw=sw,.sh=400,.dw=240,.dh=400,.sfmt=RFMT_RGBA8,.dfmt=RFMT_RGBA8}};
+    dvr_cmd_source_request(s,&q);
+}
+static void source_textured(DvrCmdSource *s,uint64_t addr,unsigned type){
+    ROp ops[]={
+        {.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}},
+        {.type=ROP_SCISSOR},
+        {.type=ROP_FRAG,.u.frag={.color_mask=15,.depth_far=1}},
+        {.type=ROP_TEXUNIT,.u.tex={.addr=addr,.w=8,.h=8,.fmt=TEXFMT_RGBA8,.type=type}},
+        {.type=ROP_TEXCONFIG,.u.texcfg.enable_mask=1},
+        {.type=ROP_TEV},
+        {.type=ROP_PROGRAM,.u.program.id=RPROG_CLIP},
+        {.type=ROP_ATTRIB,.unit=0,.u.attrib={.ptr=0x500000,.stride=12,.type=RATTR_FLOAT,.count=3}},
+        {.type=ROP_ATTRIB,.unit=1,.u.attrib.konst={1,1,1,1}},
+        {.type=ROP_ATTRIB,.unit=2,.u.attrib.konst={.5f,.5f,0,1}},
+        {.type=ROP_DRAW,.u.draw={.count=3,.prim=RPRIM_TRIANGLES}}
+    };
+    for(unsigned k=0;k<6;k++)ops[5].u.tev.stage[k].src_rgb[0]=ops[5].u.tev.stage[k].src_a[0]=k?15:3;
+    source_ops(s,ops,sizeof ops/sizeof *ops);
+}
+static void surface_dependency_test(void){
+    DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){128,65536,256,1<<20},1024);assert(s);
+    DvrCmdJournal *j=dvr_cmd_source_journal(s);
+    DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=128,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1};
+    DvrStreamGl *c=dvr_stream_gl_create(proc,&opt),*diagnostic=dvr_stream_gl_create(proc,&opt);assert(c&&diagnostic);
+    DvrCmdPresent p={.display={0x300000,0},.valid_mask=1,.clear={{0,0,0,1},{0,0,0,1}}};
+    assert(dvr_cmd_source_begin(s,(DvrCmdTick){.tick=1,.scene=1,.cut=1,.time_ns=100}));
+    source_display(s,0x300000);source_select(s,0x100000,240,400);
+    source_fill(s,0x100000,240*400*4,0xff0000ff);source_transfer(s,240);
+    source_display(s,0x300000); /* invalidates scanout, not the old image */
+    source_fill(s,0x100000,240*400*4,0x00ff00ff);source_transfer(s,120);
+    assert(dvr_cmd_source_finish(s,&p,101,1));
+    DvrStreamGlOutput first=output(c,j);
+    check(first.texture[0],200,60,0,255,0);check(first.texture[0],200,180,255,0,0);
+    /* A producer's structural completeness claim cannot restore a discarded
+     * surface allocation. Native reshape does not perform a startup clear. */
+    assert(dvr_cmd_source_begin(s,(DvrCmdTick){.tick=2,.scene=1,.cut=1,.time_ns=200}));
+    source_display(s,0x300000);source_select(s,0x100000,240,400);
+    source_fill(s,0x100000,240*400*4,0xff0000ff);
+    source_select(s,0x100000,120,400);source_select(s,0x100000,240,400);
+    source_transfer(s,240);assert(dvr_cmd_source_finish(s,&p,201,1));
+    DvrCmdLease l=DVR_CMD_LEASE_INIT;DvrStreamGlOutput rejected={0};DvrStreamWalkStats st={0};
+    assert(dvr_cmd_acquire(j,&l));
+    assert(dvr_stream_gl_endpoint(c,j,l.current,&rejected,100,&st)!=DVR_STREAM_FRAME_OK&&!rejected.fence&&!rejected.texture[0]);
+    assert(!strcmp(dvr_stream_gl_error(c),"unknown transfer source contents"));dvr_cmd_release(j,&l);
+    check(first.texture[0],200,60,0,255,0);check(first.texture[0],200,180,255,0,0);
+    /* Exact native render-to-texture selection ignores the texture-unit
+     * dimensions. The source is red, with no uploaded memory texture. */
+    assert(dvr_cmd_source_begin(s,(DvrCmdTick){.tick=3,.scene=1,.cut=1,.time_ns=300}));
+    source_display(s,0x300000);source_select(s,0x200000,4,4);
+    source_fill(s,0x200000,4*4*4,0xff0000ff);source_select(s,0x100000,240,400);
+    source_fill(s,0x100000,240*400*4,0x000000ff);source_textured(s,0x200000,0);
+    source_transfer(s,240);assert(dvr_cmd_source_finish(s,&p,301,1));
+    DvrStreamGlOutput sampled=output(c,j);
+    check(sampled.texture[0],200,120,255,0,0);check(sampled.texture[0],10,10,0,0,0);
+    /* A too-small block copy of an observed surface never reads its pixels.
+     * The diagnostic may complete, but its candidate is still inadmissible. */
+    p.valid_mask=0;
+    assert(dvr_cmd_source_begin(s,(DvrCmdTick){.tick=4,.scene=1,.cut=1,.time_ns=400}));
+    source_select(s,0x100000,240,400);
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COPY,.u.copy={.src=0x100000,.dst=0x300000,.size=32}};
+    dvr_cmd_source_request(s,&q);assert(dvr_cmd_source_finish_candidate(s,&p,401));
+    DvrStreamCandidateReport r={0};assert(dvr_cmd_acquire_candidate(j,&l));
+    assert(dvr_stream_gl_inspect_candidate(diagnostic,j,&l,100,&st,&r)==DVR_STREAM_FRAME_OK&&!r.reason&&r.presents_checked==1);
+    assert(dvr_stream_gl_endpoint(diagnostic,j,l.current,&rejected,100,&st)==DVR_STREAM_FRAME_BASE);dvr_cmd_release(j,&l);
+    /* Ambiguous feedback and a cube sampler with no new binding are reads of
+     * unproved native state. Report the actual draw cursor, never admit. */
+    for(unsigned i=0;i<2;i++){
+        unsigned tick=5+i;
+        assert(dvr_cmd_source_begin(s,(DvrCmdTick){.tick=tick,.scene=1,.cut=1,.time_ns=tick*100}));
+        source_select(s,0x100000,240,400);source_fill(s,0x100000,240*400*4,0x000000ff);
+        source_textured(s,i?0:0x100000,i?1:0);assert(dvr_cmd_source_finish_candidate(s,&p,tick*100+1));
+        assert(dvr_cmd_acquire_candidate(j,&l));
+        assert(dvr_stream_gl_inspect_candidate(diagnostic,j,&l,100,&st,&r)!=DVR_STREAM_FRAME_OK);
+        assert(r.reason&&!strcmp(r.reason,i?"unproved retained cube binding":"unproved render-target feedback"));
+        assert(r.cursor.location.at.kind==DVR_CMD_CURSOR_RAW&&r.cursor.location.at.offset==80&&r.draws_checked==0);
+        dvr_cmd_release(j,&l);
+    }
+    dvr_stream_gl_output_release(c,&sampled);dvr_stream_gl_output_release(c,&first);
+    dvr_stream_gl_destroy(diagnostic);dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));
+    puts("actual source bridge -> GL: preserved display pixels, reshape rejection, exact RTT selection, no-op copy and unknown binding cursor PASS");
+}
 int main(void){
     EGLDisplay d=eglGetDisplay(EGL_DEFAULT_DISPLAY);assert(d!=EGL_NO_DISPLAY&&eglInitialize(d,NULL,NULL)&&eglBindAPI(EGL_OPENGL_API));
     EGLint ca[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_BIT,EGL_NONE};EGLConfig cfg;EGLint n;
@@ -267,6 +387,7 @@ int main(void){
 #undef LOAD
     genfbo(1,&fbo);
     candidate_test();
+    surface_dependency_test();
     DvrCmdJournal *j=dvr_cmd_create((DvrCmdLimits){128,65536,256,1<<20});assert(j);
     DvrStreamGl *c=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=128,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);
     frame(j,1,0,1,0,0);DvrStreamGlOutput first=output(c,j);
