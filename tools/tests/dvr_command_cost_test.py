@@ -18,6 +18,14 @@ def receipt():
     lines.append("DVR_COMMAND: kind=end frame=4440 tick=722 candidates=700 lost=22 incomplete=22 requests=1000 markers=40000 peak_bytes=200000")
     return "\n".join(lines)
 
+def typed_receipt(bootstrap=False):
+    log=receipt().replace("peak_bytes=200000","peak_bytes=200000 selected_missing=12")
+    startup=(7,2048,1) if bootstrap else (0,0,0)
+    log+="\nDVR_COMMAND_RESOURCE: kind=end frame=4440 bootstrap=%d startup_uploads=%d startup_bytes=%d startup_cuts=%d copy_failures=0 missing_other=0 missing_layout=0 missing_vertex=2 missing_index=1 missing_stream=0 missing_instance=0 missing_texture=9 missing_program=0 missing_fog=0 missing_light=0" % (int(bootstrap),*startup)
+    if bootstrap:
+        log="DVR_COMMAND_BOOTSTRAP: enabled init_ns=100; persistent uploads only before range=3719-4440\nDVR_COMMAND_BOOTSTRAP: window_start uploads=7 bytes=2048 retained_bytes=1024 peak_bytes=2048 cuts=1 copy_failures=0\n"+log
+    return log
+
 class CommandCostReceipt(unittest.TestCase):
     def test_matched_off_and_on(self):
         self.assertFalse(parse("native output only","off")["failures"])
@@ -35,6 +43,24 @@ class CommandCostReceipt(unittest.TestCase):
 
     def test_off_does_not_accept_observer(self):
         self.assertIn("command_observer_unexpected_when_off",parse(receipt(),"off")["failures"])
+
+    def test_typed_plain_and_bootstrap(self):
+        self.assertFalse(parse(typed_receipt(),"on",False,True)["failures"])
+        boot=parse(typed_receipt(True),"on",True,True)
+        self.assertFalse(boot["failures"])
+        self.assertEqual(boot["resource_end"]["missing_texture"],9)
+        self.assertEqual(boot["bootstrap_start"]["retained_bytes"],1024)
+
+    def test_bootstrap_cannot_be_silent(self):
+        self.assertIn("command_bootstrap_start_unproved",parse(typed_receipt(),"on",True,True)["failures"])
+        self.assertIn("command_bootstrap_unexpected",parse(typed_receipt(True),"on",False,True)["failures"])
+        self.assertIn("command_observer_unexpected_when_off",parse(typed_receipt(True),"off")["failures"])
+
+    def test_resource_typed_sum_and_startup_lineage(self):
+        self.assertIn("command_resource_end_unproved",parse(typed_receipt().replace("missing_texture=9","missing_texture=8"),"on",False,True)["failures"])
+        self.assertIn("command_resource_end_unproved",parse(receipt(),"on",False,True)["failures"])
+        self.assertIn("command_bootstrap_start_unproved",parse(typed_receipt(True).replace("retained_bytes=1024","retained_bytes=3000"),"on",True,True)["failures"])
+        self.assertIn("command_bootstrap_start_unproved",parse(typed_receipt(True).replace("startup_uploads=7","startup_uploads=8"),"on",True,True)["failures"])
 
 if __name__=="__main__":
     unittest.main()

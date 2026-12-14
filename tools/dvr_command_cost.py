@@ -63,7 +63,7 @@ def stats(values):
     return {"n":len(v),"mean":statistics.mean(v),"p50":statistics.median(v),
             "p95":v[math.ceil(.95*len(v))-1],"p99":v[math.ceil(.99*len(v))-1],"max":v[-1]}
 
-def compare(off,on):
+def compare(off,on,bootstrap=False):
     a,x=read_cell(Path(off));b,y=read_cell(Path(on))
     require(a.get("command_cost",{}).get("mode")=="off" and b.get("command_cost",{}).get("mode")=="on","not explicit off/on cells")
     for key in ("build","save_fixture","actual","expected","scene","point","mode","view","render_options"):
@@ -74,6 +74,11 @@ def compare(off,on):
     require(all(x[f]["identity"]==y[f]["identity"] for f in x),"actual native area/input/period mismatch")
     off_cost,on_cost=a["command_cost"],b["command_cost"]
     require(not off_cost.get("live_inspect") and not on_cost.get("live_inspect"),"private inspection is not a matched cost control")
+    require(not off_cost.get("bootstrap") and not off_cost.get("bootstrap_env"),"bootstrap leaked into off cell")
+    require(bool(on_cost.get("bootstrap"))==bool(bootstrap),"explicit bootstrap mode mismatch")
+    require(on_cost.get("bootstrap_env")==("1" if bootstrap else None),"bootstrap environment mismatch")
+    if bootstrap:
+        require(on_cost.get("bootstrap_start") and (on_cost.get("resource_end") or {}).get("bootstrap")==1,"startup resource receipt missing")
     require(not off_cost["failures"] and not on_cost["failures"],"invalid observer receipt")
     require(not off_cost["observer_receipts"] and on_cost["profiles"] and on_cost["end"],"observer receipt mismatch")
     require(all(v is None for v in off_cost["observer_env"].values()),"observer controls leaked into off cell")
@@ -81,9 +86,10 @@ def compare(off,on):
     out={"build":a["build"],"repeat":a["benchmark"]["repeat"],"matched_frames":len(x),
          "off":str(off),"on":str(on),"scope":"native CPU and pad-read to swap lineage; not physical scanout or causal pixel response",
          "image_hashes_equal":{k:a["images"][k]["sha256"]==b["images"][k]["sha256"] for k in a["images"].keys()&b["images"].keys()},
-         "fps":{"off":a["benchmark"]["fps"],"on":b["benchmark"]["fps"]},
+         "fps":{"off":a["benchmark"]["fps"],"on":b["benchmark"]["fps"]},"bootstrap":bool(bootstrap),
          "observer":{"profiled_ms":stats([p["observer_ns"]/1e6 for p in on_cost["profiles"]]),
-                     "end_counters":on_cost["end"],"profiles":on_cost["profiles"]},
+                     "end_counters":on_cost["end"],"profiles":on_cost["profiles"],
+                     "bootstrap_start":on_cost.get("bootstrap_start"),"resource_end":on_cost.get("resource_end")},
          "metrics":{}}
     for name in ("frame","busy","exec","render","game","swap","pad_to_submit_ms","pad_to_swap_return_ms"):
         p=[r["values"][name] for r in x.values()];q=[y[f]["values"][name] for f in x]
@@ -92,4 +98,5 @@ def compare(off,on):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("off",type=Path);p.add_argument("on",type=Path)
-    a=p.parse_args();print(json.dumps(compare(a.off,a.on),indent=2))
+    p.add_argument("--bootstrap",action="store_true",help="explicitly compare an observer-on startup-resource cell with the off control")
+    a=p.parse_args();print(json.dumps(compare(a.off,a.on,a.bootstrap),indent=2))
