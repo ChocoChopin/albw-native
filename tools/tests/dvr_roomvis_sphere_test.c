@@ -11,6 +11,7 @@ enum { CAP=320, MODEL_COUNT=CAP+2 };
 static _Alignas(8) char manager[0xb940], models[MODEL_COUNT][0x170];
 static _Alignas(8) char skeleton[0x18], skinned_matrix[0x30];
 static int env, manager_word;
+int albw_dvr_scenery_detached_build(void) { return 0; }
 int *DAT_004cf0dc=&env, *DAT_004cf0e4=&manager_word;
 float DAT_004cf0e0=0;
 
