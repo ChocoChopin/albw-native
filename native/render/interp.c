@@ -206,6 +206,8 @@ struct DvrScenePacket {
     uint64_t scene_pair_previous;
     uint32_t scene_moving_eyes;
     InterpSync scene_fence;
+    int scene_profile;
+    uint64_t scene_resource_ns,scene_stage_ns;
 };
 typedef struct DvrScenePacket Frame;
 
@@ -1026,6 +1028,7 @@ static __attribute__((noinline)) int64_t ip_stage_put(Frame *f, uint8_t **buf, s
     if(f->scene && ((uint64_t)f->alen+f->vlen+f->ilen-*len+at+n>SCENE_PACKET_BUDGET)){
         interp_cap_fail(INTERP_FB_OVERFLOW);return -1;
     }
+    uint64_t start=f->scene_profile?ip_now_ns():0;
     if (at + n > *cap) {
         size_t c = *cap ? *cap : 1u << 20;
         while (c < at + n) c *= 2;
@@ -1035,6 +1038,7 @@ static __attribute__((noinline)) int64_t ip_stage_put(Frame *f, uint8_t **buf, s
     if (at > *len) memset(*buf + *len, 0, at - *len);
     if (n) memcpy(*buf + at, src, n);
     *len = at + n;
+    if(f->scene_profile)f->scene_stage_ns+=ip_now_ns()-start;
     return (int64_t)at;
 }
 __attribute__((noinline)) int64_t interp_cap_vtx(const void *src, size_t n) {
@@ -1144,7 +1148,10 @@ __attribute__((noinline)) void interp_cap_draw(const InterpDraw *d) {
     if(f->scene){
         /* Resolve independent resource versions while the canonical draw
            still owns its material and all resolved texture state. */
-        if(f->nnode>=SCENE_NODE_LIMIT||!render_scene_capture_resources(d,&resources)){
+        uint64_t start=f->scene_profile?ip_now_ns():0;
+        int captured=f->nnode<SCENE_NODE_LIMIT&&render_scene_capture_resources(d,&resources);
+        if(f->scene_profile)f->scene_resource_ns+=ip_now_ns()-start;
+        if(!captured){
             interp_cap_fail(INTERP_FB_MISSING_RESOURCE);return;
         }
         if(f->nnode>=f->scene_draw_cap){
@@ -1209,6 +1216,11 @@ static void ip_submission_begin_slot(uint32_t submission_id,int b,int scene) {
     f->observers=0;
     f->state = FR_BUILDING;
     f->scene=scene;
+    /* Time individual hot capture operations only on one tick per 120.
+       The ordinary capture_ms window includes native rendering, so it
+       cannot by itself identify capture overhead. */
+    f->scene_profile=scene&&submission_id%120u==0;
+    f->scene_resource_ns=f->scene_stage_ns=0;
     if(scene)f->scene_info.world_epoch=scene_epoch();
     f->submission_id = submission_id;
     f->cfg_gen = interp_cfg_gen();
@@ -1390,7 +1402,9 @@ static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, u
         f->scene_info.world_epoch=epoch;
         f->scene_info.bottom_resource=DVR_SCENE_NO_RESOURCE;
         if(!f->failed&&bottom_display&&!scene_has_bottom_transfer(f,bottom_display)){
+            uint64_t start=f->scene_profile?ip_now_ns():0;
             f->scene_info.bottom_resource=render_scene_bottom_resource(bottom_display,scene_info->tick);
+            if(f->scene_profile)f->scene_resource_ns+=ip_now_ns()-start;
             if(f->scene_info.bottom_resource==DVR_SCENE_NO_RESOURCE && scene_info->panel_bottom)
                 interp_cap_fail(INTERP_FB_MISSING_RESOURCE);
         }
@@ -1487,6 +1501,12 @@ static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, u
             dvr_capture_abort(&g_scene_slots,b);
             g_scene_skipped++;
         }
+        if(f->scene_profile)
+            fprintf(stderr,"DVR_SCENE_PROFILE: tick=%llu ok=%d native_capture_ms=%.3f resource_ms=%.3f stage_copy_ms=%.3f closure_ms=%.3f seal_ms=%.3f range_requests=%llu range_hits=%llu range_reused=%llu range_copied=%llu\n",
+                (unsigned long long)f->scene_info.tick,result,f->capture_ns/1e6,
+                f->scene_resource_ns/1e6,f->scene_stage_ns/1e6,f->closure_ns/1e6,(ip_now_ns()-t0)/1e6,
+                (unsigned long long)f->range_requests,(unsigned long long)f->range_hits,
+                (unsigned long long)f->range_reused,(unsigned long long)f->range_copied);
         /* Only the producer reclaims unpublished/unleased slots. A slot
            retired by the consumer is eligible for reclamation next tick. */
         if(g_scene_published<=2||g_scene_published%120==0||(!result&&g_scene_skipped<=8))
