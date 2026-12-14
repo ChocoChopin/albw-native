@@ -7,6 +7,7 @@ cd "$(dirname "$0")/../.."
 OUT="${1:-../build/render_test}"
 mkdir -p "$OUT"
 SRC=(platform/platform.c sdk/gr.c sdk/h3d.c sdk/light.c render/render.c render/interp.c render/spec_key.c render/prog_cache.c render/h3d.c render/fogcmd.c render/fraglight.c render/prim.c render/effects.c render/font.c render/texdecode.c
+     render/dvr_command_native.c render/dvr_command_source.c render/dvr_command_journal.c
      render/test/h3d_test.c assets/romfs.c assets/yaz0.c assets/sarc.c assets/bch.c assets/texture.c assets/png.c)
 CF=(-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing -fms-extensions)
 for m in 64 32; do

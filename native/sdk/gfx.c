@@ -91,6 +91,7 @@
 #include "../platform/pacing.h"   /* the 60 Hz master clock (vcount / wait_vblank_paced) */
 #include "../platform/perf.h"     /* perf metrics scopes (render.c has the weak defaults; main thread only) */
 #include "../render/render.h"
+#include "../render/dvr_command_native.h"
 #include "../render/interp.h"
 #include "../render/dvr_projection.h"
 #include "../render/dvr_adapt.h"
@@ -388,6 +389,22 @@ static void unlock(void) { pthread_mutex_unlock(&g_lock); }
 
 static bool on_gl_thread(void) { return SDL_GL_GetCurrentContext() != NULL; }
 
+static void command_tick_begin(void) {
+    /* No clock, area query or allocation on the ordinary disabled path. */
+    static int on;
+    int mode=__atomic_load_n(&on,__ATOMIC_RELAXED);
+    if (!mode) {
+        const char *e=getenv("ALBW_DVR_COMMAND_OBSERVE");
+        mode=e&&!strcmp(e,"1")?2:1;
+        __atomic_store_n(&on,mode,__ATOMIC_RELAXED);
+    }
+    if (mode!=2 || !on_gl_thread()) return;
+    extern long g_plat_frames __attribute__((weak));
+    if (!&g_plat_frames || !dvr_native_window(g_plat_frames)) return;
+    extern int32_t albw_perf_area_key(void) __attribute__((weak));
+    dvr_native_tick_begin(plat_ticks_ns(),albw_perf_area_key?albw_perf_area_key():-1);
+}
+
 static _Noreturn void quit_now(void) {
     gfx_log("window closed: exiting");
     fflush(NULL);
@@ -407,16 +424,23 @@ static void pump(bool force) {
 
 /* GL thread, lock NOT held (plat_end_frame sleeps for the 60 Hz pacing) */
 static void present_now(float shown[2][4], const void *const shown_mem[2]) {
+    const int observe=dvr_native_observing();
+    unsigned observed_valid=0;
     albw_perf_scope_begin(PS_SCANOUT);
     for (int s = 0; s < 2; s++) {
         plat_begin_screen(s);
-        if (render_scanout(s, shown_mem[s])) continue; /* the GL image of the display buffer */
+        if (render_scanout(s, shown_mem[s])) { if (observe) observed_valid|=1u<<s; continue; } /* the GL image of the display buffer */
         glDisable(GL_SCISSOR_TEST);
         glDepthMask(GL_TRUE);
         glClearColor(shown[s][0], shown[s][1], shown[s][2], 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     }
     albw_perf_scope_end(PS_SCANOUT);
+    if (observe) {
+        DvrCmdPresent p={.display={(uintptr_t)shown_mem[0],(uintptr_t)shown_mem[1]},.valid_mask=observed_valid};
+        memcpy(p.clear,shown,sizeof p.clear);
+        dvr_native_present(&p,plat_ticks_ns());
+    }
     /* Sparse diagnostic replay only. Do not impose a second full renderer on
        every canonical frame, and never add an XR wait to the game thread. */
     static int dvr_probe = -1;
@@ -647,6 +671,35 @@ static void texture_copy(uintptr_t src, uintptr_t dst, uint32_t size, uint32_t s
 }
 
 static void exec_request_body(CmdList *l, const Request *r);
+static void observe_request(const Request *r) {
+    DvrCmdGraphicsRequest q={0};
+    switch(r->type) {
+    case RQ_CMD3D:
+        q.kind=DVR_CMD_REQ_COMMAND; q.u.command.addr=r->u.cmd.addr; q.u.command.size=r->u.cmd.size; break;
+    case RQ_FILL:
+        q.kind=DVR_CMD_REQ_FILL;
+        for (int i=0;i<2;i++) {
+            q.u.fill.start[i]=r->u.fill.start[i]; q.u.fill.size[i]=r->u.fill.size[i];
+            q.u.fill.value[i]=r->u.fill.value[i]; q.u.fill.bits[i]=r->u.fill.bits[i];
+        }
+        break;
+    case RQ_B2L:
+        q.kind=DVR_CMD_REQ_TRANSFER;
+        q.u.transfer.src=r->u.xfer.src; q.u.transfer.dst=r->u.xfer.dst;
+        q.u.transfer.sw=r->u.xfer.sw; q.u.transfer.sh=r->u.xfer.sh;
+        q.u.transfer.dw=r->u.xfer.dw; q.u.transfer.dh=r->u.xfer.dh;
+        q.u.transfer.sfmt=r->u.xfer.sfmt; q.u.transfer.dfmt=r->u.xfer.dfmt;
+        q.u.transfer.flip=r->u.xfer.flip; q.u.transfer.aa=r->u.xfer.aa;
+        break;
+    case RQ_COPY:
+        q.kind=DVR_CMD_REQ_COPY; q.u.copy.src=r->u.copy.src; q.u.copy.dst=r->u.copy.dst;
+        q.u.copy.size=r->u.copy.size; q.u.copy.sw=r->u.copy.sw; q.u.copy.sgap=r->u.copy.sgap;
+        q.u.copy.dw=r->u.copy.dw; q.u.copy.dgap=r->u.copy.dgap;
+        break;
+    default: return; /* DMA/L2B never replay guest memory or callbacks */
+    }
+    dvr_native_request(&q);
+}
 /* perf metrics: one render exec scope per request that renders (DMA and L2B are not timed) */
 static void exec_request(CmdList *l, const Request *r) {
     if (r->type == RQ_DMA || r->type == RQ_L2B) { exec_request_body(l, r); return; }
@@ -655,6 +708,7 @@ static void exec_request(CmdList *l, const Request *r) {
     albw_perf_scope_end(PS_EXEC);
 }
 static void exec_request_body(CmdList *l, const Request *r) {
+    if (dvr_native_observing()) observe_request(r);
     switch (r->type) {
     case RQ_DMA:
         if (r->u.dma.src && r->u.dma.dst && r->u.dma.size) {
@@ -893,6 +947,13 @@ static uint8_t ctl_bits(uint32_t ctl) { return ctl & 0x200 ? 32 : ctl & 0x100 ? 
 void func_003E356C(void *start0, void *end0, uint32_t value0, uint16_t ctl0, void *start1, void *end1,
                    uint32_t value1, uint16_t ctl1) {
     lock();
+    if (dvr_native_observing()) {
+        Request r={.type=RQ_FILL,.u.fill={.start={(uintptr_t)start0,(uintptr_t)start1},
+            .size={start0&&end0>start0?(uint32_t)((uintptr_t)end0-(uintptr_t)start0):0,
+                   start1&&end1>start1?(uint32_t)((uintptr_t)end1-(uintptr_t)start1):0},
+            .value={value0,value1},.bits={ctl_bits(ctl0),ctl_bits(ctl1)}}};
+        observe_request(&r);
+    }
     if (start0 && end0 > start0) {
         fill_record((uintptr_t)start0, (uint32_t)((uintptr_t)end0 - (uintptr_t)start0), value0, ctl_bits(ctl0));
         render_fill(start0, (uint32_t)((uintptr_t)end0 - (uintptr_t)start0), value0, ctl_bits(ctl0));
@@ -911,6 +972,10 @@ void func_003E356C(void *start0, void *end0, uint32_t value0, uint16_t ctl0, voi
 void gfx_cpu_fill(uint32_t start, uint32_t size, uint32_t value, int bits) {
     if (!start || !size) return;
     lock();
+    if (dvr_native_observing()) {
+        Request r={.type=RQ_FILL,.u.fill={.start={start,0},.size={size,0},.value={value,0},.bits={(uint8_t)bits,0}}};
+        observe_request(&r);
+    }
     fill_record((uintptr_t)start, size, value, (uint8_t)bits);
     render_fill((const void *)(uintptr_t)start, size, value, bits);
     unlock();
@@ -943,6 +1008,10 @@ void func_003E3614(const void *addr, uint32_t size, uint32_t flush, uint32_t fla
 void func_003E36E0(const void *src, void *dst, uint32_t size, uint32_t sw, uint32_t sgap, uint32_t dw,
                    uint32_t dgap, uint32_t flags) {
     lock();
+    if (dvr_native_observing()) {
+        Request r={.type=RQ_COPY,.u.copy={(uintptr_t)src,(uintptr_t)dst,size,sw*16,sgap*16,dw*16,dgap*16}};
+        observe_request(&r);
+    }
     render_block_copy(src, dst, size);
     texture_copy((uintptr_t)src, (uintptr_t)dst, size, sw * 16, sgap * 16, dw * 16, dgap * 16);
     unlock();
@@ -967,6 +1036,14 @@ void func_003E3AB4(int32_t *state) { wait_vblank_paced(); }
 void func_003E3AFC(const void *src, uint32_t sw, uint32_t sh, void *dst, uint32_t dw, uint32_t dh,
                    uint32_t flags) {
     lock();
+    if (dvr_native_observing()) {
+        if (sw>UINT16_MAX || sh>UINT16_MAX || dw>UINT16_MAX || dh>UINT16_MAX) dvr_native_discontinuity();
+        else {
+            Request r={.type=RQ_B2L,.u.xfer={(uintptr_t)src,(uintptr_t)dst,sw,sh,dw,dh,
+                flags>>8&7,flags>>12&7,flags&1,flags>>24&3}};
+            observe_request(&r);
+        }
+    }
     DisplayBuffer *b = dbuf_at((uintptr_t)dst);
     if (b) frame_into(b, (uintptr_t)src, (int)(flags >> 8 & 7));
     /* flags: bit 0 vertical flip, bits 8-10 input format, 12-14 output format, 24-25 scaling */
@@ -2080,6 +2157,7 @@ static void dvr_direct_attach(void) {
     fprintf(stderr,"DVR_DIRECT: native GL ring %s\n",g_dvr_ring?"attached":"failed");
 }
 void albw_gfx_dvr_tick_begin(void){
+    command_tick_begin();
     if(!on_gl_thread())return;
     dvr_direct_attach();
     if(!g_dvr_ring)return;
@@ -2089,6 +2167,7 @@ void albw_gfx_dvr_tick_begin(void){
     }
 }
 void albw_gfx_dvr_tick_end(void){
+    if (dvr_native_observing()) dvr_native_tick_end();
     if(on_gl_thread()&&g_dvr_tick_depth)g_dvr_tick_depth--;
 }
 void albw_gfx_dvr_input_sample(void){
@@ -2445,8 +2524,8 @@ static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_t
     if(!g_dvr_ring_fault && g_dvr_poll(g_dvr_ring)<0)g_dvr_ring_fault=1;
 }
 #else
-void albw_gfx_dvr_tick_begin(void){}
-void albw_gfx_dvr_tick_end(void){}
+void albw_gfx_dvr_tick_begin(void){command_tick_begin();}
+void albw_gfx_dvr_tick_end(void){if (dvr_native_observing()) dvr_native_tick_end();}
 void albw_gfx_dvr_input_sample(void){}
 static void dvr_tick_resolved(void){}
 void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float convergence) {

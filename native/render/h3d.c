@@ -43,6 +43,7 @@
  */
 #define _GNU_SOURCE
 #include "h3d.h"
+#include "dvr_command_native.h"
 /* runtime/neighbour_terrain.c (weak: the render tests link without the runtime): 1 when the vertex
  * data at game address `a` belongs to zoom-out neighbour terrain */
 __attribute__((weak)) int albw_neighbour_draw(uint32_t a) { (void)a; return 0; }
@@ -430,10 +431,33 @@ static Blob *blob_find(uintptr_t addr) {
     }
 }
 
+/* Host-only, bounded exact registration stamps. They never enter PMEM or
+ * the save format. All changes are under the original blob registry lock.
+ * A direct-map collision loses reuse, not correctness. */
+enum { DVR_BLOB_STAMPS=16384 };
+typedef struct { uintptr_t addr; uint64_t revision; } DvrBlobStamp;
+static DvrBlobStamp *g_dvr_blob_stamps;
+static uint64_t g_dvr_blob_serial;
+static size_t dvr_blob_slot(uintptr_t addr) { return bhash(addr,DVR_BLOB_STAMPS); }
+static void dvr_blob_changed(uintptr_t addr) {
+    if (g_dvr_blob_stamps) {
+        DvrBlobStamp *s=&g_dvr_blob_stamps[dvr_blob_slot(addr)];
+        if (s->addr==addr) *s=(DvrBlobStamp){0};
+    }
+}
+static uint64_t dvr_blob_revision(uintptr_t addr) {
+    if (!g_dvr_blob_stamps) g_dvr_blob_stamps=calloc(DVR_BLOB_STAMPS,sizeof *g_dvr_blob_stamps);
+    if (!g_dvr_blob_stamps || g_dvr_blob_serial==UINT64_MAX) return 0;
+    DvrBlobStamp *s=&g_dvr_blob_stamps[dvr_blob_slot(addr)];
+    if (s->addr!=addr) *s=(DvrBlobStamp){addr,++g_dvr_blob_serial};
+    return s->revision;
+}
+
 /* The region entry is already removed. Backward-shift deletion preserves
  * each survivor's probe chain, including wraparound, without a table rebuild. */
 static void blob_erase_repair(Blob *b) {
     size_t mask = g_capblob - 1, hole = (size_t)(b - g_blob);
+    dvr_blob_changed(b->addr);
     pf(b->ops);
     --g_nblob;
     for (size_t j = (hole + 1) & mask; g_blob[j].addr; j = (j + 1) & mask) {
@@ -517,6 +541,7 @@ void h3d_blob_set(uintptr_t addr, uint32_t bytes, const ROp *ops, int n) {
         blob_region_note_span(bytes);
     }
     b->bytes = bytes;
+    dvr_blob_changed(addr);
     b->n = n;
     b->ops = n ? pc((size_t)n, sizeof *ops) : NULL;
     if (n) memcpy(b->ops, ops, sizeof *ops * (size_t)n);
@@ -546,7 +571,10 @@ int h3d_blob_set_texaddr(uintptr_t blob, const ROp *texop) {
             b->ops[i] = *texop;
             n++;
         }
-    if (changed) interp_notify_inval();   /* inside g_mx: an op retained frames may name changed */
+    if (changed) {
+        dvr_blob_changed(blob);
+        interp_notify_inval();   /* inside g_mx: an op retained frames may name changed */
+    }
     pthread_mutex_unlock(&g_mx);
     return n;
 }
@@ -584,6 +612,7 @@ static int blob_forget_linear(uintptr_t lo, uintptr_t hi) {
         if (!b->addr) continue;
         BLOB_VISIT();
         if (!h3d_span_hits(b->addr, b->bytes, lo, hi)) continue;
+        dvr_blob_changed(b->addr);
         pf(b->ops);
         *b = (Blob){0};
         --g_nblob;
@@ -667,6 +696,8 @@ size_t h3d_ss_state(void *buf, size_t n, int restore) {
         *x = (H3dSsState){g_blob, g_nblob, g_capblob, g_vtx, g_nvtx, g_capvtx, g_mat_variant, g_st};
     } else {
         g_blob = x->blob; g_nblob = x->nblob; g_capblob = x->capblob;
+        if (g_dvr_blob_stamps) memset(g_dvr_blob_stamps,0,DVR_BLOB_STAMPS*sizeof *g_dvr_blob_stamps);
+        if (dvr_native_observing()) dvr_native_discontinuity();
         blob_region_rebuild(); /* pmem bytes were restored before this call */
         g_vtx = x->vtx; g_nvtx = x->nvtx; g_capvtx = x->capvtx;
         g_mat_variant = x->mat_variant;
@@ -999,6 +1030,50 @@ static VtxShadow *vsh_get(const H3dVtx *v) {
 /* host copies only while interpolation is on (otherwise nothing is captured and nothing is kept) */
 static int shadow_on(void) { return interp_enabled(); }
 
+static DvrCmdResourceBinding dvr_index_binding(const Ibuf *b,uintptr_t layout) {
+    return (DvrCmdResourceBinding){.kind=DVR_CMD_RES_INDEX,.source=b->addr,
+        .bytes=(uint64_t)b->count<<b->u16,
+        .u.buffer={.layout=layout,.element_count=b->count,.stride=1u<<b->u16,.index_u16=b->u16}};
+}
+static DvrCmdResourceBinding dvr_vertex_binding(const H3dVtx *v,int nb,int k,uint32_t verts,size_t off) {
+    uint32_t stride=nb>1?v->bstride[k]:v->stride;
+    return (DvrCmdResourceBinding){.kind=DVR_CMD_RES_VERTEX,.source=nb>1?v->baddr[k]:v->addr,
+        .bytes=(uint64_t)verts*stride,.u.buffer={.layout=(uintptr_t)v,.buffer=k,
+        .element_count=verts,.stride=stride,.dst_offset=(uint32_t)off}};
+}
+static const void *dvr_vertex_upload(const H3dVtx *v,int nb,int k,uint32_t verts,size_t off,const void *src) {
+    if (off>UINT32_MAX) { dvr_native_unproven(); return src; }
+    DvrCmdResourceBinding b=dvr_vertex_binding(v,nb,k,verts,off);
+    return dvr_native_cache_upload(&b,src,(uintptr_t)v,v->vbo,0);
+}
+static void dvr_selected_geometry(const H3dVtx *v,const Ibuf *ib) {
+    /* ib is the actual selected Ibuf, including index_addr's relocation
+     * fallback. Never try to reconstruct it from a PICA index word. */
+    DvrCmdResourceBinding index=dvr_index_binding(ib,(uintptr_t)v);
+    dvr_native_select_resource(&index,(uintptr_t)ib,0);
+    int nb=h3d_vtx_ext(v)&&v->nbuffers>1?(v->nbuffers<H3D_MAX_VBUF?v->nbuffers:H3D_MAX_VBUF):1;
+    size_t off=0;
+    for (int k=0;k<nb;k++) {
+        if (off>UINT32_MAX) { dvr_native_unproven(); return; }
+        DvrCmdResourceBinding b=dvr_vertex_binding(v,nb,k,v->verts,off);
+        if (!b.source || !b.bytes) { dvr_native_unproven(); return; }
+        dvr_native_select_resource(&b,(uintptr_t)v,v->vbo);
+        off+=(size_t)b.bytes;
+    }
+}
+static void dvr_layout_selected(const H3dVtx *v) {
+    if (!v || v->nattr>12) { dvr_native_unproven(); return; }
+    DvrCmdH3dLayout l={.base=v->base,.addr=v->addr,.stride=v->stride,.nattr=v->nattr,.nbuffers=1};
+    memcpy(l.attr,v->attr,v->nattr*sizeof v->attr[0]);
+    if (h3d_vtx_ext(v)) {
+        l.nbuffers=v->nbuffers; l.dynamic=v->dynamic;
+        memcpy(l.baddr,v->baddr,sizeof l.baddr); memcpy(l.bstride,v->bstride,sizeof l.bstride);
+    } else { l.baddr[0]=v->addr; l.bstride[0]=v->stride; }
+    DvrCmdResourceBinding b={.kind=DVR_CMD_RES_H3D_LAYOUT,.source=(uintptr_t)v,.bytes=sizeof l};
+    (void)dvr_native_cache_upload(&b,&l,(uintptr_t)v,0,1);
+    dvr_native_select_resource(&b,(uintptr_t)v,0);
+}
+
 static void ibuf_upload(Ibuf *b) {
     const uint8_t *src = (const uint8_t *)b->addr;
     size_t n = (size_t)b->count << b->u16;
@@ -1008,6 +1083,13 @@ static void ibuf_upload(Ibuf *b) {
         if (!b->shadow) abort();
         memcpy(b->shadow, src, n);
         src = b->shadow;
+    }
+    if (dvr_native_observing()) {
+        DvrCmdResourceBinding binding=dvr_index_binding(b,0);
+        /* Ibuf is a stable host object, not a PMEM or GL name. State
+         * restore withdraws all resource ownership before reuse. Both
+         * extrema and GL receive this exact immutable upload source. */
+        src=dvr_native_cache_upload(&binding,src,(uintptr_t)b,0,0);
     }
     /* Extrema describe the exact copied bytes passed to GL, not a separate
        scan of mutable guest memory before the snapshot. */
@@ -1020,7 +1102,7 @@ static void ibuf_upload(Ibuf *b) {
     b->min_index=mn;b->max_index=mx;
     int fresh = !b->ibo;
     if (fresh) glGenBuffers(1, &b->ibo);
-    if (!b->ibo) return;   /* no name: never specify through whatever is bound (dirty: asked for again) */
+    if (!b->ibo) { if(dvr_native_observing())dvr_native_unproven(); return; }   /* no name: never specify through whatever is bound (dirty: asked for again) */
     /* specified through GL_COPY_WRITE_BUFFER: GL_ELEMENT_ARRAY_BUFFER is VAO state, and binding / specifying it
        with VAO 0 is an error on desktop GL 3.3 core (draw() binds it inside the layout's VAO). GL_COPY_WRITE_BUFFER
        is not VAO state: the bound VAO is left alone, so render.c's VAO shadow stays true on every return here (a
@@ -1034,6 +1116,7 @@ static void ibuf_upload(Ibuf *b) {
         if ((GLuint)cur != b->ibo) {
             glDeleteBuffers(1, &b->ibo);
             b->ibo = 0;
+            if(dvr_native_observing())dvr_native_unproven();
             return;
         }
     }
@@ -1094,17 +1177,24 @@ static int vtx_upload(H3dVtx *v, uint32_t verts) {
         }
     }
     if (sh) {
+        if (dvr_native_observing()) for (int k=0;k<nb;k++)
+            (void)dvr_vertex_upload(v,nb,k,verts,off[k],sh->bytes+off[k]);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)total, sh->bytes, dyn ? GL_STREAM_DRAW : GL_STATIC_DRAW);
         sh->generation=dvr_replay_range_next_generation(&g_upload_generation);
     } else if (nb == 1) {
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)total, (const void *)(uintptr_t)v->addr,
+        const void *src=(const void *)(uintptr_t)v->addr;
+        if (dvr_native_observing()) src=dvr_vertex_upload(v,nb,0,verts,0,src);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)total, src,
                      dyn ? GL_STREAM_DRAW : GL_STATIC_DRAW);
     } else {
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)total, NULL, dyn ? GL_STREAM_DRAW : GL_STATIC_DRAW);
         for (int k = 0; k < nb; k++)
-            if (v->baddr[k] && v->bstride[k])
+            if (v->baddr[k] && v->bstride[k]) {
+                const void *src=(const void *)(uintptr_t)v->baddr[k];
+                if (dvr_native_observing()) src=dvr_vertex_upload(v,nb,k,verts,off[k],src);
                 glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)off[k], (GLsizeiptr)verts * v->bstride[k],
-                                (const void *)(uintptr_t)v->baddr[k]);
+                                src);
+            } else if (dvr_native_observing()) dvr_native_unproven();
     }
     for (GLuint r = 0; r < 12; r++) pDisableVertexAttribArray(r);
     for (int i = 0; i < v->nattr; i++) {
@@ -1632,6 +1722,7 @@ static void draw(const ROp *op) {
     if ((v->dirty || dyn || v->verts < ib->max_index + 1 || (need_sh && !vsh_find(v))) &&
         !vtx_upload(v, v->verts > ib->max_index + 1 && !v->dirty && !dyn ? v->verts : ib->max_index + 1)) {
         pthread_mutex_unlock(&g_mx); g_st.dropped++; return; }   /* no vertex buffer / VAO (vtx_upload) */
+    if (dvr_native_observing()) dvr_selected_geometry(v,ib);
     /* the model's own program: the material's DefaultShader variant, unless a shader bind of an
        h3d program (ROP_PROGRAM with a registered DVLE) selected one since */
     /* flag 2: a draw of a live-translated block (nw::eft, sdk/h3d.c h3d_translate_live) keeps the
@@ -2035,6 +2126,7 @@ static void ext_op(const ROp *op) {
     switch (op->u.ext.kind) {
     case H3D_VTX:
         g_cur = (H3dVtx *)op->u.ext.ptr;
+        if (dvr_native_observing()) dvr_layout_selected(g_cur);
         g_cur_dvr_foliage = g_cur && (op->flags & H3D_VTX_DVR_FOLIAGE);
         { /* debug: ALBW_H3D_VTXTRACE=1: each vertex layout once (buffers, attributes, constants) */
             static int vt = -1;
@@ -2108,7 +2200,11 @@ static int ext_call(uintptr_t addr, uint32_t size) {
             ROp *tops = NULL;
             int tn = h3d_translate_call ? h3d_translate_call((uint32_t)addr, size, &tops) : 0;
             if (tn > 0) {
-                for (int i = 0; i < tn; i++) render_exec_op(&tops[i]);
+                if (dvr_native_observing()) {
+                    dvr_native_blob_enter(addr,tops,(uint32_t)tn,0);
+                    for (int i=0;i<tn;i++) { dvr_native_blob_op((uint32_t)i); render_exec_op(&tops[i]); }
+                    dvr_native_blob_leave();
+                } else for (int i=0;i<tn;i++) render_exec_op(&tops[i]);
                 free(tops);
                 return 1;
             }
@@ -2121,12 +2217,19 @@ static int ext_call(uintptr_t addr, uint32_t size) {
         return 0;
     }
     int n = b->n;
+    const int observe=dvr_native_observing();
+    uint64_t revision=0;
+    if(observe) { uint64_t p=dvr_native_profile_begin(); revision=dvr_blob_revision(addr); dvr_native_profile_end(p); }
     ROp stack_ops[64];
     ROp *ops = n <= 64 ? stack_ops : xrealloc(NULL, sizeof *ops * (size_t)n); /* the table may change while running */
     if (n) memcpy(ops, b->ops, sizeof *ops * (size_t)n);
     pthread_mutex_unlock(&g_mx);
     g_st.blob_calls++;
-    for (int i = 0; i < n; i++) render_exec_op(&ops[i]);
+    if (observe) {
+        dvr_native_blob_enter(addr,ops,(uint32_t)n,revision);
+        for (int i=0;i<n;i++) { dvr_native_blob_op((uint32_t)i); render_exec_op(&ops[i]); }
+        dvr_native_blob_leave();
+    } else for (int i=0;i<n;i++) render_exec_op(&ops[i]);
     if (ops != stack_ops) free(ops);
     (void)size;
     return 1;

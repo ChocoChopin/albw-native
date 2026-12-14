@@ -8,7 +8,7 @@
  * after it succeeds. Index ABA is harmless for precisely that reason. */
 _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0), "32-bit atomic required");
 enum { P_MASK=7, P_SHIFT=3, R_SHIFT=6, R_MASK=3, L_SHIFT=16,
-       L_MASK=3, GAP=1u<<18, CUT=1u<<19, MAX_PUBLISH_TRIES=3 };
+       L_MASK=3, GAP=1u<<18, CUT=1u<<19, CANDIDATE=1u<<20, MAX_PUBLISH_TRIES=3 };
 _Static_assert(R_SHIFT + 2*DVR_CMD_FRAME_SLOTS == L_SHIFT, "slot encoding");
 _Static_assert((unsigned)DVR_CMD_MAX_LEASES <= R_MASK && (unsigned)DVR_CMD_MAX_LEASES <= L_MASK,
                "reader encoding");
@@ -91,6 +91,7 @@ static void reclaim(DvrCmdJournal *j,unsigned i) {
     }
     f->frame.tick=(DvrCmdTick){0};
     f->frame.seal_ns=0;
+    f->frame.flags=0;
     f->frame.event_count=f->frame.byte_count=0;
     ++j->stats.reclaimed_frames;
 }
@@ -222,7 +223,7 @@ int dvr_cmd_begin(DvrCmdJournal *j,DvrCmdTick tick) {
         }
     }
     s=load_state(j);
-    if (tick.base_tick && ((s&(CUT|GAP)) || !current(s) ||
+    if (tick.base_tick && ((s&(CUT|GAP|CANDIDATE)) || !current(s) ||
         slot(j,current(s))->frame.tick.tick!=tick.base_tick)) {
         mark_loss(j); return 0;
     }
@@ -309,6 +310,14 @@ int dvr_cmd_append(DvrCmdJournal *j,DvrCmdLocation location,const void *bytes,
     frame->byte_count+=size; j->stats.range_bytes_copied+=size;
     return 1;
 }
+const void *dvr_cmd_build_last_bytes(DvrCmdJournal *j,uint32_t *size) {
+    if (!j->building || j->poisoned) return NULL;
+    FrameSlot *f=slot(j,j->building);
+    const DvrCmdEvent *e=last_event(f);
+    if (!e) return NULL;
+    if (size) *size=e->size;
+    return f->bytes+e->offset;
+}
 
 void dvr_cmd_abort(DvrCmdJournal *j) {
     if (!j->building) return;
@@ -319,39 +328,46 @@ void dvr_cmd_cut(DvrCmdJournal *j) {
     __atomic_fetch_or(&j->state,CUT|GAP,__ATOMIC_ACQ_REL);
     if (j->building) dvr_cmd_abort(j);
 }
-int dvr_cmd_commit(DvrCmdJournal *j,uint64_t seal_ns) {
+static int commit(DvrCmdJournal *j,uint64_t seal_ns,int candidate) {
     if (!j->building) return 0;
     FrameSlot *f=slot(j,j->building);
-    if (j->poisoned || seal_ns<f->frame.tick.time_ns || return_units(f,last_event(f))) {
+    if (j->poisoned || seal_ns<f->frame.tick.time_ns || return_units(f,last_event(f)) ||
+        (candidate&&f->frame.tick.base_tick)) {
         dvr_cmd_abort(j); return 0;
     }
     unsigned i=j->building;
     slot(j,i)->frame.seal_ns=seal_ns;
+    f->frame.flags=candidate?DVR_CMD_FRAME_CANDIDATE:0;
     uint32_t s=load_state(j);
     for (unsigned n=0;n<MAX_PUBLISH_TRIES;n++) {
         unsigned prev=0;
-        if (!(s&(CUT|GAP)) && current(s) &&
+        if (!candidate && !(s&(CUT|GAP|CANDIDATE)) && current(s) &&
             adjacent(slot(j,current(s))->frame.tick,slot(j,i)->frame.tick)) prev=current(s);
-        uint32_t next=(s&~(P_MASK|(P_MASK<<P_SHIFT)|CUT|GAP))|i|(prev<<P_SHIFT);
+        uint32_t next=(s&~(P_MASK|(P_MASK<<P_SHIFT)|CUT|GAP|CANDIDATE))|i|(prev<<P_SHIFT)|
+            (candidate?CANDIDATE:0);
         if (__atomic_compare_exchange_n(&j->state,&s,next,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
-            j->building=0; ++j->stats.published; return 1;
+            j->building=0; if(candidate)++j->stats.candidates;else ++j->stats.published; return 1;
         }
     }
     dvr_cmd_abort(j); return 0;
 }
+int dvr_cmd_commit(DvrCmdJournal *j,uint64_t seal_ns) { return commit(j,seal_ns,0); }
+int dvr_cmd_commit_candidate(DvrCmdJournal *j,uint64_t seal_ns) { return commit(j,seal_ns,1); }
 DvrCmdStats dvr_cmd_stats(const DvrCmdJournal *j) { return j->stats; }
 
-int dvr_cmd_acquire(DvrCmdJournal *j,DvrCmdLease *l) {
+static int acquire(DvrCmdJournal *j,DvrCmdLease *l,int candidate) {
     if (!l || l->current) return 0;
     uint32_t s=load_state(j);
-    unsigned c=current(s),p=s&GAP?0:previous(s);
-    if ((s&CUT) || !c || leases(s)>=DVR_CMD_MAX_LEASES) return 0;
+    unsigned c=current(s),p=(s&(GAP|CANDIDATE))?0:previous(s);
+    if ((s&CUT) || !!(s&CANDIDATE)!=candidate || !c || leases(s)>=DVR_CMD_MAX_LEASES) return 0;
     uint32_t next=s+reader_unit(c)+(p?reader_unit(p):0)+(1u<<L_SHIFT);
     if (!__atomic_compare_exchange_n(&j->state,&s,next,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 0;
     *l=(DvrCmdLease){.current=&slot(j,c)->frame,.previous=p?&slot(j,p)->frame:NULL,
                      .held_after_loss=(s&GAP)!=0,.current_slot=(uint8_t)c,.previous_slot=(uint8_t)p};
     return 1;
 }
+int dvr_cmd_acquire(DvrCmdJournal *j,DvrCmdLease *l) { return acquire(j,l,0); }
+int dvr_cmd_acquire_candidate(DvrCmdJournal *j,DvrCmdLease *l) { return acquire(j,l,1); }
 void dvr_cmd_release(DvrCmdJournal *j,DvrCmdLease *l) {
     if (!l || !l->current) return;
     unsigned c=l->current_slot,p=l->previous_slot;
@@ -392,6 +408,6 @@ int dvr_cmd_return_value(const DvrCmdJournal *j,const DvrCmdFrame *f,
     return 1;
 }
 int dvr_cmd_can_apply(const DvrCmdFrame *frame,const DvrCmdTick *applied) {
-    return frame && (!frame->tick.base_tick || (applied &&
+    return frame && !frame->flags && (!frame->tick.base_tick || (applied &&
         same_epoch(frame->tick,*applied) && frame->tick.base_tick==applied->tick));
 }

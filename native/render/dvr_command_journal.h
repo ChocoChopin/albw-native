@@ -89,10 +89,12 @@ typedef struct {
 typedef struct {
     DvrCmdTick tick;
     uint64_t seal_ns; /* actual source seal in the tick's clock domain */
+    uint32_t flags; /* DVR_CMD_FRAME_CANDIDATE is never display-ready */
     uint32_t event_count, byte_count;
     const DvrCmdEvent *events;
     const uint8_t *bytes;
 } DvrCmdFrame;
+enum { DVR_CMD_FRAME_CANDIDATE=1u };
 
 typedef struct {
     const DvrCmdFrame *previous, *current;
@@ -106,6 +108,7 @@ typedef struct {
 typedef struct {
     uint64_t published, lost, range_bytes_copied;
     uint64_t version_bytes_copied, version_bytes_adopted, reclaimed_frames;
+    uint64_t candidates; /* never counted as complete publications */
     size_t live_version_bytes, peak_version_bytes;
     uint32_t live_versions, peak_versions;
 } DvrCmdStats;
@@ -143,7 +146,14 @@ void dvr_cmd_collect(DvrCmdJournal *j);
 int dvr_cmd_begin(DvrCmdJournal *j, DvrCmdTick tick);
 int dvr_cmd_append(DvrCmdJournal *j, DvrCmdLocation location,
                    const void *bytes, uint32_t size, DvrCmdRef version);
+/* Producer only. The last inline event's retained bytes remain immutable
+ * throughout this build, including after subsequent appends. */
+const void *dvr_cmd_build_last_bytes(DvrCmdJournal *j, uint32_t *size);
 int dvr_cmd_commit(DvrCmdJournal *j, uint64_t seal_ns);
+/* Structurally valid source observation with unproved dependency/state
+ * completeness. Only base_tick=0; this is NOT a complete independent base.
+ * Normal acquire/apply refuse it. No pair or display admission. */
+int dvr_cmd_commit_candidate(DvrCmdJournal *j,uint64_t seal_ns);
 void dvr_cmd_abort(DvrCmdJournal *j);
 /* Explicit discontinuity: immediately prevents new leases of old scene;
  * existing leases remain valid. Next publication must be independent. */
@@ -154,6 +164,7 @@ DvrCmdStats dvr_cmd_stats(const DvrCmdJournal *j); /* producer only */
  * coherent. Try-once acquire may fail during contention. Keep each lease
  * unique and release after final CPU/GPU use. No pointer may outlive lease. */
 int dvr_cmd_acquire(DvrCmdJournal *j, DvrCmdLease *lease);
+int dvr_cmd_acquire_candidate(DvrCmdJournal *j,DvrCmdLease *lease);
 void dvr_cmd_release(DvrCmdJournal *j, DvrCmdLease *lease);
 const DvrCmdVersion *dvr_cmd_event_version(const DvrCmdJournal *j,
                                            const DvrCmdEvent *event);

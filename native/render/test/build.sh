@@ -19,22 +19,24 @@ PSRC=(platform/platform.c sdk/gr.c sdk/prim.c render/render.c render/interp.c re
 ESRC=(platform/platform.c render/render.c render/interp.c render/spec_key.c render/prog_cache.c render/fraglight.c render/prim.c render/effects.c render/font.c
       render/texdecode.c assets/png.c render/test/eft_test.c)
 CF=(-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing -fms-extensions)
+DVR_SRC=(render/dvr_command_native.c render/dvr_command_source.c render/dvr_command_journal.c)
 # interp_sandbox_test runs platform.c's production gl_get_program_binary (its GL error bracket)
 sed -n '/ALBW_PROGBIN_BLOCK_BEGIN/,/ALBW_PROGBIN_BLOCK_END/p' platform/platform.c > "$OUT/progbin_block.inc"
 for m in 64 32; do
     PC=""; [[ $m == 32 ]] && PC=/usr/lib32/pkgconfig
-    clang -m$m "${CF[@]}" $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) "${SRC[@]}" \
+    clang -m$m "${CF[@]}" $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) "${SRC[@]}" "${DVR_SRC[@]}" \
         $(PKG_CONFIG_PATH=$PC pkg-config --libs sdl3) -lm -lpthread -no-pie -o "$OUT/render_test$m"
-    clang -m$m "${CF[@]}" $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) "${FSRC[@]}" \
+    clang -m$m "${CF[@]}" $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) "${FSRC[@]}" "${DVR_SRC[@]}" \
         $(PKG_CONFIG_PATH=$PC pkg-config --libs sdl3) -lm -lpthread -no-pie -o "$OUT/font_test$m"
-    clang -m$m "${CF[@]}" $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) "${PSRC[@]}" \
+    clang -m$m "${CF[@]}" $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) "${PSRC[@]}" "${DVR_SRC[@]}" \
         $(PKG_CONFIG_PATH=$PC pkg-config --libs sdl3) -lm -lpthread -no-pie -o "$OUT/prim_test$m"
-    clang -m$m "${CF[@]}" $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) "${ESRC[@]}" \
+    clang -m$m "${CF[@]}" $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) "${ESRC[@]}" "${DVR_SRC[@]}" \
         $(PKG_CONFIG_PATH=$PC pkg-config --libs sdl3) -lm -lpthread -no-pie -o "$OUT/eft_test$m"
     clang -m$m -std=c11 -O2 -g -Wall -Wextra -Werror render/spec_key.c render/test/spec_key_test.c -lm -o "$OUT/spec_key_test$m"
     clang -m$m -std=c11 -O2 -g -Wall -Wextra -Werror render/prog_cache.c render/test/prog_cache_test.c -o "$OUT/prog_cache_test$m"
     clang -m$m -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing -fms-extensions -Iinclude -I"$OUT" -DALBW_TEST_HOOKS \
         $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) render/render.c render/interp.c render/spec_key.c render/prog_cache.c \
+        "${DVR_SRC[@]}" \
         render/fraglight.c render/prim.c render/effects.c render/font.c render/texdecode.c render/h3d.c render/test/interp_sandbox_test.c \
         -lm -lpthread -o "$OUT/interp_sandbox_test$m"
 done
