@@ -5625,11 +5625,19 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
 #define POOL_GC_EVERY 60u   /* frames between two collections above POOL_GC_HIGH */
 
 typedef struct {
-    ROp op;
-    uint64_t hash;
+    /* Hot lookup metadata precedes the op, rather than fetching its tail
+     * before touching its header. key is the full checked marker when live;
+     * a dead slot keeps only its next generation (zero slot bits). Neither
+     * this layout nor key is part of the serialized POOL format. */
+    uint32_t key;
     uint32_t last_frame;
-    uint8_t gen, live, pinned;
+    uint64_t hash;
+    uint8_t pinned;
+    ROp op;
 } PoolEnt;
+
+static bool pool_live(const PoolEnt *p) { return (p->key & 0xFFFFFu) != 0; }
+static uint8_t pool_generation(const PoolEnt *p) { return (uint8_t)(p->key >> 20); }
 
 static PoolEnt *g_pool;
 static uint32_t g_npool, g_cappool, g_live;
@@ -5688,7 +5696,7 @@ static void htab_rebuild(uint32_t cap) {
     g_htab = calloc(cap, sizeof *g_htab);
     if (!g_htab) abort();
     for (uint32_t s = 0; s < g_npool; s++) {
-        if (!g_pool[s].live) continue;
+        if (!pool_live(&g_pool[s])) continue;
         uint32_t h = (uint32_t)g_pool[s].hash & (cap - 1);
         while (g_htab[h]) h = (h + 1) & (cap - 1);
         g_htab[h] = s + 1;
@@ -5723,7 +5731,7 @@ static __attribute__((noinline)) void tex_prewarm(void) {
         if (scanned > g_npool) scanned = 0;   /* pool reset (state load) */
         for (; scanned < g_npool; scanned++) {
             const PoolEnt *pe = &g_pool[scanned];
-            if (pe->live && pe->op.type == ROP_TEXUNIT) tex_prewarm_queue(&pe->op.u.tex);
+            if (pool_live(pe) && pe->op.type == ROP_TEXUNIT) tex_prewarm_queue(&pe->op.u.tex);
         }
     }
     if (g_texq_next >= g_ntexq) { g_ntexq = g_texq_next = 0; return; }
@@ -5824,10 +5832,10 @@ static uint32_t pool_put(const ROp *op, int pinned) {
             uint32_t e = g_htab[i];
             if (!e) break;
             PoolEnt *p = &g_pool[e - 1];
-            if (p->live && p->hash == h && !memcmp(&p->op, op, op_len(op))) {
+            if (pool_live(p) && p->hash == h && !memcmp(&p->op, op, op_len(op))) {
                 p->last_frame = R.frame;
                 if (pinned) p->pinned = 1;
-                return token_of(e - 1, p->gen);
+                return p->key;
             }
         }
     }
@@ -5844,13 +5852,13 @@ static uint32_t pool_put(const ROp *op, int pinned) {
             g_pool = xrealloc(g_pool, g_cappool * sizeof *g_pool);
         }
         slot = g_npool++;
-        g_pool[slot].gen = 0;
+        g_pool[slot].key = 0;
     }
     PoolEnt *p = &g_pool[slot];
     p->op = *op;
     p->hash = h;
     p->last_frame = R.frame;
-    p->live = 1;
+    p->key = token_of(slot, pool_generation(p));
     p->pinned = (uint8_t)(pinned != 0);
     g_live++;
     if (!g_htab || g_live * 2 > g_hcap) {
@@ -5861,16 +5869,28 @@ static uint32_t pool_put(const ROp *op, int pinned) {
         g_htab[i] = slot + 1;
     }
     R.st.ops_pooled = g_live;
-    return token_of(slot, p->gen);
+    return p->key;
 }
 
+#ifdef ALBW_TEST_HOOKS
+static uint64_t g_pool_lookup_age_writes;
+#endif
 static const ROp *pool_get(uint32_t token) {
     uint32_t slot = (token & 0xFFFFF) - 1;
-    uint8_t gen = (uint8_t)(token >> 20);
-    if ((token & 0xFFFFF) == 0 || slot >= g_npool || token_of(slot, gen) != token) return NULL;
+    /* Zero slot bits underflow and fail this bound. The stored key proves
+     * liveness, slot, generation and checksum together, including stale or
+     * corrupt tokens. It is rebuilt at every allocation/import. */
+    if (slot >= g_npool) return NULL;
     PoolEnt *p = &g_pool[slot];
-    if (!p->live || p->gen != gen) return NULL;
-    p->last_frame = R.frame;
+    if (p->key != token) return NULL;
+    /* Pinned entries never age out; repeated hits in this frame cannot
+     * extend the expiry. Avoid dirtying the pool on those reads. */
+    if (!p->pinned && p->last_frame != R.frame) {
+        p->last_frame = R.frame;
+#ifdef ALBW_TEST_HOOKS
+        ++g_pool_lookup_age_writes;
+#endif
+    }
     return &p->op;
 }
 
@@ -5887,9 +5907,7 @@ int dvr_tree_marker_texture_snapshot(uintptr_t addr, uint32_t words, unsigned un
     for(uint32_t i=0;i+1<words;i++){
         if(w[i+1]!=RENDER_MARK)continue;
         uint32_t token=w[i],slot=(token&0xFFFFF)-1;
-        uint8_t gen=(uint8_t)(token>>20);
-        if(!(token&0xFFFFF)||slot>=g_npool||token_of(slot,gen)!=token||
-           !g_pool[slot].live||g_pool[slot].gen!=gen){count=-1;break;}
+        if(slot>=g_npool||g_pool[slot].key!=token){count=-1;break;}
         const ROp *op=&g_pool[slot].op;
         if(op->type==ROP_CALL){count=-1;break;}
         if(op->type==ROP_TEXUNIT&&op->unit==unit){
@@ -5919,6 +5937,27 @@ static uint32_t *rec(uint32_t *p, const ROp *op, int pinned) {
 
 uint32_t *render_rec(uint32_t *p, const ROp *op) { return rec(p, op, 0); }
 uint32_t *render_rec_pinned(uint32_t *p, const ROp *op) { return rec(p, op, 1); }
+
+/* Called under the renderer lock; the frame-end high-water/cadence gate
+ * remains unchanged. Keep the exact retirement order and generation wrap. */
+static uint32_t pool_collect_expired(void) {
+    uint32_t freed = 0;
+    for (uint32_t s = 0; s < g_npool; s++) {
+        PoolEnt *p = &g_pool[s];
+        /* Render-target / viewport / scissor binds can be copied from old
+         * lists long after recording (BOOT_LOG 160o); always retain them. */
+        if (pool_live(p) && !p->pinned && R.frame - p->last_frame > POOL_GC_AGE &&
+            p->op.type != ROP_TARGET && p->op.type != ROP_VIEWPORT && p->op.type != ROP_SCISSOR) {
+            p->key = (uint32_t)(uint8_t)(pool_generation(p) + 1u) << 20;
+            g_live--;
+            VEC_PUSH(g_free, g_nfree, g_capfree);
+            g_free[g_nfree++] = s;
+            freed++;
+        }
+    }
+    if (freed) htab_rebuild(g_hcap);
+    return freed;
+}
 
 static void raw_flush(void);
 void albw_view_refresh(void) __attribute__((weak));      /* gameplay/view_projection.c */
@@ -5991,25 +6030,7 @@ void render_frame_end(void) {
     if (gc_last > R.frame) gc_last = 0;
     if (g_live > POOL_GC_HIGH && (gc_last == 0 || R.frame - gc_last >= POOL_GC_EVERY)) {
         gc_last = R.frame ? R.frame : 1;
-        uint32_t freed = 0;
-        for (uint32_t s = 0; s < g_npool; s++) {
-            PoolEnt *p = &g_pool[s];
-            /* render-target / viewport / scissor binds are kept: the game records them once into
-             * lists it copies later (renderer +0x16C: "bind the main buffer", copied by 0054D264
-             * after every render-to-texture pass, possibly minutes after boot). Freed, the marker
-             * went stale and the frame stayed on the 128x128 texture: black screen after the
-             * Sanctuary cutscene (BOOT_LOG 160o). Few distinct ops (deduplicated). */
-            if (p->live && !p->pinned && R.frame - p->last_frame > POOL_GC_AGE &&
-                p->op.type != ROP_TARGET && p->op.type != ROP_VIEWPORT && p->op.type != ROP_SCISSOR) {
-                p->live = 0;
-                p->gen++;
-                g_live--;
-                VEC_PUSH(g_free, g_nfree, g_capfree);
-                g_free[g_nfree++] = s;
-                freed++;
-            }
-        }
-        if (freed) htab_rebuild(g_hcap);   /* only removals need the rebuild (open addressing) */
+        uint32_t freed = pool_collect_expired();
         gc_freed = freed;
         if (g_trace) rlog("op pool: freed %u, %u live", freed, g_live);
     }
@@ -6041,14 +6062,14 @@ void render_frame_end(void) {
 size_t render_pool_export(void **out) {
     lock();
     size_t n = 8;
-    for (uint32_t s = 0; s < g_npool; s++) n += 4 + (g_pool[s].live ? op_len(&g_pool[s].op) : 0);
+    for (uint32_t s = 0; s < g_npool; s++) n += 4 + (pool_live(&g_pool[s]) ? op_len(&g_pool[s].op) : 0);
     uint8_t *b = malloc(n), *q = b;
     if (b) {
         memcpy(q, "POOL", 4); memcpy(q + 4, &g_npool, 4); q += 8;
         for (uint32_t s = 0; s < g_npool; s++) {
             const PoolEnt *p = &g_pool[s];
-            uint16_t len = p->live ? (uint16_t)op_len(&p->op) : 0;
-            q[0] = p->gen; q[1] = p->live; memcpy(q + 2, &len, 2);
+            uint16_t len = pool_live(p) ? (uint16_t)op_len(&p->op) : 0;
+            q[0] = pool_generation(p); q[1] = pool_live(p); memcpy(q + 2, &len, 2);
             q[1] |= (uint8_t)(p->pinned << 1);
             q += 4;
             memcpy(q, &p->op, len);
@@ -6078,15 +6099,14 @@ int render_pool_import(const void *in, size_t n) {
         if (q + 4 > end) { bad = 1; break; }
         PoolEnt *p = &g_pool[s];
         memset(p, 0, sizeof *p);
-        p->gen = q[0];
-        p->live = q[1] & 1;
+        p->key = (q[1] & 1) ? token_of(s, q[0]) : (uint32_t)q[0] << 20;
         p->pinned = (q[1] >> 1) & 1;
         memcpy(&len, q + 2, 2);
         q += 4;
         if (len > sizeof p->op || q + len > end) { bad = 1; break; }
         memcpy(&p->op, q, len);
         q += len;
-        if (p->live) {
+        if (pool_live(p)) {
             p->hash = op_hash(&p->op);
             p->last_frame = R.frame;
             g_live++;
@@ -6112,7 +6132,7 @@ int render_pool_repair_texaddrs(const RTexAddrRepair *repairs, int nrepairs) {
     lock();
     for (uint32_t s = 0; s < g_npool; s++) {
         PoolEnt *p = &g_pool[s];
-        if (!p->live || p->op.type != ROP_TEXUNIT) continue;
+        if (!pool_live(p) || p->op.type != ROP_TEXUNIT) continue;
         RTexUnit *t = &p->op.u.tex;
         int matched = 0;
         for (int i = 0; i < nrepairs && !matched; i++) {
@@ -6411,8 +6431,8 @@ int render_exec_cmds(const void *addr, uint32_t size) {
                     told++;
                     uint32_t slot = (w[0] & 0xFFFFF) - 1;
                     rlog("stale marker %#x at %p: slot %u %s type %d gen now %u", w[0], (void *)a, slot,
-                         slot < g_npool ? (g_pool[slot].live ? "live" : "freed") : "out of range",
-                         slot < g_npool ? (int)g_pool[slot].op.type : -1, slot < g_npool ? g_pool[slot].gen : 0);
+                         slot < g_npool ? (pool_live(&g_pool[slot]) ? "live" : "freed") : "out of range",
+                         slot < g_npool ? (int)g_pool[slot].op.type : -1, slot < g_npool ? pool_generation(&g_pool[slot]) : 0);
                 }
                 continue;
             }
@@ -6480,7 +6500,7 @@ void render_ss_loaded(void) {
 uint32_t render_debug_pool_slot(uint32_t slot) {
     if (slot >= g_npool) return 0xFFFFFFFFu;
     const PoolEnt *p = &g_pool[slot];
-    return (uint32_t)p->live | (uint32_t)p->op.type << 8 | (uint32_t)p->pinned << 16 | (uint32_t)p->gen << 24;
+    return (uint32_t)pool_live(p) | (uint32_t)p->op.type << 8 | (uint32_t)p->pinned << 16 | (uint32_t)pool_generation(p) << 24;
 }
 
 /* debug / tests (render_shadow_test): the texture cache as render_mem_written and the uploads see it */
@@ -8260,6 +8280,17 @@ int render_debug_trylock(void) {
     return 1;
 }
 void render_debug_set_dump(long first, long last) { g_dump_frame = first; g_dump_last = last; }
+/* Exact production collector, isolated below the production high-water gate
+ * for small deterministic fixtures. No test-specific retirement policy. */
+uint32_t render_debug_pool_collect(void) {
+    lock();
+    uint32_t n = pool_collect_expired();
+    R.st.ops_pooled = g_live;
+    unlock();
+    return n;
+}
+uint64_t render_debug_pool_age_writes(void) { return g_pool_lookup_age_writes; }
+uint32_t render_debug_pool_capacity(void) { return g_cappool; }
 #endif
 void render_debug_stream_offsets(size_t *vbo_off, size_t *ibo_off) {
     if (vbo_off) *vbo_off = R.vbo_off;
