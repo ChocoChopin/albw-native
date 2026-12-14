@@ -1,0 +1,159 @@
+/* Typed source-operation payloads for the display-independent journal.
+ * No GL names, guest writes, callbacks, resolved draw state or live pointers.
+ * Addresses embedded in the original ROp/H3dAttr vocabulary are opaque
+ * logical keys; the independent consumer must resolve retained versions. */
+#ifndef DVR_COMMAND_PAYLOADS_H
+#define DVR_COMMAND_PAYLOADS_H
+#include "dvr_command_journal.h"
+#include "render.h"
+#include "h3d.h"
+#include "texdecode.h"
+#include <string.h>
+
+enum DvrCmdRequestKind {
+    DVR_CMD_REQ_COMMAND=1, DVR_CMD_REQ_FILL, DVR_CMD_REQ_TRANSFER,
+    DVR_CMD_REQ_COPY, DVR_CMD_REQ_DISPLAY_REGISTER, DVR_CMD_REQ_DISPLAY_UNREGISTER
+};
+typedef struct {
+    uint32_t kind;
+    union {
+        struct { uint64_t addr; uint32_t size; } command;
+        struct { uint64_t start[2]; uint32_t size[2],value[2]; uint8_t bits[2]; } fill;
+        struct { uint64_t src,dst; uint16_t sw,sh,dw,dh; uint8_t sfmt,dfmt,flip,aa; } transfer;
+        struct { uint64_t src,dst; uint32_t size,sw,sgap,dw,dgap; } copy;
+        struct { uint64_t addr,bytes; uint32_t w,h,fmt; } display;
+    } u;
+} DvrCmdGraphicsRequest;
+/* DVR_CMD_REQUEST inline payload. COPY describes render_block_copy only;
+ * native texture_copy/DMA/callback effects must never be replayed. Display
+ * registration is an ordered graphics lifetime operation. */
+
+/* DVR_CMD_PRESENT inline payload. valid_mask records actual successful
+ * native scanout; the remaining screens use the original fallback clear. */
+typedef struct {
+    uint64_t display[2];
+    float clear[2][4];
+    uint32_t valid_mask;
+} DvrCmdPresent;
+
+enum DvrCmdResourceKind {
+    DVR_CMD_RES_H3D_LAYOUT=1, DVR_CMD_RES_VERTEX, DVR_CMD_RES_INDEX,
+    DVR_CMD_RES_STREAM, DVR_CMD_RES_INSTANCE, DVR_CMD_RES_TEXTURE_LEVEL,
+    DVR_CMD_RES_PROGRAM_ALIAS, DVR_CMD_RES_FOG_LUT, DVR_CMD_RES_LIGHT_LUT
+};
+enum DvrCmdTextureEncoding { DVR_CMD_TEX_TILED=1, DVR_CMD_TEX_RGBA8 };
+
+/* H3D_VTX resource payload (not H3dVtx's mutable GL fields). Source layout
+ * identity is the original ext.ptr key; no dereference in the consumer. */
+typedef struct {
+    uint32_t base,addr;
+    uint16_t stride;
+    uint8_t nattr,nbuffers,dynamic;
+    H3dAttr attr[RENDER_MAX_ATTRIBS];
+    uint32_t baddr[H3D_MAX_VBUF];
+    uint16_t bstride[H3D_MAX_VBUF];
+} DvrCmdH3dLayout;
+typedef struct { uint32_t program,variant; } DvrCmdProgramAlias;
+
+/* Version payload bytes are exactly one uploaded source span or texture
+ * level, not reconstructed per-draw geometry. `source` is its original
+ * address. The typed consumer dictionary uses resource kind and the
+ * complete descriptor, never a hash or address alone as equality proof. */
+typedef struct {
+    uint32_t kind,flags;
+    uint64_t source,bytes; /* exact immutable payload size */
+    union {
+        struct {
+            uint64_t layout; /* H3D layout identity; 0 for generic stream */
+            uint32_t buffer,element_count,stride,dst_offset;
+            uint8_t index_u16;
+        } buffer;
+        struct {
+            uint64_t base,faces[6]; /* exact native texture cache tuple */
+            uint16_t w,h,level_w,level_h;
+            uint8_t fmt,cube,face,level,levels,encoding;
+        } texture;
+    } u;
+} DvrCmdResourceBinding;
+/* DVR_CMD_UNBIND uses this same descriptor and no version. flags=0 means
+ * remove precisely the complete typed binding key. No range wildcard or
+ * address-only deletion; namespace discontinuities require a journal cut. */
+enum { DVR_CMD_UNBIND_EXACT=0 };
+/* DVR_CMD_RESOURCE inline DvrCmdResourceBinding plus exact V_RESOURCE:
+ * H3D_LAYOUT: DvrCmdH3dLayout; PROGRAM_ALIAS: DvrCmdProgramAlias (original
+ * program key; logical program+variant); FOG_LUT: float[128][2] (fog key);
+ * LIGHT_LUT: float[256][2] (native LUT handle); VERTEX/INDEX/STREAM/
+ * INSTANCE: actual upload bytes; TEXTURE_LEVEL: original PICA tiled bytes
+ * (TEXFMT_*) or replacement RGBA8, exact native level dimensions. No GL
+ * sampler or resolved draw snapshots. Unsupported encoding fails closed. */
+
+/* Match native render.c op_len: meaningful prefix of an already recorded
+ * ROp. Use full sizeof(ROp) for FL and NONE. Never transmit an unknown type.
+ * Move the native op_len definition to this shared helper when integrating;
+ * the native source is intentionally untouched in this ownership prototype. */
+#define DVR_OP_LEN(m) (offsetof(ROp,u)+sizeof(((ROp *)0)->u.m))
+static inline size_t dvr_cmd_token_size(const ROp *op) {
+    switch (op->type) {
+    case ROP_TARGET: return DVR_OP_LEN(target);
+    case ROP_VIEWPORT: case ROP_SCISSOR: return DVR_OP_LEN(rect);
+    case ROP_FRAG: case ROP_BLEND: case ROP_LOGICOP: case ROP_ALPHATEST: case ROP_STENCIL:
+    case ROP_DEPTH: case ROP_COLORMASK: case ROP_CULL: case ROP_DEPTHMAP: return DVR_OP_LEN(frag);
+    case ROP_TEXUNIT: return DVR_OP_LEN(tex);
+    case ROP_TEXCONFIG: return DVR_OP_LEN(texcfg);
+    case ROP_TEV: case ROP_TEV_STAGES: return DVR_OP_LEN(tev);
+    case ROP_TEV_CONST: return DVR_OP_LEN(tev_const);
+    case ROP_PROGRAM: return DVR_OP_LEN(program);
+    case ROP_VS_FLOAT:
+        return op->unit<=16 ? offsetof(ROp,u.vsf.v)+op->unit*4*sizeof(float):0;
+    case ROP_VS_BOOL: return DVR_OP_LEN(vsb);
+    case ROP_ATTRIB: return DVR_OP_LEN(attrib);
+    case ROP_DRAW: return DVR_OP_LEN(draw);
+    case ROP_CALL: return DVR_OP_LEN(call);
+    case ROP_EXT: return DVR_OP_LEN(ext);
+    case ROP_FOG: return DVR_OP_LEN(fog);
+    case ROP_FL: case ROP_NONE: return sizeof *op;
+    default: return 0;
+    }
+}
+#undef DVR_OP_LEN
+static inline int dvr_cmd_token_decode(const DvrCmdVersion *v,ROp *out) {
+    if (!v || v->kind!=DVR_CMD_V_TOKEN || !v->data ||
+        v->size<offsetof(ROp,u) || v->size>sizeof *out) return 0;
+    ROp op={0}; memcpy(&op,v->data,v->size);
+    size_t n=dvr_cmd_token_size(&op);
+    if (!n || (v->size!=n && v->size!=sizeof op)) return 0;
+    /* Full-size legacy test payloads are accepted only through the same
+     * meaningful prefix, never through uninitialized union tail bytes. */
+    memset(out,0,sizeof *out); memcpy(out,&op,n); return 1;
+}
+
+static inline int dvr_cmd_resource_size_valid(const DvrCmdResourceBinding *b,
+                                               const DvrCmdVersion *v) {
+    if (!b || !v || v->kind!=DVR_CMD_V_RESOURCE || !v->data || !v->size || b->bytes!=v->size) return 0;
+    switch (b->kind) {
+    case DVR_CMD_RES_H3D_LAYOUT: return v->size==sizeof(DvrCmdH3dLayout);
+    case DVR_CMD_RES_PROGRAM_ALIAS: return v->size==sizeof(DvrCmdProgramAlias);
+    case DVR_CMD_RES_FOG_LUT: return v->size==128*2*sizeof(float);
+    case DVR_CMD_RES_LIGHT_LUT: return v->size==256*2*sizeof(float);
+    case DVR_CMD_RES_VERTEX: case DVR_CMD_RES_INDEX: case DVR_CMD_RES_INSTANCE:
+        return b->u.buffer.element_count && b->u.buffer.stride &&
+            (uint64_t)b->u.buffer.element_count*b->u.buffer.stride==v->size &&
+            (b->kind!=DVR_CMD_RES_INDEX ||
+             b->u.buffer.stride==(b->u.buffer.index_u16?2u:1u)) &&
+            (b->kind!=DVR_CMD_RES_INSTANCE || b->u.buffer.stride==3*sizeof(float));
+    case DVR_CMD_RES_STREAM: return b->source!=0; /* exact generic stream span */
+    case DVR_CMD_RES_TEXTURE_LEVEL: {
+        uint32_t w=b->u.texture.level_w,h=b->u.texture.level_h;
+        if (!w || !h || !b->u.texture.w || !b->u.texture.h || !b->u.texture.levels ||
+            b->u.texture.level>=b->u.texture.levels || b->u.texture.face>=(b->u.texture.cube?6:1)) return 0;
+        if (b->u.texture.encoding==DVR_CMD_TEX_RGBA8) return (uint64_t)w*h*4==v->size;
+        if (b->u.texture.encoding!=DVR_CMD_TEX_TILED || (w&7) || (h&7) ||
+            b->u.texture.fmt>=TEXFMT_COUNT || b->u.texture.level>=16 ||
+            w!=((uint32_t)b->u.texture.w>>b->u.texture.level) || h!=((uint32_t)b->u.texture.h>>b->u.texture.level) ||
+            (uint64_t)w*h*4>SIZE_MAX) return 0;
+        return texfmt_size(b->u.texture.fmt,(int)w,(int)h)==v->size;
+    }
+    default: return 0;
+    }
+}
+#endif
