@@ -111,7 +111,10 @@ static void expect_foot(const DvrGatewaySpec *s,const float d[12],float ratio){
         assert(fabs(v-foot[r])<5e-6);
     }
     /* Independent measured pillar vector, original LOD geometry. */
-    const double y=4.590199,z=-1.647650;
+    const double lean=s==&dvr_gateway_specs[DVR_GATEWAY_DARK_PRIMARY]?.344956885636533:
+        s>=&dvr_gateway_specs[DVR_GATEWAY_DARK_PAIR_HIGH]?( .34906531023491916+.3449570098395396)*.5:
+        atan2(1.647650,4.590199);
+    const double y=cos(lean),z=-sin(lean);
     double a=atan2(-(d[9]*y+d[10]*z),d[5]*y+d[6]*z);
     assert(fabs(a-atan2(-z,y)*ratio)<2e-6);
 }
@@ -124,7 +127,10 @@ static void probe_producers(const DvrGatewaySpec *s,uint32_t model,uint32_t res)
     target_mesh=G32(res,0x40)+s->mesh*0x38;
     /* Independent analytic world-matrix oracle for the authored unit
      * basis, measured lean and shared pivot. */
-    double a=atan2(1.647650,4.590199)*.5,c=cos(a),z=sin(a);
+    double lean=s==&dvr_gateway_specs[DVR_GATEWAY_DARK_PRIMARY]?.344956885636533:
+        s>=&dvr_gateway_specs[DVR_GATEWAY_DARK_PAIR_HIGH]?( .34906531023491916+.3449570098395396)*.5:
+        atan2(1.647650,4.590199);
+    double a=lean*.5,c=cos(a),z=sin(a);
     memcpy(corrected_expected,base_expected,sizeof base_expected);
     corrected_expected[5]=(float)c;corrected_expected[6]=(float)-z;
     corrected_expected[9]=(float)z;corrected_expected[10]=(float)c;
@@ -132,7 +138,7 @@ static void probe_producers(const DvrGatewaySpec *s,uint32_t model,uint32_t res)
     corrected_expected[11]+=(float)(s->pivot*(1-c));
     state=dvr_incline_state(.5f,s!=&dvr_gateway_specs[DVR_GATEWAY_PRIMARY]);
     for(unsigned active=0;active<2;active++){
-        mode=active?(s==&dvr_gateway_specs[DVR_GATEWAY_PRIMARY]?"dynamic":"paired-dynamic"):"authored";
+        mode=active?"world-dynamic":"authored";
         expect_corrected=active;
         for(unsigned route=0;route<3;route++){
             uint32_t ctx[1]={0};
@@ -178,7 +184,7 @@ int main(int argc,char **argv){
     albw_x87_clear();assert(guards==before);
     mode="authored";assert(!dvr_gateway_local(model,res,mesh,d,&ratio));
     state=DVR_INCLINE_NEUTRAL;
-    mode=id==DVR_GATEWAY_PRIMARY?"upright":"paired-upright";
+    mode="world-upright";
     assert(dvr_gateway_local(model,res,mesh,d,&ratio)==s&&ratio==0);
     assert(dvr_gateway_delta_for(s,0,expected)&&!memcmp(d,expected,sizeof d));
     full=0;assert(!dvr_gateway_local(model,res,mesh,d,&ratio));full=1;
@@ -186,7 +192,7 @@ int main(int argc,char **argv){
     assert(!dvr_gateway_local(model,res,mesh+0x38,d,&ratio));
     if(id!=DVR_GATEWAY_PRIMARY){
         mode="upright";assert(!dvr_gateway_local(model,res,mesh,d,&ratio));
-        mode="paired-dynamic";assert(!dvr_gateway_local(model,res,mesh,d,&ratio));
+        mode="world-dynamic";assert(!dvr_gateway_local(model,res,mesh,d,&ratio));
         state=dvr_incline_state(.5f,1);
         before=guards;dirty_x87();
         const DvrGatewaySpec *got=dvr_gateway_local(model,res,mesh,d,&ratio);
@@ -227,6 +233,11 @@ def main():
     files=dict(g.romfs_files(str(g.ROM)))
     specs=[('FieldLight16',0x1ba1b770,'775435faebf94d4d54a582a167cf09cdd0c901cb130deff8c3e4d6810ae146fa')]
     specs.extend((s[0],s[1],s[-1]) for s in lod.ASSETS)
+    specs.extend([
+        ('FieldDark16',0xafb8443e,'871b0f67a817e44841cae4225124fc54b4c8d8b157f8ce9af1ff8cbedd3de1e9'),
+        ('FieldDark9',0x844d6aa7,'aacf13e3579cb512ccbf719f16e3e5926e4ec0c244683431f0bd4dc65c392496'),
+        ('FieldDark16',0xa1ebcf28,'0336143ee298fbe37a9ab339b02d7111390cc68f267f684fdeed733f915d0e0a'),
+    ])
     text=(ROOT/'native/sdk/h3d.c').read_text()
     a=text.index('static const DvrGatewaySpec *dvr_gateway_local(')
     b=text.index('static int dvr_gateway_report_once(',a)

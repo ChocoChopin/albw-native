@@ -34,17 +34,19 @@ int main(void){
         assert(fabsf(d[5]*d[10]-d[6]*d[9]-1.f)<2e-6f);
         assert(fabsf(d[5]*d[6]+d[9]*d[10])<2e-6f);
     }
-    /* The production identity table must distinguish all three original
+    /* The production identity table must distinguish all six original
      * mesh shapes, and keep the second high/low pair on one exact pivot. */
     for(unsigned id=0;id<DVR_GATEWAY_COUNT;id++){
         const DvrGatewaySpec *s=&dvr_gateway_specs[id];
-        assert(dvr_gateway_shape(s->mesh,s->material,s->meshes,s->materials,s->centre)==s);
-        assert(!dvr_gateway_shape(s->mesh+1,s->material,s->meshes,s->materials,s->centre));
-        assert(!dvr_gateway_shape(s->mesh,s->material+1,s->meshes,s->materials,s->centre));
+        assert(dvr_gateway_layout(s->mesh,s->material,s->meshes,s->materials));
+        assert(dvr_gateway_shape(s->name,s->mesh,s->material,s->meshes,s->materials,s->centre)==s);
+        assert(!dvr_gateway_shape("unrelated",s->mesh,s->material,s->meshes,s->materials,s->centre));
+        assert(!dvr_gateway_shape(s->name,s->mesh+1,s->material,s->meshes,s->materials,s->centre));
+        assert(!dvr_gateway_shape(s->name,s->mesh,s->material+1,s->meshes,s->materials,s->centre));
         float wrong[3]={s->centre[0],s->centre[1],s->centre[2]+.01f};
-        assert(!dvr_gateway_shape(s->mesh,s->material,s->meshes,s->materials,wrong));
+        assert(!dvr_gateway_shape(s->name,s->mesh,s->material,s->meshes,s->materials,wrong));
         wrong[2]=NAN;
-        assert(!dvr_gateway_shape(s->mesh,s->material,s->meshes,s->materials,wrong));
+        assert(!dvr_gateway_shape(s->name,s->mesh,s->material,s->meshes,s->materials,wrong));
         float world[12]={1,0,0,s->world[0],0,1,0,s->world[1]+.0000052f,0,0,1,s->world[2]};
         assert(dvr_gateway_world_match(s,world));
         world[3]+=.01f;assert(!dvr_gateway_world_match(s,world));world[3]=s->world[0];
@@ -56,8 +58,8 @@ int main(void){
             assert(dvr_gateway_delta_for(s,ratio,d));
             const float p[3]={3.f,0,s->pivot};float q[3];point(d,p,q);
             for(int k=0;k<3;k++)assert(fabsf(q[k]-p[k])<5e-6f);
-            float y=4.590199f,z=-1.647650f;
-            assert(fabsf(atan2f(-(d[9]*y+d[10]*z),d[5]*y+d[6]*z)-DVR_GATEWAY_LEAN_RAD*ratio)<2e-6f);
+            float y=cosf(s->lean),z=-sinf(s->lean);
+            assert(fabsf(atan2f(-(d[9]*y+d[10]*z),d[5]*y+d[6]*z)-s->lean*ratio)<2e-6f);
         }
     }
     for(int i=0;i<=16;i++){
@@ -66,7 +68,10 @@ int main(void){
         assert(dvr_gateway_delta_for(&dvr_gateway_specs[DVR_GATEWAY_PAIR_HIGH],ratio,a));
         assert(dvr_gateway_delta_for(&dvr_gateway_specs[DVR_GATEWAY_PAIR_LOW],ratio,b));
         assert(!memcmp(a,b,sizeof a));
+        assert(dvr_gateway_delta_for(&dvr_gateway_specs[DVR_GATEWAY_DARK_PAIR_HIGH],ratio,a));
+        assert(dvr_gateway_delta_for(&dvr_gateway_specs[DVR_GATEWAY_DARK_PAIR_LOW],ratio,b));
+        assert(!memcmp(a,b,sizeof a));
     }
-    puts("PASS: original primary transform and three exact mesh calibrations, shared high/low transform, rejection controls");
+    puts("PASS: original primary transform and six exact mesh calibrations, shared high/low transforms, rejection controls");
     return 0;
 }
