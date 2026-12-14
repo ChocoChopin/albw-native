@@ -481,21 +481,13 @@ typedef struct { GLuint fbo, color, depth; int w, h; GLint filt; } Target;
 static Target screens[2];
 static GLuint blit_prog, blit_vao;
 static GLint blit_rect_loc = -1, blit_pic_loc = -1;   /* looked up once, at plat_init */
-static const char *BLIT_VS =
-    "#version 330 core\n"
-    "uniform vec4 rect; out vec2 uv;\n"
-    "void main(){ vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1); uv = p;\n"
-    "  gl_Position = vec4(rect.xy + p * rect.zw, 0, 1); }\n";
+#include "screen_blit.h"
+static const char *BLIT_VS = ALBW_SCREEN_BLIT_VS;
 /* Picture adjustment (layout.cfg brightness / contrast, Esc > Video): pic = (brightness - 1, contrast - 1,
  * colour-vision mode), so an unset uniform (0, 0, 0) changes nothing (selector.c and the DRM lease share
  * BLIT_FS without it). The colour-vision correction (layout.cfg color_vision, qol.h) runs after it. */
-#define PIC_GLSL "uniform vec3 pic;\n" QOL_CVD_GLSL \
-    "vec3 pic_adjust(vec3 c){\n" \
-    "  return cvd_adjust(clamp((c * (1.0 + pic.x) - 0.5) * (1.0 + pic.y) + 0.5, 0.0, 1.0), pic.z); }\n"
-static const char *BLIT_FS =
-    "#version 330 core\n"
-    "in vec2 uv; out vec4 o; uniform sampler2D tex;\n" PIC_GLSL
-    "void main(){ o = texture(tex, uv); o.rgb = pic_adjust(o.rgb); }\n";
+#define PIC_GLSL ALBW_SCREEN_PIC_GLSL
+static const char *BLIT_FS = ALBW_SCREEN_BLIT_FS;
 static void pic_uniform(GLint loc) {   /* loc: the program's "pic", cached when it was built */
     glUniform3f(loc, g_layout_cfg.brightness / 100.0f - 1.0f, g_layout_cfg.contrast / 100.0f - 1.0f,
                 (float)((unsigned)g_layout_cfg.cvd < LAYOUT_CVD_COUNT ? g_layout_cfg.cvd : 0));
@@ -3704,6 +3696,9 @@ static __attribute__((noinline)) void frame_pace(uint64_t now, uint64_t swap_ret
 #include "menu.c"      /* Pause workspace & Name Entry overlay (pauses inside plat_end_frame) */
 #include "qol_plat.c"  /* quality-of-life features: background, record / replay, report, light */
 #include "perf.c"      /* perf metrics: the summary line, ALBW_FRAME_MS, the total line */
+#ifndef ALBW_ANDROID
+#include "dvr_desktop_composite.c" /* independent LCD composition; no native call sites */
+#endif
 #ifdef ALBW_ANDROID
 #include "vpad.c"   /* on-screen controls */
 #include "screen2.c"   /* the bottom screen on a second display */
