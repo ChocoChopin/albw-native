@@ -175,6 +175,12 @@ static unsigned g_incomplete;      /* glCheckFramebufferStatus that is not COMPL
 static int g_inject_upload_oom;    /* next glBuffer(Sub)Data on GL_COPY_WRITE_BUFFER: GL_OUT_OF_MEMORY */
 static int g_inject_fbo_incomplete;   /* FBOs created while replaying report incomplete */
 static int g_inject_teximage_oom;  /* next level-0 glTexImage2D with data: GL_OUT_OF_MEMORY, nothing specified */
+/* Test-local byte receipt for the 16x16 + 8x8 RGBA native upload fixture.
+ * The ordinary mock stores only a digest of lower mip levels. */
+static int g_reuse_probe_on;
+static GLuint g_reuse_probe_tex;
+static uint8_t g_reuse_probe_bytes[16*16*4 + 8*8*4];
+static unsigned g_reuse_probe_levels;
 static int g_inject_blit_err;      /* next glBlitFramebuffer: GL_INVALID_OPERATION, nothing copied */
 static int g_inject_draw_err;      /* n: the n-th glDraw* from now: GL_INVALID_OPERATION, nothing drawn */
 static int g_inject_gentex_zero;   /* n: the next n glGenTextures: no names (0) and GL_OUT_OF_MEMORY */
@@ -443,6 +449,13 @@ static void mk_glTexImage2D(GLenum t, GLint l, GLint ifmt, GLsizei w, GLsizei h,
     note_write_tex(tex);
     MTex *m = &g_tex[tex];
     int bpp = fmt_bpp(fmt, ty);
+    if (g_reuse_probe_on && t == 0x0DE1 && p && bpp == 4) {
+        if (!g_reuse_probe_tex && l == 0 && w == 16 && h == 16) g_reuse_probe_tex = tex;
+        if (g_reuse_probe_tex == tex && ((l == 0 && w == 16 && h == 16) || (l == 1 && w == 8 && h == 8))) {
+            memcpy(g_reuse_probe_bytes + (l ? 16*16*4 : 0), p, (size_t)w*h*4);
+            ++g_reuse_probe_levels;
+        }
+    }
     if (l == 0 && (t == 0x0DE1 || t == 0x8515)) {
         m->w = w; m->h = h;
         free(m->px); m->px = NULL; m->pxn = 0;
@@ -3778,14 +3791,55 @@ static void draw_units_into(const void *color, const RTexUnit *u0, const RTexUni
 
 /* Actual native upload, decode, dirty index, draw and capture lifetime. A
  * level-zero hash alone cannot establish equality of the lower mip. */
+extern size_t render_debug_tex_proof_bytes(void);
+typedef struct {
+    uint8_t mip_bytes[5][sizeof g_reuse_probe_bytes];
+    uint64_t content[5], params[5];
+    uint64_t draw_trace;
+    unsigned draws;
+} ReusePolicyReceipt;
+static void reuse_policy_snapshot(ReusePolicyReceipt *r, unsigned stage, GLuint tex) {
+    CHECK(g_reuse_probe_tex == tex && g_tex[tex].pxn == 16*16*4 && g_tex[tex].px);
+    memcpy(r->mip_bytes[stage], g_reuse_probe_bytes, sizeof g_reuse_probe_bytes);
+    if (g_tex[tex].px && g_tex[tex].pxn == 16*16*4)
+        CHECK(!memcmp(g_tex[tex].px, g_reuse_probe_bytes, 16*16*4));
+    r->content[stage] = tex_content(tex);
+    r->params[stage] = tex_obj_params(tex);
+}
 static void test_native_texture_upload_reuse(void) {
-    pid_t pid = fork(); CHECK(pid >= 0);
-    if (pid == 0) {
+    /* Run every policy from the same parent before its first native upload
+     * (the production policy is cached once per process). Fixed expectations
+     * here are independent of the renderer's environment parsing. */
+    static const struct { const char *name, *opt, *veto, *dump; bool reuse; } cases[] = {
+        {"default", NULL, NULL, NULL, false},
+        {"opt-in", "1", NULL, NULL, true},
+        {"veto", "1", "1", NULL, false},
+        {"explicit-zero", "0", NULL, NULL, false},
+        {"invalid-opt-in", "true", NULL, NULL, false},
+        {"legacy-presence-veto", "1", "0", NULL, false},
+        {"dump-veto", "1", NULL, "/dev/null", false},
+    };
+    enum { N = sizeof cases / sizeof cases[0] };
+    CHECK(render_stats().tex_uploads == 0 && render_debug_tex_proof_bytes() == 0);
+    ReusePolicyReceipt *receipts = mmap(NULL, N*sizeof *receipts, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0);
+    CHECK(receipts != MAP_FAILED);
+    if (receipts == MAP_FAILED) return;
+    memset(receipts, 0, N*sizeof *receipts);
+    for (unsigned k = 0; k < N; k++) {
+      fflush(stdout); fflush(stderr);
+      pid_t pid = fork(); CHECK(pid >= 0);
+      if (pid == 0) {
+        if (cases[k].opt) setenv("ALBW_DVR_TEXUPLOAD_REUSE", cases[k].opt, 1); else unsetenv("ALBW_DVR_TEXUPLOAD_REUSE");
+        if (cases[k].veto) setenv("ALBW_NO_TEXUPLOAD_REUSE", cases[k].veto, 1); else unsetenv("ALBW_NO_TEXUPLOAD_REUSE");
+        if (cases[k].dump) setenv("ALBW_TEX_DUMP_DIR", cases[k].dump, 1); else unsetenv("ALBW_TEX_DUMP_DIR");
+        ReusePolicyReceipt *r = &receipts[k];
         static uint8_t raw[16 * 16 * 4 + 8 * 8 * 4 + 16 * 16 * 4];
         for (size_t i = 0; i < sizeof raw; i++) raw[i] = (uint8_t)(i * 13 + 7);
         RTexUnit u = tex_unit(raw, 16, 16);
         u.min = 1; u.max_level = 1;
-        bool reuse = !getenv("ALBW_NO_TEXUPLOAD_REUSE") && !getenv("ALBW_TEX_DUMP_DIR");
+        bool reuse = cases[k].reuse;
+        g_reuse_probe_on = 1;
+        unsigned before_draws = g_draws;
         interp_submission_begin(1200);
         draw_units_into(g_main, &u, NULL);
         top_transfer_of(g_main);
@@ -3796,6 +3850,9 @@ static void test_native_texture_upload_reuse(void) {
         GLuint tex = render_debug_tex_gl(idx);
         uint64_t digest = tex_content(tex);
         CHECK(g_tex[tex].w == 16 && g_tex[tex].h == 16 && g_tex[tex].mip != 0);
+        CHECK(g_reuse_probe_levels == 2);
+        CHECK(render_debug_tex_proof_bytes() == (reuse ? sizeof g_reuse_probe_bytes : 0));
+        reuse_policy_snapshot(r, 0, tex);
         render_frame_end();
         uint64_t uploads = render_stats().tex_uploads;
         /* Notifications inside the decoded bytes and outside the actual
@@ -3806,6 +3863,9 @@ static void test_native_texture_upload_reuse(void) {
             CHECK(render_debug_tex_gl(idx) == tex && tex_content(tex) == digest);
         }
         CHECK(render_stats().tex_uploads - uploads == (reuse ? 0u : 20u));
+        CHECK(g_reuse_probe_levels == (reuse ? 2u : 42u));
+        reuse_policy_snapshot(r, 1, tex);
+        CHECK(!memcmp(r->mip_bytes[0], r->mip_bytes[1], sizeof g_reuse_probe_bytes));
         InterpFrameInfo fi;
         CHECK(interp_debug_frame_info(0, &fi) && fi.eligible == reuse);
         /* Lower mip only: identical level-zero hash, different exact bytes. */
@@ -3815,12 +3875,17 @@ static void test_native_texture_upload_reuse(void) {
         draw_units_into(g_main, &u, NULL);
         CHECK(render_stats().tex_uploads == uploads + 1 && tex_content(tex) != digest);
         CHECK(interp_debug_frame_info(0, &fi) && !fi.eligible);
+        reuse_policy_snapshot(r, 2, tex);
+        CHECK(!memcmp(r->mip_bytes[0], r->mip_bytes[2], 16*16*4));
+        CHECK(memcmp(r->mip_bytes[0]+16*16*4, r->mip_bytes[2]+16*16*4, 8*8*4));
         digest = tex_content(tex);
         /* Save load explicitly drops every proof. */
         render_ss_loaded();
         uploads = render_stats().tex_uploads;
         draw_units_into(g_main, &u, NULL);
         CHECK(render_stats().tex_uploads == uploads + 1 && tex_content(tex) == digest);
+        reuse_policy_snapshot(r, 3, tex);
+        CHECK(!memcmp(r->mip_bytes[2], r->mip_bytes[3], sizeof g_reuse_probe_bytes));
         /* A failed GL upload must never establish a proof of those bytes. */
         raw[0] ^= 0x71;
         render_mem_written(raw, 1);
@@ -3831,11 +3896,19 @@ static void test_native_texture_upload_reuse(void) {
         uploads = render_stats().tex_uploads;
         draw_units_into(g_main, &u, NULL);
         CHECK(render_stats().tex_uploads == uploads + 1 && tex_content(tex) != digest);
-        if (!g_failures) fprintf(stderr, "Native upload reuse: %u/20 unchanged uploads avoided; exact mip mutation, capture, state load and failed upload PASS\n", reuse ? 20 : 0);
+        reuse_policy_snapshot(r, 4, tex);
+        r->draw_trace = g_draw_trace;
+        r->draws = g_draws - before_draws;
+        CHECK(render_debug_tex_proof_bytes() == (reuse ? sizeof g_reuse_probe_bytes : 0));
+        if (!g_failures) fprintf(stderr, "Native upload reuse (%s): %u/20 unchanged uploads avoided; exact mip mutation, capture, state load and failed upload PASS\n", cases[k].name, reuse ? 20 : 0);
         _exit(g_failures ? 1 : 0);
+      }
+      if (pid < 0) break;
+      int status = 0; CHECK(waitpid(pid, &status, 0) == pid); CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
-    if (pid < 0) return;
-    int status = 0; CHECK(waitpid(pid, &status, 0) == pid); CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (unsigned k = 1; k < N; k++) CHECK(!memcmp(&receipts[0], &receipts[k], sizeof *receipts));
+    if (!g_failures) fprintf(stderr, "Native upload policy: all seven modes exact RGBA mip bytes, texture parameters and canonical draw trace PASS\n");
+    munmap(receipts, N*sizeof *receipts);
 }
 
 /* probe 1: a rejected canonical draw whose error a program-binary save drains (platform.c's drain / get / drain

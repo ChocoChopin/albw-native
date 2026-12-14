@@ -3368,7 +3368,14 @@ static int tex_upload_trace_on(void) {
 }
 static int tex_proof_enabled(void) {
     static int on = -1;
-    if (on < 0) on = getenv("ALBW_NO_TEXUPLOAD_REUSE") == NULL && getenv("ALBW_TEX_DUMP_DIR") == NULL;
+    if (on < 0) {
+        /* Exact reuse is experimental: the matched runtime controls did
+         * not establish a robust tail benefit. Keep legacy uploads by
+         * default and preserve the existing vetoes (including dumps). */
+        const char *v = getenv("ALBW_DVR_TEXUPLOAD_REUSE");
+        on = v && !strcmp(v, "1") && getenv("ALBW_NO_TEXUPLOAD_REUSE") == NULL &&
+             getenv("ALBW_TEX_DUMP_DIR") == NULL;
+    }
     return on;
 }
 static TexUploadProof *tex_proof_slot(const TexEnt *t) {
@@ -8419,6 +8426,7 @@ uint32_t render_debug_pool_collect(void) {
 }
 uint64_t render_debug_pool_age_writes(void) { return g_pool_lookup_age_writes; }
 uint32_t render_debug_pool_capacity(void) { return g_cappool; }
+size_t render_debug_tex_proof_bytes(void) { return g_tex_proof_bytes; }
 #endif
 void render_debug_stream_offsets(size_t *vbo_off, size_t *ibo_off) {
     if (vbo_off) *vbo_off = R.vbo_off;
