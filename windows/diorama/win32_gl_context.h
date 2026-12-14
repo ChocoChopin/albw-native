@@ -1,7 +1,7 @@
 /* Private C ABI between the Windows guest and the WGL transport DLL.
- * Capture only the share-group identity on the canonical GL owner; open
- * and destroy the new context exclusively on its independent render
- * thread. Neither context is made current on the other thread. */
+ * Prepare an unbound shared context on the canonical GL owner; bind and
+ * destroy it on its independent render thread. The canonical context is
+ * never made current on the render thread. */
 #ifndef DVR_WIN32_GL_CONTEXT_H
 #define DVR_WIN32_GL_CONTEXT_H
 #include "gl_ring.h"
