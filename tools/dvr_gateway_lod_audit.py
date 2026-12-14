@@ -7,11 +7,13 @@ the low-detail archive's live placement and both raster routes need proof.
 import argparse
 import hashlib
 import math
+import re
 import struct
 
 import dvr_tree_authored_audit as geo
 import dvr_tree_component_scan as scan
 from dvr_gateway_audit import ground_height, points
+from event_catalog import byaml
 
 
 ASSETS = (
@@ -36,6 +38,16 @@ def measure(raw, spec):
     mesh = geo.u32(b, m + 0x40) + 0x38
     assert not geo.u32(b, m + 0x74) and not geo.u32(b, mesh + 0x14)
     assert geo.u16(b, mesh) == mat_id
+    assert geo.u32(b,m)==4 and geo.u32(b,mesh+0x2c)==m
+    # Exact metadata consumed by production dvr_gateway_shape.
+    header=(geo.Path(__file__).resolve().parents[1]/'native/render/dvr_architecture.h').read_text()
+    row=re.search(r'\{"'+name+r'",1,'+str(mat_id)+','+str(nmesh)+','+str(nmat)+r',\{([^}]+)\},DVR_GATEWAY_PAIR_FOOT_Z,\{([^}]+)\}\}',header)
+    assert row, name
+    centre=tuple(float(x.rstrip('f')) for x in row[1].split(','))
+    world=tuple(float(x.rstrip('f')) for x in row[2].split(','))
+    assert math.dist(centre,geo.fp(b,mesh+0x20,3))<1e-6
+    assert world==(-80.,0.,-48.)
+    assert float(re.search(r'#define DVR_GATEWAY_PAIR_FOOT_Z ([0-9.]+)f',header)[1])==PIVOT
     tri, vertices = geo.decode(raw, name, 1, 'm_sp_arch')
     assert len(tri) == nt and vertices == nv
     ground, _ = geo.decode(raw, name, ground_mesh, 'm_o_grassA')
@@ -92,13 +104,27 @@ def main():
     ap.add_argument('--rom', type=geo.Path, default=geo.ROM)
     args = ap.parse_args()
     files = dict(geo.romfs_files(str(args.rom)))
+    # Verify both authored stage placements, including the low LOD's
+    # nonzero local offset. Their effective world translations coincide.
+    field=(geo.Path(__file__).resolve().parents[1]/'native/runtime/field_areas.h').read_text()
+    for area,name,unq in (('FieldLight9','fld_o_11',12),('FieldLight16','fld_o_11_low',309)):
+        stage=byaml(files['World/Byaml/'+area+'_stage.byaml']())
+        rows=[x for x in stage['Objs'] if x.get('NME')==name]
+        assert len(rows)==1
+        x=rows[0];assert (x['ID'],x['TYP'],x['UNQ'])==(25,7,unq)
+        assert tuple(x['SRT'][:6])==(1.,1.,1.,0.,0.,0.)
+        origin=re.search(r'\{0,\s*\d+,\s*([-\d.]+)f,\s*([-\d.]+)f,\s*\d+,\s*\d+,\s*"[^"]+",\s*"'+area+r'"\}',field)
+        assert origin
+        s=x['SRT'];world=(float(origin[1])+s[6],s[7],float(origin[2])+s[8])
+        assert math.dist(world,(-80.,0.,-48.))<1e-5
+        print('placement',area,name,'UNQ',unq,'local',s[6:],'world',world)
     observed = [measure(geo.sarc_asset(files['Archive/' + a[0] + '.szs'](), a[1]), a) for a in ASSETS]
     # The measured pillar edges must actually match in the original local
     # geometry, not just have a similar slope.
     assert all(math.dist(u, w) < 1e-4 for a, b in zip(observed[0][0], observed[1][0]) for u, w in zip(a, b))
     print('PASS: exact paired arch LOD geometry, shared ground pivot', PIVOT,
           'interval', max(a[1] for a in observed), min(a[2] for a in observed))
-    print('No live placement, visibility, shadow, or raster acceptance established.')
+    print('Authored placement proven; no live placement, visibility, shadow, or raster acceptance established.')
 
 
 if __name__ == '__main__':

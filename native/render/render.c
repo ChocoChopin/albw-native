@@ -1388,13 +1388,14 @@ static void spec_record_key(const SpecKey *k);
 /* A parallel-compile extension does not guarantee that the compile/link entry
  * points themselves return promptly. Keep already-warmed specializations, but
  * execute unseen combinations with their exact general base program and learn
- * the canonical key for the next startup. Opt-in until native VR A/B measures
- * the steady GPU cost of the base path. */
+ * the canonical key for the next startup. Default in DioramaVR; keep the
+ * explicit override for matched comparisons and other renderer clients. */
 static int spec_startup_only(void) {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("ALBW_DVR_SPEC_STARTUP_ONLY");
-        on = v && !strcmp(v, "1");
+        const char *vr = getenv("ALBW_DVR_VR");
+        on = v && *v ? !strcmp(v, "1") : vr && *vr && strcmp(vr, "0");
     }
     return on;
 }
