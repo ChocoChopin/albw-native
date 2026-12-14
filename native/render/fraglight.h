@@ -124,6 +124,16 @@ int fraglight_config(int cfg[4], int in[8]);
  * The snapshot names its LUT rows as immutable copies in the capturing frame's arena (interp_cap_keyed, by
  * content version): a replay never reads the mutable registry. */
 size_t fraglight_snapshot_size(void);
+/* Consumer-side decode of immutable frame bytes. No canonical state, GL
+ * context, registry, mutex or borrowed live pointers. Rows are arena offsets
+ * (zero means the authored zero row), checked against the full arena. */
+typedef struct {
+    int cfg[4], in[8];
+    float scale[8], ambient[4], lights[56*4];
+    uint32_t rows[24];
+    unsigned count;
+} DvrSceneLight;
+int fraglight_scene_decode(const uint8_t *arena,size_t bytes,uint32_t offset,DvrSceneLight *out);
 void fraglight_snapshot(void *out);            /* fraglight_snapshot_size() bytes, padding zeroed */
 void fraglight_replay_begin(void);
 /* NULL: the reset state; `arena`: the frame the snapshot was captured in. 0: a row is missing */

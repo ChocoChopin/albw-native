@@ -36,6 +36,7 @@
 #include "h3d.h"
 #include "effects.h"
 #include "interp.h"
+#include "dvr_scene_capture_private.h"
 #include "dvr_replay_range.h"
 #include "prim.h"
 #include "prog_cache.h"
@@ -5751,6 +5752,7 @@ typedef struct {
     uint32_t key;
     uint32_t last_frame;
     uint64_t hash;
+    DvrSceneCommandIdentity scene_identity;
     uint8_t pinned;
     ROp op;
 } PoolEnt;
@@ -5944,14 +5946,18 @@ static __attribute__((noinline)) void tp_drain(void) {
     if (bound) { bind_tex2d(7, 0); set_active_tex(0); }
 }
 
-static uint32_t pool_put(const ROp *op, int pinned) {
+static uint32_t pool_put(const ROp *op, int pinned,const DvrSceneCommandIdentity *identity) {
     uint64_t h = op_hash(op);
+    if(identity->lifetime)h^=identity->lifetime*0x9e3779b97f4a7c15ull ^
+        ((uint64_t)identity->owner<<32|identity->mesh) ^
+        ((uint64_t)identity->material<<32|identity->kind);
     if (g_hcap && g_htab) {
         for (uint32_t i = (uint32_t)h & (g_hcap - 1);; i = (i + 1) & (g_hcap - 1)) {
             uint32_t e = g_htab[i];
             if (!e) break;
             PoolEnt *p = &g_pool[e - 1];
-            if (pool_live(p) && p->hash == h && !memcmp(&p->op, op, op_len(op))) {
+            if (pool_live(p) && p->hash == h && !memcmp(&p->scene_identity,identity,sizeof *identity) &&
+                !memcmp(&p->op, op, op_len(op))) {
                 p->last_frame = R.frame;
                 if (pinned) p->pinned = 1;
                 return p->key;
@@ -5975,6 +5981,7 @@ static uint32_t pool_put(const ROp *op, int pinned) {
     }
     PoolEnt *p = &g_pool[slot];
     p->op = *op;
+    p->scene_identity=*identity;
     p->hash = h;
     p->last_frame = R.frame;
     p->key = token_of(slot, pool_generation(p));
@@ -6043,10 +6050,12 @@ int dvr_tree_marker_texture_snapshot(uintptr_t addr, uint32_t words, unsigned un
 
 static uint32_t *rec(uint32_t *p, const ROp *op, int pinned) {
     lock();
-    uint32_t tok = pool_put(op, pinned);
+    DvrSceneCommandIdentity identity={0};
+    if(p&&(op->type==ROP_CALL||op->type==ROP_EXT))dvr_scene_command_identity(&identity);
+    uint32_t tok = pool_put(op, pinned,&identity);
     R.st.ops_recorded++;
-    if(p && __atomic_load_n(&interp_temporal_probe_frame,__ATOMIC_RELAXED)>0)
-        interp_temporal_record_marker((uintptr_t)p,tok);
+    if(p && dvr_scene_temporal_recording())
+        dvr_scene_record_command((uintptr_t)p,tok,identity.lifetime!=0);
     unlock();
     if (!p) return NULL;
     p[0] = tok;
@@ -6132,7 +6141,7 @@ void render_frame_end(void) {
     for (size_t i = 0; i < R.ndead; i++) {   /* canonical objects unregistered since the last frame end */
         GLuint n = R.dead[i].name;
         if (R.dead[i].fbo) rglDeleteFramebuffers(1, &n);
-        else { invalidate_tex_id(n); glDeleteTextures(1, &n); }
+        else { dvr_scene_resource_texture_changed(n); invalidate_tex_id(n); glDeleteTextures(1, &n); }
     }
     R.ndead = 0;
     END_MARK(7);
@@ -7031,6 +7040,185 @@ static void rcap_fl_block(InterpDraw *dr) {
     if (!fln) { fln = fraglight_snapshot_size(); fl = xrealloc(NULL, fln); }
     fraglight_snapshot(fl);   /* the LUT rows themselves: immutable keyed copies in the frame's arena */
     dr->blk[INTERP_BLK_FL] = interp_cap_block(INTERP_BLK_FL, fl, fln);
+}
+
+/* The independent executor links its own programs. Never share the
+ * canonical program object: uniforms are mutable even across contexts. */
+static uint32_t scene_program(const Program *p) {
+    if(!p||!p->prog||g_gl_es)return DVR_SCENE_NO_RESOURCE;
+    uint32_t id=dvr_scene_resource_find(DVR_SCENE_RESOURCE_PROGRAM,p->prog,0);
+    if(id!=DVR_SCENE_NO_RESOURCE)return id;
+    const SpecProg *special=spec_shadow(p)?(const SpecProg *)p:NULL;
+    int base=spec_base_id(special?special->base:p);
+    const char *vs=base_vs_by_id(base);
+    if(!vs)return DVR_SCENE_NO_RESOURCE;
+    char defines[1536];
+    if(special)spec_fs_defines(&special->key,p->fl,spec_desktop_fl_on_only(),defines,sizeof defines);
+    char *fs=fs_source(p->fl,special?defines:NULL);
+    size_t vn=strlen(vs),fn=strlen(fs);
+    char *vc=malloc(vn+1);
+    if(!vc){free(fs);return DVR_SCENE_NO_RESOURCE;}
+    memcpy(vc,vs,vn+1);
+    DvrSceneResource r={0};
+    r.type=DVR_SCENE_RESOURCE_PROGRAM;
+    r.program=(DvrSceneProgramRecipe){vc,fs,vn,fn,base,p->fl};
+    return dvr_scene_resource_store(r.type,p->prog,0,&r,vn+fn+2);
+}
+
+typedef void (GLPCS *SceneCopyImage)(GLuint,GLenum,GLint,GLint,GLint,GLint,
+    GLuint,GLenum,GLint,GLint,GLint,GLint,GLsizei,GLsizei,GLsizei);
+typedef void (GLPCS *SceneLevelParam)(GLenum,GLint,GLenum,GLint *);
+typedef void (GLPCS *SceneFloatParam)(GLenum,GLenum,GLfloat *);
+static SceneCopyImage scene_copy_image;
+static SceneLevelParam scene_level_param;
+static SceneFloatParam scene_float_param;
+static int scene_gl_loaded;
+static int scene_gl_load(void) {
+    if(!scene_gl_loaded){
+        scene_gl_loaded=1;
+        scene_copy_image=(SceneCopyImage)SDL_GL_GetProcAddress("glCopyImageSubData");
+        scene_level_param=(SceneLevelParam)SDL_GL_GetProcAddress("glGetTexLevelParameteriv");
+        scene_float_param=(SceneFloatParam)SDL_GL_GetProcAddress("glGetTexParameterfv");
+    }
+    return !g_gl_es&&scene_copy_image&&scene_level_param&&scene_float_param&&rgl_get_tex_param_iv;
+}
+static void scene_texture_params(GLenum target,DvrSceneTextureDesc *d) {
+    GLint v;
+#define GET(name,field) do {rgl_get_tex_param_iv(target,name,&v);d->field=(uint32_t)v;}while(0)
+    GET(GL_TEXTURE_BASE_LEVEL,base_level);GET(GL_TEXTURE_MAX_LEVEL,max_level);
+    GET(GL_TEXTURE_MIN_FILTER,min_filter);GET(GL_TEXTURE_MAG_FILTER,mag_filter);
+    GET(GL_TEXTURE_WRAP_S,wrap_s);GET(GL_TEXTURE_WRAP_T,wrap_t);GET(0x8072,wrap_r);
+    for(int i=0;i<4;i++){rgl_get_tex_param_iv(target,0x8E42+i,&v);d->swizzle[i]=(uint32_t)v;}
+#undef GET
+    scene_float_param(target,GL_TEXTURE_MIN_LOD,&d->min_lod);
+    scene_float_param(target,0x813B,&d->max_lod);
+    scene_float_param(target,GL_TEXTURE_LOD_BIAS,&d->lod_bias);
+    scene_float_param(target,GL_TEXTURE_BORDER_COLOR,d->border_color);
+}
+/* A cache hit borrows an already immutable copy. On a content miss copy
+ * directly GPU-to-GPU, before canonical draw/texture mutation. Restore
+ * the physical active unit's binding and pixel unpack binding exactly.
+ * No readback, renderer lock transfer, or GPU completion wait. */
+static uint32_t scene_texture(GLuint src,GLenum target,int levels,DvrSceneTextureDesc *paired) {
+    if(!src||!scene_gl_load()||levels>16)return DVR_SCENE_NO_RESOURCE;
+    if(levels>0&&!paired){
+        uint32_t id=dvr_scene_resource_find(DVR_SCENE_RESOURCE_TEXTURE,src,(uint32_t)levels);
+        if(id!=DVR_SCENE_NO_RESOURCE)return id;
+    }
+    GLint binding=0,unpack=0;
+    glGetIntegerv(target==GL_TEXTURE_2D?0x8069:0x8514,&binding);
+    glBindTexture(target,src);
+    DvrSceneResource r={0};r.type=DVR_SCENE_RESOURCE_TEXTURE;
+    DvrSceneTextureDesc *d=&r.texture;
+    d->target=target;
+    scene_texture_params(target,d);
+    if(levels<=0)levels=d->max_level<16?(int)d->max_level+1:1;
+    if(d->base_level!=0||levels<1||levels>16||d->max_level<(uint32_t)(levels-1))goto fail;
+    int w[16],h[16],faces=target==GL_TEXTURE_CUBE_MAP?6:1;
+    size_t bytes=0;
+    GLenum query=faces==6?GL_TEXTURE_CUBE_MAP_POSITIVE_X:target;
+    for(int l=0;l<levels;l++){
+        GLint fmt=0;
+        scene_level_param(query,l,0x1000,&w[l]);
+        scene_level_param(query,l,0x1001,&h[l]);
+        scene_level_param(query,l,0x1003,&fmt);
+        if(w[l]<=0||h[l]<=0||fmt!=GL_RGBA8||w[l]>16384||h[l]>16384)goto fail;
+        bytes+=(size_t)w[l]*h[l]*4*faces;
+    }
+    d->width=w[0];d->height=h[0];d->internal_format=GL_RGBA8;d->levels=levels;
+    d->max_level=levels-1;
+    if(paired)*paired=*d;
+    if(gl_err_drain()!=GL_NO_ERROR)goto fail;
+    uint32_t id=dvr_scene_resource_find(r.type,src,(uint32_t)levels);
+    if(id!=DVR_SCENE_NO_RESOURCE){glBindTexture(target,(GLuint)binding);return id;}
+    if(!dvr_scene_resource_budget(bytes))goto fail;
+    glGetIntegerv(0x88EF,&unpack);glBindBuffer(0x88EC,0);
+    GLuint copy=0;glGenTextures(1,&copy);glBindTexture(target,copy);
+    if(copy){
+        glTexParameteri(target,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(target,GL_TEXTURE_BASE_LEVEL,0);
+        glTexParameteri(target,GL_TEXTURE_MAX_LEVEL,levels-1);
+        for(int l=0;l<levels;l++){
+            for(int f=0;f<faces;f++)glTexImage2D(faces==6?(GLenum)(GL_TEXTURE_CUBE_MAP_POSITIVE_X+f):target,
+                l,GL_RGBA8,w[l],h[l],0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+            scene_copy_image(src,target,l,0,0,0,copy,target,l,0,0,0,w[l],h[l],faces);
+        }
+        glTexParameteri(target,GL_TEXTURE_MIN_FILTER,d->min_filter);
+        glTexParameteri(target,GL_TEXTURE_MAG_FILTER,d->mag_filter);
+        glTexParameteri(target,GL_TEXTURE_WRAP_S,d->wrap_s);
+        glTexParameteri(target,GL_TEXTURE_WRAP_T,d->wrap_t);
+        glTexParameteri(target,0x8072,d->wrap_r);
+        for(int i=0;i<4;i++)glTexParameteri(target,0x8E42+i,d->swizzle[i]);
+        rglTexParameterf(target,GL_TEXTURE_MIN_LOD,d->min_lod);
+        rglTexParameterf(target,0x813B,d->max_lod);
+        rglTexParameterf(target,GL_TEXTURE_LOD_BIAS,d->lod_bias);
+        rglTexParameterfv(target,GL_TEXTURE_BORDER_COLOR,d->border_color);
+    }
+    glBindBuffer(0x88EC,(GLuint)unpack);
+    glBindTexture(target,(GLuint)binding);
+    if(!copy||gl_err_drain()!=GL_NO_ERROR){if(copy)glDeleteTextures(1,&copy);return DVR_SCENE_NO_RESOURCE;}
+    d->gl_name=copy;
+    return dvr_scene_resource_store(r.type,src,(uint32_t)levels,&r,bytes);
+fail:
+    glBindTexture(target,(GLuint)binding);
+    return DVR_SCENE_NO_RESOURCE;
+}
+int render_scene_seed_desc(uintptr_t seed,DvrSceneTextureDesc *out) {
+    const Surface *s=(const Surface *)seed;
+    if(!s||!out||!s->tex)return 0;
+    *out=(DvrSceneTextureDesc){.target=GL_TEXTURE_2D,.internal_format=s->depth?GL_DEPTH24_STENCIL8:GL_RGBA8,
+        .width=s->w*R.scale,.height=sph((Surface *)s)*R.scale,.levels=1,.gl_name=s->tex};
+    return 1;
+}
+uint32_t render_scene_bottom_resource(uintptr_t bottom,uint64_t serial) {
+    (void)serial;
+    if(!bottom||!render_ready())return DVR_SCENE_NO_RESOURCE;
+    lock();
+    Display *d=display_at(bottom);
+    uint32_t id=DVR_SCENE_NO_RESOURCE;
+    if(d&&d->valid&&d->img&&d->img->tex){
+        /* Display transfers are mutable. No reuse across unknown display
+           versions: only a fresh independently owned copy is admissible. */
+        dvr_scene_resource_texture_changed(d->img->tex);
+        id=scene_texture(d->img->tex,GL_TEXTURE_2D,1,NULL);
+    }
+    unlock();return id;
+}
+int render_scene_capture_resources(const InterpDraw *draw,DvrSceneDrawResources *out) {
+    memset(out,0,sizeof *out);
+    out->program=scene_program((const Program *)draw->prog);
+    if(out->program==DVR_SCENE_NO_RESOURCE)return 0;
+    for(int i=0;i<3;i++){
+        const InterpUnit *u=&draw->unit[i];
+        out->texture[i]=out->paired_texture[i]=DVR_SCENE_NO_RESOURCE;
+        if(u->mode==INTERP_UNIT_TEX2D||u->mode==INTERP_UNIT_CUBE){
+            out->texture[i]=scene_texture(u->tex,u->mode==INTERP_UNIT_CUBE?GL_TEXTURE_CUBE_MAP:GL_TEXTURE_2D,u->eff,NULL);
+            if(out->texture[i]==DVR_SCENE_NO_RESOURCE)return 0;
+        }
+        if(u->mode==INTERP_UNIT_CUBE&&u->pair==INTERP_PAIR_TEX){
+            out->paired_texture[i]=scene_texture(u->pair_tex,GL_TEXTURE_2D,0,&out->paired_state[i]);
+            if(out->paired_texture[i]==DVR_SCENE_NO_RESOURCE)return 0;
+        }
+    }
+    if(R.fog.key&&R.fog.tex_key==R.fog.key){
+        pthread_mutex_lock(&g_fog_mx);
+        if(R.fog.tex_ver==g_fog_ver)
+            for(size_t i=0;i<g_nfog;i++)if(g_fog_luts[i].key==R.fog.key){
+                out->fog_offset=interp_cap_keyed((0xF2ull<<56)|R.fog.key,g_fog_luts[i].lut,sizeof g_fog_luts[i].lut);
+                if(out->fog_offset)out->flags|=DVR_SCENE_DRAW_FOG;
+                break;
+            }
+        pthread_mutex_unlock(&g_fog_mx);
+    }
+    const RFragState *f=&R.frag;
+    if(R.prog_id==RPROG_FONT_RECT&&R.cur_c&&R.cur_c->addr==0x1f000080u&&
+       R.cur_c->w==240&&R.cur_c->h==400&&R.vp[0]==0&&R.vp[1]==0&&R.vp[2]==240&&R.vp[3]==400&&
+       (!f->depth_test||f->depth_func==1)&&(!f->stencil_test||
+       (f->stencil_func==1&&!f->stencil_fail&&!f->stencil_zfail&&!f->stencil_zpass))&&
+       f->blend_enable&&!f->logic_enable&&f->eq_rgb==0&&f->src_rgb==6&&
+       (f->dst_rgb==7||f->dst_rgb==1||f->dst_rgb==2)&&(f->color_mask&7)==7)
+        out->flags|=DVR_SCENE_DRAW_LAYOUT;
+    return 1;
 }
 
 static void rcap_draw_state(Program *p, uint32_t kind) {
@@ -8463,4 +8651,19 @@ unsigned render_debug_twin_display_tex(uintptr_t addr) {
     for (size_t i = 0; i < R.nrtw; i++)
         if (R.rtw[i].d.addr == addr && R.rtw[i].d.display) return R.rtw[i].s->tex;
     return 0;
+}
+
+#include "dvr_scene_gl.h"
+int render_dvr_independent_options(DvrSceneGlOptions *out) {
+    if(!out||!R.ready||g_gl_es)return 0;
+    const char *bias=getenv("ALBW_TEX_LODBIAS");
+    const char *eft=getenv("ALBW_EFT_FRAG");
+    unsigned mask=0;
+    if(eft){if(strchr(eft,'d'))mask|=1;if(strchr(eft,'a'))mask|=2;
+        if(strchr(eft,'b'))mask|=4;if(strchr(eft,'c'))mask|=8;if(strchr(eft,'s'))mask|=16;}
+    *out=(DvrSceneGlOptions){.polyofs_unit_scale=g_polyofs_unit_scale,
+        .polyofs_user_scale=polyofs_user_scale(),.texture_lod_bias=bias?(float)atof(bias):0.f,
+        .eft_frag_mask=mask,.force_linear=getenv("ALBW_TEX_FORCE_LINEAR")!=NULL,
+        .cull_flip=getenv("ALBW_CULL_FLIP")!=NULL};
+    return 1;
 }

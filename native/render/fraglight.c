@@ -648,8 +648,7 @@ static void upload_replay_rows(void) {
 }
 
 /* the light count, the LUTs in use and the mode bits (fl_cfg), and each LUT's input (fl_in) */
-int fraglight_config(int cfg[4], int in[8]) {
-    const FLEnv *e = &S.env;
+static int fl_config_for(const FLEnv *e,const FLLutCfg *input,int cfg[4],int in[8]) {
     int n = e->enable ? (e->nlights ? e->nlights : 1) : 0;
     if (n > 8) n = 8;
     int luts = config_luts(e->config);
@@ -661,9 +660,42 @@ int fraglight_config(int cfg[4], int in[8]) {
     cfg[1] = luts;
     cfg[2] = (e->fresnel_sel & 3) | (e->clamp_highlights ? 4 : 0) | (e->bump_mode & 3) << 4 | (e->bump_sel & 3) << 6 |
              (e->bump_renorm ? 1 << 8 : 0);
-    cfg[3] = S.in.abs;
-    for (int i = 0; i < 8; i++) in[i] = i < FLI_COUNT ? S.in.sel[i] & 7 : 0;
+    cfg[3] = input->abs;
+    for (int i = 0; i < 8; i++) in[i] = i < FLI_COUNT ? input->sel[i] & 7 : 0;
     return n;
+}
+int fraglight_config(int cfg[4],int in[8]) { return fl_config_for(&S.env,&S.in,cfg,in); }
+
+static void fl_light_values(const FLEnv *e,const LightState light[8],const int cfg[4],int n,float *l) {
+    memset(l,0,(size_t)n*28*sizeof(float));
+    for(int k=0;k<n;k++){
+        int id=e->perm[k]&7;
+        const LightState *s=&light[id];
+        float *v=l+k*28;
+        for(int c=0;c<3;c++){
+            v[c]=s->diffuse[c]/255.f;v[4+c]=s->ambient[c]/255.f;
+            v[8+c]=s->spec0[c]/255.f;v[12+c]=s->spec1[c]/255.f;
+            v[16+c]=s->pos[c];v[20+c]=s->spot[c];
+        }
+        v[19]=s->directional?1.f:0.f;
+        v[23]=(float)((s->two_sided?1:0)|(s->geo0?2:0)|(s->geo1?4:0)|
+            ((e->spot_mask>>id&1)&&(cfg[1]>>FLI_SP&1)?8:0)|(e->da_mask>>id&1?16:0));
+        v[24]=s->da_scale;v[25]=s->da_bias;v[26]=(float)id;
+    }
+}
+
+int fraglight_scene_decode(const uint8_t *arena,size_t bytes,uint32_t offset,DvrSceneLight *out){
+    if(!out||!arena||!offset||offset>bytes||sizeof(FLSnap)>bytes-offset)return 0;
+    FLSnap snap;memcpy(&snap,arena+offset,sizeof snap);
+    for(unsigned i=0;i<24;i++)if(snap.row_off[i]&&
+        (snap.row_off[i]>bytes||sizeof(float)*256*2>bytes-snap.row_off[i]))return 0;
+    DvrSceneLight result={0};
+    result.count=(unsigned)fl_config_for(&snap.env,&snap.in,result.cfg,result.in);
+    for(int i=0;i<FLI_COUNT;i++)result.scale[i]=scale_of(snap.in.scale[i]);
+    for(int i=0;i<3;i++)result.ambient[i]=snap.env.ambient[i]/255.f;
+    fl_light_values(&snap.env,snap.light,result.cfg,(int)result.count,result.lights);
+    memcpy(result.rows,snap.row_off,sizeof result.rows);
+    *out=result;return 1;
 }
 
 void fraglight_upload(FLLoc *loc, int unit) {
@@ -691,26 +723,6 @@ void fraglight_upload(FLLoc *loc, int unit) {
     if (loc->amb >= 0) glUniform4fv(loc->amb, 1, amb);
     if (n <= 0 || loc->light < 0) return;
     float l[56 * 4];
-    memset(l, 0, (size_t)n * 28 * sizeof(float));
-    for (int k = 0; k < n; k++) {
-        int id = e->perm[k] & 7;
-        const LightState *s = &S.light[id];
-        float *v = l + k * 28;
-        for (int c = 0; c < 3; c++) {
-            v[0 + c] = s->diffuse[c] / 255.f;
-            v[4 + c] = s->ambient[c] / 255.f;
-            v[8 + c] = s->spec0[c] / 255.f;
-            v[12 + c] = s->spec1[c] / 255.f;
-            v[16 + c] = s->pos[c];
-            v[20 + c] = s->spot[c];
-        }
-        v[19] = s->directional ? 1.0f : 0.0f;
-        int f = (s->two_sided ? 1 : 0) | (s->geo0 ? 2 : 0) | (s->geo1 ? 4 : 0) |
-                ((e->spot_mask >> id & 1) && (cfg[1] >> FLI_SP & 1) ? 8 : 0) | (e->da_mask >> id & 1 ? 16 : 0);
-        v[23] = (float)f;
-        v[24] = s->da_scale;
-        v[25] = s->da_bias;
-        v[26] = (float)id;
-    }
+    fl_light_values(e,S.light,cfg,n,l);
     glUniform4fv(loc->light, n * 7, l);
 }

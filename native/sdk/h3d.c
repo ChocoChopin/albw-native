@@ -84,6 +84,7 @@ static void ss_free(void *p) { if (pmem_free) pmem_free(p); else free(p); }
 #include "../render/dvr_architecture.h"
 #include "../render/render.h"
 #include "../render/interp.h"
+#include "../render/dvr_scene_packet.h"
 #include "../render/texdecode.h"
 #include "dvr_roomvis_snapshot.h"
 
@@ -2314,9 +2315,9 @@ extern int albw_neighbour_skip_low(uint32_t model) __attribute__((weak));
  * game state, or per-draw live renderer work in the ordinary path. */
 static int temporal_scope(uint32_t owner,uint32_t mesh,uint32_t mat,uint32_t kind,const float m[12],uint32_t res,int rigid){
     int at=__atomic_load_n(&interp_temporal_probe_frame,__ATOMIC_RELAXED);
-    if(at<=1)return 0;
+    if(at<=1&&!dvr_scene_producer_enabled())return 0;
     extern long g_plat_frames;
-    if(g_plat_frames<at-3L||g_plat_frames>at)return 0;
+    if(!dvr_scene_producer_enabled()&&(g_plat_frames<at-3L||g_plat_frames>at))return 0;
     uint32_t np=res?G32(res,0x84):0;
     const char *name=np?(const char *)GA(np):"";
     if(!strncmp(name,"PE",2)||!strncmp(name,"StoryIllust",11)||

@@ -1196,7 +1196,10 @@ void texpack_shutdown_bounded(void) __attribute__((weak));
 static __attribute__((noinline)) void ui_gl_reset(void);
 
 static void dvr_panel_flush(void);
+/* Standalone platform probes do not link the Windows renderer worker. */
+__attribute__((weak)) void dvr_scene_worker_stop(void){}
 void plat_shutdown(void) {
+    dvr_scene_worker_stop();
     dvr_panel_flush();
     perf_shutdown();   /* the "perf: total" line */
     if (texpack_shutdown_bounded) texpack_shutdown_bounded();
