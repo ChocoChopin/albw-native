@@ -55,6 +55,32 @@ int main(void){
     /* Native range rejection alone, before any actual optical packet. */
     gate();assert(!enabled(m)&&!enabled(second)&&registrations==2&&shadow_updates==1);
     assert(!draw(m,0));
+    /* Full-course recovery is an actual registration override. Leaving
+     * that course while the native range flag remains hidden must revoke
+     * the exact override even if no indoor optical packet ever existed. */
+    RF(sm,0x18,int8_t)=0;full=1;gate();
+    assert(enabled(m)&&enabled(second)&&RF(a,0x471,uint8_t)==0);
+    full=0;assert(draw(m,0)==-1&&draw(second,0)==-1);
+    gate();assert(!enabled(m)&&!enabled(second)&&!draw(m,0));
+    full=1;gate();assert(enabled(m)&&enabled(second));
+    /* Room eligibility changes without a native range transition. */
+    room_ok=0;gate();assert(!enabled(m)&&!enabled(second));
+    room_ok=1;gate();assert(enabled(m)&&enabled(second));
+    /* Explicit hides are not undone by recovery cleanup. The secondary
+     * model remains governed by the native secondary suppression flag. */
+    RF(a,0x919,uint8_t)=1;RF(a,0x860,uint8_t)=1;
+    full=0;gate();assert(draw(m,0)==-1&&draw(second,0)==-1);
+    RF(a,0x860,uint8_t)=0;gate();assert(!enabled(m)&&draw(second,0)==-1);
+    RF(a,0x919,uint8_t)=0;gate();assert(!enabled(second));
+    /* Recycled pointer/handle cannot inherit a retired registration. */
+    full=1;gate();assert(enabled(m)&&enabled(second));
+    full=0;RF(a,0x2cc,uint32_t)=78;RF(pair,4,uint32_t)=RF(pair2,4,uint32_t)=78;
+    assert(!draw(m,0));gate();assert(enabled(m)&&enabled(second));
+    /* Return to the original test's native hidden baseline. */
+    RF(m,0x30,uint8_t)=RF(second,0x30,uint8_t)=0;
+    RF(a,0x2cc,uint32_t)=77;RF(pair,4,uint32_t)=RF(pair2,4,uint32_t)=77;
+    gate();assert(!enabled(m)&&!enabled(second));
+    RF(sm,0x18,int8_t)=3;
     assert(albw_dvr_indoor_actor_packet(1));gate();
     assert(enabled(m)&&enabled(second)&&draw(m,1)==1&&draw(second,1)==1);
     assert(RF(a,0x471,uint8_t)==0&&RF(a,0x915,uint8_t)==1&&shadow_updates==1);
@@ -92,5 +118,21 @@ int main(void){
     RF(sm,0x18,int8_t)=0;assert(!albw_dvr_indoor_scope_active());assert(!albw_dvr_indoor_actor_packet(1));gate();assert(!enabled(m));
     RF(sm,0x18,int8_t)=3;RF(sm,0x1c,int32_t)=16;assert(!albw_dvr_indoor_actor_packet(1));
     RF(sm,0x1c,int32_t)=0;RF(sm,0x6a,uint8_t)=2;assert(!albw_dvr_indoor_actor_packet(1));
-    puts("indoor native actor gate: pass");return 0;
+    /* A native-visible transition takes back ownership from the full
+     * recovery. Conversely, a changed resource alone cannot strand the
+     * recovered registration, and indoor transfer needs fresh admission. */
+    RF(sm,0x18,int8_t)=0;RF(sm,0x6a,uint8_t)=RF(a,0x2d4,uint8_t)=0;
+    full=1;live_actor=0;gate();assert(!enabled(m)&&!enabled(second));
+    live_actor=1;gate();assert(enabled(m)&&enabled(second));
+    native_visible=1;gate();full=0;assert(!draw(m,0)&&enabled(m));
+    native_visible=0;gate();assert(!enabled(m)&&!enabled(second));
+    full=1;gate();assert(enabled(m)&&enabled(second));
+    RF(holder,8,uint32_t)=0;full=0;assert(draw(m,0)==-1);
+    gate();assert(!enabled(m)&&!enabled(second));
+    RF(holder,8,uint32_t)=GPTR_OF(arena+0x3500);
+    full=1;gate();assert(enabled(m)&&enabled(second));
+    full=0;RF(sm,0x18,int8_t)=3;assert(albw_dvr_indoor_actor_packet(1));
+    assert(draw(m,1)==-1);gate();assert(draw(m,1)==1&&enabled(m));
+    assert(!albw_dvr_indoor_actor_packet(0));gate();assert(!enabled(m)&&!enabled(second));
+    puts("indoor and full-course native actor gate: pass");return 0;
 }

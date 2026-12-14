@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/../.."
+tmp=$(mktemp -d /tmp/dvr-actor-gate.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+ulimit -c 0
+${CC:-clang-19} -m32 -std=gnu11 -O2 -ffunction-sections -fdata-sections \
+    -Inative/include -Idecomp/include -Inative/compilefix \
+    tools/dvr_indoor_actor_gate_test.c -Xlinker --gc-sections -pthread -lm -o "$tmp/actor"
+"$tmp/actor"

@@ -49,6 +49,9 @@ enum { INDOOR_MODEL_SLOTS=2048, INDOOR_MODEL_PROBES=8 };
 static pthread_mutex_t indoor_lock=PTHREAD_MUTEX_INITIALIZER;
 static DvrIndoorPacket indoor_packet;
 static DvrIndoorModel indoor_models[INDOOR_MODEL_SLOTS];
+/* Also set by a real full-course registration recovery. The same native
+ * model/actor registration identity must be revoked on leaving that mode,
+ * even if an indoor optical packet has never existed in this process. */
 static int indoor_seen;
 
 static int indoor_scope(DvrIndoorScope *out){
@@ -157,6 +160,47 @@ static int indoor_slot(uint32_t actor,const uint8_t *a,uint32_t model,DvrIndoorS
     return want;
 }
 
+/* Full-course recovery historically changed the native registration while
+ * leaving the actor's native cull flag alone. If the course disappears
+ * while that flag is still hidden, the next gate has no native transition
+ * and cannot know it must undo the change. Record only the registration
+ * actually recovered here, using the same live ownership key and cleanup
+ * as indoor recovery. No new state is consulted on the ordinary native
+ * path before the first actual recovery. */
+static int full_model_slot(uint32_t actor,const uint8_t *a,uint32_t model,
+        int native_visible,int render_visible,int native_changed){
+    int was=RF(GPTR_TO(char,model),0x30,uint8_t)!=0;
+    DvrIndoorModelKey key={0};
+    if(!native_visible&&render_visible&&(native_changed||!was)){
+        /* Registration identity, rather than the currently bound resource,
+         * is what we must own to undo this change. The native draw gate
+         * still validates the model and its actual live owner. */
+        int valid=a[0x2d6]&&!a[0x2d7]&&indoor_model_key(actor,a,model,&key)&&
+            indoor_actor_lookup(key.handle)==actor;
+        if(valid){
+            pthread_mutex_lock(&indoor_lock);
+            DvrIndoorModel *p=indoor_find(model,1);
+            if(p){
+                *p=(DvrIndoorModel){.key=key,.frame=g_plat_frames,.recovered=1};
+                __atomic_store_n(&indoor_seen,1,__ATOMIC_RELAXED);
+            }else valid=0;
+            pthread_mutex_unlock(&indoor_lock);
+        }
+        /* An untracked enable could outlive its native room. Keep the
+         * original native result when exact recovery ownership is absent. */
+        if(!valid)render_visible=0;
+    }
+    if(native_changed||was!=render_visible)func_004CF478((int)model,render_visible);
+    if((native_visible||!render_visible)&&__atomic_load_n(&indoor_seen,__ATOMIC_RELAXED)&&
+       indoor_model_key(actor,a,model,&key)){
+        pthread_mutex_lock(&indoor_lock);
+        DvrIndoorModel *p=indoor_find(model,0);
+        if(p&&dvr_indoor_registration_same(p->key,key))memset(p,0,sizeof *p);
+        pthread_mutex_unlock(&indoor_lock);
+    }
+    return render_visible;
+}
+
 int albw_dvr_indoor_actor_draw(uint32_t model,int optical){
     if(!__atomic_load_n(&indoor_seen,__ATOMIC_RELAXED))return 0;
     pthread_mutex_lock(&indoor_lock);
@@ -252,6 +296,7 @@ int func_004BFD14(int actor)
     }else if(native_changed||(vr&&!native_visible)){
         uint32_t primary=RF(a,0x7a0,uint32_t);
         uint32_t secondary=RF(a,0x7a4,uint32_t);
+        int desired=render_visible;
         /* While the native range flag is hidden, room eligibility can
          * change without a native range transition. Reconcile through
          * the original idempotent model registration method, within
@@ -259,7 +304,8 @@ int func_004BFD14(int actor)
         if(primary){
             char *m=GPTR_TO(char,primary);
             int was=RF(m,0x30,uint8_t)!=0;
-            if(native_changed||was!=render_visible)
+            if(vr)render_visible=full_model_slot((uint32_t)actor,(const uint8_t *)a,primary,native_visible,desired,native_changed);
+            else if(native_changed||was!=render_visible)
                 func_004CF478((int)primary,render_visible);
             if(vr&&render_visible&&!native_visible&&(native_changed||!was))
                 fprintf(stderr,"DVR_ACTOR_GATE: f=%ld actor=%08x model=%08x room=%d native=0 render=1\n",
@@ -267,7 +313,8 @@ int func_004BFD14(int actor)
         }
         if(secondary&&!RF(a,0x919,uint8_t)){
             char *m=GPTR_TO(char,secondary);
-            if(native_changed||(RF(m,0x30,uint8_t)!=0)!=render_visible)
+            if(vr)full_model_slot((uint32_t)actor,(const uint8_t *)a,secondary,native_visible,desired,native_changed);
+            else if(native_changed||(RF(m,0x30,uint8_t)!=0)!=render_visible)
                 func_004CF478((int)secondary,render_visible);
         }
     }
