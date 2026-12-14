@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 import dvr_zelda_bind_audit as audit
@@ -26,16 +27,30 @@ PREFIX = r'''
 #include "native/render/dvr_adapt.h"
 static unsigned char *buf;
 static size_t cap;
-static long g_plat_frames=1234;
+long g_plat_frames=1234;
 static int probe;
-static float factor;
 static void *GA(uint32_t p){assert(p<cap);return buf+p;}
 static uint32_t G32(uint32_t p,unsigned off){uint32_t v;memcpy(&v,GA(p+off),4);return v;}
 static uint16_t G16(uint32_t p,unsigned off){uint16_t v;memcpy(&v,GA(p+off),2);return v;}
 static uint8_t G8(uint32_t p,unsigned off){return *(uint8_t*)GA(p+off);}
 static void read_mtx(uint32_t p,float *m,int n){assert((size_t)p+(size_t)n*4<=cap);memcpy(m,GA(p),(size_t)n*4);}
 static uint32_t GPTR_OF(const void *p){assert(!p);return 0;}
-static float albw_dvr_incline_factor(void){return factor;}
+extern uint32_t albw_dvr_incline_state(void);
+extern void fixture_store_incline(float,int);
+extern void fixture_update_incline(const float *,const float *,float);
+extern int albw_x87_depth(void);
+extern void albw_x87_clear(void);
+extern void albw_x87_guard(const char *,void *);
+static unsigned guard_calls;
+static int guard_depth;
+void fixture_guard(const char *where,void *ra){++guard_calls;guard_depth=albw_x87_depth();albw_x87_guard(where,ra);}
+static __attribute__((noinline)) void dirty_x87(void){
+#if defined(__i386__)
+    albw_x87_clear();
+    __asm__ volatile("fld1\n\tfld1\n\tfld1\n\tfld1\n\tfld1\n\tfld1\n\tfld1\n\tfld1" ::: "memory","st","st(1)","st(2)","st(3)","st(4)","st(5)","st(6)","st(7)");
+    assert(albw_x87_depth()==8);
+#endif
+}
 enum { RENV_DVR_ACTOR_PROBE };
 static const char *render_env(int e){assert(e==RENV_DVR_ACTOR_PROBE);return probe?"1":NULL;}
 typedef struct {unsigned count;struct {uint32_t index,count;} ranges[1];} DvrRoomvisSnapshot;
@@ -76,7 +91,27 @@ static unsigned verify_raw(uint32_t mesh,const float (*expected)[12],uint32_t bo
     }
     return palettes;
 }
+static void camera_policy(unsigned mode){
+    const float v[12]={1,0,0,0,0,.7071067812f,-.7071067812f,0,0,.7071067812f,.7071067812f,0};
+    assert(albw_dvr_incline_state()==DVR_INCLINE_NEUTRAL);
+    dirty_x87();assert(albw_dvr_incline_state()==DVR_INCLINE_NEUTRAL);
+    fixture_update_incline(v,v,0.f);assert(albw_dvr_incline_state()==DVR_INCLINE_NEUTRAL);
+    albw_x87_clear();dirty_x87();fixture_update_incline(v,v,-.3926990817f);
+    uint32_t state=albw_dvr_incline_state();
+    if(mode==1){assert(state==DVR_INCLINE_NEUTRAL);albw_x87_clear();}
+    else {
+        assert(albw_x87_depth()==0);
+        assert(!!(state&DVR_INCLINE_ZELDA_ONLY)==(mode==0));
+        uint32_t bits=dvr_incline_selected_bits(state,1);float ratio;memcpy(&ratio,&bits,4);
+        assert(fabsf(ratio-(mode==3?.75f:.5f))<1e-5f);
+        if(mode==0)assert(dvr_incline_selected_bits(state,0)==DVR_INCLINE_NEUTRAL);
+        else assert(dvr_incline_selected_bits(state,0)==bits);
+    }
+    fixture_update_incline(v,v,0.f);assert(albw_dvr_incline_state()==DVR_INCLINE_NEUTRAL);
+    printf("PASS production camera policy mode %u, integer ABI and neutral reset\n",mode);
+}
 int main(int argc,char **argv){
+    if(argc==3&&!strcmp(argv[1],"--camera")){camera_policy((unsigned)atoi(argv[2]));return 0;}
     assert(argc==4);unsigned res=(unsigned)strtoul(argv[1],NULL,0);
     FILE *f=fopen(argv[2],"rb");assert(f&&!fseek(f,0,SEEK_END));
     long len=ftell(f);assert(len>0&&!fseek(f,0,SEEK_SET));
@@ -88,13 +123,24 @@ int main(int argc,char **argv){
     unsigned first=G32(res,0x40),nm=G32(res,0x44),bones=G32(res,0x70);
     assert(G32(res,0x74)==28&&nm==4);
     f=fopen(argv[3],"rb");assert(f);unsigned cases=0,palettes=0,lists=0;
-    float row[2],instance[12],authored[28][12],expected[28][12],delta[12];
+    float row[3],instance[12],authored[28][12],expected[28][12],delta[12];
     while(fread(row,sizeof row,1,f)==1){
-        factor=row[0];assert(fread(instance,sizeof instance,1,f)==1);
+        fixture_store_incline(row[0],(int)row[2]);assert(fread(instance,sizeof instance,1,f)==1);
         assert(fread(authored,sizeof authored,1,f)==1&&fread(expected,sizeof expected,1,f)==1);
         memcpy(GA(world),authored,sizeof authored);
+        int want=(int)row[1];
+        int early=row[0]==1.f||(row[2]&&!dvr_zelda_layout(res,1))||(instance[1]==0.f&&instance[9]==0.f);
+        unsigned guards=guard_calls;dirty_x87();
         int corrected=dvr_model_incline(res,instance,delta);
-        assert(corrected==(int)row[1]);
+        int after_depth=albw_x87_depth();albw_x87_clear();
+        if(corrected!=want)fprintf(stderr,"case %u factor %f scoped %f corrected %d expected %d guard %u/%u stack %d\n",cases,row[0],row[2],corrected,want,guard_calls,guards,after_depth);
+        assert(corrected==want);
+        if(corrected){assert(guard_calls==guards+1&&after_depth==0);
+#if defined(__i386__)
+            assert(guard_depth>0);
+#endif
+        }
+        else if(early)assert(guard_calls==guards);
         const float *d=corrected?delta:NULL;uint32_t ctx[5]={0};
         DvrZeldaPose pose;
         assert(dvr_zelda_pose_sample(res,skel,instance,d,&pose));
@@ -142,7 +188,7 @@ int main(int argc,char **argv){
         assert(!memcmp(GA(world),authored,sizeof authored));
         assert(!memcmp(buf,original,(size_t)len));++cases;
     }
-    assert(feof(f)&&cases==30&&palettes&&lists==cases*nm);fclose(f);
+    assert(feof(f)&&cases==80&&palettes&&lists==cases*nm);fclose(f);
     printf("PASS %s: %u controlled animated poses, %u palette matrices, %u selected-list uploads\n",
         (const char*)GA(G32(res,0x84)),cases,palettes,lists);
     free(original);free(buf);return 0;
@@ -165,7 +211,7 @@ def flatten(matrix):
     return tuple(v for row in matrix for v in row)
 
 
-def write_cases(path, b, res):
+def write_cases(path, b, res, name):
     # Preserve the original resource bytes and change controlled local pose
     # rotations in a separate reference copy. Keep the hierarchy and actual
     # original inverse binds/material/mesh/culling and palette references.
@@ -178,16 +224,21 @@ def write_cases(path, b, res):
                 a = audit.geo.fp(local, off, 1)[0]
                 struct.pack_into('<f', local, off, a+math.radians(degrees))
             animated = audit.geo.bones(local, res)
-            for pitch, yaw in ((0, 0), (25, 0), (-25, 170)):
+            # The observed ordinary Zelda world up is (0,.8386887,-.5445763).
+            # Reconstruct that angle and use both scoped and legacy ratios.
+            for pitch, yaw in ((0, 0), (25, 0), (-25, 170), (-math.degrees(math.atan2(.5445763,.8386887)), 0)):
                 instance = actor(pitch, yaw)
                 authored = [mul(instance, m) for m in animated]
-                for ratio in (0., .5, 1., 1.5, 2.):
-                    target = actor(pitch*ratio, yaw)
-                    expected = [mul(target, m) for m in animated]
-                    vals = (ratio, float(pitch != 0 and ratio != 1)) + flatten(instance)
-                    vals += tuple(v for m in authored for v in flatten(m))
-                    vals += tuple(v for m in expected for v in flatten(m))
-                    f.write(struct.pack('<'+'f'*len(vals), *vals))
+                for scoped in (0,1):
+                    for ratio in (0., .5, 1., 1.5, 2.):
+                        effective=1. if scoped and name!='Zelda' else ratio
+                        angle=math.copysign(min(abs(pitch)*effective,60.),pitch) if effective!=1. else pitch
+                        target = actor(angle, yaw)
+                        expected = [mul(target, m) for m in animated]
+                        vals = (ratio, float(pitch != 0 and effective != 1), scoped) + flatten(instance)
+                        vals += tuple(v for m in authored for v in flatten(m))
+                        vals += tuple(v for m in expected for v in flatten(m))
+                        f.write(struct.pack('<'+'f'*len(vals), *vals))
 
 
 def main():
@@ -200,9 +251,29 @@ def main():
     native += section('static void dvr_mesh_skin(', '/* EU data addresses')
     with tempfile.TemporaryDirectory(prefix='dvr-zelda-palette-') as tmp:
         d = Path(tmp); c = d/'probe.c'; exe = d/('probe.exe' if os.name=='nt' else 'probe')
-        c.write_text(PREFIX+native+SUFFIX)
-        subprocess.run([os.environ.get('CC','gcc'),'-std=c11','-Wall','-Wextra','-Werror',
-                        '-I',str(ROOT),str(c),'-lm','-o',str(exe)],check=True)
+        c.write_text(PREFIX+'\n#define albw_x87_guard fixture_guard\n'+native+'\n#undef albw_x87_guard\n'+SUFFIX)
+        gfx=(ROOT/'native/sdk/gfx.c').read_text()
+        camera=gfx[gfx.index('static uint32_t g_dvr_incline_bits='):gfx.index('extern int albw_dvr_dialogue_camera(')]
+        camera=camera.replace('#ifdef ALBW_WINDOWS\n','')
+        cam=d/'camera.c'
+        cam.write_text('#include <stdlib.h>\n#include "native/render/dvr_adapt.h"\n'+camera+
+                       '\nvoid fixture_store_incline(float f,int z){dvr_store_incline(f,z);}\n'
+                       'void fixture_update_incline(const float *l,const float *r,float p){dvr_update_incline(l,r,p);}\n')
+        sources=[c,cam,ROOT/'native/runtime/x87guard.c']
+        flags=['-std=gnu11','-O2','-Wall','-Wextra','-Werror','-fno-strict-aliasing']
+        if '--i386' in sys.argv:
+            assert os.name=='nt'
+            def wsl(p):
+                p=p.resolve();return '/mnt/'+p.drive[0].lower()+p.as_posix()[2:]
+            cmd=['wsl.exe','-d','Ubuntu-24.04','--','i686-w64-mingw32-gcc','-msse2','-mfpmath=sse']+flags
+            cmd+=['-I',wsl(ROOT),*(wsl(p) for p in sources),'-lm','-o',wsl(exe)]
+        else:
+            cmd=[os.environ.get('CC','gcc')]+flags+['-I',str(ROOT),*(str(p) for p in sources),'-lm','-o',str(exe)]
+        subprocess.run(cmd,check=True)
+        for value,mode in ((None,0),('0',1),('1',2),('0.5',3),('invalid',0)):
+            env=os.environ.copy();env.pop('ALBW_DVR_INCLINE_STRENGTH',None);env.pop('ALBW_X87_TRACE',None)
+            if value is not None:env['ALBW_DVR_INCLINE_STRENGTH']=value
+            subprocess.run([str(exe),'--camera',str(mode)],env=env,check=True)
         files = dict(audit.geo.romfs_files(audit.geo.ROM))
         for area, key, name in audit.ASSETS[:2]:
             raw = audit.geo.sarc_asset(files[f'Archive/{area}.szs'](), key)
@@ -212,7 +283,7 @@ def main():
             res, = (audit.geo.u32(b, tab+4*i) for i in range(n)
                     if audit.geo.cstr(b,audit.geo.u32(b,audit.geo.u32(b,tab+4*i)+0x84))==name)
             asset=d/'asset.bin'; asset.write_bytes(b)
-            cases=d/'cases.bin'; write_cases(cases,b,res)
+            cases=d/'cases.bin'; write_cases(cases,b,res,name)
             run=subprocess.run([str(exe),hex(res),str(asset),str(cases)],capture_output=True,text=True)
             if run.returncode:
                 print(run.stdout,run.stderr);run.check_returncode()

@@ -1923,24 +1923,29 @@ __attribute__((noinline)) uint64_t albw_gfx_dbuf_serial(uint32_t dbuf_id) {
 /* Read by the model command producer. Store as one atomic word so
  * a worker cannot observe a torn camera factor. Neutral until a camera
  * pair was successfully adapted. */
-static uint32_t g_dvr_incline_bits=0x3f800000u;
-float albw_dvr_incline_factor(void){
-    uint32_t bits=__atomic_load_n(&g_dvr_incline_bits,__ATOMIC_RELAXED);
-    float v;memcpy(&v,&bits,4);return v;
+static uint32_t g_dvr_incline_bits=DVR_INCLINE_NEUTRAL;
+uint32_t albw_dvr_incline_state(void){
+    return __atomic_load_n(&g_dvr_incline_bits,__ATOMIC_RELAXED);
 }
-static void dvr_store_incline(float v){
-    uint32_t bits;memcpy(&bits,&v,4);
-    __atomic_store_n(&g_dvr_incline_bits,bits,__ATOMIC_RELAXED);
+static void dvr_store_incline(float v,int zelda_only){
+    __atomic_store_n(&g_dvr_incline_bits,dvr_incline_state(v,zelda_only),__ATOMIC_RELAXED);
 }
 #ifdef ALBW_WINDOWS
 static void dvr_update_incline(const float *vl,const float *vr,float pitch){
-    static int init;static float strength=0.f;
+    extern void albw_x87_guard(const char *,void *);
+    static int init,zelda_only=1;static float strength=1.f;
     if(!init){
         const char *e=getenv("ALBW_DVR_INCLINE_STRENGTH");
-        if(e){float v=(float)atof(e);if(isfinite(v)&&v>=0.f&&v<=2.f)strength=v;}
+        if(e){
+            albw_x87_guard("diorama inclination config",__builtin_return_address(0));
+            char *end=NULL;float v=strtof(e,&end);
+            if(end!=e&&!*end&&isfinite(v)&&v>=0.f&&v<=2.f){strength=v;zelda_only=0;}
+        }
         init=1;
     }
-    dvr_store_incline(dvr_incline_ratio(vl,vr,pitch,strength));
+    if(pitch==0.f||strength==0.f){dvr_store_incline(1.f,0);return;}
+    albw_x87_guard("diorama inclination camera",__builtin_return_address(0));
+    dvr_store_incline(dvr_incline_ratio(vl,vr,pitch,strength),zelda_only);
 }
 extern int albw_dvr_dialogue_camera(DvrDialogueCamera *out);
 extern void plat_dvr_pan_snapshot(float*,float*);
@@ -2218,8 +2223,10 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
         static int first;
         if(!first||g_plat_frames%120==0){
             first=1;
-            fprintf(stderr,"DVR_SWEEP_CAMERA: f=%ld pitch=%.3f yaw=%.3f distance=%.3f convergence=%.3f ratio=%.5f\n",
-                g_plat_frames,pitch*57.2957795f,yaw*57.2957795f,distance,convergence,albw_dvr_incline_factor());
+            uint32_t state=albw_dvr_incline_state(),bits=dvr_incline_selected_bits(state,1);
+            float ratio;memcpy(&ratio,&bits,sizeof ratio);
+            fprintf(stderr,"DVR_SWEEP_CAMERA: f=%ld pitch=%.3f yaw=%.3f distance=%.3f convergence=%.3f ratio=%.5f zelda_only=%d\n",
+                g_plat_frames,pitch*57.2957795f,yaw*57.2957795f,distance,convergence,ratio,(state&DVR_INCLINE_ZELDA_ONLY)!=0);
             fprintf(stderr,"DVR_SWEEP_PROJECTION: f=%ld native_diag=%.6f/%.6f,%.6f/%.6f optical_diag=%.6f/%.6f,%.6f/%.6f near=%.6f far=%.6f\n",g_plat_frames,pl[0],pl[5],pr[0],pr[5],proj[0][0],proj[0][5],proj[1][0],proj[1][5],n,f);
             if(targeted)fprintf(stderr,"DVR_SWEEP_TARGET: f=%ld xyz=%.6f,%.6f,%.6f distance=%.6f\n",
                 g_plat_frames,target[0],target[1],target[2],distance);
@@ -2244,22 +2251,25 @@ void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float converge
         /* Opt-in offline test uses the same authored camera matrices.
          * Never modify the camera or simulate gamepad input here. */
         const char *probe=getenv("ALBW_DVR_INCLINE_PROBE");
-        if(probe&&dvr_finite_floats(vl,12)&&dvr_finite_floats(vr,12)){
-            extern long g_plat_frames;
+        extern long g_plat_frames;
+        if(!g_dvr_ring&&probe&&dvr_finite_floats(vl,12)&&dvr_finite_floats(vr,12)){
             static long frame=-1;
             if(frame!=g_plat_frames){
                 frame=g_plat_frames;
-                float pitch=(float)atof(probe)*.01745329252f;
-                dvr_update_incline(vl,vr,pitch);
+                extern void albw_x87_guard(const char *,void *);
+                albw_x87_guard("diorama inclination probe",__builtin_return_address(0));
+                char *end=NULL;float pitch=strtof(probe,&end);
+                if(end!=probe&&!*end&&isfinite(pitch))dvr_update_incline(vl,vr,pitch*.01745329252f);
+                else dvr_store_incline(1.f,0);
             }
-        }
+        }else if(g_dvr_ring||g_dvr_sweep_frame!=g_plat_frames)dvr_store_incline(1.f,0);
         return;
     }
     // One prediction per whole native scene. Never claim a new pose
     // halfway through the game's several camera constructions.
     if (!g_dvr_scene_latched) {
         g_dvr_scene_latched=1;g_dvr_scene_pose_valid=0;g_dvr_camera_count=0;
-        dvr_store_incline(1.f);
+        dvr_store_incline(1.f,0);
         int got=g_dvr_begin(g_dvr_ring,&g_dvr_frame);
         if (got<0) { g_dvr_ring_fault=1;return; }
         if (got) {
