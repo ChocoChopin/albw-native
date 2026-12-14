@@ -54,6 +54,7 @@ CROSSING_CASE = os.environ.get("DVR_SWEEP_CROSSING_CASE", "")
 CROSSING_VISUAL = os.environ.get("DVR_SWEEP_CROSSING_VISUAL", "") == "1"
 BREAKWALL_MODE = os.environ.get("DVR_SWEEP_BREAKWALL_MODE", "")
 ACCEPTED_BASELINE = os.environ.get("DVR_SWEEP_ACCEPTED_BASELINE", "")
+ZELDA_FIXTURE = os.environ.get("DVR_SWEEP_ZELDA_FIXTURE", "")
 ACCEPTED_RECEIPT = "1797215110110501600"
 ACCEPTED_GAME = {
     "ALBW.exe": "307671b2f7d98fb721e86a094357a89966a69665812f8044912550a30823ec93",
@@ -62,6 +63,8 @@ ACCEPTED_GAME = {
     "SDL3.dll": "3b5ca86bd54fbad150599ba353619ebdc8ebd8a7671d7d6991c9544f1fcc16e2",
 }
 ROOMVIS_CAPACITY = os.environ.get("DVR_SWEEP_ROOMVIS_CAPACITY", "")
+if ZELDA_FIXTURE and (ZELDA_FIXTURE not in ("control","branch224") or CROSSING_CASE or VISUAL_CASE or BENCHMARK or PLAYER_CAMERA or FRAME_TRACE or REPLAY_PAIR or TEMPORAL_PAIR or os.environ.get("DVR_SWEEP_ACCEPTANCE")!="1" or any(k.startswith(("DVR_SWEEP_ALBW_","DVR_SWEEP_TRANSITION_")) for k in os.environ)):
+    raise SystemExit("Zelda fixture requires its own fixed isolated acceptance run")
 if ACCEPTED_BASELINE and (ACCEPTED_BASELINE!=ACCEPTED_RECEIPT or CROSSING_CASE!="castle-transition" or CROSSING_VISUAL or BREAKWALL_MODE or os.environ.get("DVR_SWEEP_ACCEPTANCE")!="1" or os.environ.get("DVR_SWEEP_CROSSING_GUEST")!=ACCEPTED_GAME["albw"]):
     raise SystemExit("Accepted baseline requires the exact isolated castle fixture and accepted receipt")
 if BREAKWALL_MODE not in ("", "0", "1") or (BREAKWALL_MODE and (CROSSING_CASE!="crash-north" or CROSSING_VISUAL)):
@@ -384,6 +387,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if FRAME_TRACE:key+="-frame-trace"
     if REPLAY_PAIR:key+="-replay-pair-"+build["albw"][:12]
     if TEMPORAL_PAIR:key+="-temporal-pair-"+build["albw"][:12]
+    if ZELDA_FIXTURE:
+        key+="-zelda-"+ZELDA_FIXTURE+"-"+build["albw"][:12]
+        if (WORK/"evidence"/key).exists():raise SystemExit("Zelda evidence already exists; archive it before rerun")
     if PLAYER_CAMERA:
         key+="-player-camera-"+build["albw"][:12]
         if not story and os.environ.get("DVR_SWEEP_CAMERA_REQUIRE_DIALOGUE")=="1":key+="-talk"
@@ -429,6 +435,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         ALBW_DVR_SHADOW_PROBE_AT=str(CAPTURE-1),
         ALBW_DVR_NATIVE_DUMP_AT=str(CAPTURE),ALBW_SHOT=str(CAPTURE),
         ALBW_SHOT_DIR=str(scratch),ALBW_PERF="2",ALBW_PERF_INTERVAL="2")
+    if ZELDA_FIXTURE:
+        env.update(ALBW_ROUTE="at 3300;scene 2 12 8 0;at 3479;log;at 3599;log;at 3899;log;at 4196;log;actors;at 4260;quit",
+                   ALBW_DVR_SWEEP_DRAW_AT="3480,3600,3900,4199",ALBW_DVR_ACTOR_PROBE="1")
     if FRAME_TRACE:env["ALBW_DVR_FRAME_TRACE"]="1"
     if REPLAY_PAIR:
         env["ALBW_DVR_REPLAY_PAIR_AT"]=str(CAPTURE)
@@ -596,6 +605,10 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             candidate=p.read_text(errors="replace")
             if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
     res=parse_log(log,scene,view,rc)
+    if ZELDA_FIXTURE:
+        res["zelda_fixture"]=ZELDA_FIXTURE
+        res["zelda_pose_receipts"]=[l for l in log.splitlines() if l.startswith("DVR_ZELDA_POSE:")]
+        (evidence/"zelda-full-trace.txt").write_text(log,encoding="utf-8")
     res["roomvis_admission"]=[l for l in log.splitlines() if l.startswith("DVR_ROOMVIS_ADMISSION:")]
     res["roomvis_sphere_admission"]=[l for l in log.splitlines() if l.startswith("DVR_ROOMVIS_SPHERE_ADMISSION:")]
     res["roomvis_read_reject"]=[l for l in log.splitlines() if l.startswith("DVR_ROOMVIS_READ_REJECT:")]
@@ -898,6 +911,11 @@ def run_main():
     ap.add_argument("--limit",type=int,default=4)
     ap.add_argument("--offset",type=int,default=0)
     args=ap.parse_args()
+    if ZELDA_FIXTURE:
+        if args.catalog or args.report or args.story or args.all or args.all_entries or args.offset:
+            raise SystemExit("Zelda fixture pins one room and entry")
+        args.scenes=["IndoorLight12"];args.modes=["neighbours"];args.views=["authored"];args.limit=1
+        args.fixture_source=PROFILE if ZELDA_FIXTURE=="control" else ROOT/"native-scene-sweep/zelda-flag224-private-fixture"
     if PLAYER_CAMERA:
         # The existing non-input smoke launcher pins one scene and view.
         # Explicit diagnostic selectors allow it to run the same isolated
@@ -934,6 +952,8 @@ def run_main():
     if args.report:report(inventory);return 0
     if not 1<=args.limit<=RUN_MAX or args.offset<0:raise SystemExit("Bounded batch: 1..24 cases; offset >=0")
     build=stage_package()
+    if ZELDA_FIXTURE and (build["albw"]!=os.environ.get("DVR_SWEEP_ZELDA_GUEST") or b"DVR_ZELDA_POSE:" not in (STAGE/"albw").read_bytes()):
+        raise SystemExit("Zelda fixture requires the exact pose-enabled sealed guest")
     if CROSSING_CASE:
         expected_guest=os.environ.get("DVR_SWEEP_CROSSING_GUEST","")
         if not re.fullmatch(r"[0-9a-f]{64}",expected_guest) or build["albw"]!=expected_guest:
@@ -970,6 +990,9 @@ def run_main():
         points=list(dict.fromkeys(x["point"] for x in scene["entries"])) or [0]
         if not args.all_entries:points=points[:1]
         if VISUAL_CASE:points=[0 if WALL_SOURCE_CASE else 1]
+        if ZELDA_FIXTURE:
+            if not any(e["point"]==8 for e in scene["entries"]):raise SystemExit("Authored Zelda entry8 missing")
+            points=[8]
         for point,mode,view in itertools.product(points,args.modes,args.views):cases.append((scene,point,mode,view))
     print("Selected",len(cases),"cases, batch",args.offset,"to",min(len(cases),args.offset+args.limit),flush=True)
     results=[]
