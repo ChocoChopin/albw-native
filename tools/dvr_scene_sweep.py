@@ -52,7 +52,10 @@ PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
 VISUAL_CASE = os.environ.get("DVR_SWEEP_VISUAL_CASE", "")
 CROSSING_CASE = os.environ.get("DVR_SWEEP_CROSSING_CASE", "")
 CROSSING_VISUAL = os.environ.get("DVR_SWEEP_CROSSING_VISUAL", "") == "1"
+BREAKWALL_MODE = os.environ.get("DVR_SWEEP_BREAKWALL_MODE", "")
 ROOMVIS_CAPACITY = os.environ.get("DVR_SWEEP_ROOMVIS_CAPACITY", "")
+if BREAKWALL_MODE not in ("", "0", "1") or (BREAKWALL_MODE and (CROSSING_CASE!="crash-north" or CROSSING_VISUAL)):
+    raise SystemExit("Breakwall mode requires the fixed crash-north isolated route")
 if ROOMVIS_CAPACITY not in ("", "512"):
     raise SystemExit("Unknown paired room visibility capacity requirement")
 if CROSSING_VISUAL and (not CROSSING_CASE or not CROSSING_CASES.get(CROSSING_CASE,{}).get("visual_window")):
@@ -368,6 +371,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if CROSSING_CASE:
         key+="-crossing-"+CROSSING_CASE+"-"+build["albw"][:12]
         if CROSSING_VISUAL:key+="-visual"
+        if BREAKWALL_MODE:key+="-breakwall-"+BREAKWALL_MODE
         if (WORK/"evidence"/key).exists():raise SystemExit("Crossing evidence already exists; archive it explicitly before rerun")
     # Replace only artifacts owned by this harness under this case key.
     evidence=WORK/"evidence"/key;evidence.mkdir(parents=True,exist_ok=True)
@@ -458,6 +462,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if CROSSING_CASE:
         env["ALBW_ROUTE"]=CROSSING_CASES[CROSSING_CASE]["route"]
         env["ALBW_FRAME_MS"]="25"
+        if BREAKWALL_MODE:
+            env["ALBW_DVR_BREAKWALL"]=BREAKWALL_MODE
+            env["ALBW_DVR_SWEEP_DRAW_AT"]="3540,3587,3589,3590,3600,3740,3742,3750,3916,3918,4199"
         if CROSSING_VISUAL:
             env["ALBW_DVR_VISUAL_FRAMES"]="%d:%d"%VISUAL_WINDOW
             # Measured 9->16 transition at f3593. The native draw probe
@@ -578,6 +585,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if CROSSING_CASE:
         res["crossing_case"]=CROSSING_CASE
         res["crossing_route"]=env["ALBW_ROUTE"]
+        if BREAKWALL_MODE:
+            res["breakwall_mode"]=BREAKWALL_MODE
+            res["breakwall_receipts"]=[l for l in log.splitlines() if l.startswith(("DVR_BREAKWALL:","DVR_BREAKWALL_COMMON:","DVR_BREAKWALL_RESOURCE:"))]
         res["crossing_receipt"]=crossing_recognize(log,CROSSING_CASE,res["stereo"],rc)
         res["failures"].extend(res["crossing_receipt"]["failures"])
         if res["failures"]:res["status"]="fail"

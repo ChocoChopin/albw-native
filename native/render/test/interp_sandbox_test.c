@@ -2549,6 +2549,10 @@ static void test_h3d_blob_regions(void) {
     }
     for (unsigned i = 0; i < N; ++i) CHECK(h3d_blob_known(keys[i]));
     uint64_t gen = interp_inval_gen();
+    h3d_blob_set(0, 64, &op, 1); /* reserved empty-slot key */
+    h3d_blob_drop(0);
+    h3d_forget_range(keys[0], keys[0]);
+    CHECK(!h3d_blob_known(0) && interp_inval_gen() == gen);
     h3d_forget_range(0xd0000000u, 0xd0001000u);
     CHECK(interp_inval_gen() == gen);
     CHECK(h3d_debug_blob_forget_visits() == 0);
@@ -2568,6 +2572,17 @@ static void test_h3d_blob_regions(void) {
     CHECK(h3d_blob_known(edge));
     h3d_forget_range(edge, edge + 1);
     CHECK(!h3d_blob_known(edge));
+
+    /* A stale maximum span may admit extra regions, never extra removals. */
+    uintptr_t long_key = 0xd4001000u;
+    h3d_blob_set(long_key, 0x90000u, &op, 1);
+    h3d_blob_set(long_key, 32, &op, 1);
+    gen = interp_inval_gen();
+    h3d_forget_range(long_key + 0x80000u, long_key + 0x80001u);
+    CHECK(h3d_blob_known(long_key) && interp_inval_gen() == gen);
+    h3d_blob_set(long_key, 0x90000u, &op, 1);
+    h3d_forget_range(long_key + 0x80000u, long_key + 0x80001u);
+    CHECK(!h3d_blob_known(long_key));
 
     /* Force clustered keys near the end of the grown power-of-two table.
      * They span the wraparound; remove the middle and check all survivors. */
