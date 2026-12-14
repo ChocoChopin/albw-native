@@ -1562,7 +1562,12 @@ static void draw(const ROp *op) {
         op->u.ext.c==RPRIM_TRIANGLES&&albw_neighbour_full_course_active&&
         albw_neighbour_full_course_active()&&render_dvr_tree_twosided_allowed();
     if(two_sided){render_frag_state()->cull=0;render_frag_dirty();}
-    int bound=render_draw_bind();
+    /* Ordinary H3D draws use only the model VAO's declared arrays (the
+     * instanced path additionally uses register 12, outside the PICA
+     * shadow). Keep the conservative external interface for live effects
+     * and fog extensions, which may use a separate layout. */
+    int tracked_attrs=!(op->flags&14u);
+    int bound=tracked_attrs?render_draw_bind_h3d():render_draw_bind();
     if(two_sided){render_frag_state()->cull=2;render_frag_dirty();}
     if (!bound) {
         if (eft_prim) render_set_vs_bool(eft_vsb);
@@ -1584,14 +1589,26 @@ static void draw(const ROp *op) {
     glBindVertexArray(v->vao);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->ibo);
     /* constant attributes, and (0, 0, 0, 1) for inputs the mesh does not provide */
-    uint16_t have = 0;
-    for (int i = 0; i < v->nattr; i++)
-        if (!v->attr[i].fixed && v->attr[i].reg < 12) have |= (uint16_t)(1u << v->attr[i].reg);
-    for (GLuint r = 0; r < 12; r++)
-        if (!(have >> r & 1)) pVertexAttrib4f(r, 0, 0, 0, 1);
+    uint16_t have = 0, fixed = 0;
     for (int i = 0; i < v->nattr; i++) {
         const H3dAttr *a = &v->attr[i];
-        if (a->fixed && a->reg < 12) pVertexAttrib4f(a->reg, a->value[0], a->value[1], a->value[2], a->value[3]);
+        if (a->reg >= 12) continue;
+        if (a->fixed) fixed |= (uint16_t)(1u << a->reg);
+        else have |= (uint16_t)(1u << a->reg);
+    }
+    static const float default_attr[4] = {0, 0, 0, 1};
+    for (GLuint r = 0; r < 12; r++) {
+        if (have >> r & 1) continue;
+        if (tracked_attrs) {
+            if (!(fixed >> r & 1)) render_draw_h3d_constant(r, default_attr);
+        } else pVertexAttrib4f(r, 0, 0, 0, 1);
+    }
+    for (int i = 0; i < v->nattr; i++) {
+        const H3dAttr *a = &v->attr[i];
+        if (a->fixed && a->reg < 12) {
+            if (tracked_attrs) render_draw_h3d_constant(a->reg, a->value);
+            else pVertexAttrib4f(a->reg, a->value[0], a->value[1], a->value[2], a->value[3]);
+        }
     }
     dump_draw(v, ib, op, (const uint8_t *)ia);
     static int white = -1, white_var = -1;
@@ -1875,7 +1892,8 @@ static void draw(const ROp *op) {
     }
     if (white && white_now) glDisable(0x0BF2);
     if (white || nod >= 0 || noa >= 0) render_frag_dirty();
-    render_draw_done();
+    if (tracked_attrs) render_draw_done_h3d(have);
+    else render_draw_done();
     pthread_mutex_unlock(&g_mx);
     g_st.draws++;
     snap_maybe();

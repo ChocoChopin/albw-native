@@ -673,7 +673,10 @@ static void mk_glVertexAttribPointer(GLuint i, GLint s, GLenum t, GLboolean n, G
 }
 static void mk_glEnableVertexAttribArray(GLuint i) { if (i < 16) g_vao[G.vao].en[i] = 1; }
 static void mk_glDisableVertexAttribArray(GLuint i) { if (i < 16) g_vao[G.vao].en[i] = 0; }
+static unsigned g_attrib_constant_calls;
+static int g_poison_canonical_arrays;
 static void mk_glVertexAttrib4f(GLuint i, GLfloat a, GLfloat b, GLfloat c, GLfloat d) {
+    g_attrib_constant_calls++;
     if (i < 16) { G.ga[i][0] = a; G.ga[i][1] = b; G.ga[i][2] = c; G.ga[i][3] = d; }
 }
 static void mk_GetVertexAttribfv(GLuint i, GLenum pn, GLfloat *v) {
@@ -921,7 +924,7 @@ static void do_draw(uint64_t dg) {
     g_last_dg = dg;
     /* desktop core: an enabled array's current generic value is undefined after the draw. Modelled for replay draws
        only (what the replay saves must not depend on it); canonical's attribute-value shadow is outside this gate */
-    if (in_replay() && !g_gl_es)
+    if ((in_replay() && !g_gl_es) || g_poison_canonical_arrays)
         for (int i = 0; i < 16; i++)
             if (g_vao[G.vao].en[i]) { G.ga[i][0] = G.ga[i][1] = G.ga[i][2] = G.ga[i][3] = -7.0f; }
     g_draws++;
@@ -1361,6 +1364,79 @@ static void h3d_call(void) {
     call.u.call.addr = g_h3d_blob;
     call.u.call.size = 64;
     render_exec_op(&call);
+}
+
+/* Actual ordinary H3D extension, not a duplicate of the state-cache logic.
+ * Model undefined array-backed generic values aggressively in this child. */
+static void test_h3d_constant_shadow(void) {
+    if (!g_h3d_on) return;
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        g_poison_canonical_arrays = 1;
+        H3dAttr *col = &g_h3d_vtx->attr[1];
+        const H3dAttr original = *col;
+        col->fixed = 1; col->value[0] = .25f; col->value[3] = 1.f;
+        render_set_target((uintptr_t)g_main, RFMT_RGBA8, (uintptr_t)g_depth, RDEPTH_D24S8, TOP_W, TOP_H);
+        render_set_viewport(0, 0, TOP_W, TOP_H);
+        render_set_program_variant(RPROG_H3D_DEFAULT, 0);
+        render_set_texconfig(0, 0);
+        unsigned d0 = g_draws, c0 = g_attrib_constant_calls;
+        h3d_call();
+        CHECK(g_draws == d0 + 1 && g_attrib_constant_calls - c0 == 11);
+        CHECK(!memcmp(G.ga[3], col->value, sizeof col->value));
+        uint64_t digest = g_last_dg;
+        c0 = g_attrib_constant_calls;
+        for (unsigned i = 0; i < 100; i++) {
+            h3d_call();
+            CHECK(g_last_dg == digest);
+        }
+        CHECK(g_draws == d0 + 101 && g_attrib_constant_calls == c0);
+        /* Changed constant is applied once; restoring an array invalidates
+         * its current-value shadow even if the driver overwrites it. */
+        col->value[0] = .75f; h3d_call();
+        CHECK(g_attrib_constant_calls == c0 + 1 && g_last_dg != digest);
+        H3dAttr fixed = *col;
+        *col = original; g_h3d_vtx->dirty = 1;
+        h3d_call(); CHECK(G.ga[3][0] == -7.f);
+        *col = fixed; g_h3d_vtx->dirty = 1;
+        c0 = g_attrib_constant_calls; h3d_call();
+        CHECK(g_attrib_constant_calls == c0 + 1 && !memcmp(G.ga[3], col->value, sizeof col->value));
+        /* Interleave actual regular renderer draws with the H3D extension:
+         * both use the same context-global generic attribute values. */
+        render_set_program(RPROG_GR_DEFAULT);
+        render_disable_attribs();
+        render_set_attrib(0, g_pos, RATTR_FLOAT, 3, 12);
+        render_set_attrib(3, g_col, RATTR_FLOAT, 4, 16);
+        render_draw(RPRIM_TRIANGLES, 0, 3);
+        CHECK(G.ga[3][0] == -7.f);
+        c0 = g_attrib_constant_calls; h3d_call();
+        CHECK(g_attrib_constant_calls == c0 + 1 && !memcmp(G.ga[3], col->value, sizeof col->value));
+        static const float other[4] = {.1f, .2f, .3f, 1.f};
+        render_set_program(RPROG_GR_DEFAULT);
+        render_set_attrib_const(3, other);
+        render_draw(RPRIM_TRIANGLES, 0, 3);
+        CHECK(!memcmp(G.ga[3], other, sizeof other));
+        c0 = g_attrib_constant_calls; h3d_call();
+        CHECK(g_attrib_constant_calls == c0 + 1 && !memcmp(G.ga[3], col->value, sizeof col->value));
+        /* Untracked external writers and frame boundaries force refreshes. */
+        CHECK(render_draw_bind() == 1);
+        mk_glVertexAttrib4f(3, -2.f, -2.f, -2.f, -2.f);
+        render_draw_done();
+        c0 = g_attrib_constant_calls; h3d_call();
+        CHECK(g_attrib_constant_calls == c0 + 11 && !memcmp(G.ga[3], col->value, sizeof col->value));
+        render_frame_end();
+        mk_glVertexAttrib4f(3, -3.f, -3.f, -3.f, -3.f);
+        c0 = g_attrib_constant_calls; h3d_call();
+        CHECK(g_attrib_constant_calls == c0 + 11 && !memcmp(G.ga[3], col->value, sizeof col->value));
+        CHECK(g_gl_error == 0);
+        if (!g_failures) fprintf(stderr,"H3D constant shadow: 1100 repeated writes avoided, draw digests and invalidation PASS\n");
+        _exit(g_failures ? 1 : 0);
+    }
+    if (pid < 0) return;
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
 static RTexUnit tex_unit(const void *addr, int w, int h) {
@@ -4037,6 +4113,7 @@ static int run_suite(void) {
     CHECK(interp_enabled());
     h3d_init();   /* the real render/h3d.c extension: model blob CALLs, H3D_VTX / H3D_DRAW */
     h3d_fixture_init();
+    test_h3d_constant_shadow();
 
     /* load time (before any capture): LUTs, displays, texture bytes */
     for (int i = 0; i < 128; i++) { g_fog_lut[i][0] = (float)i / 128.0f; g_fog_lut[i][1] = 0.001f; }

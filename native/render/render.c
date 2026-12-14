@@ -4369,17 +4369,17 @@ static void visual_overlay_trace(const char *kind,uint32_t count,int routed){
         R.scissor,R.sc[0],R.sc[1],R.sc[2],R.sc[3]);
 }
 
-int render_draw_bind(void) {
+static int render_draw_bind_external(bool tracked_attributes) {
     /* External callers (h3d.c ibuf_upload/vtx_upload) may have already changed the bound VAO
      * (leaving VAO 0 bound) before calling render_draw_bind; invalidate BEFORE early returns too. */
     g_gl_vao_valid = false;
-    g_gl_attr_val_valid = 0;
+    if (!tracked_attributes) g_gl_attr_val_valid = 0;
     g_gl_rvao_enabled_valid = false;
     if (!render_ready()) return 0;
     lock();
     if (rrp_guard()) { unlock(); return 0; }
     g_gl_vao_valid = false;
-    g_gl_attr_val_valid = 0;
+    if (!tracked_attributes) g_gl_attr_val_valid = 0;
     g_gl_rvao_enabled_valid = false;
     if (!R.cur_fbo) { WARN_ONCE("draw without a render target (dropped)"); unlock(); return 0; }
     bool cap = interp_capturing();
@@ -4435,10 +4435,25 @@ int render_draw_bind(void) {
     visual_overlay_trace("ext_bind",0,0);
     if (dumping()) { g_ext_before = NULL; dump_read(&g_ext_before); }
     g_in_ext_draw = true;
-    /* External drawer (h3d.c) binds its own VAO and writes global generic vertex attributes 0..11. */
+    /* The VAO is always external. Only the ordinary tracked H3D path
+     * reports every write to context-global generic attributes. */
     g_gl_vao_valid = false;
-    g_gl_attr_val_valid = 0;
+    if (!tracked_attributes) g_gl_attr_val_valid = 0;
     return 1; /* keeps the lock until render_draw_done */
+}
+
+int render_draw_bind(void) { return render_draw_bind_external(false); }
+int render_draw_bind_h3d(void) { return render_draw_bind_external(true); }
+
+void render_draw_h3d_constant(unsigned reg, const float value[4]) {
+    if (reg >= RENDER_MAX_ATTRIBS) return;
+    uint16_t bit = (uint16_t)(1u << reg);
+    if (glshadow_disabled() || !(g_gl_attr_val_valid & bit) ||
+        memcmp(g_gl_attr_val[reg], value, sizeof g_gl_attr_val[reg])) {
+        rglVertexAttrib4f(reg, value[0], value[1], value[2], value[3]);
+        memcpy(g_gl_attr_val[reg], value, sizeof g_gl_attr_val[reg]);
+        g_gl_attr_val_valid |= bit;
+    }
 }
 
 /* Between render_draw_bind and render_draw_done: push this draw's depth back by `units` (polygon
@@ -4523,7 +4538,7 @@ int render_dvr_fog_extension_allowed(unsigned flags){
         R.unit[0].wrap_s==2&&R.unit[0].wrap_t==2&&
         R.unit[1].wrap_s==2&&R.unit[1].wrap_t==2;
 }
-void render_draw_done(void) {
+static void render_draw_done_external(uint16_t unknown_attributes) {
     if (dumping()) {
         dump_draw_after(g_ext_before, "extdraw", 0);
         if (R.prog_id == RPROG_EFT) {   /* particle uniforms: colour c82, texture repeat c83, block 0 scale / tex params */
@@ -4540,10 +4555,12 @@ void render_draw_done(void) {
     if (glshadow_disabled()) glBindVertexArray(0);
     g_in_ext_draw = false;
     g_gl_vao_valid = false;
-    g_gl_attr_val_valid = 0;
+    g_gl_attr_val_valid &= (uint16_t)~unknown_attributes;
     R.st.draws++;
     unlock();
 }
+void render_draw_done(void) { render_draw_done_external(UINT16_MAX); }
+void render_draw_done_h3d(uint16_t arrays) { render_draw_done_external(arrays); }
 void render_set_vs_float(int reg, const float *v, int count) {
     if (reg < 0 || reg >= RENDER_VS_FLOATS) return;
     if (reg + count > RENDER_VS_FLOATS) count = RENDER_VS_FLOATS - reg;
