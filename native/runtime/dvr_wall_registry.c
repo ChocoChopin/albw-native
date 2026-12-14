@@ -51,6 +51,9 @@ static void sha_hex(const uint8_t *p,size_t n,char out[65]){
 enum { SOURCE_CAP=8, SECTION_CAP=6 };
 typedef struct {
     DvrWallSourceId id;
+    DvrWallArchiveId archive;
+    uint64_t begin_serial;
+    int member_rejected;
     size_t size;
     unsigned nr;
     DvrWallRelocation rel[SECTION_CAP];
@@ -61,9 +64,13 @@ typedef struct {
 /* This entire object is host-only, excluded from the game save map. */
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static Entry *entries[SOURCE_CAP];
+typedef struct { uint32_t address; uint64_t generation; unsigned spec_id; } Archive;
+static Archive archives[2];
 static uint64_t epoch=1,serial;
 static unsigned pending;
 static int lifetime_ready;
+static const char *archive_paths[2]={"Archive/IndoorDark1.szs","Archive/IndoorLight1.szs"};
+static const char *member_paths[2]={"World/MapActor/idr_MilkUra.bch","World/MapActor/idr_Link.bch"};
 
 static int overlap(uint64_t a,uint64_t n,uint64_t b,uint64_t m){
     return n&&m&&a<b+m&&b<a+n;
@@ -78,6 +85,26 @@ static int entry_overlap(const Entry *e,uint32_t address,size_t size){
 static void remove_entry(unsigned i){free(entries[i]);entries[i]=NULL;}
 static void clear_binding(Entry *e){memset(&e->binding,0,sizeof e->binding);dvr_wall_frame_reset(&e->frame);}
 static uint64_t next_serial(void){return serial==UINT64_MAX?0:++serial;}
+static void clear_archive(unsigned i){
+    Archive a=archives[i];
+    if(!a.generation)return;
+    for(unsigned j=0;j<SOURCE_CAP;j++)if(entries[j]&&
+        entries[j]->archive.archive==a.address&&entries[j]->archive.generation==a.generation){
+        memset(&entries[j]->archive,0,sizeof entries[j]->archive);
+        clear_binding(entries[j]);
+    }
+    memset(&archives[i],0,sizeof archives[i]);
+}
+static int archive_current(const Entry *e){
+    const Archive *a=archives+e->id.spec_id;
+    return a->generation&&e->archive.generation==a->generation&&
+        e->archive.archive==a->address&&e->archive.member==dvr_wall_assets[e->id.spec_id].member;
+}
+static uint32_t member_hash(const char *path){
+    uint32_t h=0;
+    for(;*path;path++)h=h*101u+(unsigned char)*path;
+    return h;
+}
 static int same_source(DvrWallSourceId a,DvrWallSourceId b){
     return a.epoch==b.epoch&&a.generation==b.generation&&a.resource==b.resource&&
            a.resfile==b.resfile&&a.source==b.source&&a.spec_id==b.spec_id&&
@@ -90,7 +117,7 @@ static Entry *find_source(DvrWallSourceId id){
 }
 static Entry *find_binding(DvrWallBindingId id){
     Entry *e=find_source(id.source);
-    if(!lifetime_ready||!e||!id.generation||e->binding.generation!=id.generation||
+    if(!lifetime_ready||!e||!archive_current(e)||!id.generation||e->binding.generation!=id.generation||
        e->binding.instance!=id.instance||e->binding.instance_generation!=id.instance_generation||
        e->binding.room_generation!=id.room_generation||!dvr_wall_same_key(e->binding.shell,id.shell))return NULL;
     return e;
@@ -156,7 +183,7 @@ void *dvr_wall_source_prepare_raw(uint32_t resource,uint32_t resfile,uint32_t so
     }
     pthread_mutex_lock(&lock);
     if(pending>=SOURCE_CAP||epoch==UINT64_MAX){pthread_mutex_unlock(&lock);return NULL;}
-    pending++;uint64_t start_epoch=epoch;
+    pending++;uint64_t start_epoch=epoch,start_serial=serial;
     pthread_mutex_unlock(&lock);
     char hash[65];sha_hex(raw,size,hash);
     const DvrWallAssetSpec *spec=dvr_wall_assets+id;
@@ -166,6 +193,7 @@ void *dvr_wall_source_prepare_raw(uint32_t resource,uint32_t resfile,uint32_t so
     BchFile file;
     if(bch_load(&file,raw,size)){bch_free(&file);goto fail;}
     e->id=(DvrWallSourceId){.epoch=start_epoch,.resource=resource,.resfile=resfile,.source=source,.spec_id=(unsigned)id};e->size=size;
+    e->begin_serial=start_serial;
     int ok=dvr_wall_asset_decode(&e->asset,&file,spec->scene,spec->member,spec->placement,hash)&&
            canonical_addresses(e,&file,spec,h,sections[0]);
     bch_free(&file);if(!ok)goto fail;
@@ -235,9 +263,58 @@ int dvr_wall_source_shell_draw(DvrWallSourceId id,uint32_t model,uint32_t mesh,u
     int ok=e&&model==e->id.model_resource&&mesh==e->id.mesh_resource&&material==e->id.material_resource;
     pthread_mutex_unlock(&lock);return ok;
 }
+void dvr_wall_archive_mount(uint32_t archive,const char *path){
+    const char *enabled=getenv("ALBW_DVR_WALL_SOURCE");
+    if(!enabled||strcmp(enabled,"1")||!archive||!path)return;
+    pthread_mutex_lock(&lock);
+    unsigned id=2;
+    for(unsigned i=0;i<2;i++){
+        if(!strcmp(path,archive_paths[i]))id=i;
+        if(archives[i].address==archive)clear_archive(i);
+    }
+    if(id<2&&valid_range(archive,0x134)){
+        clear_archive(id);
+        uint64_t g=next_serial();
+        if(g)archives[id]=(Archive){archive,g,id};
+        fprintf(stderr,"DVR_WALL_ARCHIVE observed=%d path=%s archive=%08" PRIx32 " generation=%" PRIu64 "\n",
+                g!=0,path,archive,g);
+    }
+    pthread_mutex_unlock(&lock);
+}
+int dvr_wall_source_observe_member(uint32_t resource,uint32_t archive,const char *path){
+    if(!resource||!archive||!path)return 0;
+    const char *enabled=getenv("ALBW_DVR_WALL_SOURCE");
+    if(!enabled||strcmp(enabled,"1"))return 0;
+    pthread_mutex_lock(&lock);int ok=0;
+    for(unsigned i=0;i<SOURCE_CAP;i++){
+        Entry *e=entries[i];if(!e||e->id.resource!=resource)continue;
+        unsigned id=e->id.spec_id;Archive a=archives[id];
+        /* A remount after prepare cannot attest an older source. Likewise
+         * a conflicting successful load cannot be turned into a proof by
+         * a later assertion about the same source generation. */
+        if(e->member_rejected)break;
+        if(!a.generation||a.generation>e->begin_serial||a.address!=archive||
+           strcmp(path,member_paths[id])||member_hash(path)!=dvr_wall_assets[id].member){
+            e->member_rejected=1;
+            memset(&e->archive,0,sizeof e->archive);clear_binding(e);break;
+        }
+        e->archive=(DvrWallArchiveId){archive,member_hash(path),a.generation};
+        fprintf(stderr,"DVR_WALL_MEMBER verified=1 resource=%08" PRIx32 " archive=%08" PRIx32 " archive_generation=%" PRIu64 " source_generation=%" PRIu64 " member=%08" PRIx32 " path=%s\n",
+                resource,archive,a.generation,e->id.generation,e->archive.member,path);
+        ok=1;break;
+    }
+    pthread_mutex_unlock(&lock);return ok;
+}
+int dvr_wall_source_archive(DvrWallSourceId source,DvrWallArchiveId *out){
+    if(!out)return 0;
+    memset(out,0,sizeof *out);pthread_mutex_lock(&lock);Entry *e=find_source(source);
+    int ok=e&&archive_current(e);if(ok)*out=e->archive;
+    pthread_mutex_unlock(&lock);return ok;
+}
 void dvr_wall_registry_forget(uint32_t address,size_t size){
     if(!valid_range(address,size))return;
     pthread_mutex_lock(&lock);
+    for(unsigned i=0;i<2;i++)if(archives[i].generation&&overlap(archives[i].address,0x134,address,size))clear_archive(i);
     for(unsigned i=0;i<SOURCE_CAP;i++)if(entries[i]){
         Entry *e=entries[i];
         if(entry_overlap(e,address,size))remove_entry(i);
@@ -253,6 +330,7 @@ void dvr_wall_registry_retire(uint32_t instance,uint64_t instance_generation){
 void dvr_wall_registry_restore(void){
     pthread_mutex_lock(&lock);
     for(unsigned i=0;i<SOURCE_CAP;i++)remove_entry(i);
+    memset(archives,0,sizeof archives);
     if(epoch<UINT64_MAX)epoch++;
     pthread_mutex_unlock(&lock);
 }
@@ -262,7 +340,7 @@ int dvr_wall_registry_attach(DvrWallSourceId source,uint32_t instance,uint64_t i
     if(!out)return 0;
     memset(out,0,sizeof *out);pthread_mutex_lock(&lock);
     Entry *e=find_source(source);
-    if(!lifetime_ready||!e||!instance||!ig||!rg||!scene||!verified)goto reject;
+    if(!lifetime_ready||!e||!archive_current(e)||!instance||!ig||!rg||!scene||!verified)goto reject;
     const DvrWallAssetSpec *s=dvr_wall_assets+e->id.spec_id;
     if(strcmp(scene,s->scene)||member!=s->member||placement!=s->placement)goto reject;
     if(e->binding.generation&&e->binding.instance==instance&&e->binding.instance_generation==ig&&e->binding.room_generation==rg){*out=e->binding;goto done;}

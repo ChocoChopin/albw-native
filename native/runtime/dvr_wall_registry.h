@@ -12,6 +12,12 @@ typedef struct {
     unsigned spec_id;
     uint32_t model_resource, mesh_resource, material_resource;
 } DvrWallSourceId;
+/* A native archive mount and the actual selected member load, recorded
+ * independently of the recognized BCH bytes. */
+typedef struct {
+    uint32_t archive, member;
+    uint64_t generation;
+} DvrWallArchiveId;
 typedef struct {
     DvrWallSourceId source;
     uint64_t generation, instance_generation, room_generation;
@@ -39,6 +45,9 @@ int dvr_wall_source_lookup_model(uint32_t model_resource,DvrWallSourceId *out);
 /* Canonical shell mesh/material must match the actual native draw. */
 int dvr_wall_source_shell_draw(DvrWallSourceId id,uint32_t model_resource,
     uint32_t mesh_resource,uint32_t material_resource);
+void dvr_wall_archive_mount(uint32_t archive,const char *path);
+int dvr_wall_source_observe_member(uint32_t resource,uint32_t archive,const char *path);
+int dvr_wall_source_archive(DvrWallSourceId source,DvrWallArchiveId *out);
 
 /* These must be wired to real lifetime invalidation BEFORE using attach.
  * A source match may be logged before then, but never modifies rendering.
@@ -49,9 +58,9 @@ void dvr_wall_registry_retire(uint32_t instance,uint64_t instance_generation);
 void dvr_wall_registry_restore(void);
 void dvr_wall_registry_enable_lifetime(void);
 
-/* The caller independently verifies active authored archive/placement,
- * actual model's resource and current room/instance lifetimes. Merely
- * passing the expected constants is NOT evidence of that verification.
+/* The caller independently verifies active authored placement, actual model
+ * ownership and current room/instance lifetimes. An independently observed
+ * native archive/member association is also mandatory inside this function.
  */
 int dvr_wall_registry_attach(DvrWallSourceId source,uint32_t instance,
     uint64_t instance_generation,uint64_t room_generation,const char *scene,

@@ -1,3 +1,6 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "../dvr_wall_registry.h"
 #include <assert.h>
 #include <stdio.h>
@@ -56,6 +59,34 @@ int main(int argc,char **argv){
     DvrWallBindingId bind;
     assert(!dvr_wall_registry_attach(src,0x40000000,1,1,s->scene,s->member,s->placement,1,&bind));
     dvr_wall_registry_enable_lifetime();
+    assert(!dvr_wall_registry_attach(src,0x40000000,1,1,s->scene,s->member,s->placement,1,&bind));
+    const uint32_t archive=0x41000000,other_archive=0x42000000;
+    const char *archive_path=id?"Archive/IndoorLight1.szs":"Archive/IndoorDark1.szs";
+    const char *member_path=id?"World/MapActor/idr_Link.bch":"World/MapActor/idr_MilkUra.bch";
+    const char *other_path=id?"World/MapActor/idr_MilkUra.bch":"World/MapActor/idr_Link.bch";
+    DvrWallArchiveId provenance,first_archive;
+#ifdef _WIN32
+    assert(!_putenv_s("ALBW_DVR_WALL_SOURCE","1"));
+#else
+    assert(!setenv("ALBW_DVR_WALL_SOURCE","1",1));
+#endif
+    dvr_wall_archive_mount(archive,archive_path);
+    /* A mount observed after source preparation cannot attest this source. */
+    assert(!dvr_wall_source_observe_member(owner,archive,member_path));
+    assert(!dvr_wall_source_archive(src,&provenance));
+    t=dvr_wall_source_prepare_raw(owner,resfile,base,raw,(size_t)n,sec);assert(t&&dvr_wall_source_finish(t,1));
+    assert(dvr_wall_source_lookup(resfile,&src));
+    assert(!dvr_wall_source_observe_member(owner,other_archive,member_path));
+    assert(!dvr_wall_source_observe_member(owner,archive,member_path));
+    assert(!dvr_wall_source_archive(src,&provenance));
+    t=dvr_wall_source_prepare_raw(owner,resfile,base,raw,(size_t)n,sec);assert(t&&dvr_wall_source_finish(t,1));
+    assert(dvr_wall_source_lookup(resfile,&src));
+    assert(!dvr_wall_source_observe_member(owner,archive,other_path));
+    assert(!dvr_wall_source_observe_member(owner,archive,member_path));
+    t=dvr_wall_source_prepare_raw(owner,resfile,base,raw,(size_t)n,sec);assert(t&&dvr_wall_source_finish(t,1));
+    assert(dvr_wall_source_lookup(resfile,&src));
+    assert(dvr_wall_source_observe_member(owner,archive,member_path));
+    assert(dvr_wall_source_archive(src,&first_archive)&&first_archive.archive==archive&&first_archive.member==s->member);
     assert(!dvr_wall_registry_attach(src,0x40000000,1,1,s->scene,s->member,s->placement,0,&bind));
     assert(!dvr_wall_registry_attach(src,0x40000000,1,1,s->scene,s->member,s->placement+1,1,&bind));
     assert(dvr_wall_registry_attach(src,0x40000000,1,1,s->scene,s->member,s->placement,1,&bind));
@@ -72,12 +103,24 @@ int main(int argc,char **argv){
     dvr_wall_registry_retire(0x40000000,2);assert(dvr_wall_registry_current(bind));
     dvr_wall_registry_retire(0x40000000,1);assert(!dvr_wall_registry_current(bind));
     assert(dvr_wall_registry_attach(src,0x40000000,2,1,s->scene,s->member,s->placement,1,&same)&&same.generation>bind.generation);
+    dvr_wall_archive_mount(archive,archive_path);
+    assert(!dvr_wall_registry_current(same)&&!dvr_wall_source_archive(src,&provenance));
+    assert(!dvr_wall_source_observe_member(owner,archive,member_path));
+    t=dvr_wall_source_prepare_raw(owner,resfile,base,raw,(size_t)n,sec);assert(t&&dvr_wall_source_finish(t,1));
+    assert(dvr_wall_source_lookup(resfile,&src)&&dvr_wall_source_observe_member(owner,archive,member_path));
+    assert(dvr_wall_source_archive(src,&provenance)&&provenance.generation>first_archive.generation);
+    assert(dvr_wall_registry_attach(src,0x40000000,2,1,s->scene,s->member,s->placement,1,&same));
+    dvr_wall_registry_forget(archive+0x50,1);
+    assert(!dvr_wall_registry_current(same)&&!dvr_wall_source_archive(src,&provenance));
+    assert(!dvr_wall_source_observe_member(owner,archive,member_path));
     dvr_wall_registry_forget(sec[3]+1,1);assert(!dvr_wall_registry_current(same));assert(!dvr_wall_source_lookup(resfile,&src));
     t=dvr_wall_source_prepare_raw(owner,resfile,base,raw,(size_t)n,sec);assert(t);dvr_wall_registry_restore();assert(!dvr_wall_source_finish(t,1));
+    dvr_wall_archive_mount(archive,archive_path);
     t=dvr_wall_source_prepare_raw(owner,resfile,base,raw,(size_t)n,sec);assert(t&&dvr_wall_source_finish(t,1));assert(dvr_wall_source_lookup(resfile,&src));
+    assert(dvr_wall_source_observe_member(owner,archive,member_path));
     assert(dvr_wall_registry_attach(src,0x40000000,3,2,s->scene,s->member,s->placement,1,&same));
     free(raw);assert(dvr_wall_registry_copy(same,copy));
     dvr_wall_registry_restore();assert(!dvr_wall_registry_current(same));
     assert(copy->asset.valid&&copy->asset.triangles==(id?26:32));free(copy);
-    printf("registry %s: exact SHA-256, mapping, source/placement separation, binocular snapshot, abort, retire, forget, restore PASS\n",s->scene);return 0;
+    printf("registry %s: exact SHA-256, mapping, archive/member lineage, stale remount, source/placement separation, binocular snapshot, abort, retire, forget, restore PASS\n",s->scene);return 0;
 }
