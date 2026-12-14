@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* Exercise the checked-in original-derived descriptor allocator and actual
  * range/box traversal through the new admission and lifetime functions.
  * Resource objects have the original 32-bit layout; only heap/CS/vec ctor
@@ -6,6 +7,10 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <ucontext.h>
+#include <unistd.h>
 
 enum { SLOTS=48, MODELS=49, SHAPES=27, GUARD=16 };
 typedef struct { uint32_t vtable; } Heap;
@@ -26,6 +31,7 @@ static uint32_t vtable[7], data_ignored;
 uint32_t data_00715210[1];
 static void *current_heap=&data_ignored;
 static _Alignas(8) char manager[0xb940];
+static int retire_at_manager_lock;
 
 /* Exact EU literals from eu_code.bin SHA1 2aeee593a695f2ce1196b844026567f227472f0b. */
 uint32_t DAT_00566dfc=UINT32_C(0xaaaaaaab), DAT_00566f44=UINT32_C(0xaaaaaaab);
@@ -35,13 +41,28 @@ unsigned char *DAT_00523090, *DAT_001b8044;
 uint32_t DAT_0052308c;
 
 void func_001B7E40(float *view,int cs);
+void original_roomvis_update(float *view,int cs);
 void func_001B7D64(char *buf,int model,uint32_t idx);
 void func_001B8048(char *buf,uint32_t model,uint32_t idx);
 void func_001B7F54(char *buf,uint32_t idx);
 void func_00232C04(int mgr,uint32_t idx);
 uint32_t func_002335E0(int mgr,uint32_t model,void *h0,void *h1);
 
-void func_0010C0B8(void *obj) { assert(obj); ++depth; }
+void func_0010C0B8(void *obj)
+{
+    assert(obj);
+    if(retire_at_manager_lock && obj==manager+RV_MANAGER_CS) {
+        /* Original worker has already admitted the entry here. Emulate
+         * the original retire stores and a reclaimed descriptor whose
+         * first word now contains a float -3.0, as in the archived AV.
+         * This is a controlled mechanism test, not recovered crash memory. */
+        char *e=rv_slot(rv_buffer(manager,1),0);
+        RF(e,0x6d,uint8_t)=1; RF(e,0x6c,uint8_t)=0;
+        RF(RP(e,0),0,uint32_t)=UINT32_C(0xc0400000);
+        retire_at_manager_lock=0;
+    }
+    ++depth;
+}
 int func_0010EEE0(void *obj) { assert(obj && depth); --depth; return 0; }
 void *func_0010983C(void *mgr,void *heap) { (void)mgr; void *p=current_heap; current_heap=heap; return p; }
 void *func_0010DB90(void) { return current_heap; }
@@ -150,6 +171,34 @@ static void check_model(Model *m,unsigned idx,unsigned b,int transformed)
     check_guards(); assert(!depth);
 }
 
+static void fault_handler(int sig,siginfo_t *info,void *context)
+{
+    ucontext_t *uc=context;
+    /* x86 page-fault error bit 1 means write; require the exact bad base. */
+    if(sig==SIGSEGV && (uintptr_t)info->si_addr==UINT32_C(0xc0400000) &&
+       (uc->uc_mcontext.gregs[REG_ERR]&2)) _exit(77);
+    _exit(78);
+}
+
+static void check_retirement_negative_control(void)
+{
+    for(unsigned old=0;old<2;++old) {
+        pid_t pid=fork(); assert(pid>=0);
+        if(!pid) {
+            struct sigaction sa={0}; sa.sa_sigaction=fault_handler; sa.sa_flags=SA_SIGINFO;
+            assert(!sigemptyset(&sa.sa_mask) && !sigaction(SIGSEGV,&sa,NULL));
+            retire_at_manager_lock=1;
+            float *view=(float *)rv_buffer(manager,1); int cs=(int)GPTR_OF(manager+RV_MANAGER_CS);
+            if(old) original_roomvis_update(view,cs); else func_001B7E40(view,cs);
+            assert(!retire_at_manager_lock && !depth);
+            _exit(0);
+        }
+        int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status));
+        assert(WEXITSTATUS(status)==(old?77:0));
+    }
+    puts("original pre-lock admission writes 0xc0400000 after controlled retirement; repaired worker skips retired descriptor PASS");
+}
+
 int main(void)
 {
     vtable[6]=GPTR_OF(heap_alloc);
@@ -178,6 +227,7 @@ int main(void)
     }
     func_001B7E40((float *)rv_buffer(manager,1),(int)GPTR_OF(manager+RV_MANAGER_CS));
     check_model(&models[48],47,1,1);
+    check_retirement_negative_control();
     check_guards();
     for(unsigned i=0;i<nalloc;++i) free(allocations[i].ptr);
     puts("original 00522FA4/00566D08/00566E28/005688C0/00567198/004CFA28: full48, 24->27 reuse, exact native range/box writes, owner heap and guard bytes PASS");

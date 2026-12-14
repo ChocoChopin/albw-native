@@ -85,6 +85,7 @@ static void ss_free(void *p) { if (pmem_free) pmem_free(p); else free(p); }
 #include "../render/render.h"
 #include "../render/interp.h"
 #include "../render/texdecode.h"
+#include "dvr_roomvis_snapshot.h"
 
 /* The debug switches checked per draw / per pass are read once (getenv walks the whole environment: called per
    draw it cost about 1 % of the main thread on a Pixel 6) through render_env (render.h), which keeps them on the
@@ -2016,6 +2017,10 @@ static void list_draws(uint32_t *ctx, uint32_t list) {
     uint32_t n = G8(list, 8), arr = G32(list, 0);
     for (uint32_t i = 0; i < n; i++) ctx_draw(ctx, G32(arr, 8 * i), G32(arr, 8 * i + 4));
 }
+static void snapshot_draws(uint32_t *ctx, const DvrRoomvisSnapshot *snapshot) {
+    for (unsigned i = 0; i < snapshot->count; ++i)
+        ctx_draw(ctx, snapshot->ranges[i].index, snapshot->ranges[i].count);
+}
 
 /* USA 00568224  skinned mesh drawn from a visible index-buffer list (ResMesh *mesh, CmdCtx *ctx,
  * skeleton instance (+0x14: world matrices, 0x30 each), list {u32 *entries ({index word, count}),
@@ -2023,7 +2028,7 @@ static void list_draws(uint32_t *ctx, uint32_t list) {
  * of the mesh's culling entry (flags +0x1A) -> UnivReg, bools = culling flags (+0x18), one
  * draw per list entry (index word = offset | 16-bit flag, as 0x227), CALL disable blob. Caller
  * 00170558. High. */
-static void dvr_mesh_list_skin(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t *list, uint32_t loc,const float *delta) {
+static void dvr_mesh_list_skin(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t *list, uint32_t loc,const float *delta,const DvrRoomvisSnapshot *snapshot) {
     func_003CC090(ctx, G32(mesh, 0x08), G32(mesh, 0x0C) << 2, GPTR_OF(list));
     uint32_t cull = mesh_cull(mesh);
     float m[12];
@@ -2031,21 +2036,26 @@ static void dvr_mesh_list_skin(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint
     dvr_correct_matrix(delta,m);
     ctx_mtx34(ctx, G8(loc, 2), m);
     ctx_bools(ctx, G16(cull, 0x18));
-    if (list) list_draws(ctx, GPTR_OF(list));
+    if (snapshot) snapshot_draws(ctx, snapshot);
+    else if (list) list_draws(ctx, GPTR_OF(list));
     func_003CC090(ctx, G32(mesh, 0x18), G32(mesh, 0x1C) << 2, GPTR_OF(list));
 }
 
 void func_00568224(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t *list,uint32_t loc){
-    dvr_mesh_list_skin(mesh,ctx,skel,list,loc,NULL);
+    dvr_mesh_list_skin(mesh,ctx,skel,list,loc,NULL,NULL);
 }
 
 /* USA 00568798  unskinned mesh from a visible index-buffer list (mesh, ctx, list, x): like
  * 00568224 without the matrix (00170558 wrote the model matrix). High. */
-void func_00568798(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x) {
+static void dvr_mesh_list_unskinned(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x,const DvrRoomvisSnapshot *snapshot) {
     func_003CC090(ctx, G32(mesh, 0x08), G32(mesh, 0x0C) << 2, x);
     ctx_bools(ctx, G16(mesh_cull(mesh), 0x18));
-    if (list) list_draws(ctx, GPTR_OF(list));
+    if (snapshot) snapshot_draws(ctx, snapshot);
+    else if (list) list_draws(ctx, GPTR_OF(list));
     func_003CC090(ctx, G32(mesh, 0x18), G32(mesh, 0x1C) << 2, 1);
+}
+void func_00568798(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x) {
+    dvr_mesh_list_unskinned(mesh,ctx,list,x,NULL);
 }
 
 /* USA 005683D0  skinned mesh (ResMesh *mesh, CmdCtx *ctx, skeleton instance, UnivReg location):
@@ -2101,18 +2111,6 @@ extern uint32_t data_00725BD0;   /* type identity used by the element type check
 extern uint32_t data_007270F4;   /* guard of the identity matrix */
 extern float data_007AF2A4[12] ALBW_DATA_ALIGN;  /* static identity Mtx34 (game data: 4 mod 16) */
 extern uint32_t data_0070B928;   /* -> visibility buffers (double-buffered, 0x1707 words each) */
-
-/* visible index list of a culled mesh element (Ghidra: the double-buffered visibility block) */
-static uint32_t *element_list(uint32_t elem, uint32_t model) {
-    uint32_t vis = data_0070B928;
-    uint32_t sel = G8(vis, 0xB848);
-    uint32_t buf = vis + sel * 0x1707 * 4 + 0x10;
-    if (!G8(buf, 0x7C)) buf = vis + (1 - sel) * 0x1707 * 4 + 0x10;
-    uint32_t cnt = G32(buf, 0x80), arr = G32(buf, 0x88), idx = G32(model, 0x13C);
-    uint32_t ent = idx < cnt ? arr + idx * 0x70 : arr;
-    if (!G8(ent, 0x6C)) return NULL;
-    return GPTR_TO(uint32_t, G32(ent, 0) + G32(elem, 0xA0) * 12);
-}
 
 /* USA 00170558  draw one model draw element (elem, CmdCtx *ctx, x, y). elem: +0x8C model
  * instance (+0x16B skinned flag, +0x164 flags (0x2000000: drawn from visibility lists), +0x104
@@ -2365,23 +2363,29 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
     const char *nc=render_env(RENV_NO_CULL_LISTS);
     if(nc && nc[0]=='1' && !nc[1] && !getenv("ALBW_DVR_RING_PID")) lists=0;
     int temporal=bn<=1&&!gateway&&temporal_scope(model,mesh,G32(elem,0x94),1,instance,G32(mesh,0x2C),!G8(model,0x16B)&&!correction&&!lists);
+    DvrRoomvisSnapshot snapshot;
+    if(lists&&!dvr_roomvis_snapshot(data_0070B928,model,mesh,G32(elem,0xA0),&snapshot)){
+        /* Preserve NULL-list behavior, not a raw mesh fallback. Never draw
+         * another model's indices. The allocator handles capacity failure. */
+        static unsigned rejected;
+        if(rejected++<32)fprintf(stderr,"DVR_ROOMVIS_READ_REJECT: f=%ld model=%08x mesh=%08x idx=%u shape=%u\n",
+            g_plat_frames,model,mesh,G32(model,0x13C),G32(elem,0xA0));
+    }
     if (G8(model, 0x16B)) {
-        if (lists) dvr_mesh_list_skin(mesh,ctx,G32(model,0x24),element_list(elem,model),loc+0x18,correction);
+        if (lists) dvr_mesh_list_skin(mesh,ctx,G32(model,0x24),NULL,loc+0x18,correction,&snapshot);
         else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
     } else {
         if(gateway)ctx_mtx34(ctx,G8(loc,0x1A),gate_world);
-        uint32_t *list=lists?element_list(elem,model):NULL;
-        if (lists) func_00568798(mesh, ctx, list, 0);
+        if (lists) dvr_mesh_list_unskinned(mesh,ctx,NULL,0,&snapshot);
         else func_005681C0(mesh, ctx, 0, y);
         if(gateway){
             ctx_mtx34(ctx,G8(loc,0x1A),gate_base);
             /* Receipt proves a selected corrected index-list producer,
              * not rasterized pixels or the original culling bounds. */
-            if(lists&&list&&G8(GPTR_OF(list),8)){
-                uint32_t la=GPTR_OF(list),arr=G32(la,0);
-                unsigned n=G8(la,8),positive=0;
-                for(unsigned i=0;arr&&i<n;i++)
-                    if(G32(arr,8*i+4)>0){positive=1;break;}
+            if(lists&&snapshot.count){
+                unsigned positive=0;
+                for(unsigned i=0;i<snapshot.count;i++)
+                    if(snapshot.ranges[i].count>0){positive=1;break;}
                 if(positive)dvr_gateway_receipt(gate_ratio);
             }
         }

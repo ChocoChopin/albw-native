@@ -77,6 +77,9 @@ uint32_t data_0070B960, data_00725BCC = 1, data_00725BD0, data_007270F4 = 1, dat
 float data_007AF2A4[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
 int32_t func_00100174(uint32_t *guard) { *guard |= 1; return 0; }
+/* Fixture is single-threaded; the production reader still takes the lock. */
+void func_0010C0B8(void *obj) { (void)obj; }
+int func_0010EEE0(void *obj) { (void)obj; return 0; }
 uint32_t func_003FA8AC(uint32_t a, uint16_t *state, uint32_t lut) { return 0; }
 void func_003FC8DC(uint32_t resfile, uint32_t *b0, uint32_t *b1, uint32_t a, uint32_t b) {}
 void func_005FFDC0(void) {}
@@ -410,13 +413,20 @@ static void draw_model(GameFile *g, int mi, GameFile *const *files, int nfiles, 
     uint8_t *buf = vis + 0x10;
     buf[0x7C] = 1;
     W32(buf, 0x80, 1);
+    W32(buf, 0x84, 1);
     W32(buf, 0x88, A32(visent));
     W32(visent, 0, A32(lists));
+    static uint8_t wrapper[0x0c], owner[512+8];
+    W32(inst, 0x50, A32(wrapper)); W32(wrapper, 8, model);
+    uint32_t ns = nmesh < 512 ? nmesh : 512;
+    W32(visent,4,ns); W32(visent,0x10,ns); W32(visent,0x14,0x80000000u|ns);
+    W32(visent,0x18,A32(owner)); W32(owner,ns,A32(inst)); W32(owner,ns+4,A32(wrapper));
     visent[0x6C] = 1;
     uint32_t culls = R32(model, 0x68);
     for (uint32_t k = 0; culls && k < nmesh && k < 512; k++) {
         uint32_t cu = culls + k * 0x1C;
         W32(lists, k * 12, R32(cu, 0x10));
+        W32(lists, k * 12 + 4, (uint8_t)R32(cu, 0x14));
         lists[k * 12 + 8] = (uint8_t)R32(cu, 0x14);
     }
     for (int layer = 0; layer < 4; layer++) {
