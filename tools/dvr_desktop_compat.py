@@ -345,7 +345,16 @@ def run(sweep, argv=None):
     seal=json.loads(provenance.read_text(encoding="utf-8"))
     package=sweep.stage_package()
     seal_hash=sweep.digest(provenance)
-    if seal.get("receipt")!=receipt or seal.get("state")!="compiled" or seal.get("package")!=package or package["albw"]!=guest:
+    sealed_package=seal.get("package")
+    # The existing game-only manifest contains four files; canonical provenance
+    # also seals the three XR host companions. Verify all seven without launching
+    # or copying the XR host into this mono fixture.
+    companions={"diorama_native_game.exe","dvr_gl_ring.dll","openxr_loader.dll"}
+    def verify_sealed_package():
+        return (isinstance(sealed_package,dict) and set(sealed_package)==set(package)|companions
+                and all(sealed_package.get(n)==h for n,h in package.items())
+                and all(sweep.digest(stage/n)==h for n,h in sealed_package.items()))
+    if seal.get("receipt")!=receipt or seal.get("state")!="compiled" or not verify_sealed_package() or package["albw"]!=guest:
         raise SystemExit("Desktop compatibility sealed identity differs")
     markers=[b"DVR_SWEEP_DRAW:"]
     if case["kind"]=="sign":markers.extend((b"DVR_SIGN_TEX_DRAW",b"DVR_SIGN_RESOURCE:"))
@@ -394,7 +403,7 @@ def run(sweep, argv=None):
         result=recognize(case,log,rc)
         images,errors=capture_archive(case,scratch,evidence,log,sweep)
         result["failures"].extend(log_errors+errors)
-        try:unchanged=sweep.stage_package()==package and sweep.digest(provenance)==seal_hash and all(sweep.digest(private/n)==h for n,h in package.items())
+        try:unchanged=sweep.stage_package()==package and sweep.digest(provenance)==seal_hash and verify_sealed_package() and all(sweep.digest(private/n)==h for n,h in package.items())
         except (OSError,ValueError,AssertionError):unchanged=False
         if not unchanged:
             result["failures"].append("sealed_package_changed")

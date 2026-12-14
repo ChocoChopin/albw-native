@@ -153,7 +153,11 @@ class Archive(unittest.TestCase):
                 (stage/n).write_bytes(b"host test only DVR_SWEEP_DRAW: DVR_SIGN_TEX_DRAW DVR_SIGN_RESOURCE:")
             package={p.name:sweep.digest(p) for p in stage.iterdir()}
             (stage/"SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n,h in package.items()))
-            (stage/"build-provenance.json").write_text(json.dumps(dict(receipt="1234",state="compiled",package=package,git={})))
+            sealed_package=dict(package)
+            for n in ("diorama_native_game.exe","dvr_gl_ring.dll","openxr_loader.dll"):
+                (stage/n).write_bytes(b"sealed host companion, never launched")
+                sealed_package[n]=sweep.digest(stage/n)
+            (stage/"build-provenance.json").write_text(json.dumps(dict(receipt="1234",state="compiled",package=sealed_package,git={})))
             source=root/"native-resident-acceptance-data"
             layout=source/"config/albw-port/layout.cfg";layout.parent.mkdir(parents=True);layout.write_text("volume 50\n")
             save=source/"share/albw-port/save";(save/"savedata").mkdir(parents=True)
@@ -165,6 +169,7 @@ class Archive(unittest.TestCase):
                                 entries=[dict(point=5,position=[14.5,0,-30],flags=[0,0,0,0])])]}
             def fake_process(command,cwd,env,**kwargs):
                 self.assertNotEqual(Path(command[0]).parent,stage)
+                self.assertEqual({p.name for p in Path(command[0]).parent.iterdir()},set(package))
                 self.assertNotEqual(Path(env["ALBW_DATA_DIR"]),source)
                 self.assertNotIn("ALBW_DVR_NATIVE_STEREO",env)
                 shots=[]
@@ -178,6 +183,10 @@ class Archive(unittest.TestCase):
                  mock.patch.object(sweep,"ROOT",root),mock.patch.object(sweep,"STAGE",stage), \
                  mock.patch.object(sweep,"ROM",rom),mock.patch.object(sweep,"catalog",return_value=inv), \
                  mock.patch.object(compat.subprocess,"Popen",side_effect=fake_process) as launch:
+                (stage/"dvr_gl_ring.dll").write_bytes(b"wrong")
+                with self.assertRaisesRegex(SystemExit,"sealed identity differs"):compat.run(sweep,[])
+                launch.assert_not_called()
+                (stage/"dvr_gl_ring.dll").write_bytes(b"sealed host companion, never launched")
                 self.assertEqual(compat.run(sweep,[]),0)
                 launch.assert_called_once()
                 with self.assertRaises(FileExistsError):compat.run(sweep,[])
