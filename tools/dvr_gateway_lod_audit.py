@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Read-only original geometry proof for the second Kakariko gateway's LOD pair.
+
+The shared local pivot is a candidate, not a runtime transform. In particular
+the low-detail archive's live placement and both raster routes need proof.
+"""
+import argparse
+import hashlib
+import math
+import struct
+
+import dvr_tree_authored_audit as geo
+import dvr_tree_component_scan as scan
+from dvr_gateway_audit import ground_height, points
+
+
+ASSETS = (
+    ('FieldLight9', 0xf036ddd9, 'fld_o_11', 12, 15, 15, 212, 316, 7,
+     'ccefe9615902062cbf28e8c178ae1bd8328972a92a0b9e75dbefeb1d0fb1c573'),
+    ('FieldLight16', 0x947fdb3a, 'fld_o_11_low', 10, 11, 11, 38, 80, 4,
+     '15f0675037d165cae60318aa862ec1326ecc25200a626f613dd9528d9d1f29c8'),
+)
+LEAN = math.atan2(1.64765, 4.59021)
+PIVOT = 11.84
+
+
+def measure(raw, spec):
+    area, key, name, mat_id, nmesh, nmat, nt, nv, ground_mesh, digest = spec
+    assert hashlib.sha256(raw).hexdigest() == digest
+    b, c, v = geo.relocated(raw)
+    assert v == 0x21 and geo.u32(b, c + 4) == 1
+    m = geo.u32(b, geo.u32(b, c))
+    assert geo.cstr(b, geo.u32(b, m + 0x84)) == name
+    assert geo.fp(b, m + 4, 12) == (1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.)
+    assert geo.u32(b, m + 0x44) == nmesh and geo.u32(b, m + 0x38) == nmat
+    mesh = geo.u32(b, m + 0x40) + 0x38
+    assert not geo.u32(b, m + 0x74) and not geo.u32(b, mesh + 0x14)
+    assert geo.u16(b, mesh) == mat_id
+    tri, vertices = geo.decode(raw, name, 1, 'm_sp_arch')
+    assert len(tri) == nt and vertices == nv
+    ground, _ = geo.decode(raw, name, ground_mesh, 'm_o_grassA')
+    pillars = []
+    for ts in scan.groups(tri).values():
+        edges = {tuple(sorted((t[j], t[(j + 1) % 3]))) for t in ts for j in range(3)}
+        axes = []
+        for u, w in edges:
+            x, y, z = geo.sub(w, u)
+            if abs(x) < .01 and abs(abs(y) - 4.59021) < .001 and abs(abs(z) - 1.64765) < .001:
+                if y < 0:
+                    u, w = w, u
+                    x, y, z = -x, -y, -z
+                assert abs(math.atan2(-z, y) - LEAN) < 1e-5
+                axes.append((u, w))
+        if axes:
+            assert len(axes) == 1
+            embedded = [p for p in points(ts) if p[1] <= 0.]
+            assert embedded
+            x = sum(p[0] for p in embedded) / len(embedded)
+            assert any(abs(h) < 1e-5 for h in ground_height(ground, x, PIVOT))
+            pillars.append(axes[0])
+    assert len(pillars) == 2
+    ps = points(tri)
+    feet = [p for p in ps if p[1] <= 0.]
+    # cos(theta)>0 throughout [-LEAN,+LEAN]. Dividing y' by cos(theta)
+    # gives y-tan(theta)*(z-pivot), affine in tan(theta). Its two endpoint
+    # inequalities prove every embedded vertex remains embedded for ALL ratios.
+    t = math.tan(LEAN)
+    lo = max(p[2] + p[1] / t for p in feet)
+    hi = min(p[2] - p[1] / t for p in feet)
+    assert lo + .01 < PIVOT < hi - .01
+    for ratio in (0., .25, .5, 1., 1.5, 2.):
+        a = LEAN * (1. - ratio)
+        co, si = math.cos(a), math.sin(a)
+
+        def f(p):
+            return p[0], co*p[1]-si*(p[2]-PIVOT), PIVOT+si*p[1]+co*(p[2]-PIVOT)
+
+        assert math.dist(f((0., 0., PIVOT)), (0., 0., PIVOT)) < 1e-10
+        assert all(abs(math.dist(u, w)-math.dist(f(u), f(w))) < 1e-8
+                   for tri_ in tri for u, w in zip(tri_, tri_[1:] + tri_[:1]))
+        assert max(f(p)[1] for p in feet) < 0.
+        assert all(abs(math.atan2(-geo.sub(f(w), f(u))[2], geo.sub(f(w), f(u))[1]) - LEAN*ratio) < 1e-5
+                   for u, w in pillars)
+        print(name, 'ratio', ratio, 'highest embedded', max(f(p)[1] for p in feet),
+              'max displacement', max(math.dist(p, f(p)) for p in ps))
+    print(area, hex(key), name, 'sha256', digest, 'footing pivot interval', lo, hi)
+    return sorted(pillars), lo, hi
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--rom', type=geo.Path, default=geo.ROM)
+    args = ap.parse_args()
+    files = dict(geo.romfs_files(str(args.rom)))
+    observed = [measure(geo.sarc_asset(files['Archive/' + a[0] + '.szs'](), a[1]), a) for a in ASSETS]
+    # The measured pillar edges must actually match in the original local
+    # geometry, not just have a similar slope.
+    assert all(math.dist(u, w) < 1e-4 for a, b in zip(observed[0][0], observed[1][0]) for u, w in zip(a, b))
+    print('PASS: exact paired arch LOD geometry, shared ground pivot', PIVOT,
+          'interval', max(a[1] for a in observed), min(a[2] for a in observed))
+    print('No live placement, visibility, shadow, or raster acceptance established.')
+
+
+if __name__ == '__main__':
+    main()

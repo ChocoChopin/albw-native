@@ -925,19 +925,64 @@ static void nt_refresh_ownership(void){
     }
     g_ownership_ready=1;
 }
+/* Preserve the exact per-tile receipts but avoid a synchronous stderr
+ * call for every resident tile during a native environment handoff. The
+ * batch lives on the caller's stack, never across a frame or save state. */
+typedef struct {
+    unsigned count;
+    int profile;
+    double setter_ms;
+    struct { int area, old, actual; } change[NT_SLOTS];
+} NtLightBatch;
+
+static void nt_light_batch_emit(const NtLightBatch *b,const char *phase){
+    if(!b->count)return;
+    double start=b->profile>0?now_ms():0.;
+    char lines[NT_SLOTS*128];
+    size_t used=0;
+    for(unsigned i=0;i<b->count;i++){
+        int n=snprintf(lines+used,sizeof lines-used,
+            "DVR_WORLD_LIGHT_BIND: f=%ld area=%s old=%d new=%d\n",
+            g_plat_frames,field_areas[b->change[i].area].archive,
+            b->change[i].old,b->change[i].actual);
+        if(n<0||(size_t)n>=sizeof lines-used){
+            /* The fixed archive names and integer widths fit this bound.
+             * Still preserve every receipt if that invariant changes. */
+            if(used)fwrite(lines,1,used,stderr);
+            used=0;
+            fprintf(stderr,"DVR_WORLD_LIGHT_BIND: f=%ld area=%s old=%d new=%d\n",
+                g_plat_frames,field_areas[b->change[i].area].archive,
+                b->change[i].old,b->change[i].actual);
+        }else used+=(size_t)n;
+    }
+    double formatted=b->profile>0?now_ms():0.;
+    if(used)fwrite(lines,1,used,stderr);
+    if(b->profile>0)fprintf(stderr,
+        "DVR_TRANSITION_LIGHT: f=%ld phase=%s attempts=%u setter_ms=%.3f format_ms=%.3f write_ms=%.3f\n",
+        g_plat_frames,phase,b->count,b->setter_ms,formatted-start,now_ms()-formatted);
+}
+
 /* Use the native environment binding routine (004CE804). It adds each
  * authored material's own light-set offset, rather than replacing the
  * authored diffuse/ambient/texture colours. No invented brightness gain. */
-static int nt_sync_light(NtSlot *slot){
+static int nt_sync_light(NtSlot *slot,NtLightBatch *batch){
     if(g_full_course<0||g_nt_light_id<0||slot->area<0||!slot->model)return 0;
     char *m=GPTR_TO(char,slot->model);
     int old=RF(m,0x15c,int32_t);
     if(old==g_nt_light_id)return 0;
     if(env_int("ALBW_DVR_WORLD_LIGHT",1)==0)return 0;
+    if(batch&&batch->profile<0)batch->profile=env_int("ALBW_DVR_TRANSITION_PROFILE",0);
+    int timed=batch&&batch->profile>0;
+    double start=timed?now_ms():0.;
     func_004CE804((int)slot->model,g_nt_light_id,0,0,0.f);
-    fprintf(stderr,"DVR_WORLD_LIGHT_BIND: f=%ld area=%s old=%d new=%d\n",
-            g_plat_frames,field_areas[slot->area].archive,old,RF(m,0x15c,int32_t));
-    return RF(m,0x15c,int32_t)==g_nt_light_id;
+    if(timed)batch->setter_ms+=now_ms()-start;
+    int actual=RF(m,0x15c,int32_t);
+    if(batch&&batch->count<NT_SLOTS){
+        unsigned i=batch->count++;
+        batch->change[i].area=slot->area;batch->change[i].old=old;batch->change[i].actual=actual;
+    }else fprintf(stderr,"DVR_WORLD_LIGHT_BIND: f=%ld area=%s old=%d new=%d\n",
+            g_plat_frames,field_areas[slot->area].archive,old,actual);
+    return actual==g_nt_light_id;
 }
 int albw_neighbour_skip_low(uint32_t model){
     if(g_full_course<0||!g_ownership_ready||!model)return 0;
@@ -1110,6 +1155,7 @@ void albw_neighbour_finish_native_submission(void){
         g_native_previous_owner[a]=owner;
         g_native_covered[a]=g_native_ready_frames[a]>=2;
     }
+    NtLightBatch light={.profile=-1};
     for(int i=0;i<NT_SLOTS;i++){
         NtSlot *slot=&g_slot[i];
         if(slot->area<0||!slot->model)continue;
@@ -1117,7 +1163,7 @@ void albw_neighbour_finish_native_submission(void){
          * only our own model's material binding, using the native routine
          * that preserves its authored per-material light offsets. */
         if(late>=0&&field_areas[slot->area].course==g_full_course)
-            late_rebound+=nt_sync_light(slot);
+            late_rebound+=nt_sync_light(slot,&light);
         int covered=g_native_covered[slot->area];
         if(covered!=slot->hidden)
             fprintf(stderr,"DVR_WORLD_HANDOFF: f=%ld area=%s owner=%08x native=%d\n",
@@ -1130,6 +1176,7 @@ void albw_neighbour_finish_native_submission(void){
          * The render-task selector below omits the current covered copy. */
         RF(GPTR_TO(char,slot->model),M_FLAGS,uint32_t)&=~(uint32_t)M_FLAG_HIDDEN;
     }
+    nt_light_batch_emit(&light,"late");
     if(late_rebound)
         fprintf(stderr,"DVR_WORLD_LIGHT_LATE: f=%ld course=%d scene=%d environment=%d rebound=%d\n",
                 g_plat_frames,g_full_course,g_nt_submit_light.scene,late,late_rebound);
@@ -1335,7 +1382,7 @@ static int slot_load(NtSlot *s, int ai) {
         return -1;
     }
     nt_rebuild_ranges();
-    nt_sync_light(s);
+    nt_sync_light(s,NULL);
     if(g_full_course>=0)
         fprintf(stderr,"DVR_WORLD_ASSET: f=%ld area=%s source=%s cached_mib=%.2f policy=%d\n",g_plat_frames,a->archive,cache_hit?"resident":"rom",g_asset_bytes/1048576.0,policy);
     fprintf(stderr, "neighbours: f=%ld load %s (%s, %zu bytes, heap %u KiB) at %.0f %.0f, %d of %d triangles outside "
@@ -1436,12 +1483,13 @@ void albw_neighbour_terrain_frame(void) {
     if(full)nt_refresh_ownership();
     const char *dv = getenv("ALBW_NEIGHBOUR_DEPTH");
     int depth_push = !dv || !*dv || atof(dv) > 0;
+    NtLightBatch light={.profile=-1};
     for (int i = 0; i < NT_SLOTS; i++) {
         if (g_slot[i].area < 0) continue;
         char *m = GPTR_TO(char, g_slot[i].model);
         if(full){
             RF(m,M_FLAGS,uint32_t)&=~(uint32_t)M_FLAG_HIDDEN;
-            nt_sync_light(&g_slot[i]);
+            nt_sync_light(&g_slot[i],&light);
         }else{
             int covered=!depth_push&&game_has_terrain_at(&field_areas[g_slot[i].area]);
             if(covered)RF(m,M_FLAGS,uint32_t)|=M_FLAG_HIDDEN;
@@ -1449,6 +1497,7 @@ void albw_neighbour_terrain_frame(void) {
             g_slot[i].hidden=covered;
         }
     }
+    nt_light_batch_emit(&light,"frame");
 
     /* load the nearest wanted area that is neither loaded nor drawn by the game (one per frame) */
     for (int k = 0; k < nw; k++) {

@@ -11,7 +11,7 @@ import math
 import re
 
 
-def analyze(frame_lines, sample_lines, area=16, capture=5700):
+def analyze(frame_lines, sample_lines, area=16, capture=5700, edges=None):
     errors=[]
     rows=list(sample_lines)
     meta=re.fullmatch(r"# qpc_hz=(\d+) samples=(\d+) dropped=(\d+) raced=(\d+)",rows[1]) if len(rows)>1 else None
@@ -44,22 +44,33 @@ def analyze(frame_lines, sample_lines, area=16, capture=5700):
                 raise ValueError("bad frame duration")
             frames[f]=(sc,prev,flags,ms,game)
         except (ValueError,IndexError):errors.append("crossing_profile_bad_frame")
-    eligible=[f for f,(sc,prev,flags,ms,game) in frames.items() if sc==prev==area and not flags&1 and f<capture]
+    if edges is None:
+        eligible=[f for f,(sc,prev,flags,ms,game) in frames.items() if sc==prev==area and not flags&1 and f<capture]
+    else:
+        # Require the exact native edge receipt and matching F row. A slow
+        # unchanged-area frame is not evidence about a requested crossing.
+        eligible=[]
+        for f,c,prev,nc,sc in edges:
+            if c!=0 or nc!=0 or f>=capture or f not in frames or frames[f][:2]!=(sc,prev) or frames[f][2]&1:
+                errors.append("crossing_profile_edge_mismatch")
+            else:eligible.append(f)
     covered=[f for f in eligible if f-1 in by_frame]
     if not eligible or not covered or not by_frame or max(by_frame)<capture-60:
         errors.append("crossing_profile_coverage_incomplete")
-    stalls=[]
+    stalls=[]; edge_samples=[]
     for f in sorted(eligible):
         sc,prev,flags,ms,game=frames[f]
-        if ms<=33.333 or game<=25:continue
+        if edges is None and (ms<=33.333 or game<=25):continue
         samples=by_frame.get(f-1,[])
         pcs=collections.Counter((m,o,pc) for _,pc,m,o,_ in samples)
         cycles=[d for *_,d in samples if d is not None]
-        stalls.append({"frame":f,"frame_ms":ms,"game_residual_ms":game,"prior_counter_samples":len(samples),
+        result={"frame":f,"from_area":prev,"to_area":sc,"frame_ms":ms,"game_residual_ms":game,"prior_counter_samples":len(samples),
                        "sample_span_ms":round(1000*(samples[-1][0]-samples[0][0])/hz,3) if samples else None,
                        "same_counter_cycle_intervals":len(cycles),"cycle_delta_sum":sum(cycles),
                        "low_cycle_intervals_under_50000":sum(d<50000 for d in cycles),
-                       "top_pcs":[{"module":m,"offset":f"{o:08x}","pc":f"{pc:08x}","samples":n} for (m,o,pc),n in pcs.most_common(12)]})
+                       "top_pcs":[{"module":m,"offset":f"{o:08x}","pc":f"{pc:08x}","samples":n} for (m,o,pc),n in pcs.most_common(12)]}
+        if edges is not None:edge_samples.append(result)
+        if ms>33.333 and game>25:stalls.append(result)
     return {"failures":sorted(set(errors)),"qpc_hz":hz,"samples":int(meta[2]),"dropped":int(meta[3]),"boundary_races":int(meta[4]),
-            "area":area,"eligible_frames":len(eligible),"prior_counter_sampled_frames":len(covered),"observed_stalls":stalls,
+            "area":area if edges is None else None,"scope":"steady_area" if edges is None else "native_edges","eligible_frames":len(eligible),"prior_counter_sampled_frames":len(covered),"observed_stalls":stalls,"edge_samples":edge_samples,
             "status":"incomplete" if errors else "observed" if stalls else "not_observed", "timing_equivalent":False}
