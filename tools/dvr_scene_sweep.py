@@ -658,7 +658,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         if len(res["replay_pair"]["eyes"])!=2 or not all(x["exact_pixels"] for x in res["replay_pair"]["eyes"].values()):
             res["failures"].append("stereo_replay_identity");res["status"]="fail"
     if TEMPORAL_PAIR:
-        receipt=[l for l in log.splitlines() if l.startswith(("DVR_TEMPORAL_ENDPOINT:","DVR_TEMPORAL_IDENTITY:","DVR_TEMPORAL_PAIR:"))]
+        receipt=[l for l in log.splitlines() if l.startswith(("DVR_TEMPORAL_ENDPOINT:","DVR_TEMPORAL_IDENTITY:","DVR_TEMPORAL_PAIR:","DVR_TEMPORAL_CAPTURE:","DVR_TEMPORAL_COST:"))]
         temporal={"receipt":receipt,"eyes":{}}
         for eye in ("left","right"):
             files=[scratch/f"dvr-temporal-{phase}-{eye}.pam" for phase in ("prev","curr","identity","mid")]
@@ -680,6 +680,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         relevant+=["--- final log tail ---"]+log.splitlines()[-40:]
     if REPLAY_PAIR:relevant += res["replay_pair"]["receipt"]
     if TEMPORAL_PAIR:relevant += res["temporal_pair"]["receipt"]
+    relevant += [l for l in log.splitlines() if l.startswith("DVR_SWEEP_PROJECTION:")]
     (evidence/"trace.txt").write_text("\n".join(relevant[-5000:]),encoding="utf-8")
     if benchmark_repeat:
         # Keep selected per-frame breakdowns independently of the bounded

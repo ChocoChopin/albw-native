@@ -59,6 +59,7 @@ extern int albw_neighbour_full_course_active(void) __attribute__((weak));
 #include "../platform/platform.h"
 #include "fraglight.h"
 #include "interp.h"
+#include "dvr_replay_range.h"
 #include "dvr_adapt.h"
 
 const char RENDER_VS_H3D[] =
@@ -278,7 +279,8 @@ typedef struct {
     uint32_t count;
     uint8_t u16;
     unsigned ibo;
-    uint32_t max_index;
+    uint32_t min_index,max_index;
+    uint64_t generation;
     int dirty;
     uint8_t *shadow;   /* frame interpolation: the bytes of the last upload (NULL: none) */
 } Ibuf;
@@ -295,6 +297,7 @@ typedef struct {
     size_t total;
     size_t off[H3D_MAX_VBUF];
     uint32_t verts;
+    uint64_t generation;
 } VtxShadow;
 
 #if !defined(PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP) && defined(PTHREAD_RECURSIVE_MUTEX_INITIALIZER)
@@ -310,6 +313,7 @@ static int g_cur_dvr_foliage; /* scoped to the currently selected vertex layout 
 static int g_mat_variant = H3D_VARIANT(H3D_SKIN_ANY, H3D_LIGHT_NL, 0); /* last material's shader */
 static H3dStats g_st;
 static VtxShadow *g_vsh; static size_t g_capvsh, g_nvsh;   /* open addressing on the H3dVtx pointer */
+static uint64_t g_upload_generation; /* process lifetime; never reset on load */
 
 static void *xrealloc(void *p, size_t n) {
     void *q = realloc(p, n ? n : 1);
@@ -479,7 +483,7 @@ H3dVtx *h3d_vtx_new(void) {
 }
 
 static void vsh_drop(const H3dVtx *v);
-static void ib_shadow_drop(Ibuf *b) { free(b->shadow); b->shadow = NULL; }
+static void ib_shadow_drop(Ibuf *b) { free(b->shadow); b->shadow = NULL; b->generation=0; }
 
 /* [a, a + n) (n 0: the address alone) overlaps [lo, hi); overflow-safe */
 static __attribute__((noinline)) int h3d_span_hits(uintptr_t a, uint64_t n, uintptr_t lo, uintptr_t hi) {
@@ -871,12 +875,6 @@ static int shadow_on(void) { return interp_enabled(); }
 
 static void ibuf_upload(Ibuf *b) {
     const uint8_t *src = (const uint8_t *)b->addr;
-    uint32_t mx = 0;
-    for (uint32_t i = 0; i < b->count; i++) {
-        uint32_t v = b->u16 ? (uint32_t)(src[2 * i] | src[2 * i + 1] << 8) : src[i];
-        if (v > mx) mx = v;
-    }
-    b->max_index = mx;
     size_t n = (size_t)b->count << b->u16;
     ib_shadow_drop(b);
     if (shadow_on()) {   /* the exact bytes the GL buffer gets */
@@ -885,6 +883,15 @@ static void ibuf_upload(Ibuf *b) {
         memcpy(b->shadow, src, n);
         src = b->shadow;
     }
+    /* Extrema describe the exact copied bytes passed to GL, not a separate
+       scan of mutable guest memory before the snapshot. */
+    uint32_t mx=0,mn=UINT32_MAX;
+    for(uint32_t i=0;i<b->count;i++){
+        uint32_t v=b->u16?(uint32_t)(src[2*i]|src[2*i+1]<<8):src[i];
+        if(v>mx)mx=v;
+        if(v<mn)mn=v;
+    }
+    b->min_index=mn;b->max_index=mx;
     int fresh = !b->ibo;
     if (fresh) glGenBuffers(1, &b->ibo);
     if (!b->ibo) return;   /* no name: never specify through whatever is bound (dirty: asked for again) */
@@ -905,6 +912,7 @@ static void ibuf_upload(Ibuf *b) {
         }
     }
     glBufferData(0x8F37, (GLsizeiptr)n, src, GL_STATIC_DRAW);
+    if(b->shadow)b->generation=dvr_replay_range_next_generation(&g_upload_generation);
     glBindBuffer(0x8F37, (GLuint)prev_cw);
     b->dirty = 0;
     g_st.ibo_uploads++;
@@ -960,6 +968,7 @@ static int vtx_upload(H3dVtx *v, uint32_t verts) {
     }
     if (sh) {
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)total, sh->bytes, dyn ? GL_STREAM_DRAW : GL_STATIC_DRAW);
+        sh->generation=dvr_replay_range_next_generation(&g_upload_generation);
     } else if (nb == 1) {
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)total, (const void *)(uintptr_t)v->addr,
                      dyn ? GL_STREAM_DRAW : GL_STATIC_DRAW);
@@ -1223,7 +1232,7 @@ static __attribute__((noinline)) void h3d_interp_capture(const H3dVtx *v, const 
                                                         const float *instances,unsigned instance_count,int receiver) {
     if (dbg) { interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW); return; }
     const VtxShadow *sh = vsh_find(v);
-    if (!sh || !sh->bytes || !ib->shadow || ib->u16 != u16 || op->u.ext.b > ib->count || ib->max_index >= sh->verts) {
+    if (!sh || !sh->bytes || !ib->shadow || ib->u16 != u16 || op->u.ext.b != ib->count || ib->max_index >= sh->verts) {
         interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW);
         return;
     }
@@ -1252,8 +1261,12 @@ static __attribute__((noinline)) void h3d_interp_capture(const H3dVtx *v, const 
         d->stride = bufs[k].bytes;
         d->offset = a->offset;
     }
-    render_cap_ext_draw_dvr(PRIM[op->u.ext.c % 3], op->u.ext.b, u16, ib->shadow, bufs, nb, at,
-                           instances,instance_count,receiver);
+    InterpGeometryUpload upload={.vertices=sh->bytes,.vertex_bytes=sh->total,
+        .vertex_generation=sh->generation,.index_generation=ib->generation,
+        .vertex_count=sh->verts,.index_count=ib->count,.index_min=ib->min_index,.index_max=ib->max_index};
+    for(int k=0;k<nb;k++)upload.buffer_off[k]=sh->off[k];
+    render_cap_ext_draw_owned(PRIM[op->u.ext.c % 3],op->u.ext.b,u16,ib->shadow,bufs,nb,at,
+                              instances,instance_count,receiver,&upload);
 }
 
 static const float *g_dvr_batch_offsets;

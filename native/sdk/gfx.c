@@ -2151,7 +2151,9 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
             memcpy(view[e],stage,sizeof stage);
             view[e][3]+=(e?-.032f:.032f)/scale;
         }
-        func_003E1E9C(proj[e],-n,n,n,-n,n,f);
+        /* Match the native and live-wire left,right,down,up order.
+         * Reversing Y flips face winding in the offline optical raster. */
+        func_003E1E9C(proj[e],-n,n,-n,n,n,f);
         if(!dvr_finite_floats(view[e],12)||!dvr_finite_floats(proj[e],16))return 0;
     }
     if(g_dvr_sweep_frame!=g_plat_frames){
@@ -2166,6 +2168,7 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
             first=1;
             fprintf(stderr,"DVR_SWEEP_CAMERA: f=%ld pitch=%.3f yaw=%.3f distance=%.3f convergence=%.3f ratio=%.5f\n",
                 g_plat_frames,pitch*57.2957795f,yaw*57.2957795f,distance,convergence,albw_dvr_incline_factor());
+            fprintf(stderr,"DVR_SWEEP_PROJECTION: f=%ld native_diag=%.6f/%.6f,%.6f/%.6f optical_diag=%.6f/%.6f,%.6f/%.6f near=%.6f far=%.6f\n",g_plat_frames,pl[0],pl[5],pr[0],pr[5],proj[0][0],proj[0][5],proj[1][0],proj[1][5],n,f);
             if(targeted)fprintf(stderr,"DVR_SWEEP_TARGET: f=%ld xyz=%.6f,%.6f,%.6f distance=%.6f\n",
                 g_plat_frames,target[0],target[1],target[2],distance);
         }
@@ -2464,6 +2467,11 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
                 r=render_dvr_dump_rgba(tex[1],w[1],h[1],last?"dvr-temporal-curr-right.pam":"dvr-temporal-prev-right.pam");
             }
             fprintf(stderr,"DVR_TEMPORAL_ENDPOINT: pair=%llu seal=%d dump=%d/%d\n",(unsigned long long)frames,sealed,l,r);
+            InterpFrameInfo info={0};interp_debug_frame_info(0,&info);
+            fprintf(stderr,"DVR_TEMPORAL_CAPTURE: pair=%llu arena=%zu vtx=%zu idx=%zu raw_omitted=%llu ranges=%llu hits=%llu reused=%llu copied=%llu capture_ms=%.3f closure_ms=%.3f upload_ms=%.3f\n",
+                (unsigned long long)frames,info.arena_bytes,info.vtx_bytes,info.idx_bytes,
+                (unsigned long long)info.raw_bytes_omitted,(unsigned long long)info.range_requests,(unsigned long long)info.range_hits,
+                (unsigned long long)info.range_reused,(unsigned long long)info.range_copied,info.capture_ns/1e6,info.closure_ns/1e6,info.upload_ns/1e6);
             if(last){
                 InterpTemporalReport report={0};InterpFallback why=INTERP_FB_NO_FRAME;
                 unsigned identity[2]={0};
@@ -2484,6 +2492,9 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
                 }
                 fprintf(stderr,"DVR_TEMPORAL_PAIR: prev=%u curr=%u alpha=.5 replay=%d dump=%d/%d tagged=%u matched=%u moving=%u unmatched=%u rejected=%u max_offset=%.6f cpu_ms=%.3f reason=%s\n",
                     report.previous,report.current,replayed,l,r,report.tagged,report.matched,report.moving,report.unmatched,report.rejected,report.max_offset,ms,interp_fallback_name(why));
+                fprintf(stderr,"DVR_TEMPORAL_COST: candidates=%llu compare_requested=%llu compare_actual=%llu moving_eye=%u/%u match_ms=%.3f replay_ms=%.3f\n",
+                    (unsigned long long)report.candidate_visits,(unsigned long long)report.compare_requested,(unsigned long long)report.compare_actual,
+                    report.moving_eye[0],report.moving_eye[1],report.match_ns/1e6,report.replay_ns/1e6);
                 interp_reset();interp_set_enabled(temporal_previous_interp);interp_temporal_set_probe(0);
             }
         }
