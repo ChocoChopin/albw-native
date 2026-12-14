@@ -3,7 +3,8 @@
 
 Original relocated BCH data and authored stage translations are fixture
 inputs. The test runs the actual h3d.c selector and transform in a bounded
-guest-address shim, not the native renderer or a physical headset.
+guest-address shim, plus the real ordinary/alternate producer composition
+and uniform restoration against a mocked command sink, not a physical headset.
 """
 import hashlib
 import os
@@ -29,6 +30,7 @@ static size_t cap;
 static void *GA(uint32_t p){assert(p<cap);return buf+p;}
 static uint32_t G32(uint32_t p,unsigned off){uint32_t v;memcpy(&v,GA(p+off),4);return v;}
 static uint16_t G16(uint32_t p,unsigned off){uint16_t v;memcpy(&v,GA(p+off),2);return v;}
+static uint8_t G8(uint32_t p,unsigned off){return *(uint8_t*)GA(p+off);}
 static float GF(uint32_t p,unsigned off){float v;memcpy(&v,GA(p+off),4);return v;}
 static void read_mtx(uint32_t p,float *m,int n){memcpy(m,GA(p),(size_t)n*4);}
 static const char *mode;
@@ -50,11 +52,56 @@ static __attribute__((noinline)) void dirty_x87(void){
     assert(albw_x87_depth()==8);
 #endif
 }
-enum { RENV_DVR_GATEWAY_MODE };
-static const char *render_env(int e){assert(e==RENV_DVR_GATEWAY_MODE);return mode;}
+enum { RENV_DVR_GATEWAY_MODE, RENV_DVR_GATEWAY_PROBE_AT };
+static const char *render_env(int e){
+    if(e==RENV_DVR_GATEWAY_MODE)return mode;
+    assert(e==RENV_DVR_GATEWAY_PROBE_AT);return "4199";
+}
 static int full_active(void){return full;}
 static int (*albw_neighbour_full_course_active)(void)=full_active;
 static uint32_t albw_dvr_incline_state(void){return state;}
+'''
+PRODUCER_STUBS = r'''
+/* Mock only the external command/actor boundaries. Both production
+ * gateway producers below are extracted verbatim from the live TU. */
+static float sink[12],base_expected[12],corrected_expected[12];
+static uint32_t target_mesh,draw_mesh;
+static unsigned writes,draws,corrected_draws,expect_corrected;
+static void ctx_floats(uint32_t *ctx,int reg,const float *m,int count){
+    assert(reg==9&&count==3);memcpy(sink,m,sizeof sink);++writes;++ctx[0];
+}
+static void record_draw(uint32_t mesh,uint32_t *ctx){
+    const float *expected=expect_corrected&&mesh==target_mesh?corrected_expected:base_expected;
+    for(unsigned i=0;i<12;i++)assert(fabsf(sink[i]-expected[i])<1e-5f);
+    if(expect_corrected&&mesh==target_mesh)++corrected_draws;
+    ++draws;++ctx[0];
+}
+static void func_005681C0(uint32_t mesh,uint32_t *ctx,uint32_t x,uint32_t y){
+    (void)x;(void)y;record_draw(mesh,ctx);
+}
+typedef struct {unsigned count;struct {uint32_t index,count;} ranges[2];} DvrRoomvisSnapshot;
+static void dvr_mesh_list_unskinned(uint32_t mesh,uint32_t *ctx,uint32_t *list,uint32_t x,const DvrRoomvisSnapshot *snapshot){
+    assert(!list&&!x&&snapshot->count==1&&snapshot->ranges[0].count==3);
+    record_draw(mesh,ctx);
+}
+static int (*albw_neighbour_skip_low)(uint32_t)=NULL;
+static int dvr_model_incline(uint32_t r,const float *m,float *delta){(void)r;(void)m;(void)delta;return 0;}
+static int dvr_sweep_trace(uint32_t a,uint32_t b,uint32_t c,const float *m,uint32_t d){
+    (void)a;(void)b;(void)c;(void)m;(void)d;return 0;
+}
+static void dvr_zelda_pose_receipt(uint32_t a,uint32_t b,uint32_t c,uint32_t d,const float *m,unsigned e,const float *f){
+    (void)a;(void)b;(void)c;(void)d;(void)m;(void)e;(void)f;abort();
+}
+static unsigned data_007270F4=1;
+static float data_007AF2A4[12];
+static int func_00100174(unsigned *a){(void)a;abort();}
+static int temporal_scope(uint32_t a,uint32_t b,uint32_t c,unsigned d,const float *m,uint32_t e,int f){
+    (void)a;(void)b;(void)c;(void)d;(void)m;(void)e;(void)f;return 0;
+}
+static void interp_temporal_record_end(void){abort();}
+static void dvr_mesh_skin(uint32_t a,uint32_t *b,uint32_t c,uint32_t d,const float *e){
+    (void)a;(void)b;(void)c;(void)d;(void)e;abort();
+}
 '''
 SUFFIX = r'''
 static void expect_foot(const DvrGatewaySpec *s,const float d[12],float ratio){
@@ -68,6 +115,45 @@ static void expect_foot(const DvrGatewaySpec *s,const float d[12],float ratio){
     double a=atan2(-(d[9]*y+d[10]*z),d[5]*y+d[6]*z);
     assert(fabs(a-atan2(-z,y)*ratio)<2e-6);
 }
+static void put32(uint32_t p,unsigned off,uint32_t v){memcpy(GA(p+off),&v,4);}
+static void probe_producers(const DvrGatewaySpec *s,uint32_t model,uint32_t res){
+    uint32_t obj=model+0x200,holder=model+0x300,loc=model+0x400;
+    put32(obj,0xA8,model);put32(model,0x50,holder);put32(holder,8,res);
+    *(uint8_t*)GA(model+0x30)=1;*(uint8_t*)GA(loc+0x1A)=9;
+    read_mtx(model+0x104,base_expected,12);
+    target_mesh=G32(res,0x40)+s->mesh*0x38;
+    /* Independent analytic world-matrix oracle for the authored unit
+     * basis, measured lean and shared pivot. */
+    double a=atan2(1.647650,4.590199)*.5,c=cos(a),z=sin(a);
+    memcpy(corrected_expected,base_expected,sizeof base_expected);
+    corrected_expected[5]=(float)c;corrected_expected[6]=(float)-z;
+    corrected_expected[9]=(float)z;corrected_expected[10]=(float)c;
+    corrected_expected[7]+=(float)(s->pivot*z);
+    corrected_expected[11]+=(float)(s->pivot*(1-c));
+    state=dvr_incline_state(.5f,s!=&dvr_gateway_specs[DVR_GATEWAY_PRIMARY]);
+    for(unsigned active=0;active<2;active++){
+        mode=active?(s==&dvr_gateway_specs[DVR_GATEWAY_PRIMARY]?"dynamic":"paired-dynamic"):"authored";
+        expect_corrected=active;
+        for(unsigned route=0;route<3;route++){
+            uint32_t ctx[1]={0};
+            writes=draws=corrected_draws=0;
+            if(route==2)func_00387E58(obj,ctx,loc,0);
+            else{
+                /* Ordinary same-model path already has its base uniform.
+                 * Repeated sibling meshes exercise the restore rule. */
+                memcpy(sink,base_expected,sizeof sink);
+                for(unsigned i=0;i<s->meshes;i++){
+                    draw_mesh=G32(res,0x40)+i*0x38;
+                    ordinary_tail(model,draw_mesh,ctx,loc,route==0);
+                }
+            }
+            assert(draws==s->meshes&&corrected_draws==active);
+            assert(writes==(route==2?1:0)+2*active);
+            assert(!memcmp(sink,base_expected,sizeof sink));
+        }
+    }
+    state=DVR_INCLINE_NEUTRAL;mode=NULL;
+}
 int main(int argc,char **argv){
     assert(argc==4);unsigned id=(unsigned)atoi(argv[1]);assert(id<DVR_GATEWAY_COUNT);
     const DvrGatewaySpec *s=&dvr_gateway_specs[id];
@@ -79,6 +165,7 @@ int main(int argc,char **argv){
     uint32_t model=((uint32_t)len+3)&~3u;
     float world[12]={1,0,0,s->world[0],0,1,0,s->world[1]+.0000052f,0,0,1,s->world[2]};
     memcpy(GA(model+0x104),world,sizeof world);
+    probe_producers(s,model,res);
     uint32_t mesh=G32(res,0x40)+0x38*s->mesh;
     float d[12],expected[12],ratio=-1;
     mode=NULL;assert(!dvr_gateway_local(model,res,mesh,d,&ratio));
@@ -143,9 +230,23 @@ def main():
     text=(ROOT/'native/sdk/h3d.c').read_text()
     a=text.index('static const DvrGatewaySpec *dvr_gateway_local(')
     b=text.index('static int dvr_gateway_report_once(',a)
+    end_helpers=text.index('/* mesh -> its culling entry',b)
+    normal=text.index('void func_00170558(')
+    g0=text.index('    float gate_base[12]',normal)
+    g1=text.index('    unsigned bn=',g0)
+    d0=text.index('        if(gateway)ctx_mtx34(ctx,G8(loc,0x1A),gate_world);',g1)
+    d1=text.index('\n    }\n    if(temporal)',d0)
+    alt0=text.index('void func_00387E58(')
+    alt1=text.index('/* USA 002C3870',alt0)
+    ordinary=r'''
+static void ordinary_tail(uint32_t model,uint32_t mesh,uint32_t *ctx,uint32_t loc,int lists){
+    const float *correction=NULL;uint32_t y=0;
+    DvrRoomvisSnapshot snapshot={1,{{0,3}}};
+'''+text[g0:g1]+text[d0:d1]+'\n}\n'
     with tempfile.TemporaryDirectory(prefix='dvr-gateway-admit-') as tmp:
         d=pathlib.Path(tmp); c=d/'admission.c';exe=d/('admission.exe' if os.name=='nt' else 'admission')
-        c.write_text(PREFIX+'\n#define albw_x87_guard fixture_guard\n'+text[a:b]+'\n#undef albw_x87_guard\n'+SUFFIX)
+        c.write_text(PREFIX+PRODUCER_STUBS+'\n#define albw_x87_guard fixture_guard\n'+text[a:b]+
+                     '\n#undef albw_x87_guard\n'+text[b:end_helpers]+ordinary+text[alt0:alt1]+SUFFIX)
         flags=['-std=gnu11','-O2','-Wall','-Wextra','-Werror','-fno-strict-aliasing']
         sources=[c,ROOT/'native/runtime/x87guard.c']
         if '--i386' in sys.argv:
@@ -164,7 +265,7 @@ def main():
             res=g.u32(b,g.u32(b,content))
             p=d/f'fixture-{i}.bin';p.write_bytes(b)
             subprocess.run([str(exe),str(i),hex(res),str(p)],check=True)
-    print('Original asset admission passed; actual live selected mesh and raster acceptance remain separate.')
+    print('Original asset admission and producer composition/restore passed; actual live selected mesh and raster acceptance remain separate.')
 
 
 if __name__=='__main__':
