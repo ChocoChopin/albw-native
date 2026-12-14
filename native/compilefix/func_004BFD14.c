@@ -27,6 +27,7 @@ int albw_neighbour_local_bounds(float box[6]);
 extern uint32_t data_0070C8E0;
 extern uint32_t data_00709DF8[];
 extern uint32_t data_00706E20[];
+extern uint32_t data_0070BCD0;
 int func_0052FBA0(int,uint32_t);
 extern long g_plat_frames;
 
@@ -99,6 +100,85 @@ static uint32_t indoor_actor_lookup(uint32_t handle){
     uint32_t mgr=data_00706E20[0];
     if(!mgr||!dvr_npc_read(mgr,0x3dbcc))return 0;
     return (uint32_t)func_0052FBA0((int)(mgr+0x3dbbc),handle);
+}
+
+/* The shadow override skips exactly one native list unlink. Track that
+ * obligation independently of model registration (an actor can replace a
+ * model without replacing its shadow). All fields are native identities
+ * saved together with the original list state by the existing ssmap.
+ * The common native list setter cancels ownership even on an idempotent
+ * authored enable: a later scope loss must not undo an authored action. */
+typedef struct {
+    uint32_t volume,shadow,actor,handle,manager,list_type,list_offset;
+} DvrShadowHold;
+static DvrShadowHold shadow_holds[INDOOR_MODEL_SLOTS];
+unsigned albw_dvr_shadow_hold_count;
+
+static int shadow_hold_key(uint32_t actor,const uint8_t *a,uint32_t shadow,DvrShadowHold *out){
+    uint32_t handle=dvr_npc_u32(a,0x2cc),manager=data_0070BCD0;
+    const uint8_t *s=dvr_npc_read(shadow,0x20);
+    uint32_t volume=s?dvr_npc_u32(s,0x1c):0;
+    const uint8_t *v=dvr_npc_read(volume,0xa3),*mgr=dvr_npc_read(manager,0x138);
+    if(!handle||!a[0x2d6]||a[0x2d7]||!v||!mgr||v[0xa1]!=1||v[0xa2]>=2||
+       indoor_actor_lookup(handle)!=actor)return 0;
+    *out=(DvrShadowHold){volume,shadow,actor,handle,manager,v[0xa2],
+        dvr_npc_u32(mgr,0x124+0x10*v[0xa2])};
+    return 1;
+}
+static void shadow_hold_drop(DvrShadowHold *p){
+    if(p&&p->volume){
+        memset(p,0,sizeof *p);
+        __atomic_sub_fetch(&albw_dvr_shadow_hold_count,1,__ATOMIC_RELAXED);
+    }
+}
+/* Protected by indoor_lock, as are the existing exact actor identities.
+ * No live entry is evicted to admit another hold. */
+static DvrShadowHold *shadow_hold_find(uint32_t volume,int allocate){
+    unsigned first=((volume>>4)*2654435761u)&(INDOOR_MODEL_SLOTS-1);
+    DvrShadowHold *spare=NULL;
+    for(unsigned i=0;i<INDOOR_MODEL_PROBES;i++){
+        DvrShadowHold *p=&shadow_holds[(first+i)&(INDOOR_MODEL_SLOTS-1)];
+        if(p->volume==volume)return p;
+        if(!spare&&!p->volume)spare=p;
+    }
+    if(!allocate)return NULL;
+    if(!spare)for(unsigned i=0;i<INDOOR_MODEL_PROBES;i++){
+        DvrShadowHold *p=&shadow_holds[(first+i)&(INDOOR_MODEL_SLOTS-1)];
+        if(p->manager!=data_0070BCD0||indoor_actor_lookup(p->handle)!=p->actor){
+            shadow_hold_drop(p);spare=p;break;
+        }
+    }
+    return spare;
+}
+void albw_dvr_shadow_list_write(uint32_t volume){
+    if(!volume||!__atomic_load_n(&albw_dvr_shadow_hold_count,__ATOMIC_RELAXED))return;
+    pthread_mutex_lock(&indoor_lock);
+    shadow_hold_drop(shadow_hold_find(volume,0));
+    pthread_mutex_unlock(&indoor_lock);
+}
+static int shadow_hold_record(uint32_t actor,const uint8_t *a,uint32_t shadow){
+    DvrShadowHold key;
+    if(!shadow_hold_key(actor,a,shadow,&key))return 0;
+    pthread_mutex_lock(&indoor_lock);
+    DvrShadowHold *p=shadow_hold_find(key.volume,1);
+    if(p){
+        if(!p->volume)__atomic_add_fetch(&albw_dvr_shadow_hold_count,1,__ATOMIC_RELAXED);
+        *p=key;
+    }
+    pthread_mutex_unlock(&indoor_lock);
+    return p!=NULL;
+}
+static int shadow_hold_consume(uint32_t actor,const uint8_t *a,uint32_t shadow){
+    DvrShadowHold key;
+    if(!__atomic_load_n(&albw_dvr_shadow_hold_count,__ATOMIC_RELAXED)||
+       !shadow_hold_key(actor,a,shadow,&key))return 0;
+    pthread_mutex_lock(&indoor_lock);
+    DvrShadowHold *p=shadow_hold_find(key.volume,0);
+    int owned=p&&!memcmp(p,&key,sizeof key);
+    /* A reused volume with a different live owner cannot inherit it. */
+    shadow_hold_drop(p);
+    pthread_mutex_unlock(&indoor_lock);
+    return owned;
 }
 
 /* The fixed table only holds observations, never borrowed resources. A
@@ -334,6 +414,11 @@ int func_004BFD14(int actor)
         int extend=vr&&!albw_dvr_shadow_range_legacy();
         if(!extend){
             if(native_changed)func_00151148(shadow,native_visible);
+            else if(!native_visible&&shadow_hold_consume((uint32_t)actor,(const uint8_t *)a,shadow)){
+                func_00151148(shadow,0);
+                fprintf(stderr,"DVR_SHADOW_RANGE_RELEASE: f=%ld actor=%08x shadow=%08x room=%d\n",
+                        g_plat_frames,(unsigned)actor,shadow,(int)RF(a,0x54,int16_t));
+            }
         }else{
             char *volume=RP(GPTR_TO(char,shadow),0x1c);
             int listed=volume&&RF(volume,0xa1,uint8_t)!=0;
@@ -341,6 +426,10 @@ int func_004BFD14(int actor)
             else if(!native_visible&&!render_visible&&listed)
                 func_00151148(shadow,0);
             held=!native_visible&&render_visible&&listed;
+            if(native_changed&&held&&!shadow_hold_record((uint32_t)actor,(const uint8_t *)a,shadow)){
+                /* No exact ownership, no skipped native unlink. */
+                func_00151148(shadow,0);held=0;
+            }
             if(native_changed&&held)
                 fprintf(stderr,"DVR_SHADOW_RANGE_HOLD: f=%ld actor=%08x shadow=%08x volume=%08x room=%d listed=1 pos=%.3f,%.3f,%.3f\n",
                     g_plat_frames,(unsigned)actor,shadow,GPTR_OF(volume),(int)RF(a,0x54,int16_t),

@@ -16,9 +16,17 @@
 #include "hot.h"
 
 int func_002C34A4(int obj, int on);
+extern unsigned albw_dvr_shadow_hold_count;
+void albw_dvr_shadow_list_write(uint32_t volume);
 
 int func_00151148(uint32_t self_w, int on)
 {
-    func_002C34A4((int)W(P(self_w), 0x1C), on);
+    uint32_t volume=W(P(self_w),0x1C);
+    /* The original EU list mutator has only this direct caller.
+     * Native authored list intent supersedes a compatibility hold even
+     * if the native setter itself leaves the listed byte unchanged. */
+    if(__atomic_load_n(&albw_dvr_shadow_hold_count,__ATOMIC_RELAXED))
+        albw_dvr_shadow_list_write(volume);
+    func_002C34A4((int)volume, on);
     return 0;
 }

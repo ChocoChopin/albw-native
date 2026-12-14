@@ -10,10 +10,11 @@ static unsigned char *sm=arena+0x4000,*map=arena+0x4100,*rooms=arena+0x5000;
 static unsigned char *manager=arena+0x20000;
 static unsigned char *pair=arena+0x3000,*pair2=arena+0x3010,*holder=arena+0x3020;
 static unsigned char *shadow=arena+0x3200;
-uint32_t data_0070C8E0,data_00709DF8[1],data_00706E20[1];
+static unsigned char *volume=arena+0x3700,*shadow_manager=arena+0x3900;
+uint32_t data_0070C8E0,data_00709DF8[1],data_00706E20[1],data_0070BCD0;
 char data_00727C28[2000];
 long g_plat_frames=100;
-static int native_visible,room_ok=1,full,registrations,shadow_updates,live_actor=1;
+static int native_visible,room_ok=1,full,registrations,shadow_updates,live_actor=1,shadow_legacy;
 
 int albw_mem_ss_region(int i,uint8_t **base,uint32_t *committed){
     if(i)return -1;
@@ -24,7 +25,10 @@ int func_004CF478(int model,int enabled){
     assert((uint32_t)model==GPTR_OF(m)||(uint32_t)model==GPTR_OF(second));
     RF(GPTR_TO(char,model),0x30,uint8_t)=enabled;++registrations;return enabled;
 }
-int func_00151148(uint32_t object,int enabled){assert(object==GPTR_OF(shadow));++shadow_updates;return enabled;}
+int func_002C34A4(int object,int listed){
+    assert((uint32_t)object==GPTR_OF(volume)||(uint32_t)object==GPTR_OF(arena+0x3b00));
+    RF(GPTR_TO(char,object),0xa1,uint8_t)=listed;++shadow_updates;return 0;
+}
 int func_00581C9C(int mgr,int room){assert((uint32_t)mgr==data_0070C8E0);assert(room==3);return room_ok;}
 int func_0052FBA0(int list,uint32_t handle){
     assert((uint32_t)list==GPTR_OF(manager)+0x3dbbc);
@@ -32,7 +36,7 @@ int func_0052FBA0(int list,uint32_t handle){
 }
 int albw_neighbour_full_course_active(void){return full;}
 int albw_neighbour_local_bounds(float box[6]){(void)box;return full;}
-int albw_dvr_shadow_range_legacy(void){return 0;}
+int albw_dvr_shadow_range_legacy(void){return shadow_legacy;}
 int dvr_visual_trace_frame(long frame){(void)frame;return 0;}
 
 static int draw(unsigned char *model,int optical){return albw_dvr_indoor_actor_draw(GPTR_OF(model),optical);}
@@ -49,6 +53,8 @@ int main(void){
     RF(a,0x2d6,uint8_t)=1;RF(a,0x2cc,uint32_t)=77;RF(a,0x54,int16_t)=3;
     RF(a,0x3ac,float)=10;RF(a,0x7a0,uint32_t)=GPTR_OF(m);RF(a,0x7a4,uint32_t)=GPTR_OF(second);
     RF(a,0x78c,uint32_t)=GPTR_OF(shadow);
+    RF(shadow,0x1c,uint32_t)=GPTR_OF(volume);
+    data_0070BCD0=GPTR_OF(shadow_manager);
     RF(pair,0,uint32_t)=1;RF(pair,4,uint32_t)=77;RF(pair2,0,uint32_t)=1;RF(pair2,4,uint32_t)=77;
     RF(m,0x54,uint32_t)=GPTR_OF(pair);RF(second,0x54,uint32_t)=GPTR_OF(pair2);
     RF(m,0x50,uint32_t)=RF(second,0x50,uint32_t)=GPTR_OF(holder);RF(holder,8,uint32_t)=GPTR_OF(arena+0x3500);
@@ -134,5 +140,57 @@ int main(void){
     full=0;RF(sm,0x18,int8_t)=3;assert(albw_dvr_indoor_actor_packet(1));
     assert(draw(m,1)==-1);gate();assert(draw(m,1)==1&&enabled(m));
     assert(!albw_dvr_indoor_actor_packet(0));gate();assert(!enabled(m)&&!enabled(second));
+    /* A range-only native transition holds an already listed shadow.
+     * The native cull byte does not change on leaving full-course mode.
+     * Only the skipped unlink is ours; an explicit authored setter can
+     * take it back even when the list byte was already 1. */
+    RF(sm,0x18,int8_t)=0;full=1;native_visible=1;gate();
+    assert(RF(volume,0xa1,uint8_t)==1);
+    native_visible=0;gate();assert(RF(volume,0xa1,uint8_t)==1);
+    full=0;gate();assert(!RF(volume,0xa1,uint8_t));
+    full=1;native_visible=1;gate();native_visible=0;gate();
+    assert(RF(volume,0xa1,uint8_t)==1);
+    func_00151148(GPTR_OF(shadow),1); /* authored idempotent enable */
+    full=0;gate();assert(RF(volume,0xa1,uint8_t)==1);
+    func_00151148(GPTR_OF(shadow),0);
+    full=1;native_visible=1;gate();native_visible=0;gate();
+    func_00151148(GPTR_OF(shadow),0);func_00151148(GPTR_OF(shadow),1);
+    full=0;gate();assert(RF(volume,0xa1,uint8_t)==1);
+    func_00151148(GPTR_OF(shadow),0);
+    /* Same actor, replaced shadow volume: an unrelated new list entry
+     * must not inherit the old held-unlink obligation. */
+    full=1;native_visible=1;gate();native_visible=0;gate();
+    RF(shadow,0x1c,uint32_t)=GPTR_OF(arena+0x3b00);
+    RF(arena+0x3b00,0xa1,uint8_t)=1;full=0;gate();
+    assert(RF(arena+0x3b00,0xa1,uint8_t)==1);
+    RF(shadow,0x1c,uint32_t)=GPTR_OF(volume);func_00151148(GPTR_OF(shadow),0);
+    assert(!albw_dvr_shadow_hold_count);
+    /* A native-visible transition and a genuine room rejection both use
+     * the original setter and end ownership, as does the legacy switch. */
+    full=1;native_visible=1;gate();native_visible=0;gate();
+    assert(albw_dvr_shadow_hold_count==1);
+    native_visible=1;gate();full=0;gate();
+    assert(RF(volume,0xa1,uint8_t)==1&&!albw_dvr_shadow_hold_count);
+    full=1;native_visible=0;gate();room_ok=0;gate();
+    assert(!RF(volume,0xa1,uint8_t)&&!albw_dvr_shadow_hold_count);room_ok=1;
+    native_visible=1;gate();native_visible=0;gate();
+    shadow_legacy=1;gate();
+    assert(!RF(volume,0xa1,uint8_t)&&!albw_dvr_shadow_hold_count);shadow_legacy=0;
+    /* List-manager replacement or a recycled actor handle cannot consume
+     * the old obligation, even with the exact same volume pointer. */
+    native_visible=1;gate();native_visible=0;gate();
+    data_0070BCD0=GPTR_OF(arena+0x3d00);full=0;gate();
+    assert(RF(volume,0xa1,uint8_t)==1&&!albw_dvr_shadow_hold_count);
+    data_0070BCD0=GPTR_OF(shadow_manager);func_00151148(GPTR_OF(shadow),0);
+    full=1;native_visible=1;gate();native_visible=0;gate();
+    RF(a,0x2cc,uint32_t)=78;RF(pair,4,uint32_t)=RF(pair2,4,uint32_t)=78;
+    full=0;gate();assert(RF(volume,0xa1,uint8_t)==1&&!albw_dvr_shadow_hold_count);
+    RF(a,0x2cc,uint32_t)=77;RF(pair,4,uint32_t)=RF(pair2,4,uint32_t)=77;
+    func_00151148(GPTR_OF(shadow),0);
+    /* No mapped manager means no provable native list ownership.
+     * Keep the original unlink rather than retain an untracked volume. */
+    full=1;native_visible=1;gate();data_0070BCD0=0;native_visible=0;gate();
+    assert(!RF(volume,0xa1,uint8_t)&&!albw_dvr_shadow_hold_count);
+    data_0070BCD0=GPTR_OF(shadow_manager);
     puts("indoor and full-course native actor gate: pass");return 0;
 }
