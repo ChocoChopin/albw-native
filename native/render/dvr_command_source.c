@@ -12,6 +12,9 @@ struct DvrCmdSource {
     uint32_t pass, depth;
     Invocation stack[SOURCE_DEPTH];
     int active, bad;
+    DvrCmdTick current_tick,previous_candidate;
+    uint64_t previous_seal_ns;
+    int previous_valid,continuity_recorded;
     DvrCmdSourceStats stats;
 };
 static int ready(const DvrCmdSource *s) { return s && s->active && !s->bad; }
@@ -22,7 +25,7 @@ static void epoch(DvrCmdSource *s) {
     }
 }
 void dvr_cmd_source_reject(DvrCmdSource *s) {
-    if (s && s->active && !s->bad) { s->bad=1; ++s->stats.rejected; }
+    if (s && s->active && !s->bad) { s->bad=1; s->previous_valid=0; ++s->stats.rejected; }
 }
 static int append(DvrCmdSource *s,DvrCmdLocation l,const void *bytes,uint32_t size,DvrCmdRef ref) {
     if (!ready(s)) return 0;
@@ -50,9 +53,11 @@ int dvr_cmd_source_destroy(DvrCmdSource *s) {
 DvrCmdJournal *dvr_cmd_source_journal(DvrCmdSource *s) { return s?s->journal:NULL; }
 DvrCmdSourceStats dvr_cmd_source_stats(const DvrCmdSource *s) { return s->stats; }
 int dvr_cmd_source_begin(DvrCmdSource *s,DvrCmdTick tick) {
-    if (!s || s->active) return 0;
-    if (!dvr_cmd_begin(s->journal,tick)) { epoch(s); ++s->stats.rejected; return 0; }
+    if (!s) return 0;
+    if (s->active) { dvr_cmd_source_reject(s); return 0; }
+    if (!dvr_cmd_begin(s->journal,tick)) { s->previous_valid=0; epoch(s); ++s->stats.rejected; return 0; }
     if (!tick.base_tick) epoch(s);
+    s->current_tick=tick; s->continuity_recorded=0;
     s->active=1; s->bad=0; s->depth=0; s->occurrence=0;
     s->world=s->camera=0; s->pass=0; return 1;
 }
@@ -185,15 +190,34 @@ void dvr_cmd_source_unbind(DvrCmdSource *s,const DvrCmdResourceBinding *b,uint64
     l.kind=DVR_CMD_UNBIND; l.source=key;
     append(s,l,b,sizeof *b,DVR_CMD_NO_REF);
 }
+static int same_tick(DvrCmdTick a,DvrCmdTick b) {
+    return a.tick==b.tick && a.scene==b.scene && a.cut==b.cut &&
+        a.time_ns==b.time_ns && a.base_tick==b.base_tick;
+}
+static int valid_continuity(const DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key) {
+    DvrCmdTick p=o->u.continuity.previous,c=o->u.continuity.current;
+    return !key && !o->request && o->flags==DVR_CMD_OBS_CONTINUITY_COVERED &&
+        !s->depth && !s->occurrence && !s->continuity_recorded && s->previous_valid &&
+        same_tick(p,s->previous_candidate) && same_tick(c,s->current_tick) &&
+        !p.base_tick && !c.base_tick && c.tick>p.tick && c.tick-p.tick==1 &&
+        p.scene==c.scene && p.cut==c.cut &&
+        o->u.continuity.previous_seal_ns==s->previous_seal_ns &&
+        p.time_ns<=s->previous_seal_ns && s->previous_seal_ns<=c.time_ns &&
+        o->u.continuity.mutation_epoch!=0;
+}
 void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key) {
     if (!ready(s)) return;
     Invocation *i=top(s);
-    if (!o||o->kind<DVR_CMD_OBS_REGISTRY_BEGIN||o->kind>DVR_CMD_OBS_AUTHORED_CALL||(i&&!i->at_valid)) {
+    if (!o||o->kind<DVR_CMD_OBS_REGISTRY_BEGIN||o->kind>DVR_CMD_OBS_CONTINUITY||(i&&!i->at_valid) ||
+        (o->kind==DVR_CMD_OBS_CONTINUITY&&!valid_continuity(s,o,key))) {
         dvr_cmd_source_reject(s); return;
     }
     DvrCmdLocation l=i?i->loc:root(s,DVR_CMD_OBSERVATION,key);
     l.kind=DVR_CMD_OBSERVATION; l.source=key;
-    if(append(s,l,o,sizeof *o,DVR_CMD_NO_REF))++s->stats.observations;
+    if(append(s,l,o,sizeof *o,DVR_CMD_NO_REF)) {
+        ++s->stats.observations;
+        if(o->kind==DVR_CMD_OBS_CONTINUITY)s->continuity_recorded=1;
+    }
 }
 void dvr_cmd_source_leave(DvrCmdSource *s) {
     if (!ready(s)) return;
@@ -202,16 +226,19 @@ void dvr_cmd_source_leave(DvrCmdSource *s) {
 }
 void dvr_cmd_source_cut(DvrCmdSource *s) {
     if (!s) return;
+    s->previous_valid=0;
     dvr_cmd_cut(s->journal); epoch(s); s->active=s->bad=0; s->depth=0;
 }
 static int finish(DvrCmdSource *s,const DvrCmdPresent *present,uint64_t seal,int closure_proven,int candidate) {
     if (!s || !s->active) return 0;
-    if (s->depth || !present) dvr_cmd_source_reject(s);
+    if (s->depth || !present || (s->continuity_recorded&&!candidate)) dvr_cmd_source_reject(s);
     if (!s->bad) append(s,root(s,DVR_CMD_PRESENT,0),present,sizeof *present,DVR_CMD_NO_REF);
     int ok=0;
     if (!closure_proven) ++s->stats.incomplete;
     if (s->bad || (!closure_proven&&!candidate)) dvr_cmd_abort(s->journal);
     else ok=candidate?dvr_cmd_commit_candidate(s->journal,seal):dvr_cmd_commit(s->journal,seal);
+    s->previous_valid=ok&&candidate;
+    if(s->previous_valid) { s->previous_candidate=s->current_tick; s->previous_seal_ns=seal; }
     if (!ok || candidate) epoch(s);
     s->active=s->bad=0; s->depth=0; return ok;
 }

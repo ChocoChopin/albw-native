@@ -101,14 +101,14 @@ enum DvrCmdObservationKind {
     DVR_CMD_OBS_FILL_PENDING,DVR_CMD_OBS_FILL_END,DVR_CMD_OBS_TRANSFER,DVR_CMD_OBS_COPY,
     DVR_CMD_OBS_DISPLAY_REGISTER,DVR_CMD_OBS_DISPLAY_UNREGISTER,DVR_CMD_OBS_SCANOUT,
     DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END,
-    DVR_CMD_OBS_AUTHORED_CALL
+    DVR_CMD_OBS_AUTHORED_CALL,DVR_CMD_OBS_CONTINUITY
 };
 enum {
     DVR_CMD_OBS_EXECUTED=1u,DVR_CMD_OBS_FULL_DST=2u,DVR_CMD_OBS_POST_CLEAR=4u,
     DVR_CMD_OBS_LINEAR=8u,DVR_CMD_OBS_DEPTH_ATTACHED=16u,
     DVR_CMD_OBS_CLEAR_DEFAULT=32u,DVR_CMD_OBS_CLEAR_PENDING=64u,
     DVR_CMD_OBS_CLEAR_RANGE=128u,DVR_CMD_OBS_CLEAR_CONTAINING=256u,
-    DVR_CMD_OBS_SKIPPED=512u
+    DVR_CMD_OBS_SKIPPED=512u,DVR_CMD_OBS_CONTINUITY_COVERED=1024u
 };
 enum { DVR_CMD_MISSING_OTHER=1,DVR_CMD_MISSING_SELECTED_RESOURCE };
 typedef struct {
@@ -131,6 +131,15 @@ typedef struct {
         } surface;
         struct { uint32_t reason; DvrCmdResourceBinding binding; } missing;
         DvrCmdAuthoredCall authored;
+        /* First root event of a diagnostic candidate only. The producer
+         * must independently prove the complete interval from the actual
+         * previous seal to this tick begin has no unrepresented mutations.
+         * A nonzero epoch names that proof, not a surface content version.
+         * Exact adjacency alone never authorizes this receipt. */
+        struct {
+            DvrCmdTick previous,current;
+            uint64_t previous_seal_ns,mutation_epoch;
+        } continuity;
     } u;
 } DvrCmdObservation;
 /* DVR_CMD_UNBIND uses this same descriptor and no version. flags=0 means

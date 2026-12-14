@@ -5,6 +5,76 @@
 static DvrCmdTick tick(unsigned n,unsigned base) { return (DvrCmdTick){n,1,1,n*1000u,base}; }
 static const DvrCmdPresent present={.display={0x100,0x200},.valid_mask=3};
 
+static void continuity_test(void) {
+    for(unsigned scenario=0;scenario<20;scenario++) {
+        DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){32,2048,32,16384},32);
+        assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);
+        DvrCmdTick p=tick(1,0),c=tick(2,0);
+        assert(dvr_cmd_source_begin(s,p));
+        if(scenario==15) assert(dvr_cmd_source_finish(s,&present,1100,1));
+        else if(scenario==16) assert(!dvr_cmd_source_finish(s,&present,1100,0));
+        else assert(dvr_cmd_source_finish_candidate(s,&present,1100));
+        DvrCmdLease prior=DVR_CMD_LEASE_INIT;
+        if(scenario!=15&&scenario!=16) assert(dvr_cmd_acquire_candidate(j,&prior));
+        if(scenario==10) c.tick=3;
+        if(scenario==11) c.scene=2;
+        if(scenario==12) c.cut=2;
+        if(scenario==13) c.time_ns=1099;
+        if(scenario==14) dvr_cmd_source_cut(s);
+        if(scenario==17) assert(!dvr_cmd_source_begin(s,p));
+        assert(dvr_cmd_source_begin(s,c));
+        DvrCmdObservation o={.kind=DVR_CMD_OBS_CONTINUITY,.flags=DVR_CMD_OBS_CONTINUITY_COVERED,
+            .u.continuity={p,c,1100,1}};
+        uint64_t key=0;
+        switch(scenario) {
+        case 1: o.u.continuity.previous.time_ns--; break;
+        case 2: o.u.continuity.current.time_ns++; break;
+        case 3: o.u.continuity.previous_seal_ns++; break;
+        case 4: o.u.continuity.mutation_epoch=0; break;
+        case 5: o.flags|=DVR_CMD_OBS_EXECUTED; break;
+        case 6: o.request=1; break;
+        case 7: key=0x1000; break;
+        case 8: {
+            DvrCmdGraphicsRequest req={.kind=DVR_CMD_REQ_COMMAND,.u.command={0x1000,8}};
+            assert(dvr_cmd_source_request(s,&req)); break;
+        }
+        case 9: {
+            uint32_t raw[2]={1,RENDER_MARK}; ROp op={.type=ROP_DRAW};
+            dvr_cmd_source_raw(s,0x1000,raw,sizeof raw);
+            dvr_cmd_source_marker(s,0,1,1,&op); break;
+        }
+        case 18: dvr_cmd_source_observation(s,&o,0); break;
+        default: break;
+        }
+        dvr_cmd_source_observation(s,&o,key);
+        if(scenario==19) {
+            /* A coverage receipt is diagnostic, never display admission. */
+            assert(!dvr_cmd_source_finish(s,&present,2100,1));
+        } else if(scenario==0) {
+            assert(dvr_cmd_source_finish_candidate(s,&present,2100));
+            memset(&o,0,sizeof o);
+            DvrCmdLease l=DVR_CMD_LEASE_INIT;
+            assert(!dvr_cmd_acquire(j,&l)&&dvr_cmd_acquire_candidate(j,&l));
+            assert(!l.previous&&!dvr_cmd_can_apply(l.current,NULL));
+            assert(l.current->event_count==2);
+            const DvrCmdEvent *e=&l.current->events[0];
+            assert(e->location.kind==DVR_CMD_OBSERVATION&&e->location.occurrence==1&&
+                !e->location.parent&&!e->location.source&&!e->location.at.kind&&
+                !e->location.caller.kind&&e->size==sizeof o);
+            memcpy(&o,l.current->bytes+e->offset,sizeof o);
+            assert(o.kind==DVR_CMD_OBS_CONTINUITY&&o.flags==DVR_CMD_OBS_CONTINUITY_COVERED&&
+                o.u.continuity.previous.tick==1&&o.u.continuity.current.tick==2&&
+                o.u.continuity.previous_seal_ns==1100&&o.u.continuity.mutation_epoch==1);
+            assert(prior.current->tick.tick==1&&prior.current->seal_ns==1100);
+            dvr_cmd_release(j,&l);
+        } else assert(!dvr_cmd_source_finish_candidate(s,&present,3100));
+        dvr_cmd_release(j,&prior);
+        assert(dvr_cmd_source_destroy(s));
+    }
+    puts("source: exact candidate continuity, immutable prior lease, 19 rejected admission/lineage/placement cases PASS");
+}
+
 int main(void) {
     DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){32,2048,32,16384},32);
     assert(s);
@@ -81,5 +151,6 @@ int main(void) {
     assert(dvr_cmd_source_stats(s).definitions==4);
     assert(dvr_cmd_source_destroy(s));
     puts("source: exact nested cursor/return range, immutable selected resource, token revision reuse, delta and fail-closed rebase PASS");
+    continuity_test();
     return 0;
 }
