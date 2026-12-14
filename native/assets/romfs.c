@@ -27,6 +27,49 @@ static size_t nfiles, capfiles;
 static char *names;            /* one block holding every path */
 static size_t names_len, names_cap;
 
+/* Host-only state, excluded by gen_ssmap.py along with rom_fd. Never put
+ * this pointer in a saved game-state module or expose it as a BCH resource. */
+static uint8_t *actorcommon_cache;
+static size_t actorcommon_cache_size;
+static uint8_t scarecrow_cache[ROMFS_SCARECROW_BYTES];
+static int scarecrow_cached;
+
+int romfs_scarecrow_store(const uint8_t *data,size_t size) {
+    if(rom_fd<0||!data||size!=sizeof scarecrow_cache)return 0;
+    if(scarecrow_cached)return !memcmp(scarecrow_cache,data,size)?2:0;
+    uint64_t hash=UINT64_C(14695981039346656037);
+    for(size_t i=0;i<size;i++)hash=(hash^data[i])*UINT64_C(1099511628211);
+    if(hash!=UINT64_C(0x3b50c4ac48d2647d))return 0;
+    memcpy(scarecrow_cache,data,size);
+    scarecrow_cached=1;
+    return 1;
+}
+uint8_t *romfs_scarecrow_copy(size_t *size) {
+    if(rom_fd<0||!scarecrow_cached)return NULL;
+    uint8_t *copy=malloc(sizeof scarecrow_cache);
+    if(!copy)return NULL;
+    memcpy(copy,scarecrow_cache,sizeof scarecrow_cache);
+    if(size)*size=sizeof scarecrow_cache;
+    return copy;
+}
+
+const uint8_t *romfs_actorcommon_cached(size_t *size) {
+    if (size) *size = rom_fd >= 0 ? actorcommon_cache_size : 0;
+    return rom_fd >= 0 ? actorcommon_cache : NULL;
+}
+int romfs_actorcommon_adopt_validated(uint8_t *data,size_t size) {
+    if (rom_fd < 0 || actorcommon_cache || !data || size < 0x14 ||
+        size >= ROMFS_ACTORCOMMON_CACHE_MAX || memcmp(data,"SARC",4)) return 0;
+    actorcommon_cache=data;
+    actorcommon_cache_size=size;
+    return 1;
+}
+void romfs_actorcommon_cache_clear(void) {
+    free(actorcommon_cache);
+    actorcommon_cache=NULL;
+    actorcommon_cache_size=0;
+}
+
 static uint32_t rd32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
@@ -138,6 +181,8 @@ static int cmp_file(const void *a, const void *b) {
 
 int romfs_open(const char *path) {
     if (rom_fd >= 0) return 0;
+    romfs_actorcommon_cache_clear();
+    scarecrow_cached=0;
     if (!path) path = getenv("ALBW_ROM");
     if (!path || !*path) path = ROM_DEFAULT_PATH;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -188,6 +233,8 @@ bad:
 }
 
 void romfs_close(void) {
+    romfs_actorcommon_cache_clear();
+    scarecrow_cached=0;
     if (rom_fd >= 0) close(rom_fd);
     rom_fd = -1;
     free(files);
