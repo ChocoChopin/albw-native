@@ -33,5 +33,10 @@ void albw_perf_dvr_simulation(unsigned tick,int area,unsigned long long input_qp
                              unsigned long long complete_qpc,unsigned long long qpc_hz);
 void albw_perf_dvr_sample(unsigned epoch,unsigned serial,unsigned prev_tick,unsigned curr_tick,
                          unsigned alpha_q16,char mode,int area,unsigned pose_time_lo,unsigned pose_time_hi);
+/* Snapshot of the actual shown buffers, consumed only after the primary swap.
+ * mode: 0 unknown, 1 authored, 2 tracked, 3 independent anchor, 4 unavailable. */
+void albw_perf_dvr_desktop(unsigned long long top_serial,unsigned long long bottom_serial,
+                           unsigned mode,unsigned pose_epoch,unsigned pose_serial,
+                           unsigned long long scene_sequence);
 
 #endif
