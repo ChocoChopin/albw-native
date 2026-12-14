@@ -12,6 +12,7 @@
 #include "dvr_tree_scenery_policy.h"
 #include "dvr_authored_stage.h"
 #include "dvr_sign_scenery_policy.h"
+#include "dvr_residency_budget.h"
 enum { SC_MAX_RECORDS=4096, SC_LEGACY_COPIES=192, SC_MAX_RESOURCES=256,
        SC_HEAP_SIZE=32*1024*1024, SC_NATIVE_RESERVE=128, SC_MASK_BYTES=32,
        SC_SIGN_UPPER=29,SC_SIGN_LOWER=30,SC_RENTAL_UPPER=34,SC_RENTAL_LOWER=35 };
@@ -608,7 +609,13 @@ static int sc_create(ScRecord *s){
             sc_apply(s);
             sc_index_copy((unsigned)(s-g_sc_record));
             ++g_sc_copy_count;
-            fprintf(stderr,"DVR_SCENERY_CREATE: f=%ld area=%s model=%s count=%u\n",
+            /* Preserve the individual receipt, but avoid a byte-at-a-time
+             * fprintf through the Windows loader's unbuffered stderr. */
+            char receipt[256];
+            int n=snprintf(receipt,sizeof receipt,"DVR_SCENERY_CREATE: f=%ld area=%s model=%s count=%u\n",
+                g_plat_frames,field_areas[s->area].archive,sc_names[s->kind],g_sc_copy_count);
+            if(n>0&&(size_t)n<sizeof receipt)fwrite(receipt,1,(size_t)n,stderr);
+            else fprintf(stderr,"DVR_SCENERY_CREATE: f=%ld area=%s model=%s count=%u\n",
                 g_plat_frames,field_areas[s->area].archive,sc_names[s->kind],g_sc_copy_count);
             sc_trace_tree(s,"copy",0,0);
             sc_trace_sign(s,"copy",0);
@@ -807,51 +814,7 @@ uint32_t albw_neighbour_detached_at(unsigned i,const void *packet){
        f->groups[f->group[i]-1].rep!=i)return 0;
     return s->copy;
 }
-static void sc_frame(void){
-    if(!g_sc_enabled||g_full_course<0||g_sc_current<0)return;
-    sc_seed_frame();
-    unsigned created=0,attempted=0;
-    unsigned budget=g_sc_authored?12:4;
-    const DvrVisibility *v=g_sc_have_view?&g_sc_view:NULL;
-    for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy)sc_apply(g_sc_record+i);
-    /* Warm active scenery before the transition, then retain previously
-     * observed scenery. No player distance test; registry headroom is a
-     * safety constraint, not a visibility criterion. */
-    for(int pass=0;pass<3&&attempted<budget;pass++)
-        for(unsigned i=0;i<g_sc_count&&attempted<budget;i++){
-            ScRecord *s=g_sc_record+i;
-            if(s->copy||!s->enabled||s->retry>g_plat_frames)continue;
-            if(pass==0&&s->area!=g_sc_current)continue;
-            if(pass==1&&(s->area==g_sc_current||!sc_intersects(s,v)))continue;
-            if(pass==2&&(!g_sc_authored||sc_intersects(s,v)))continue;
-            if(!g_sc_authored&&(g_sc_copy_count>=SC_LEGACY_COPIES||
-               g_sc_registry_cap<=SC_NATIVE_RESERVE||
-               g_sc_registry_count+(int)created>=g_sc_registry_cap-SC_NATIVE_RESERVE)){
-                static long reported=-1000;
-                if(g_plat_frames-reported>600){
-                    reported=g_plat_frames;
-                    fprintf(stderr,"DVR_SCENERY_CAPACITY: f=%ld records=%u copies=%u models=%d/%d\n",
-                        g_plat_frames,g_sc_count,g_sc_copy_count,g_sc_registry_count,g_sc_registry_cap);
-                }
-                return;
-            }
-            ++attempted;
-            if(sc_create(s))created++;
-            else{s->retry=g_plat_frames+600;fprintf(stderr,"DVR_SCENERY_MISSING: %s %s\n",
-                     field_areas[s->area].archive,sc_names[s->kind]);}
-        }
-    if(g_plat_frames%600==0){
-        unsigned visible=0;
-        for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy&&sc_candidate(g_sc_record[i].copy,v)>0)visible++;
-        fprintf(stderr,"DVR_SCENERY: f=%ld scene=%d records=%u copies=%u visible_candidates=%u drawn=%u elements=%u authored=%u areas=%u\n",
-            g_plat_frames,field_areas[g_sc_current].scene,g_sc_count,g_sc_copy_count,visible,g_sc_drawn,g_sc_elements,
-            g_sc_authored_count,g_sc_authored_areas);
-        if(g_sc_tree_compat)
-            fprintf(stderr,"DVR_SCENERY_TREE: f=%ld course=%d scene=%d area_offscreen_records=%u total_offscreen_records=%u boundary_reuses=%u\n",
-                    g_plat_frames,g_full_course,field_areas[g_sc_current].scene,g_sc_tree_area_offscreen[g_sc_current],
-                    g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses);
-    }
-}
+#include "dvr_scenery_schedule.h"
 static void sc_clear(void){
     g_sc_batch_prepared=0;
     if(g_sc_heap){

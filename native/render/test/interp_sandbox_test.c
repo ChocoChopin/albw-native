@@ -2029,6 +2029,40 @@ static void test_stereo_pair_closure(void) {
 
 /* 9. a draw that tests depth but writes neither depth nor the shared depth's stencil only reads it: its
    colour target (g_aux2, never read by the output) is pruned, the shared depth is not versioned by it */
+/* No explicit colour fill between the two eyes: the transfer's actual
+   whole-colour clear is the dependency barrier. Partial clear is not. */
+static void test_stereo_transfer_clear(void) {
+    static uint8_t left[TOP_W * TOP_H * 4], right[TOP_W * TOP_H * 4];
+    for (int partial = 0; partial <= 1; ++partial) {
+        const int h = partial ? TOP_H - 1 : TOP_H;
+        render_display_register(left, sizeof left, TOP_W, h, RFMT_RGBA8);
+        render_display_register(right, sizeof right, TOP_W, TOP_H, RFMT_RGBA8);
+        interp_submission_begin(610 + partial);
+        render_fill(g_main, sizeof g_main, 0x101020FFu, 32);
+        render_fill(g_depth, sizeof g_depth, 0x00FFFFFFu, 32);
+        draw_quad((uintptr_t)g_main, (uintptr_t)g_depth, 1, 1);
+        render_transfer(g_main, TOP_W, h, RFMT_RGBA8, left, TOP_W, h, RFMT_RGBA8, 0, 0);
+        render_fill(g_depth, sizeof g_depth, 0x00FFFFFFu, 32);
+        draw_quad((uintptr_t)g_main, (uintptr_t)g_depth, 1, 1);
+        render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, right, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+        CHECK(interp_submission_seal_pair((uintptr_t)left, (uintptr_t)right) == 1);
+        uint32_t eyes[4];
+        CHECK(interp_debug_draw_eyes(eyes));
+        CHECK(eyes[0] == 0 && eyes[1] == (uint32_t)!partial &&
+              eyes[2] == 1 && eyes[3] == (uint32_t)partial);
+        uint64_t l = tex_content(render_debug_display_tex((uintptr_t)left, NULL));
+        uint64_t r = tex_content(render_debug_display_tex((uintptr_t)right, NULL));
+        unsigned tex[2] = {0, 0}; InterpFallback why;
+        CHECK(interp_replay_native_pair(tex, &why) == 1 && why == INTERP_FB_NONE);
+        CHECK(tex[0] && tex[1] && tex[0] != tex[1]);
+        CHECK(tex_content(tex[0]) == l && tex_content(tex[1]) == r);
+        CHECK(g_live_writes == 0);
+        render_frame_end();
+        render_display_unregister(left);
+        render_display_unregister(right);
+    }
+}
+
 static void test_temporal_pair(void) {
     if(!g_h3d_on)return;
     static uint8_t right[TOP_W*TOP_H*4];
@@ -4026,6 +4060,7 @@ static int run_suite(void) {
     test_resource_failures();
     test_shared_buffer_clear();
     test_stereo_pair_closure();
+    test_stereo_transfer_clear();
     test_temporal_pair();
     test_readonly_depth();
     test_self_feedback();
