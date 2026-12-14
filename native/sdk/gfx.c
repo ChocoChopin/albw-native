@@ -94,6 +94,7 @@
 #include "../render/interp.h"
 #include "../render/dvr_projection.h"
 #include "../render/dvr_adapt.h"
+#include "../render/dvr_camera.h"
 #include "../../windows/diorama/spatial.h"
 #include "../../windows/diorama/gl_ring.h"
 #include "../render/dvr_visibility.h"
@@ -130,6 +131,7 @@ static void dvr_spatial_probe(uint64_t present) {
     }
 }
 #include "../runtime/runtime.h"
+#include "../runtime/dvr_visual_capture.h"
 #include "../include/gptr.h" /* ALBW_GP: game pointer words (x86-64 low-4GB build) */
 #include "gfx_early.h"       /* render-then-present helpers (sdk/render_early.c) */
 
@@ -655,6 +657,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
     switch (r->type) {
     case RQ_DMA:
         if (r->u.dma.src && r->u.dma.dst && r->u.dma.size) {
+            if(on_gl_thread())interp_temporal_observer(1,(uintptr_t)r->u.dma.src,(uintptr_t)r->u.dma.dst,r->u.dma.size);
             memmove(r->u.dma.dst, r->u.dma.src, r->u.dma.size);
             render_mem_written(r->u.dma.dst, r->u.dma.size);
         }
@@ -679,7 +682,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
         { static int ft = -1; if (ft < 0) ft = getenv("ALBW_FRAME_TRACE") != NULL;
           if (ft) gfx_log("  B2L %#x -> %#x%s (%dx%d)", (unsigned)r->u.xfer.src, (unsigned)r->u.xfer.dst,
                           b ? " [display]" : "", r->u.xfer.dw, r->u.xfer.dh); }
-        if (b) frame_into(b, r->u.xfer.src, r->u.xfer.sfmt);
+        if (b){if(on_gl_thread())interp_temporal_observer(2,r->u.xfer.src,r->u.xfer.dst,0);frame_into(b, r->u.xfer.src, r->u.xfer.sfmt);}
         render_transfer((const void *)r->u.xfer.src, r->u.xfer.sw, r->u.xfer.sh, r->u.xfer.sfmt,
                         (void *)r->u.xfer.dst, r->u.xfer.dw, r->u.xfer.dh, r->u.xfer.dfmt, r->u.xfer.flip,
                         r->u.xfer.aa);
@@ -691,6 +694,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
         { static int ft = -1; if (ft < 0) ft = getenv("ALBW_FRAME_TRACE") != NULL;
           if (ft) gfx_log("  COPY %#lx -> %#lx size %#x (list %u req %u)", (unsigned long)r->u.copy.src,
                           (unsigned long)r->u.copy.dst, (unsigned)r->u.copy.size, l->id, l->req_run); }
+        if(on_gl_thread())interp_temporal_observer(3,r->u.copy.src,r->u.copy.dst,r->u.copy.size);
         render_block_copy((const void *)r->u.copy.src, (void *)r->u.copy.dst, r->u.copy.size);
         texture_copy(r->u.copy.src, r->u.copy.dst, r->u.copy.size, r->u.copy.sw, r->u.copy.sgap,
                      r->u.copy.dw, r->u.copy.dgap);
@@ -703,7 +707,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
 typedef struct { void (*fn)(int32_t); int32_t arg; } Callback;
 
 static void fire(Callback cb) {
-    if (cb.fn) cb.fn(cb.arg);
+    if (cb.fn) {if(on_gl_thread())interp_temporal_observer(4,0,0,0);cb.fn(cb.arg);}
 }
 
 /* run every pending request of the running list (nngx dispatcher + completion interrupt) */
@@ -1937,6 +1941,67 @@ static void dvr_update_incline(const float *vl,const float *vr,float pitch){
     }
     dvr_store_incline(dvr_incline_ratio(vl,vr,pitch,strength));
 }
+extern int albw_dvr_dialogue_camera(DvrDialogueCamera *out);
+extern void plat_dvr_pan_snapshot(float*,float*);
+/* Snapshot once per native frame, before modifying either eye. Ancillary
+ * camera constructors see the same player position and dialogue lifetime. */
+static long g_dvr_camera_input_frame=-1;
+static DvrDialogueState g_dvr_dialogue_state;
+static DvrDialogueCamera g_dvr_dialogue_camera;
+static float g_dvr_player[3];
+static int g_dvr_player_valid,g_dvr_dialogue_active;
+static void dvr_camera_inputs(void){
+    extern long g_plat_frames;
+    if(g_dvr_camera_input_frame==g_plat_frames)return;
+    g_dvr_camera_input_frame=g_plat_frames;
+    const float *p=albw_debug_player_pos();
+    g_dvr_player_valid=dvr_camera_player_valid(p);
+    if(g_dvr_player_valid)memcpy(g_dvr_player,p,sizeof g_dvr_player);
+    int valid=g_dvr_player_valid && albw_dvr_dialogue_camera(&g_dvr_dialogue_camera);
+    if(!valid)memset(&g_dvr_dialogue_camera,0,sizeof g_dvr_dialogue_camera);
+    g_dvr_dialogue_active=dvr_dialogue_active(&g_dvr_dialogue_state,
+        valid?&g_dvr_dialogue_camera:NULL,g_plat_frames);
+}
+static float dvr_camera_effective_pitch(const float base[12],float user){
+    return dvr_dialogue_pitch(base,user,g_dvr_dialogue_camera.follow_elevation,
+                              g_dvr_dialogue_active);
+}
+static void dvr_camera_trace(const float base[12],const float stage[12],float scale,
+                             float pan_x,float pan_y,float distance,float user,float applied,int force){
+    extern long g_plat_frames;
+    static int enabled=-1,last_dialogue=-1;
+    static long frame=-1;
+    static unsigned lines;
+    if(enabled<0){const char *e=getenv("ALBW_DVR_CAMERA_TRACE");enabled=e&&strcmp(e,"0");}
+    if((!enabled&&!force)||frame==g_plat_frames||lines>=4096)return;
+    frame=g_plat_frames;
+    if(!force && !g_dvr_dialogue_active && last_dialogue==g_dvr_dialogue_active &&
+       g_plat_frames%120!=0)return;
+    last_dialogue=g_dvr_dialogue_active;++lines;
+    double inv[12];float anchor_y=NAN,pivot_error=NAN;
+    if(dvr_inv34(base,inv)){
+        anchor_y=(float)inv[7];
+        if(g_dvr_player_valid){
+            double p[3]={inv[3],g_dvr_player[1],inv[11]};
+            double offsets[3]={pan_x,pan_y,-distance},err=0;
+            for(int r=0;r<3;++r){
+                double before=base[4*r+3],after=stage[4*r+3];
+                for(int j=0;j<3;++j){
+                    before+=base[4*r+j]*p[j];
+                    after+=stage[4*r+j]*p[j];
+                }
+                err=fmax(err,fabs(after-(scale*before+offsets[r])));
+            }
+            pivot_error=(float)err;
+        }
+    }
+    fprintf(stderr,"DVR_CAMERA_ADAPT: f=%ld player=%d y=%.6f anchor_y=%.6f action=%d follow=%u active=%u blend=%d dialogue=%d authored=%.6f field=%.6f user=%.6f applied=%.6f roll=%.6f pivot_error_m=%.8f\n",
+        g_plat_frames,g_dvr_player_valid,g_dvr_player_valid?g_dvr_player[1]:0.f,anchor_y,
+        g_dvr_dialogue_camera.controller?g_dvr_dialogue_camera.action:-1,
+        g_dvr_dialogue_camera.follow_id,g_dvr_dialogue_camera.active_id,
+        g_dvr_dialogue_camera.blending,g_dvr_dialogue_active,
+        atan2f(base[9],base[5]),g_dvr_dialogue_camera.follow_elevation,user,applied,base[1],pivot_error);
+}
 static DvrGlRing *g_dvr_ring;
 static DvrGlRingFrame g_dvr_frame;
 static int g_dvr_attempted, g_dvr_active, g_dvr_camera_count, g_dvr_ring_fault;
@@ -1971,6 +2036,12 @@ static int g_dvr_has_pose,g_dvr_scene_latched,g_dvr_scene_pose_valid;
 
 static int (*g_dvr_begin)(DvrGlRing*,DvrGlRingFrame*);
 static int (*g_dvr_finish)(DvrGlRing*,uint32_t,uint32_t,uint32_t);
+static int (*g_dvr_finish_sample)(DvrGlRing*,uint32_t,uint32_t,uint32_t,const DvrWireSample*);
+static int (*g_dvr_qpc)(uint64_t*,uint64_t*);
+static uint32_t g_dvr_tick,g_dvr_tick_depth,g_dvr_tick_finished;
+static uint64_t g_dvr_tick_input,g_dvr_tick_complete,g_dvr_tick_hz;
+static int32_t g_dvr_tick_area=-1;
+static int g_dvr_live_temporal;
 static int (*g_dvr_poll)(DvrGlRing*);
 static int (*g_dvr_controls)(DvrGlRing*,uint32_t,uint32_t);
 void plat_dvr_controls_snapshot(uint32_t*,uint32_t*);
@@ -1988,11 +2059,44 @@ static void dvr_direct_attach(void) {
     DvrGlRing *(*attach)(uint32_t,uint32_t)=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_attach");
     g_dvr_begin=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_try_begin");
     g_dvr_finish=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_finish");
+    g_dvr_finish_sample=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_finish_sample");
+    g_dvr_qpc=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_qpc");
     g_dvr_poll=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_poll");
     g_dvr_controls=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_controls");
     if (!attach || !g_dvr_begin || !g_dvr_finish || !g_dvr_poll || !g_dvr_controls) return;
+    if(!g_dvr_finish_sample||!g_dvr_qpc)return;
+    const char *temporal=getenv("ALBW_DVR_TEMPORAL_LIVE");
+    g_dvr_live_temporal=temporal&&!strcmp(temporal,"1");
     g_dvr_ring=attach((uint32_t)strtoul(p,NULL,10),(uint32_t)strtoul(h,NULL,10));
     fprintf(stderr,"DVR_DIRECT: native GL ring %s\n",g_dvr_ring?"attached":"failed");
+}
+void albw_gfx_dvr_tick_begin(void){
+    if(!on_gl_thread())return;
+    dvr_direct_attach();
+    if(!g_dvr_ring)return;
+    if(g_dvr_tick_depth++==0){
+        if(g_dvr_tick!=UINT32_MAX)g_dvr_tick++;
+        g_dvr_tick_finished=0;g_dvr_tick_input=0;g_dvr_tick_complete=0;g_dvr_tick_hz=0;g_dvr_tick_area=-1;
+    }
+}
+void albw_gfx_dvr_tick_end(void){
+    if(on_gl_thread()&&g_dvr_tick_depth)g_dvr_tick_depth--;
+}
+void albw_gfx_dvr_input_sample(void){
+    if(!on_gl_thread()||!g_dvr_tick_depth||!g_dvr_ring||!g_dvr_qpc)return;
+    uint64_t q=0,hz=0;
+    if(g_dvr_qpc(&q,&hz)>0&&(!g_dvr_tick_hz||g_dvr_tick_hz==hz)){
+        g_dvr_tick_input=q;g_dvr_tick_hz=hz;
+    }
+}
+static void dvr_tick_resolved(void){
+    if(g_dvr_tick_depth!=1||!g_dvr_tick||g_dvr_tick==UINT32_MAX||g_dvr_tick_finished==g_dvr_tick||!g_dvr_qpc)return;
+    uint64_t q=0,hz=0;
+    extern int32_t albw_perf_area_key(void) __attribute__((weak));
+    if(g_dvr_qpc(&q,&hz)<=0||!hz||(g_dvr_tick_hz&&g_dvr_tick_hz!=hz)||q<g_dvr_tick_input)return;
+    g_dvr_tick_finished=g_dvr_tick;g_dvr_tick_complete=q;g_dvr_tick_hz=hz;
+    g_dvr_tick_area=albw_perf_area_key?albw_perf_area_key():-1;
+    albw_perf_dvr_simulation(g_dvr_tick,g_dvr_tick_area,g_dvr_tick_input,g_dvr_tick_complete,hz);
 }
 extern void func_003E1E9C(float*,float,float,float,float,float,float);
 /* Offline regression camera: same native projection builder and stereo
@@ -2006,7 +2110,7 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
     extern long g_plat_frames;
     static int initialized,enabled;
     static float pitch,yaw,distance,target[3];
-    static int targeted;
+    static int targeted,player_camera;
     static long from;
     if(!initialized){
         const char *e=getenv("ALBW_DVR_SWEEP_CAMERA"),*f=getenv("ALBW_DVR_SWEEP_FROM");
@@ -2031,6 +2135,12 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
                     enabled=0;
                 }else targeted=1;
             }
+            const char *pc=getenv("ALBW_DVR_SWEEP_PLAYER_CAMERA");
+            player_camera=pc&&strcmp(pc,"0");
+            if(player_camera&&(targeted||yaw!=0.f)){
+                fprintf(stderr,"DVR_SWEEP_PLAYER_CAMERA_INVALID: requires yaw=0 and no fixed target\n");
+                enabled=0;
+            }
         }
     }
     if(!enabled||g_plat_frames<from||!isfinite(convergence)||convergence<=.01f||
@@ -2040,35 +2150,56 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
     float base[12],rot[12],stage[12],view[2][12],proj[2][16];
     for(int i=0;i<12;i++)base[i]=.5f*(vl[i]+vr[i]);
     base[11]+=convergence;
-    double anchor[3];
-    if(targeted){
-        for(int i=0;i<3;i++)anchor[i]=target[i];
+    float applied=pitch;
+    float pan_x=0,pan_y=0;
+    if(player_camera){
+        /* Exercise the same placement as tracked VR with fixed symmetric
+         * synthetic eyes. The legacy sweep (including matched performance
+         * and target inspection poses) keeps its original camera exactly. */
+        dvr_camera_inputs();
+        applied=dvr_camera_effective_pitch(base,pitch);
+        if(!dvr_camera_stage(base,applied,scale,g_dvr_player_valid?g_dvr_player:NULL,stage))return 0;
+        plat_dvr_pan_snapshot(&pan_x,&pan_y);
+        stage[3]+=pan_x;stage[7]+=pan_y;stage[11]-=distance;
     }else{
-        double inv[12];
-        if(!dvr_inv34(base,inv))return 0;
-        anchor[0]=inv[3];anchor[1]=inv[7];anchor[2]=inv[11];
+        double anchor[3];
+        if(targeted){
+            for(int i=0;i<3;i++)anchor[i]=target[i];
+        }else{
+            double inv[12];
+            if(!dvr_inv34(base,inv))return 0;
+            anchor[0]=inv[3];anchor[1]=inv[7];anchor[2]=inv[11];
+        }
+        float cy=cosf(yaw),sy=sinf(yaw),cp=cosf(pitch),sp=sinf(pitch);
+        for(int row=0;row<3;row++){
+            float *a=base+4*row,*b=rot+4*row;
+            b[0]=a[0]*cy-a[2]*sy;b[1]=a[1];b[2]=a[0]*sy+a[2]*cy;
+            b[3]=(float)-(b[0]*anchor[0]+b[1]*anchor[1]+b[2]*anchor[2]);
+        }
+        for(int j=0;j<4;j++){
+            stage[j]=rot[j];
+            stage[4+j]=cp*rot[4+j]-sp*rot[8+j];
+            stage[8+j]=sp*rot[4+j]+cp*rot[8+j];
+        }
+        stage[11]-=distance/scale;
     }
-    float cy=cosf(yaw),sy=sinf(yaw),cp=cosf(pitch),sp=sinf(pitch);
-    for(int row=0;row<3;row++){
-        float *a=base+4*row,*b=rot+4*row;
-        b[0]=a[0]*cy-a[2]*sy;b[1]=a[1];b[2]=a[0]*sy+a[2]*cy;
-        b[3]=(float)-(b[0]*anchor[0]+b[1]*anchor[1]+b[2]*anchor[2]);
-    }
-    for(int j=0;j<4;j++){
-        stage[j]=rot[j];
-        stage[4+j]=cp*rot[4+j]-sp*rot[8+j];
-        stage[8+j]=sp*rot[4+j]+cp*rot[8+j];
-    }
-    stage[11]-=distance/scale;
     float n=.025f/scale,f=50.f/scale;
     for(int e=0;e<2;e++){
-        memcpy(view[e],stage,sizeof stage);
-        view[e][3]+=(e?-.032f:.032f)/scale;
-        func_003E1E9C(proj[e],-n,n,n,-n,n,f);
+        if(player_camera){
+            const float eye[16]={1,0,0,0, 0,1,0,0, 0,0,1,0, e?-.032f:.032f,0,0,1};
+            dvr_camera_eye(stage,eye,scale,view[e]);
+        }else{
+            memcpy(view[e],stage,sizeof stage);
+            view[e][3]+=(e?-.032f:.032f)/scale;
+        }
+        /* Match the native and live-wire left,right,down,up order.
+         * Reversing Y flips face winding in the offline optical raster. */
+        func_003E1E9C(proj[e],-n,n,-n,n,n,f);
         if(!dvr_finite_floats(view[e],12)||!dvr_finite_floats(proj[e],16))return 0;
     }
     if(g_dvr_sweep_frame!=g_plat_frames){
-        dvr_update_incline(vl,vr,pitch);
+        dvr_update_incline(vl,vr,applied);
+        if(player_camera)dvr_camera_trace(base,stage,scale,pan_x,pan_y,distance,pitch,applied,1);
         g_dvr_sweep_frame=g_plat_frames;g_dvr_sweep_valid=1;
         g_dvr_visibility_n=n;g_dvr_visibility_f=f;g_dvr_visibility_pad=.15f/scale;
         for(int e=0;e<2;e++){g_dvr_sweep_tan[e][0]=-1;g_dvr_sweep_tan[e][1]=1;g_dvr_sweep_tan[e][2]=-1;g_dvr_sweep_tan[e][3]=1;}
@@ -2078,6 +2209,7 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
             first=1;
             fprintf(stderr,"DVR_SWEEP_CAMERA: f=%ld pitch=%.3f yaw=%.3f distance=%.3f convergence=%.3f ratio=%.5f\n",
                 g_plat_frames,pitch*57.2957795f,yaw*57.2957795f,distance,convergence,albw_dvr_incline_factor());
+            fprintf(stderr,"DVR_SWEEP_PROJECTION: f=%ld native_diag=%.6f/%.6f,%.6f/%.6f optical_diag=%.6f/%.6f,%.6f/%.6f near=%.6f far=%.6f\n",g_plat_frames,pl[0],pl[5],pr[0],pr[5],proj[0][0],proj[0][5],proj[1][0],proj[1][5],n,f);
             if(targeted)fprintf(stderr,"DVR_SWEEP_TARGET: f=%ld xyz=%.6f,%.6f,%.6f distance=%.6f\n",
                 g_plat_frames,target[0],target[1],target[2],distance);
         }
@@ -2088,8 +2220,9 @@ static int dvr_sweep_pair(float *pl,float *vl,float *pr,float *vr,float converge
 }
 
 /* The original camera routine constructs both eyes at once. We retain
- * its orientation and convergence anchor and replace only the camera
- * matrices, using the same native frustum builder and downstream setters.
+ * the authored default framing and replace only the camera matrices.
+ * User pitch rotates at Link's height and dialogue pitch is relative to
+ * the underlying follow-camera elevation. Use the native frustum builder.
  * Initial scale preserves the original convergence distance at 1.35 m.
  * No extra simulation or replay pass. */
 void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float convergence) {
@@ -2134,29 +2267,19 @@ void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float converge
     float pitch=sp.world_pitch_rad;
     float dist=sp.world_distance_m;
     if (!isfinite(pitch) || !isfinite(dist) || dist<=0) return;
-    float c=cosf(pitch), sn=sinf(pitch);
-    float base[3][4], stage[3][4], view[2][12], proj[2][16];
-    for (int row=0;row<3;++row) for(int j=0;j<4;++j)
-        base[row][j]=.5f*(vl[row*4+j]+vr[row*4+j]);
-    base[2][3]+=convergence;
-    for (int j=0;j<4;++j) {
-        stage[0][j]=scale*base[0][j];
-        stage[1][j]=scale*(c*base[1][j]-sn*base[2][j]);
-        stage[2][j]=scale*(sn*base[1][j]+c*base[2][j]);
-    }
-    extern void plat_dvr_pan_snapshot(float*,float*);
+    float base[12],stage[12],view[2][12],proj[2][16];
+    for(int j=0;j<12;++j)base[j]=.5f*(vl[j]+vr[j]);
+    base[11]+=convergence;
+    dvr_camera_inputs();
+    float applied=dvr_camera_effective_pitch(base,pitch);
+    if(!dvr_camera_stage(base,applied,scale,g_dvr_player_valid?g_dvr_player:NULL,stage))return;
     float pan_x=0,pan_y=0;
     plat_dvr_pan_snapshot(&pan_x,&pan_y);
-    stage[0][3]+=pan_x;stage[1][3]+=pan_y;
-    stage[2][3]-=dist;
+    stage[3]+=pan_x;stage[7]+=pan_y;
+    stage[11]-=dist;
     for (int eye=0;eye<2;++eye) {
         if (!dvr_finite_floats(q->view[eye],16) || !dvr_finite_floats(q->fov[eye],4)) return;
-        for(int row=0;row<3;++row)for(int j=0;j<4;++j){
-            float x=0;
-            for(int k=0;k<3;++k)x+=q->view[eye][4*k+row]*stage[k][j];
-            if(j==3)x+=q->view[eye][12+row];
-            view[eye][4*row+j]=x/scale;
-        }
+        dvr_camera_eye(stage,q->view[eye],scale,view[eye]);
         /* Use the host's exact asymmetric FOV with physical near/far
            converted to native view units. The native caller applies its
            original Z sign and LCD rotation after this boundary. */
@@ -2165,7 +2288,10 @@ void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float converge
         func_003E1E9C(proj[eye],n*tanf(f[0]),n*tanf(f[1]),n*tanf(f[2]),n*tanf(f[3]),n,far_z);
         if (!dvr_finite_floats(proj[eye],16)||!dvr_finite_floats(view[eye],12))return;
     }
-    if(!g_dvr_camera_count)dvr_update_incline(vl,vr,pitch);
+    if(!g_dvr_camera_count){
+        dvr_update_incline(vl,vr,applied);
+        dvr_camera_trace(base,stage,scale,pan_x,pan_y,dist,pitch,applied,0);
+    }
     memcpy(pl,proj[0],sizeof proj[0]);memcpy(pr,proj[1],sizeof proj[1]);
     memcpy(vl,view[0],sizeof view[0]);memcpy(vr,view[1],sizeof view[1]);
     if(!g_dvr_camera_count){
@@ -2265,8 +2391,22 @@ static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_t
             fprintf(stderr,"DVR_PANEL: flags=%u layouts=%u/%u rejected=%u bottom=%d tex=%u\n",
                     flags,counts[0],counts[1],counts[2],bottom,bottom_tex);
         }
-        if (g_dvr_finish(g_dvr_ring,(uint32_t)g_dvr_scene,(uint32_t)(g_dvr_scene>>32),flags)<0)
-            g_dvr_ring_fault=1;
+        DvrWireSample sample={0};
+        /* Current live fallback is the actual native raster. An unproven
+           fractional scene is never relabelled with a newer pose ticket. */
+        if(good&&g_dvr_tick_depth==1&&g_dvr_tick_finished==g_dvr_tick&&g_dvr_tick&&g_dvr_tick_area>=0){
+            sample.prev_tick=sample.curr_tick=g_dvr_tick;sample.alpha_q16=65536;
+            sample.area=g_dvr_tick_area;sample.pose=g_dvr_frame.request.ticket;
+            sample.mode=g_dvr_live_temporal?DVR_SAMPLE_FALLBACK:DVR_SAMPLE_NATIVE;
+        }
+        int finish_ok=g_dvr_finish_sample(g_dvr_ring,(uint32_t)g_dvr_scene,(uint32_t)(g_dvr_scene>>32),flags,&sample)>=0;
+        if(!finish_ok)g_dvr_ring_fault=1;
+        albw_perf_dvr_pair(g_dvr_frame.request.ticket.epoch,g_dvr_frame.request.ticket.serial,
+            g_dvr_frame.request.ticket.time_lo,g_dvr_frame.request.ticket.time_hi,
+            (unsigned long long)g_dvr_scene,flags,g_dvr_camera_count,finish_ok);
+        if(finish_ok&&good&&sample.mode)albw_perf_dvr_sample(sample.pose.epoch,sample.pose.serial,
+            sample.prev_tick,sample.curr_tick,sample.alpha_q16,sample.mode==DVR_SAMPLE_FALLBACK?'F':'N',sample.area,
+            sample.pose.time_lo,sample.pose.time_hi);
         if(g_dvr_scene==1 || g_dvr_scene%120==0)
             fprintf(stderr,"DVR_DIRECT: scene=%llu ticket=%u cameras=%d complete=%d\n",(unsigned long long)g_dvr_scene,g_dvr_frame.request.ticket.serial,g_dvr_camera_count,good);
         g_dvr_active=0;g_dvr_camera_count=0;
@@ -2278,6 +2418,10 @@ static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_t
     if(!g_dvr_ring_fault && g_dvr_poll(g_dvr_ring)<0)g_dvr_ring_fault=1;
 }
 #else
+void albw_gfx_dvr_tick_begin(void){}
+void albw_gfx_dvr_tick_end(void){}
+void albw_gfx_dvr_input_sample(void){}
+static void dvr_tick_resolved(void){}
 void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float convergence) {
     (void)pl;(void)vl;(void)pr;(void)vr;(void)convergence;
 }
@@ -2288,12 +2432,17 @@ static int dvr_direct_panel_enabled(void){return 0;}
 static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_tex) {(void)valid;(void)tex;(void)bottom_tex;}
 #endif
 void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id, uint32_t bottom_dbuf_id) {
-    static int native_stereo = -1, dump_at;
+    static int native_stereo = -1, dump_at, replay_at, temporal_at, temporal_previous_interp;
     if (native_stereo < 0) {
         const char *e = getenv("ALBW_DVR_NATIVE_STEREO");
         native_stereo = e && e[0] == '1' && e[1] == '\0';
         e = getenv("ALBW_DVR_NATIVE_DUMP_AT");
         dump_at = e ? atoi(e) : 0;
+        e = getenv("ALBW_DVR_REPLAY_PAIR_AT");
+        replay_at = e ? atoi(e) : 0;
+        e=getenv("ALBW_DVR_TEMPORAL_AT");
+        temporal_at=e?atoi(e):0;
+        if(temporal_at>1 && native_stereo){interp_temporal_set_probe(temporal_at);replay_at=0;}
     }
     if (!on_gl_thread() || (!native_stereo && !interp_enabled())) {
         func_00601390();
@@ -2304,13 +2453,25 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
         /* Use the game's ORIGINAL two-eye rendering and display transfers.
            Do not run extra replay or change either native camera here. */
         static uint64_t frames, paired, missing;
+        const int capture_pair = replay_at > 0 && frames+1 == (uint64_t)replay_at;
+        const int temporal_pair=temporal_at>1&&(frames+1==(uint64_t)temporal_at-1||frames+1==(uint64_t)temporal_at);
+        const int previous_interp = capture_pair ? interp_enabled() : 0;
         uint64_t before_l = albw_gfx_dbuf_serial(top_dbuf_id);
         uint64_t before_r = albw_gfx_dbuf_serial(right_dbuf_id);
         uint64_t before_b = albw_gfx_dbuf_serial(bottom_dbuf_id);
         const int offline_probe=getenv("ALBW_DVR_HUD_OFFLINE_PROBE")!=NULL;
         render_dvr_panel_begin(dvr_direct_panel_enabled()||offline_probe);
+        if (capture_pair) { interp_set_enabled(1); interp_submission_begin((uint32_t)(frames+1)); }
+        if(temporal_pair){
+            extern long g_plat_frames;
+            extern int32_t albw_perf_area_key(void) __attribute__((weak));
+            if(frames+1==(uint64_t)temporal_at-1)temporal_previous_interp=interp_enabled();
+            interp_set_enabled(1);interp_submission_begin((uint32_t)(frames+1));
+            interp_temporal_capture_begin(g_plat_frames,albw_perf_area_key?albw_perf_area_key():-1);
+        }
         func_00601390();
         func_00601600();
+        dvr_tick_resolved();
         render_dvr_panel_end();
         const void *mem[2] = {0},*bottom_mem=NULL;
         uint64_t serial[2] = {0};
@@ -2333,6 +2494,74 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
             render_dvr_display_image(mem[1], &tex[1], &w[1], &h[1]) &&
             tex[0] != tex[1] && w[0] == w[1] && h[0] == h[1];
         if (ok) ++paired; else ++missing;
+        {
+            extern long g_plat_frames;
+            dvr_visual_capture_pair(g_plat_frames,frames,ok,top_dbuf_id,right_dbuf_id,serial,tex,w,h,render_dvr_dump_rgba);
+        }
+        if (capture_pair) {
+            unsigned replay[2]={0,0}; InterpFallback why=INTERP_FB_NO_OUTPUT;
+            int sealed=ok && interp_submission_seal_pair((uintptr_t)mem[0],(uintptr_t)mem[1]);
+            if (!ok) interp_submission_abort();
+            int replayed=sealed && interp_replay_native_pair(replay,&why);
+            InterpFrameInfo info={0}; interp_debug_frame_info(0,&info);
+            int l=0,r=0;
+            if (replayed) {
+                l=render_dvr_dump_rgba(replay[0],w[0],h[0],"dvr-replay-left.pam");
+                r=render_dvr_dump_rgba(replay[1],w[1],h[1],"dvr-replay-right.pam");
+            }
+            fprintf(stderr,"DVR_REPLAY_PAIR: frame=%llu seal=%d replay=%d dump=%d/%d kept=%u draws=%u ext=%u arena=%zu vtx=%zu idx=%zu reason=%s\n",
+                (unsigned long long)frames,sealed,replayed,l,r,info.kept,info.kept_draws,info.replayed_ext_draws,
+                info.arena_bytes,info.vtx_bytes,info.idx_bytes,interp_fallback_name(sealed?why:info.why));
+            interp_reset(); interp_set_enabled(previous_interp);
+        }
+        if(temporal_pair){
+            int last=frames==(uint64_t)temporal_at;
+            int sealed=ok&&interp_submission_seal_pair((uintptr_t)mem[0],(uintptr_t)mem[1]);
+            if(!ok)interp_submission_abort();
+            int l=0,r=0;
+            if(ok){
+                l=render_dvr_dump_rgba(tex[0],w[0],h[0],last?"dvr-temporal-curr-left.pam":"dvr-temporal-prev-left.pam");
+                r=render_dvr_dump_rgba(tex[1],w[1],h[1],last?"dvr-temporal-curr-right.pam":"dvr-temporal-prev-right.pam");
+            }
+            fprintf(stderr,"DVR_TEMPORAL_ENDPOINT: pair=%llu seal=%d dump=%d/%d\n",(unsigned long long)frames,sealed,l,r);
+            InterpFrameInfo info={0};interp_debug_frame_info(0,&info);
+            fprintf(stderr,"DVR_TEMPORAL_CAPTURE: pair=%llu arena=%zu vtx=%zu idx=%zu raw_omitted=%llu ranges=%llu hits=%llu reused=%llu copied=%llu capture_ms=%.3f closure_ms=%.3f upload_ms=%.3f\n",
+                (unsigned long long)frames,info.arena_bytes,info.vtx_bytes,info.idx_bytes,
+                (unsigned long long)info.raw_bytes_omitted,(unsigned long long)info.range_requests,(unsigned long long)info.range_hits,
+                (unsigned long long)info.range_reused,(unsigned long long)info.range_copied,info.capture_ns/1e6,info.closure_ns/1e6,info.upload_ns/1e6);
+            if(last){
+                InterpTemporalReport report={0};InterpFallback why=INTERP_FB_NO_FRAME;
+                unsigned identity[2]={0};
+                int identity_ok=sealed&&interp_replay_native_pair(identity,&why);
+                l=r=0;
+                if(identity_ok){
+                    l=render_dvr_dump_rgba(identity[0],w[0],h[0],"dvr-temporal-identity-left.pam");
+                    r=render_dvr_dump_rgba(identity[1],w[1],h[1],"dvr-temporal-identity-right.pam");
+                }
+                fprintf(stderr,"DVR_TEMPORAL_IDENTITY: pair=%llu replay=%d dump=%d/%d\n",(unsigned long long)frames,identity_ok,l,r);
+                unsigned mid[2]={0};uint64_t start=SDL_GetTicksNS();
+                int replayed=identity_ok&&l&&r&&interp_replay_temporal_pair(.5f,mid,&report,&why);
+                double ms=(SDL_GetTicksNS()-start)/1e6;
+                l=r=0;
+                if(replayed){
+                    l=render_dvr_dump_rgba(mid[0],w[0],h[0],"dvr-temporal-mid-left.pam");
+                    r=render_dvr_dump_rgba(mid[1],w[1],h[1],"dvr-temporal-mid-right.pam");
+                }
+                fprintf(stderr,"DVR_TEMPORAL_PAIR: prev=%u curr=%u alpha=.5 replay=%d dump=%d/%d tagged=%u matched=%u moving=%u unmatched=%u rejected=%u max_offset=%.6f cpu_ms=%.3f reason=%s\n",
+                    report.previous,report.current,replayed,l,r,report.tagged,report.matched,report.moving,report.unmatched,report.rejected,report.max_offset,ms,interp_fallback_name(why));
+                fprintf(stderr,"DVR_TEMPORAL_COST: candidates=%llu compare_requested=%llu compare_actual=%llu moving_eye=%u/%u match_ms=%.3f replay_ms=%.3f\n",
+                    (unsigned long long)report.candidate_visits,(unsigned long long)report.compare_requested,(unsigned long long)report.compare_actual,
+                    report.moving_eye[0],report.moving_eye[1],report.match_ns/1e6,report.replay_ns/1e6);
+                fprintf(stderr,"DVR_TEMPORAL_ADMISSION: rigid_ok=%u rigid_moving=%u rigid_rejected=%u shared_moving=%u unproven_command=%u live=0\n",
+                    report.rigid_ok,report.rigid_moving,report.rigid_rejected,report.shared_moving,report.unproven_command);
+                fprintf(stderr,"DVR_TEMPORAL_GEOMETRY: vertex_proven=%llu index_proven=%llu index_compared=%llu index_scanned=%llu\n",
+                    (unsigned long long)report.vertex_proven,(unsigned long long)report.index_proven,
+                    (unsigned long long)report.index_compared,(unsigned long long)report.index_scanned);
+                fprintf(stderr,"DVR_TEMPORAL_CORRESPONDENCE: matched=%u ambiguous=%u missing=%u invalid=%u\n",
+                    report.explicit_matched,report.explicit_ambiguous,report.explicit_missing,report.explicit_invalid);
+                interp_reset();interp_set_enabled(temporal_previous_interp);interp_temporal_set_probe(0);
+            }
+        }
         unsigned bottom_tex=0;int bw=0,bh=0;
         if(bottom_mem)render_dvr_display_image(bottom_mem,&bottom_tex,&bw,&bh);
         if(offline_probe && ok && (frames%60==0 || frames==1)){

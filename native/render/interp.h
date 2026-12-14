@@ -66,6 +66,7 @@
 #include <stdio.h>
 
 #include "render.h"
+#include "dvr_temporal.h"
 
 /* ------------------------------------------------------------------ status */
 
@@ -106,6 +107,8 @@ void interp_submission_begin(uint32_t submission_id);
  * ineligible: INTERP_FB_MISSING_RESOURCE), rotates prev / curr. Returns 1 if the sealed frame is
  * eligible for replay. */
 int interp_submission_seal(uintptr_t top_display);
+/* Native stereo: both distinct display buffers must be in the same closure. */
+int interp_submission_seal_pair(uintptr_t left_display, uintptr_t right_display);
 void interp_submission_abort(void);
 
 /* Replay the current frame at `alpha` into the sandbox and scan its top screen out into
@@ -116,6 +119,36 @@ void interp_submission_abort(void);
 InterpStatus interp_replay_frame(float alpha, int out_w, int out_h, InterpFallback *why);
 /* replay_screen[0]'s texture after INTERP_REPLAYED (0 after a fallback) */
 unsigned interp_replay_output_tex(void);
+/* Identity-only stereo diagnostic. On failure both output names are zero. */
+int interp_replay_native_pair(unsigned tex[2], InterpFallback *why);
+/* Sparse translation-only two-endpoint proof, never presented live. */
+typedef struct {
+    uint32_t tagged, matched, moving, unmatched, rejected;
+    uint32_t previous, current;
+    float max_offset;
+    uint64_t candidate_visits,compare_requested,compare_actual,match_ns,replay_ns;
+    uint64_t index_proven,vertex_proven,index_compared,index_scanned;
+    uint32_t moving_eye[2];
+    uint32_t rigid_ok,rigid_moving,rigid_rejected,shared_moving,unproven_command;
+    uint32_t explicit_matched,explicit_ambiguous,explicit_missing,explicit_invalid;
+} InterpTemporalReport;
+extern int interp_temporal_probe_frame;
+void interp_temporal_set_probe(int pair);
+void interp_temporal_record_begin(const DvrTemporalTag *tag);
+void interp_temporal_record_end(void);
+/* Native model registry ownership events, not visibility observations. */
+void interp_model_register(uint32_t node,uint32_t owner);
+void interp_model_retire(uint32_t node);
+uint64_t interp_model_lifetime(uint32_t node,uint32_t owner);
+void interp_model_reset(void);
+/* Caller owns the renderer lock. A sidecar tags existing markers, with no
+   command-buffer expansion or pose floats in the native op pool. */
+void interp_temporal_record_marker(uintptr_t address,uint32_t token);
+void interp_temporal_capture_begin(long platform_frame,int32_t area);
+int interp_temporal_capturing(void);
+DvrTemporalTag interp_temporal_marker_enter(uintptr_t address,uint32_t token);
+void interp_temporal_marker_leave(DvrTemporalTag saved);
+int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport *report,InterpFallback *why);
 /* Diagnostic split: replays a proven terminal top-screen layout pass to
    a transparent premultiplied raw-orientation texture, and the remaining
    scene to the usual upright output. Both are valid only on success.
@@ -236,6 +269,8 @@ typedef struct {
     uint32_t ext_draws, kept_ext_draws;   /* extension (render/h3d.c) draws captured / in the closure */
     uint32_t replayed_ext_draws;          /* extension draws the last replay of this frame drew (0 after a fallback) */
     size_t arena_bytes, vtx_bytes, idx_bytes;
+    uint64_t range_requests,range_hits,range_reused,range_copied,raw_bytes_omitted;
+    uint64_t capture_ns,closure_ns,upload_ns;
 } InterpFrameInfo;
 /* which: 0 current, 1 previous, 2 building */
 int interp_debug_frame_info(int which, InterpFrameInfo *out);
@@ -316,10 +351,21 @@ typedef struct {
     uint32_t count;
     int32_t basevertex;
     uint32_t ioff;                       /* byte offset in the frame IBO */
+    uint32_t instance_count, instance_offset; /* native DVR instancing, frame VBO */
+    uint64_t vertex_generation,index_generation;
+    uint32_t index_min,index_max;
+    uint32_t attr_source[RENDER_MAX_ATTRIBS],attr_extent[RENDER_MAX_ATTRIBS];
+    uint8_t shadow_receiver;             /* actual scoped native shadow correction */
+    DvrTemporalTag temporal;             /* optional copied producer provenance */
     InterpAttr attr[RENDER_MAX_ATTRIBS];
     InterpUnit unit[3];
 } InterpDraw;
 int render_replay_program_id(const InterpDraw *, const uint8_t *arena);
+/* Synchronous strict proof: copied register/state blocks only. */
+int render_temporal_rigid_admit(const InterpDraw *,const uint8_t *,
+                               const InterpDraw *,const uint8_t *,
+                               uint64_t pass,unsigned eye,uint32_t prev,uint32_t curr,
+                               int32_t area,uint32_t cfg,uint32_t inval,float alpha,float out[12],int *changed);
 
 typedef struct {
     int32_t src, dst;
@@ -341,6 +387,14 @@ typedef struct {
 } InterpClear;
 
 typedef struct { const void *src; uint32_t bytes; } InterpVSrc;
+/* Host-owned immutable upload snapshot; valid only synchronously under
+ * the H3D upload mutex. The capture stores offsets, never these pointers. */
+typedef struct {
+    const void *vertices;
+    size_t vertex_bytes,buffer_off[8];
+    uint64_t vertex_generation,index_generation;
+    uint32_t vertex_count,index_count,index_min,index_max;
+} InterpGeometryUpload;
 
 /* Inspect captured state, not current game registers. 0 non-layout,
    1 safe source-over layout, -1 layout with unsupported dependencies. */
@@ -355,6 +409,7 @@ int render_dvr_world_draw(const InterpDraw *, const uint8_t *, const uintptr_t *
 
 /* -- capture hooks (interp.c; render.c / render/h3d.c call them) */
 int interp_capturing(void);
+int interp_cap_raw_enabled(void);
 void interp_cap_fail(InterpFallback why);
 void interp_cap_chunk(uintptr_t addr, uint32_t size);           /* render_exec_cmds range */
 void interp_cap_op(const ROp *op, size_t len);                  /* leaf op, len = op_len(op) */
@@ -364,11 +419,16 @@ uint32_t interp_cap_block(int kind, const void *p, size_t n);   /* deduplicated 
  * the arena offset (0: not capturing / overflow) */
 uint32_t interp_cap_keyed(uint64_t key, const void *p, size_t n);
 const uint8_t *interp_cap_arena(void);                          /* the building frame's arena (tests) */
+uint64_t interp_cap_arena_stamp(size_t *bytes);
+/* Observational receipts: never authorize suppressing a canonical observer. */
+void interp_temporal_observer(unsigned kind,uintptr_t src,uintptr_t dst,size_t bytes);
 int interp_cap_surface(const InterpSurfDesc *d);                /* graph surface index (-1: failed) */
 int interp_cap_first_touch(int surf, int how);                  /* 1: take a seed snapshot now */
 void interp_cap_seed(int surf, uintptr_t seed);
 int64_t interp_cap_vtx(const void *src, size_t n);              /* staging offset (-1: overflow) */
 int64_t interp_cap_idx(const void *src, size_t n);
+int64_t interp_cap_owned_range(uint32_t kind,uint64_t generation,const void *source,
+                              size_t source_size,size_t offset,size_t length);
 void interp_cap_fill(const InterpFill *f);
 void interp_cap_blit(const InterpBlit *b);   /* post_clear: a separate INTERP_NODE_CLEAR of the source */
 void interp_cap_draw(const InterpDraw *d);   /* sampling a texture attached to the draw FBO: UNCAPTURED_DRAW */
@@ -381,6 +441,16 @@ void render_cap_end(void);
  * bufs[attr[].buf], disabled attributes carry their constant) and the index buffer */
 void render_cap_ext_draw(int prim, uint32_t count, int u16, const void *indices,
                          const InterpVSrc *bufs, int nbufs, const InterpAttr attr[RENDER_MAX_ATTRIBS]);
+void render_cap_ext_draw_dvr(int prim, uint32_t count, int u16, const void *indices,
+                             const InterpVSrc *bufs, int nbufs, const InterpAttr attr[RENDER_MAX_ATTRIBS],
+                             const float *instances, unsigned instance_count, int receiver);
+void render_cap_ext_draw_owned(int prim,uint32_t count,int u16,const void *indices,
+                              const InterpVSrc *bufs,int nbufs,const InterpAttr attr[RENDER_MAX_ATTRIBS],
+                              const float *instances,unsigned instance_count,int receiver,
+                              const InterpGeometryUpload *upload);
+/* A second draw using the exact resolved material of the preceding extension draw. */
+void render_cap_ext_append(int prim, uint32_t count, int u16, const void *indices,
+                           const InterpVSrc *bufs, int nbufs, const InterpAttr attr[RENDER_MAX_ATTRIBS]);
 int render_replay_begin(void);                                   /* 0: no GL */
 int render_replay_end(void);                                     /* 0: a no-upload / no-validate violation */
 uintptr_t render_replay_twin(const InterpSurfDesc *d, uintptr_t seed);
@@ -388,6 +458,8 @@ int render_replay_fill(uintptr_t twin, const InterpFill *f);
 int render_replay_blit(const InterpBlit *b, const uintptr_t *twins);   /* the blit only */
 int render_replay_clear(uintptr_t twin, const InterpClear *c);
 int render_replay_draw(const InterpDraw *d, const uint8_t *arena, const uintptr_t *twins, unsigned vbo, unsigned ibo);
+int render_replay_temporal_draw(const InterpDraw *,const uint8_t *,const uintptr_t *,unsigned,unsigned,const float offset[3]);
+int render_replay_affine_draw(const InterpDraw *,const uint8_t *,const uintptr_t *,unsigned,unsigned,const float matrix[12]);
 void render_replay_set_output(int screen, uintptr_t twin);       /* R.replay_disp[screen] */
 int render_replay_scanout(int screen, int w, int h);            /* R.replay_disp[screen] -> replay_screen[screen] */
 unsigned render_replay_screen_tex(int screen);

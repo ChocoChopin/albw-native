@@ -103,6 +103,7 @@ static int32_t perf_area(void) {
     memcpy(&scene, mp + 0x1C, 4);
     return PS_AREA((int8_t)mp[0x18], scene);
 }
+int32_t albw_perf_area_key(void) {return perf_area();}
 
 /* the price of one scope / note hook call for self= (4.9): the same thread check, clock read and push / pop,
  * timed once at init (timing every call would double its cost) */
@@ -151,6 +152,162 @@ static void perf_env_notice(const char *name, const char *v, const char *want) {
     perf_note("platform: perf: ignoring %s=%.16s (%s)", name, v, want);
 }
 
+/* Every present, including discontinuities, with independently completed GPU
+ * timestamps and exact export lineage.  No synchronous GPU reads, unbuffered
+ * per-frame stderr writes or unlimited disk growth. The canonical launcher
+ * archives these two rotating files before starting a new session. */
+#define DVR_TRACE_PATH "dvr-guest-frames.tsv"
+#define DVR_TRACE_LIMIT (32u * 1024u * 1024u)
+#define DVR_GPU_SLOTS 16
+static FILE *dvr_trace;
+static size_t dvr_trace_bytes;
+static char dvr_trace_buf[64 * 1024];
+static struct {
+    GLuint q[2];
+    long frame;
+    int pending;
+} dvr_gpu[DVR_GPU_SLOTS];
+static int dvr_gpu_active = -1;
+static void (GLPCS *dvr_query_counter)(GLuint, GLenum);
+static void (GLPCS *dvr_query_ready)(GLuint, GLenum, GLuint *);
+static void (GLPCS *dvr_query_result)(GLuint, GLenum, uint64_t *);
+
+static void dvr_trace_close(void) {
+    if (dvr_trace) { fclose(dvr_trace); dvr_trace = NULL; }
+}
+static void dvr_trace_open(void) {
+    static const char header[] =
+        "# DVR guest frame trace v1; time=ns; durations=ms; F flags=perfstats.h; area=packed course/scene\n"
+        "# F frame time area previous_area flags period frame busy wait render blocked exec scanout composite frame_end "
+        "shader tex_decode tex_upload texpack_sync texpack_drain game gfx_wait wait_sync sleep sched swap0 romfs_main "
+        "swap pace core_wait wait_other tex_n shader_c shader_b romfs_n romfs_kb romfs_ms texpack_worker_ms\n"
+        "# P prior_present_frame publish_time epoch serial predicted_display_time scene flags cameras finish_ok\n"
+        "# S tick area tick_input_qpc tick_complete_qpc qpc_hz\n"
+        "# T epoch serial prev_tick curr_tick alpha_q16 mode area pose_epoch pose_serial pose_time_ns\n"
+        "# G frame gpu_timestamp_span_ns (includes idle gaps, not GPU busy time)\n"
+        "# M frame missing_gpu_reason (1=pool_busy, 2=unavailable/no_start)\n";
+    dvr_trace = fopen(DVR_TRACE_PATH, "wb");
+    if (!dvr_trace) { perf_note("DVR_TRACE: cannot open guest trace"); return; }
+    setvbuf(dvr_trace, dvr_trace_buf, _IOFBF, sizeof dvr_trace_buf);
+    dvr_trace_bytes = fwrite(header, 1, sizeof header - 1, dvr_trace);
+    if (dvr_trace_bytes != sizeof header - 1) dvr_trace_close();
+}
+static void dvr_trace_write(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void dvr_trace_write(const char *fmt, ...) {
+    if (!dvr_trace) return;
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (n <= 0 || (size_t)n >= sizeof b) return;
+    if (dvr_trace_bytes + (size_t)n > DVR_TRACE_LIMIT) {
+        dvr_trace_close();
+        if (rename(DVR_TRACE_PATH, DVR_TRACE_PATH ".1") != 0) {
+            perf_note("DVR_TRACE: guest rotation failed; retaining current file"); return;
+        }
+        dvr_trace_open();
+    }
+    if (dvr_trace) {
+        if (fwrite(b, 1, (size_t)n, dvr_trace) != (size_t)n) {
+            perf_note("DVR_TRACE: guest write failed"); dvr_trace_close();
+        } else dvr_trace_bytes += (size_t)n;
+    }
+}
+static void dvr_trace_init(void) {
+    const char *e = getenv("ALBW_DVR_FRAME_TRACE");
+    if (!e || strcmp(e, "1")) return;
+    dvr_trace_open();
+    if (!dvr_trace) return;
+    g_perf.on = 1;
+    if (g_gl_es) { perf_note("DVR_TRACE: GL timestamp queries unavailable on GLES"); return; }
+    void (GLPCS *gen)(GLsizei, GLuint *) = (void *)SDL_GL_GetProcAddress("glGenQueries");
+    void (GLPCS *query_info)(GLenum, GLenum, GLint *) = (void *)SDL_GL_GetProcAddress("glGetQueryiv");
+    dvr_query_counter = (void *)SDL_GL_GetProcAddress("glQueryCounter");
+    dvr_query_ready = (void *)SDL_GL_GetProcAddress("glGetQueryObjectuiv");
+    dvr_query_result = (void *)SDL_GL_GetProcAddress("glGetQueryObjectui64v");
+    if (!gen || !query_info || !dvr_query_counter || !dvr_query_ready || !dvr_query_result) {
+        dvr_query_counter = NULL;
+        perf_note("DVR_TRACE: GL timestamp queries unavailable"); return;
+    }
+    GLint bits=0;
+    query_info(0x8e28 /* GL_TIMESTAMP */, 0x8864 /* GL_QUERY_COUNTER_BITS */, &bits);
+    if (bits < 32) { dvr_query_counter=NULL; perf_note("DVR_TRACE: GL timestamp counter unavailable"); return; }
+    for (int i = 0; i < DVR_GPU_SLOTS; ++i) {
+        gen(2, dvr_gpu[i].q);
+        if (!dvr_gpu[i].q[0] || !dvr_gpu[i].q[1]) { dvr_query_counter=NULL; return; }
+    }
+    perf_note("DVR_TRACE: buffered guest frames and asynchronous GPU timestamps enabled");
+}
+static void dvr_gpu_collect(void) {
+    if (!dvr_trace || !dvr_query_counter) return;
+    for (int i = 0; i < DVR_GPU_SLOTS; ++i) if (dvr_gpu[i].pending) {
+        GLuint ready = 0;
+        dvr_query_ready(dvr_gpu[i].q[1], 0x8867 /* GL_QUERY_RESULT_AVAILABLE */, &ready);
+        if (!ready) continue;
+        uint64_t a = 0, b = 0;
+        dvr_query_result(dvr_gpu[i].q[0], 0x8866 /* GL_QUERY_RESULT */, &a);
+        dvr_query_result(dvr_gpu[i].q[1], 0x8866, &b);
+        if(b >= a) dvr_trace_write("G\t%ld\t%llu\n", dvr_gpu[i].frame, (unsigned long long)(b-a));
+        else dvr_trace_write("M\t%ld\t3\n", dvr_gpu[i].frame); /* wrap/invalid timestamp */
+        dvr_gpu[i].pending = 0;
+    }
+}
+static void dvr_gpu_begin(void) {
+    if (!dvr_trace || !dvr_query_counter || dvr_gpu_active >= 0) return;
+    for (int i = 0; i < DVR_GPU_SLOTS; ++i) if (!dvr_gpu[i].pending) {
+        dvr_gpu_active = i;
+        dvr_query_counter(dvr_gpu[i].q[0], 0x8e28 /* GL_TIMESTAMP */);
+        return;
+    }
+}
+static void dvr_gpu_end(void) {
+    if (!dvr_trace) return;
+    if (dvr_gpu_active < 0) {
+        dvr_trace_write("M\t%ld\t%d\n", g_plat_frames, dvr_query_counter ? 1 : 2);
+        return;
+    }
+    int i = dvr_gpu_active;
+    dvr_query_counter(dvr_gpu[i].q[1], 0x8e28);
+    dvr_gpu[i].frame = g_plat_frames;
+    dvr_gpu[i].pending = 1;
+    dvr_gpu_active = -1;
+}
+void albw_perf_dvr_pair(unsigned epoch, unsigned serial, unsigned lo, unsigned hi,
+                        unsigned long long scene, unsigned flags, unsigned cameras, int ok) {
+    if (!dvr_trace || !PERF_MAIN()) return;
+    dvr_trace_write("P\t%ld\t%llu\t%u\t%u\t%llu\t%llu\t%u\t%u\t%d\n",
+        g_plat_frames, (unsigned long long)plat_ticks_ns(), epoch, serial,
+        ((unsigned long long)hi << 32) | lo, scene, flags, cameras, ok);
+}
+void albw_perf_dvr_simulation(unsigned tick,int area,unsigned long long input_qpc,
+                             unsigned long long complete_qpc,unsigned long long qpc_hz){
+    if(!dvr_trace||!PERF_MAIN())return;
+    dvr_trace_write("S\t%u\t%d\t%llu\t%llu\t%llu\n",tick,area,input_qpc,complete_qpc,qpc_hz);
+}
+void albw_perf_dvr_sample(unsigned epoch,unsigned serial,unsigned prev_tick,unsigned curr_tick,
+                         unsigned alpha_q16,char mode,int area,unsigned lo,unsigned hi){
+    if(!dvr_trace||!PERF_MAIN())return;
+    dvr_trace_write("T\t%u\t%u\t%u\t%u\t%u\t%c\t%d\t%u\t%u\t%llu\n",
+        epoch,serial,prev_tick,curr_tick,alpha_q16,mode,area,epoch,serial,((unsigned long long)hi<<32)|lo);
+}
+static void dvr_trace_frame(const PsFrame *f) {
+    if (!dvr_trace) return;
+    const double *c = f->cause_ms;
+    dvr_trace_write("F\t%ld\t%llu\t%d\t%d\t%u\t%llu\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f"
+        "\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f"
+        "\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f"
+        "\t%u\t%u\t%u\t%u\t%u\t%.3f\t%.3f\n",
+        f->frame, (unsigned long long)f->t_pres, f->area, f->area_prev, f->flags,
+        (unsigned long long)f->period_ns, f->frame_ms, f->busy_ms, f->wait_ms, f->render_ms, f->blocked_ms,
+        c[PC_EXEC], c[PC_SCANOUT], c[PC_COMPOSITE], c[PC_FRAME_END], c[PC_SHADER], c[PC_TEX_DECODE],
+        c[PC_TEX_UPLOAD], c[PC_TEXPACK_SYNC], c[PC_TEXPACK_DRAIN], c[PC_GAME], c[PC_GFX_WAIT], c[PC_WAIT_SYNC],
+        c[PC_SLEEP], c[PC_SCHED], c[PC_SWAP0], c[PC_ROMFS_MAIN], c[PC_SWAP], c[PC_PACE], c[PC_CORE_WAIT], c[PC_WAIT_OTHER],
+        f->tex_n, f->shader_c, f->shader_b, f->romfs_n, f->romfs_kb, f->romfs_ms, f->texpack_worker_ms);
+    dvr_gpu_collect();
+    if (dvr_trace && f->frame % 60 == 0 && fflush(dvr_trace) != 0) dvr_trace_close();
+}
+
 /* plat_init, the GL context current: settings (read once), the main thread, the clock origin */
 static void perf_init(void) {
     int bad = 0;
@@ -175,6 +332,7 @@ static void perf_init(void) {
     g_perf.t_init = plat_ticks_ns();
     const char *rnd = (const char *)glGetString(GL_RENDERER);
     g_perf.gpu_sw = rnd && (strstr(rnd, "llvmpipe") || strstr(rnd, "softpipe"));
+    dvr_trace_init();
     ps_frame_init(&g_pf);
     ps_window_reset(&g_pwin);
     memset(&g_ppol, 0, sizeof g_ppol);
@@ -195,6 +353,7 @@ static void perf_present_snap(void) {
     uint64_t t = plat_ticks_ns();
     perf_counters(&g_perf.c_snap);
     g_perf.area_snap = perf_area();
+    dvr_gpu_end();
     ps_self_add(&g_pself, plat_ticks_ns() - t);
 }
 /* immediately before the primary swap: only the stamp t_pres. Frame n's record is built after the swap returns
@@ -221,6 +380,7 @@ static void perf_present_end(uint64_t t) {
     PsFrame fr;
     ps_frame_present(&g_pf, g_perf.t_pres, &in, &fr);
     ps_frame_swapped(&g_pf, t);
+    dvr_trace_frame(&fr);
     char line[PS_LINE_MAX];
     if (fr.flags & PF_A) {   /* every area change, whatever the frame time: a suite windows the frames after it */
         ps_format_area_marker(PERF_FMT(line), &fr);
@@ -276,6 +436,7 @@ static void perf_frame_start(void) {
     ps_frame_core_waited(&g_pf, g_perf.core_t0 && t > g_perf.core_t0 ? t - g_perf.core_t0 : 0);
     g_perf.core_t0 = 0;
     ps_frame_start(&g_pf, t);
+    dvr_gpu_begin();
     albw_os_main_waits(g_perf.c_start.mw);
     albw_fs_romfs_stats(g_perf.c_start.rfs);
     ps_self_add(&g_pself, plat_ticks_ns() - t);
@@ -286,6 +447,8 @@ static void perf_ss_loaded(void) {
 }
 /* plat_shutdown (window close, quit, ALBW_ROUTE ...;quit, the update handoff, Reset game): the session */
 static void perf_shutdown(void) {
+    dvr_gpu_collect();
+    dvr_trace_close();
     if (!g_perf.summary || g_perf.done) return;
     g_perf.done = 1;
     PsStats st;

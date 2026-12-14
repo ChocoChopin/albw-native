@@ -89,6 +89,16 @@
 #include "../assets/bch.h"
 #include "field_areas.h"
 #include "../render/dvr_visibility.h"
+#include "dvr_visual_trace.h"
+#include "dvr_terrain_light.h"
+#include "dvr_terrain_draw_trace.h"
+
+/* Decompiler-derived shadow draw translation uses ghidra_types.h, so keep
+ * the stdlib/environment parser in the native runtime translation unit. */
+int albw_dvr_visual_trace_active(void){
+    extern long g_plat_frames;
+    return dvr_visual_trace_frame(g_plat_frames);
+}
 
 /* ------------------------------------------------------------------ game symbols */
 extern char data_00709DF8[];   /* scene manager (004EECD4): +0x18 s8 course, +0x1C scene, +0x48 s8 pending */
@@ -153,6 +163,7 @@ static uint32_t g_native_submit_owner[NT_SLOTS],g_native_previous_owner[NT_SLOTS
 static uint32_t g_resident_complete[NT_SLOTS];
 static int g_nt_coverage_probe;
 static int g_nt_light_course=-1,g_nt_light_id=-1;
+static DvrTerrainLight g_nt_submit_light={-1,-1,-1,0};
 
 static uint32_t g_low_models[256];
 static unsigned g_low_count;
@@ -725,6 +736,91 @@ static int nt_same_centre(char *m,const FieldArea *a){
     float x=RF(m,M_WORLD+0x0C,float),z=RF(m,M_WORLD+0x2C,float);
     return fabsf(x-a->x)<SAME_CENTRE&&fabsf(z-a->z)<SAME_CENTRE;
 }
+/* Read the actual table selected by 004CE804, rather than assuming the
+ * environment index proves its materials were rebound. */
+static void nt_visual_model(const char *phase,const char *name,char *m,int added,int rejected,int covered){
+    char *table=RP(m,0x20),*materials=table?RP(table,0):NULL;
+    int count=table?RF(table,4,int32_t):0;
+    uint32_t hash=2166136261u;
+    unsigned first=0,last=0;
+    if(materials&&count>0&&count<=4096){
+        for(int i=0;i<count;i++){
+            unsigned light=RF(materials+i*0x154,0x20,uint16_t);
+            if(!i)first=light;
+            last=light;
+            hash=(hash^light)*16777619u;
+        }
+    }else count=-1;
+    fprintf(stderr,"DVR_WORLD_VISUAL_MODEL: f=%ld phase=%s name=%s model=%08x owner=%08x enabled=%u flags=%08x passes=%02x base=%g alpha=%g env=%d tracked=%d table=%08x materials=%d light_first=%u light_last=%u light_hash=%08x added=%d rejected=%d covered=%d\n",
+        g_plat_frames,phase,name,GPTR_OF(m),RF(m,0x54,uint32_t),(unsigned)RF(m,0x30,uint8_t),RF(m,M_FLAGS,uint32_t),(unsigned)RF(m,0x168,uint8_t),
+        (double)RF(m,0x158,float),(double)RF(m,0x154,float),RF(m,0x15c,int32_t),g_nt_light_id,GPTR_OF(table),count,first,last,hash,added,rejected,covered);
+}
+/* Called under the existing render submission lock, immediately after
+ * 004D033C; sb+1870/74/78 is the exact queue used by 0012F880. All pointers
+ * are live only during this callback. Never call an eligibility vfunc again. */
+/* Only dereference committed game regions for the optional player probe.
+ * No fallback pointer cast: a missing mapping is an unknown observation. */
+static const uint8_t *nt_trace_guest(uint32_t va,size_t bytes){
+    extern int albw_mem_ss_region(int,uint8_t **,uint32_t *) __attribute__((weak));
+    if(!va||!albw_mem_ss_region)return NULL;
+    for(int i=0;i<2;i++){
+        uint8_t *base=NULL;uint32_t committed=0;
+        if(albw_mem_ss_region(i,&base,&committed)!=0||!base)continue;
+        uint64_t start=(uintptr_t)base;
+        if(va>=start&&(uint64_t)va-start<=committed&&bytes<=committed-((uint64_t)va-start))
+            return base+((uint64_t)va-start);
+    }
+    return NULL;
+}
+void albw_neighbour_trace_draw_submission(uint32_t model,const void *sb,int before,int pass,const DvrTerrainSubmitDecision *decision){
+    if(!dvr_visual_trace_frame(g_plat_frames)||!model||!sb||!decision)return;
+    char *m=GPTR_TO(char,model);
+    const char *name=nt_model_name(m);
+    extern char data_0070FB60[];
+    uint32_t player_data=0,player=0,handle=0,pair[2]={0};
+    memcpy(&player_data,data_0070FB60,4);
+    const uint8_t *root=nt_trace_guest(player_data,0x14);
+    if(root)memcpy(&player,root+0x10,4);
+    const uint8_t *actor=nt_trace_guest(player,0x2d0);
+    uint32_t owner=RF(m,0x54,uint32_t);
+    const uint8_t *owner_pair=nt_trace_guest(owner,sizeof pair);
+    if(actor)memcpy(&handle,actor+0x2cc,4);
+    if(owner_pair)memcpy(pair,owner_pair,sizeof pair);
+    int player_match=actor&&owner_pair&&dvr_terrain_player_owner(player,handle,pair[0],pair[1]);
+    if(player_match)fprintf(stderr,"DVR_WORLD_VISUAL_PLAYER: f=%ld data=%08x actor=%08x handle=%08x owner=%08x pair0=%08x pair1=%08x model=%08x name=%s native_ok=%d native_flags=%08x native_passes=%02x optical_flags=%08x optical_passes=%02x optical_rejected=%d added=%d resident=%d pass=%d\n",
+        g_plat_frames,player_data,player,handle,owner,pair[0],pair[1],model,name?name:"-",
+        decision->native_ok,decision->native_flags,decision->native_passes,decision->optical_flags,decision->optical_passes,
+        decision->optical_rejected,RF(sb,0x1870,int32_t)-before,decision->resident,pass);
+    if(!player_match&&(!name||strncmp(name,"fld_",4)))return;
+    int n=RF(m,0x5c,int32_t),s=RF(m,0x68,int32_t);
+    int after=RF(sb,0x1870,int32_t),cap=RF(sb,0x1874,int32_t);
+    const uint32_t *p=GPTR_TO(uint32_t,RF(m,0x64,uint32_t));
+    const uint32_t *secondary=GPTR_TO(uint32_t,RF(m,0x70,uint32_t));
+    const uint32_t *queue=GPTR_TO(uint32_t,RF(sb,0x1878,uint32_t));
+    DvrTerrainDrawTrace t;
+    if(!queue||before<0||after<before||after>cap||cap>4096||
+       !dvr_terrain_trace_classify(&t,p,n,secondary,s,queue+before,after-before)){
+        fprintf(stderr,"DVR_WORLD_VISUAL_QUEUE_INVALID: f=%ld model=%08x pass=%d before=%d after=%d cap=%d primary=%d secondary=%d\n",
+            g_plat_frames,model,pass,before,after,cap,n,s);
+        return;
+    }
+    fprintf(stderr,"DVR_WORLD_VISUAL_QUEUE: f=%ld name=%s model=%08x pass=%d before=%d after=%d cap=%d primary=%d secondary=%d primary_only=%d secondary_only=%d shared=%d unknown=%d duplicate=%d primary_missing=%d secondary_missing=%d saturated=%d\n",
+        g_plat_frames,name?name:"-",model,pass,before,after,cap,n,s,t.primary_only,t.secondary_only,t.shared,t.unknown,t.duplicate,t.primary_missing,t.secondary_missing,after==cap);
+    /* A bounded sample of individual elements retains original pointer and
+     * resource identity without interpreting the second list's role. */
+    if(!g_nt_coverage_probe)return;
+    for(int list=0;list<2;list++){
+        const uint32_t *a=list?secondary:p;int count=list?s:n;
+        for(int i=0;i<count;i++){
+            if(!a[i])continue;
+            const char *e=GPTR_TO(char,a[i]);
+            fprintf(stderr,"DVR_WORLD_VISUAL_ELEMENT: f=%ld model=%08x list=%d index=%d elem=%08x vtable=%08x owner=%08x resource=%08x eligible=%u forced=%u queued=%d\n",
+                g_plat_frames,model,list,i,a[i],RF(e,0,uint32_t),RF(e,0x8c,uint32_t),RF(e,0x90,uint32_t),
+                (unsigned)RF(e,0x9c,uint8_t),(unsigned)RF(e,0x9d,uint8_t),
+                dvr_terrain_trace_count(queue+before,after-before,a[i]));
+        }
+    }
+}
 static int game_has_terrain_at(const FieldArea *a) {
     extern uint32_t data_0070B960[];
     char *scene = GPTR_TO(char, data_0070B960[0]);
@@ -773,6 +869,7 @@ static void nt_refresh_ownership(void){
             if(!same||!nt_same_centre(m,fa))continue;
             int si=g_area_slot[a];
             if(si>=0&&g_slot[si].model==GPTR_OF(m))break;
+            if(dvr_visual_trace_frame(g_plat_frames))nt_visual_model("native_before_sync",fa->archive,m,-1,0,g_native_covered[a]);
             if(!low){
                 /* Ownership is now decided from the current draw submission,
                  * not a render-eligibility byte left over from the last frame. */
@@ -797,15 +894,16 @@ static void nt_refresh_ownership(void){
 /* Use the native environment binding routine (004CE804). It adds each
  * authored material's own light-set offset, rather than replacing the
  * authored diffuse/ambient/texture colours. No invented brightness gain. */
-static void nt_sync_light(NtSlot *slot){
-    if(g_full_course<0||g_nt_light_id<0||slot->area<0||!slot->model)return;
+static int nt_sync_light(NtSlot *slot){
+    if(g_full_course<0||g_nt_light_id<0||slot->area<0||!slot->model)return 0;
     char *m=GPTR_TO(char,slot->model);
     int old=RF(m,0x15c,int32_t);
-    if(old==g_nt_light_id)return;
-    if(env_int("ALBW_DVR_WORLD_LIGHT",1)==0)return;
+    if(old==g_nt_light_id)return 0;
+    if(env_int("ALBW_DVR_WORLD_LIGHT",1)==0)return 0;
     func_004CE804((int)slot->model,g_nt_light_id,0,0,0.f);
     fprintf(stderr,"DVR_WORLD_LIGHT_BIND: f=%ld area=%s old=%d new=%d\n",
             g_plat_frames,field_areas[slot->area].archive,old,RF(m,0x15c,int32_t));
+    return RF(m,0x15c,int32_t)==g_nt_light_id;
 }
 int albw_neighbour_skip_low(uint32_t model){
     if(g_full_course<0||!g_ownership_ready||!model)return 0;
@@ -859,9 +957,19 @@ int albw_neighbour_local_bounds(float box[6]){
 
 void albw_neighbour_begin_submission(const void *packet,int count,int cap){
     if(g_full_course<0)return;
+    char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
+    int course=sm?RF(sm,SM_COURSE,int8_t):-1;
+    int scene=sm?RF(sm,SM_SCENE,int32_t):-1;
+    g_nt_submit_light=dvr_terrain_light_begin(course==g_full_course?course:-1,scene);
     memset(g_native_submit_owner,0,sizeof g_native_submit_owner);
     memset(g_resident_complete,0,sizeof g_resident_complete);
     g_nt_coverage_probe=g_plat_frames%600==0;
+    if(dvr_visual_trace_frame(g_plat_frames)){
+        const float *p=albw_debug_player_pos();
+        fprintf(stderr,"DVR_WORLD_VISUAL_FRAME: f=%ld course=%d scene=%d pending=%d env=%d pos=%g,%g,%g count=%d cap=%d\n",
+            g_plat_frames,g_full_course,sm?RF(sm,SM_SCENE,int32_t):-1,sm?(int)RF(sm,SM_PENDING,int8_t):-1,g_nt_light_id,
+            p?(double)p[0]:0.,p?(double)p[1]:0.,p?(double)p[2]:0.,count,cap);
+    }
     /* Reuse the existing bounded sweep frame list. No per-mesh parsing
      * and no retained host env pointer in save-state statics. */
     const char *p=getenv("ALBW_DVR_SWEEP_DRAW_AT");
@@ -877,6 +985,11 @@ void albw_neighbour_begin_submission(const void *packet,int count,int cap){
 void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int optical_rejected){
     if(g_full_course<0||!model)return;
     sc_note(model,added,optical_rejected);
+    if(dvr_visual_trace_frame(g_plat_frames)){
+        char *m=GPTR_TO(char,model);
+        const char *name=nt_model_name(m);
+        if(name&&!strncmp(name,"fld_",4))nt_visual_model("native_submit",name,m,added,optical_rejected,-1);
+    }
     if(added<=0)return;
     char *m=GPTR_TO(char,model);
     uint32_t flags=RF(m,M_FLAGS,uint32_t);
@@ -884,12 +997,34 @@ void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int 
     int n0=RF(m,0x5c,int32_t),n1=RF(m,0x68,int32_t);
     /* 004D033C appends one element for each eligible entry in these two
      * arrays. Partial submission is not proof of full terrain coverage. */
-    if(n0<0||n1<0||n0>4096||n1>4096||added!=n0+n1)return;
+    int complete=dvr_terrain_coverage_complete(added,n0,n1);
     const char *name=nt_model_name(m);
     if(!name||strncmp(name,"fld_",4))return;
     for(int a=0;a<NT_SLOTS;a++){
         const FieldArea *fa=field_areas+a;
-        if(fa->course!=g_full_course||strcmp(name,fa->model)||!nt_same_centre(m,fa))continue;
+        if(fa->course!=g_full_course||strcmp(name,fa->model))continue;
+        int centre=nt_same_centre(m,fa);
+        /* Native transition code can rebind all resident materials AFTER
+         * the frame hook. At f3660 (Light11->10) all 37 became env12 even
+         * though the actual incoming terrain submitted env15. Nominate
+         * enabled native current-area submissions; never select a
+         * low-detail, resident, outgoing or rejected model. Unlike
+         * coverage, a partial visible mesh submission is sufficient
+         * evidence of its actual native room light environment. */
+        int accepted=dvr_terrain_light_observe(&g_nt_submit_light,fa->course,fa->scene,
+            RF(m,0x15c,int32_t),centre,RF(m,0x30,uint8_t),
+            (flags&M_FLAG_LISTDRAW)!=0,(flags&M_FLAG_HIDDEN)!=0,
+            RF(m,0x168,uint8_t),added,optical_rejected);
+        if(dvr_visual_trace_frame(g_plat_frames))
+            fprintf(stderr,"DVR_WORLD_LIGHT_SOURCE: f=%ld area=%s model=%08x current=%d centre=%d pos=%g,%g expected_pos=%g,%g added=%d expected=%d complete=%d enabled=%u env=%d accepted=%d\n",
+                g_plat_frames,fa->archive,model,g_nt_submit_light.scene,centre,
+                (double)RF(m,M_WORLD+0x0c,float),(double)RF(m,M_WORLD+0x2c,float),
+                (double)fa->x,(double)fa->z,added,n0>=0&&n0<=4096&&n1>=0&&n1<=4096?n0+n1:-1,
+                complete,(unsigned)RF(m,0x30,uint8_t),RF(m,0x15c,int32_t),accepted);
+        if(!centre)continue;
+        /* Retain the full original coverage/opacity rule unchanged.
+         * Light authority never suppresses a resident backing tile. */
+        if(!complete)break;
         /* 00582014 applies the room's transition fade to model+0x154,
          * even when every native mesh is submitted. A translucent native
          * tile is not complete pixel coverage: hiding its resident
@@ -916,6 +1051,22 @@ void albw_neighbour_note_native_submission(uint32_t model,int added){
 void albw_neighbour_finish_native_submission(void){
     if(g_full_course<0)return;
     sc_finish();
+    char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
+    int late=sm?dvr_terrain_light_resolve(&g_nt_submit_light,RF(sm,SM_COURSE,int8_t),
+                RF(sm,SM_SCENE,int32_t),RF(sm,SM_PENDING,int8_t)):-1;
+    int late_rebound=0;
+    if(dvr_visual_trace_frame(g_plat_frames))
+        fprintf(stderr,"DVR_WORLD_LIGHT_DECISION: f=%ld course=%d scene=%d pending=%d source_course=%d source_scene=%d candidate=%d conflict=%d resolved=%d tracked=%d\n",
+            g_plat_frames,sm?(int)RF(sm,SM_COURSE,int8_t):-1,sm?RF(sm,SM_SCENE,int32_t):-1,
+            sm?(int)RF(sm,SM_PENDING,int8_t):-1,g_nt_submit_light.course,g_nt_submit_light.scene,
+            g_nt_submit_light.environment,g_nt_submit_light.conflict,late,g_nt_light_id);
+    if(late>=0&&g_nt_submit_light.course==g_full_course){
+        if(late!=g_nt_light_id){
+            fprintf(stderr,"DVR_WORLD_LIGHT_SUBMISSION: f=%ld course=%d scene=%d native_environment=%d previous=%d\n",
+                    g_plat_frames,g_full_course,g_nt_submit_light.scene,late,g_nt_light_id);
+            g_nt_light_id=late;g_nt_light_course=g_full_course;
+        }
+    }else late=-1;
     for(int a=0;a<NT_SLOTS;a++){
         uint32_t owner=g_native_submit_owner[a];
         if(!owner)g_native_ready_frames[a]=0;
@@ -927,16 +1078,26 @@ void albw_neighbour_finish_native_submission(void){
     for(int i=0;i<NT_SLOTS;i++){
         NtSlot *slot=&g_slot[i];
         if(slot->area<0||!slot->model)continue;
+        /* The resident pass has not built any draw elements yet. Correct
+         * only our own model's material binding, using the native routine
+         * that preserves its authored per-material light offsets. */
+        if(late>=0&&field_areas[slot->area].course==g_full_course)
+            late_rebound+=nt_sync_light(slot);
         int covered=g_native_covered[slot->area];
         if(covered!=slot->hidden)
             fprintf(stderr,"DVR_WORLD_HANDOFF: f=%ld area=%s owner=%08x native=%d\n",
                 g_plat_frames,field_areas[slot->area].archive,
                 g_native_submit_owner[slot->area],covered);
         slot->hidden=covered;
+        if(dvr_visual_trace_frame(g_plat_frames))
+            nt_visual_model("resident_select",field_areas[slot->area].archive,GPTR_TO(char,slot->model),-1,0,covered);
         /* Never set the native hidden flag from a previous frame's decision.
          * The render-task selector below omits the current covered copy. */
         RF(GPTR_TO(char,slot->model),M_FLAGS,uint32_t)&=~(uint32_t)M_FLAG_HIDDEN;
     }
+    if(late_rebound)
+        fprintf(stderr,"DVR_WORLD_LIGHT_LATE: f=%ld course=%d scene=%d environment=%d rebound=%d\n",
+                g_plat_frames,g_full_course,g_nt_submit_light.scene,late,late_rebound);
 }
 
 void albw_neighbour_note_resident_submission(uint32_t model,int added){
@@ -956,6 +1117,7 @@ void albw_neighbour_note_resident_submission(uint32_t model,int added){
         int complete=added>0&&n0>=0&&n1>=0&&n0<=4096&&n1<=4096&&
             added==n0+n1&&RF(m,0x154,float)>=1.f;
         g_resident_complete[s->area]=complete?model:0;
+        if(dvr_visual_trace_frame(g_plat_frames))nt_visual_model("resident_submit",field_areas[s->area].archive,m,added,0,complete);
         if(g_nt_coverage_probe)
             fprintf(stderr,"DVR_WORLD_COVERAGE: f=%ld area=%s owner=%08x added=%d expected=%d passes=%02x flags=%08x complete=%d\n",
                 g_plat_frames,field_areas[s->area].archive,model,added,

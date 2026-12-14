@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include "dvr_camera_context.h"
 
 extern char data_0070FB60[], data_00706E20[];
 extern long g_plat_frames;
@@ -49,6 +50,17 @@ const float *albw_debug_player_pos(void) {
     if (!rp) return NULL;
     memcpy(&p, rp + 0x1C, 4);
     return (const float *)(const void *)dbg_guest_ptr(p, 12u);
+}
+
+/* Same validated guest-memory boundaries as the player position accessor.
+ * DAT_00351b9c is the follow-camera vtable word assigned by 00351964. */
+int albw_dvr_dialogue_camera(DvrDialogueCamera *out) {
+    extern char data_00708998[];
+    extern uint32_t DAT_00351b9c;
+    uint32_t player,manager;
+    memcpy(&player,data_0070FB60,4);
+    memcpy(&manager,data_00708998,4);
+    return dvr_camera_context(dbg_guest_ptr,player,manager,DAT_00351b9c,out);
 }
 
 int albw_debug_profile(const char *name) {

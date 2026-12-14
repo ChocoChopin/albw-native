@@ -21,6 +21,8 @@ extern char data_0070B960[];
 void func_0010C0B8(void *cs);
 int func_0010EEE0(void *cs);
 int func_001300D4(int mgr, uint32_t obj);
+void interp_model_register(uint32_t node,uint32_t owner);
+void interp_model_retire(uint32_t node);
 
 int func_004CF478(uint32_t self_w, int32_t state)
 {
@@ -34,11 +36,14 @@ int func_004CF478(uint32_t self_w, int32_t state)
     if (state != 0) {
         if (node == 0)
             W(self, 0x4C) = (uint32_t)func_001300D4((int)W(data_0070B960, 0), self_w);
-        else
+        else {
             FLD(P(node), 4, uint8_t) = 0;
+            interp_model_register(node,self_w);
+        }
     } else if (node != 0 && (0x3Eu & ~W(self, 0x164)) == 0) {
         FLD(P(node), 4, uint8_t) = 1;
     }
+    if (state == 0 && node) interp_model_retire(node);
     FLD(self, 0x30, uint8_t) = (uint8_t)state;
     return func_0010EEE0(cs);
 }

@@ -34,6 +34,7 @@
 float albw_ws_factor(void);   /* render.c: widescreen factor (1 = off) */
 float albw_view_zoom(void);   /* platform.c: zoom out (1 = off) */
 #include "../render/dvr_visibility.h"
+#include "../runtime/dvr_terrain_draw_trace.h"
 int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,void *optical);
 extern int albw_neighbour_draw_candidate(uint32_t,const void*) __attribute__((weak));
 extern void albw_neighbour_begin_submission(const void *,int,int) __attribute__((weak));
@@ -41,6 +42,7 @@ extern void albw_neighbour_note_native_submission(uint32_t,int) __attribute__((w
 extern void albw_neighbour_note_native_submission_optical(uint32_t,int,int) __attribute__((weak));
 extern void albw_neighbour_finish_native_submission(void) __attribute__((weak));
 extern void albw_neighbour_note_resident_submission(uint32_t,int) __attribute__((weak));
+extern void albw_neighbour_trace_draw_submission(uint32_t,const void *,int,int,const DvrTerrainSubmitDecision *) __attribute__((weak));
 extern void albw_neighbour_detached_prepare(const void *) __attribute__((weak));
 extern unsigned albw_neighbour_detached_count(void) __attribute__((weak));
 extern uint32_t albw_neighbour_detached_at(unsigned,const void *) __attribute__((weak));
@@ -120,6 +122,7 @@ static void push_along_z(char *sp, int m, int tmp_in, int tmp_out, float k)
 
 static void model_erase(char *sb, int32_t i)
 {
+    extern void interp_model_retire(uint32_t node);
     char *arr = sb + 0x5C;
     int32_t ip = i + 1;
     if (RF(arr, 0, int32_t) >= ip) {
@@ -127,6 +130,7 @@ static void model_erase(char *sb, int32_t i)
         do {
             uint32_t node = GPTR_TO(uint32_t, RF(arr, 8, uint32_t))[j];
             j++;
+            interp_model_retire(node);
             RF(GPTR_TO(char, node), 0, uint32_t) = RF(arr, 0xC, uint32_t); /* vldr/vstr: bit copy */
             RF(arr, 0xC, uint32_t) = node;
         } while (ip > j);
@@ -276,6 +280,8 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
             uint8_t ok = func_004CEF4C((int *)m, (int)RF(sb, 0x28CC, uint32_t));
             n_tot++; n_ok += ok != 0;
             int resident=albw_neighbour_draw_candidate?albw_neighbour_draw_candidate(GPTR_OF(m),packet):-1;
+            DvrTerrainSubmitDecision trace={.native_flags=RF(m,0x164,uint32_t),
+                .native_passes=RF(m,0x168,uint8_t),.native_ok=ok,.resident=resident};
             if(resident==0){
                 /* An invisible or duplicate STATIC terrain instance owns no
                  * gameplay state. Keep its native frame bookkeeping above,
@@ -319,9 +325,14 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
                 }else ++actor_ineligible;
             }
             int before=RF(sb,0x1870,int32_t);
+            trace.optical_flags=RF(m,0x164,uint32_t);
+            trace.optical_passes=RF(m,0x168,uint8_t);
+            trace.optical_rejected=optical_rejected;
             func_004D033C((int)GPTR_OF(m), mtx, pos, RF(sb, 0x2C1D, uint8_t) == 0 ? 1 : 0, 0.0f, 0.0f, 0.0f);
             dvr_actor_mesh_model=0;
             int added=RF(sb,0x1870,int32_t)-before;
+            if(full&&albw_neighbour_trace_draw_submission)
+                albw_neighbour_trace_draw_submission(GPTR_OF(m),sb,before,pass,&trace);
             if(resident>0&&added>0){resident_queued++;resident_elements+=(unsigned)added;}
             if(full&&pass==0){
                 if(albw_neighbour_note_native_submission_optical)

@@ -25,7 +25,7 @@ MAX_STATIC_RANGES = 248  # matches SS_MAX_STATIC_RANGES (SS_MAX_RANGES - 8) in n
 EXCLUDE = [
     r"/native/platform/", r"/native/render/", r"/native/audio/output\.o$", r"/native/audio/fx\.o$",
     r"/native/audio/mixer\.o$",
-    r"/native/runtime/(prof|crash|fatal|entry|lowmem|savestate|ss_ctx|ss_convert|pmem)\.o$",
+    r"/native/runtime/(prof|crash|fatal|entry|lowmem|savestate|ss_ctx|ss_convert|pmem|dvr_wall_registry)\.o$",
     r"/native/sdk/(os|gfx|fs|memory|snd|light)\.o$",
     r"/native/assets/",   # ROM readers (romfs table, fd): host side, used by runtime/neighbour_terrain.c
 ]

@@ -701,7 +701,7 @@ static GLint mk_glGetUniformLocation(GLuint p, const GLchar *name) {
     U(p);
     static const char *names[] = {"c", "b", "tev_src", "tev_cmb", "tev_const", "tev_buf", "tev_bufcol", "alpha_test",
                                   "texcfg", "tex0", "tex1", "tex2", "texcube0", "res_scale", "u_ws", "fog", "fog_color",
-                                  "fog_lut", "fl_cfg", "fl_in", "fl_scale", "fl_amb", "fl_l", "fl_lut", "scan_rot", "rot"};
+                                  "fog_lut", "fl_cfg", "fl_in", "fl_scale", "fl_amb", "fl_l", "fl_lut", "scan_rot", "rot", "dvr_temporal_offset"};
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
         if (!strcmp(name, names[i])) return (GLint)i + 1;
     return -1;
@@ -715,7 +715,14 @@ static void uni_set(GLint l, uint64_t v) {
     p->set[l] = 1;
 }
 static void mk_glUniform2f(GLint l, GLfloat a, GLfloat b) { uni_set(l, h_f(h_f(2, a), b)); }
-static void mk_glUniform3f(GLint l, GLfloat a, GLfloat b, GLfloat c) { uni_set(l, h_f(h_f(h_f(3, a), b), c)); }
+static void mk_glUniform3f(GLint l, GLfloat a, GLfloat b, GLfloat c) {
+    /* GL's initially zero temporal offset and an explicitly restored zero
+       are the same shader input. The symbolic rasterizer normalizes them. */
+    if(l==27 && a==0 && b==0 && c==0 && G.prog>=50000 && G.prog-50000<4096){
+        g_prog[G.prog-50000].u[l]=0;g_prog[G.prog-50000].set[l]=0;return;
+    }
+    uni_set(l, h_f(h_f(h_f(3, a), b), c));
+}
 static void mk_glUniform1i(GLint l, GLint a) { uni_set(l, h_mix(1, (uint32_t)a)); }
 static void mk_glUniform1f(GLint l, GLfloat a) { uni_set(l, h_f(11, a)); }
 static void mk_glUniform4fv(GLint l, GLsizei c, const GLfloat *v) { uni_set(l, h_bytes(4, v, (size_t)c * 16)); }
@@ -1987,8 +1994,81 @@ static void test_shared_buffer_clear(void) {
     render_frame_end();
 }
 
+/* Both outputs must retain their own versioned dependencies, even when
+   the same native colour/depth attachments are overwritten for eye 2. */
+static void test_stereo_pair_closure(void) {
+    static uint8_t right[TOP_W * TOP_H * 4];
+    render_display_register(right, sizeof right, TOP_W, TOP_H, RFMT_RGBA8);
+    interp_submission_begin(600);
+    render_fill(g_main, sizeof g_main, 0x101020FFu, 32);
+    render_fill(g_depth, sizeof g_depth, 0x00FFFFFFu, 32);
+    draw_quad((uintptr_t)g_main, (uintptr_t)g_depth, 1, 1);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, g_disp_top, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+    render_fill(g_main, sizeof g_main, 0x604020FFu, 32);
+    render_fill(g_depth, sizeof g_depth, 0x00FFFFFFu, 32);
+    draw_quad((uintptr_t)g_main, (uintptr_t)g_depth, 1, 1);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, right, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+    CHECK(interp_submission_seal_pair((uintptr_t)g_disp_top, (uintptr_t)right) == 1);
+    uint64_t l=tex_content(render_debug_display_tex((uintptr_t)g_disp_top,NULL));
+    uint64_t r=tex_content(render_debug_display_tex((uintptr_t)right,NULL));
+    CHECK(l != r);
+    unsigned tex[2]={0,0}; InterpFallback why;
+    CHECK(interp_replay_native_pair(tex,&why)==1 && why==INTERP_FB_NONE);
+    CHECK(tex[0] && tex[1] && tex[0]!=tex[1]);
+    CHECK(tex_content(tex[0])==l && tex_content(tex[1])==r);
+    render_frame_end();
+    interp_submission_begin(601);
+    render_fill(g_main, sizeof g_main, 0x101020FFu, 32);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, g_disp_top, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+    CHECK(interp_submission_seal_pair((uintptr_t)g_disp_top, (uintptr_t)right)==0);
+    CHECK(interp_replay_native_pair(tex,&why)==0 && why==INTERP_FB_NO_OUTPUT);
+    CHECK(tex[0]==0 && tex[1]==0);
+    render_frame_end();
+    render_display_unregister(right);
+}
+
 /* 9. a draw that tests depth but writes neither depth nor the shared depth's stencil only reads it: its
    colour target (g_aux2, never read by the output) is pruned, the shared depth is not versioned by it */
+static void test_temporal_pair(void) {
+    if(!g_h3d_on)return;
+    static uint8_t right[TOP_W*TOP_H*4];
+    render_display_register(right,sizeof right,TOP_W,TOP_H,RFMT_RGBA8);
+    interp_temporal_set_probe(700);
+    DvrTemporalTag tag={.owner=123,.mesh=456,.material=789,.kind=1,.frame=698,.xyz={1,2,3}};
+    DvrTemporalTag next=tag;next.frame++;next.xyz[0]=3;
+    float off[3]={0};
+    CHECK(dvr_temporal_delta(&tag,&next,.5f,off)&&off[0]==-1.f&&off[1]==0&&off[2]==0);
+    CHECK(dvr_temporal_delta(&tag,&next,1.f,off)&&off[0]==0);
+    next.owner++;CHECK(!dvr_temporal_delta(&tag,&next,.5f,off));next.owner--;
+    next.xyz[0]=100;CHECK(!dvr_temporal_delta(&tag,&next,.5f,off));next.xyz[0]=3;
+    ROp call={0};call.type=ROP_CALL;call.u.call.addr=g_h3d_blob;call.u.call.size=64;
+    uint32_t *cmd=(uint32_t *)(void *)(g_low+0x900);
+    for(unsigned frame=699;frame<=700;frame++){
+        DvrTemporalTag t=frame==699?tag:next;
+        interp_temporal_record_begin(&t);render_rec(cmd,&call);interp_temporal_record_end();
+        interp_submission_begin(frame);interp_temporal_capture_begin(t.frame,25);
+        for(unsigned eye=0;eye<2;eye++){
+            render_fill(g_main,sizeof g_main,eye?0x604020FFu:0x101020FFu,32);
+            render_fill(g_depth,sizeof g_depth,0x00FFFFFFu,32);
+            render_set_target((uintptr_t)g_main,RFMT_RGBA8,(uintptr_t)g_depth,RDEPTH_D24S8,TOP_W,TOP_H);
+            render_set_viewport(0,0,TOP_W,TOP_H);
+            render_set_program_variant(RPROG_H3D_DEFAULT,0);render_set_texconfig(0,0);
+            CHECK(render_exec_cmds(cmd,8)==1);
+            render_transfer(g_main,TOP_W,TOP_H,RFMT_RGBA8,eye?right:g_disp_top,TOP_W,TOP_H,RFMT_RGBA8,0,0);
+        }
+        CHECK(interp_submission_seal_pair((uintptr_t)g_disp_top,(uintptr_t)right));
+    }
+    unsigned tex[2];InterpFallback why;InterpTemporalReport report;
+    uint64_t l=tex_content(render_debug_display_tex((uintptr_t)g_disp_top,NULL));
+    uint64_t r=tex_content(render_debug_display_tex((uintptr_t)right,NULL));
+    CHECK(interp_replay_temporal_pair(.5f,tex,&report,&why));
+    CHECK(why==INTERP_FB_NONE&&report.moving==2&&report.matched==2&&report.max_offset==1.f);
+    CHECK(tex_content(tex[0])!=l&&tex_content(tex[1])!=r);
+    CHECK(interp_replay_native_pair(tex,&why));
+    CHECK(tex_content(tex[0])==l&&tex_content(tex[1])==r);
+    interp_temporal_set_probe(0);interp_reset();render_frame_end();render_display_unregister(right);
+}
+
 static void test_readonly_depth(void) {
     InterpFallback why;
     interp_submission_begin(61);
@@ -3945,6 +4025,8 @@ static int run_suite(void) {
     test_texture_retirement();
     test_resource_failures();
     test_shared_buffer_clear();
+    test_stereo_pair_closure();
+    test_temporal_pair();
     test_readonly_depth();
     test_self_feedback();
     test_cube_pair();

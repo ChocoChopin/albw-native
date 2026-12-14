@@ -4,6 +4,7 @@
  * (r2 = sl = sp+8 = local_1c0, the path SafeString), so the device read a string as an object.
  * Rest unchanged. Confidence: high. */
 #include "ghidra_types.h"
+#include "../runtime/dvr_wall_registry.h"
 
 extern int func_00100174();
 extern int func_0010983C(undefined4 param_1,undefined4 param_2);
@@ -234,6 +235,14 @@ LAB_001e20d0:
       func_0010EEE0(iVar8);
     }
     if (puVar3 != (undefined4 *)0x0) {
+      /* local_19c is the device actually selected for the successful load.
+       * Only the corresponding current mounted archive may attest member
+       * provenance. Do not infer the archive from a recognized BCH digest. */
+      if (local_1c4 >= 0 && local_1c4 < 7) {
+        uint32_t archive=*(uint32_t *)(param_1 + 0x1fd4 + 4*(int)local_1c4);
+        if (archive && (uintptr_t)local_19c==(uintptr_t)archive+0xe4)
+          dvr_wall_source_observe_member((uint32_t)(uintptr_t)puVar3,archive,(const char *)local_1bc);
+      }
       puVar11 = (uint *)puVar3[10];
       (**(code **)(*param_2 + 8))(param_2);
       uVar7 = 0;
