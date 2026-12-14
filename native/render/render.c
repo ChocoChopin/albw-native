@@ -2461,6 +2461,7 @@ static void surface_free(Surface *s) {
         invalidate_fbo();
     }
     if (s->tex) {
+        dvr_scene_resource_texture_changed(s->tex);
         rt_samp_forget(s->tex);
         invalidate_tex_id(s->tex);
         glDeleteTextures(1, &s->tex);
@@ -2814,6 +2815,7 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
            display's image again next time) */
         bool copied = s->fbo && t->fbo;
         if (copied) {
+            if (d) dvr_scene_resource_texture_changed(t->tex);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
             invalidate_fbo();
@@ -2886,6 +2888,7 @@ void render_block_copy(const void *src, void *dst, uint32_t size) {
         Display *d = display_at((uintptr_t)dst);
         Surface *t = d ? display_image(d, s->w, s->h, s->fmt) : surface_get((uintptr_t)dst, s->w, s->h, s->fmt, false);
         if (t && t != s && s->fbo && t->fbo) {   /* framebuffer 0 is the window's (surface_alloc failed) */
+            if (d) dvr_scene_resource_texture_changed(t->tex);
             if (interp_capturing()) {
                 InterpBlit b;
                 memset(&b, 0, sizeof b);
@@ -7180,9 +7183,10 @@ uint32_t render_scene_bottom_resource(uintptr_t bottom,uint64_t serial) {
     Display *d=display_at(bottom);
     uint32_t id=DVR_SCENE_NO_RESOURCE;
     if(d&&d->valid&&d->img&&d->img->tex){
-        /* Display transfers are mutable. No reuse across unknown display
-           versions: only a fresh independently owned copy is admissible. */
-        dvr_scene_resource_texture_changed(d->img->tex);
+        /* Both canonical display writers (transfer and block-copy) retire
+           the cached source version before their GL write. Between writes
+           this exact image can be shared by retained packets. Deletion and
+           resize retire the GL name before it can be recycled. */
         id=scene_texture(d->img->tex,GL_TEXTURE_2D,1,NULL);
     }
     unlock();return id;

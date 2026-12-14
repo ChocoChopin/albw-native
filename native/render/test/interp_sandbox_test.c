@@ -5422,9 +5422,10 @@ static int run_persist_suite(void) {
 
 /* Real renderer -> capture -> closure -> lease, with texture versions
  * copied through the mock GL interface, never the canonical name. */
+static uint8_t scene_fixture_panel[TOP_W*TOP_H*4];
 static int scene_fixture_capture(unsigned tick,int both) {
     DvrScenePacketInfo info={.tick=tick,.tick_input_qpc=100*tick-5,
-        .tick_complete_qpc=100*tick,.qpc_hz=6000,.area=1};
+        .tick_complete_qpc=100*tick,.qpc_hz=6000,.area=1,.panel_bottom=1};
     RTexUnit u=tex_unit(g_tex1,16,16);
     if(!dvr_scene_capture_begin(tick,tick,1))return 0;
     render_fill(g_main,sizeof g_main,0x101020FFu,32);
@@ -5435,7 +5436,17 @@ static int scene_fixture_capture(unsigned tick,int both) {
         draw_units_into(g_main,&u,NULL);
         render_transfer(g_main,TOP_W,TOP_H,RFMT_RGBA8,g_disp_bot,TOP_W,TOP_H,RFMT_RGBA8,0,0);
     }
-    return dvr_scene_capture_seal((uintptr_t)g_disp_top,(uintptr_t)g_disp_bot,0,&info);
+    return dvr_scene_capture_seal((uintptr_t)g_disp_top,(uintptr_t)g_disp_bot,
+        (uintptr_t)scene_fixture_panel,&info);
+}
+static GLuint scene_fixture_panel_texture(const DvrScenePacket *p,uint64_t *version) {
+    DvrScenePacketView v={0};
+    const DvrScenePacketInfo *i=dvr_scene_packet_info(p);
+    if(!i||!dvr_scene_packet_view(p,&v)||i->bottom_resource>=v.resource_count)return 0;
+    const DvrSceneResource *r=&v.resources[i->bottom_resource];
+    if(r->type!=DVR_SCENE_RESOURCE_TEXTURE)return 0;
+    *version=r->version;
+    return r->texture.gl_name;
 }
 static uint32_t scene_fixture_texture(const DvrScenePacket *p,uint64_t *version) {
     DvrScenePacketView v={0};
@@ -5468,6 +5479,9 @@ static int run_scene_suite(void) {
     CHECK(render_ready());
     render_display_register(g_disp_top,sizeof g_disp_top,TOP_W,TOP_H,RFMT_RGBA8);
     render_display_register(g_disp_bot,sizeof g_disp_bot,TOP_W,TOP_H,RFMT_RGBA8);
+    render_display_register(scene_fixture_panel,sizeof scene_fixture_panel,TOP_W,TOP_H,RFMT_RGBA8);
+    render_fill(g_main,sizeof g_main,0x123456FFu,32);
+    CHECK(render_transfer(g_main,TOP_W,TOP_H,RFMT_RGBA8,scene_fixture_panel,TOP_W,TOP_H,RFMT_RGBA8,0,0));
     for(size_t i=0;i<sizeof g_tex1;i++)g_tex1[i]=(uint8_t)(i*7);
     /* Upload before capture so texture name/content equality is inspectable. */
     plain_draw_unit0(g_tex1,16,16);
@@ -5482,17 +5496,26 @@ static int run_scene_suite(void) {
     GLuint at=scene_fixture_texture(a.current,&av);
     CHECK(at&&at!=canonical&&tex_content(at)==tex_content(canonical));
     uint64_t original=tex_content(at);
+    uint64_t apv=0,bpv=0,cpv=0;
+    GLuint ap=scene_fixture_panel_texture(a.current,&apv);
+    CHECK(ap&&apv);
+    uint64_t panel_original=tex_content(ap);
     CHECK(scene_fixture_capture(2,1));
     if(!dvr_scene_try_acquire(&b)){CHECK(0);return 1;}
     CHECK(b.previous==a.current&&scene_fixture_texture(b.current,&bv)==at&&bv==av);
+    CHECK(scene_fixture_panel_texture(b.current,&bpv)==ap&&bpv==apv);
     DvrSceneSample sample={0};
     CHECK(dvr_scene_sample(&b,250,&sample)&&sample.mode==DVR_SCENE_HELD_WORLD&&sample.current_tick==2&&sample.sample_qpc==200);
     dvr_scene_release(&b);
+    render_fill(g_main,sizeof g_main,0x654321FFu,32);
+    CHECK(render_transfer(g_main,TOP_W,TOP_H,RFMT_RGBA8,scene_fixture_panel,TOP_W,TOP_H,RFMT_RGBA8,0,0));
     g_tex1[5]^=0xA7;render_mem_written(g_tex1,sizeof g_tex1);
     CHECK(scene_fixture_capture(3,1));
     if(!dvr_scene_try_acquire(&c)){CHECK(0);return 1;}
     GLuint ct=scene_fixture_texture(c.current,&cv);
     CHECK(ct&&ct!=at&&cv!=av&&tex_content(at)==original&&tex_content(ct)!=original);
+    GLuint cp=scene_fixture_panel_texture(c.current,&cpv);
+    CHECK(cp&&cp!=ap&&cpv!=apv&&tex_content(ap)==panel_original&&tex_content(cp)!=panel_original);
     dvr_scene_release(&c);
     CHECK(!scene_fixture_capture(4,0));
     CHECK(dvr_scene_try_acquire(&b)&&dvr_scene_packet_info(b.current)->tick==3);
@@ -5503,9 +5526,19 @@ static int run_scene_suite(void) {
     dvr_scene_release(&a);
     CHECK(scene_fixture_capture(5,1));
     CHECK(dvr_scene_try_acquire(&b)&&!b.previous&&dvr_scene_packet_info(b.current)->tick==5);
+    uint64_t bp5v=0,cp6v=0;
+    GLuint bp5=scene_fixture_panel_texture(b.current,&bp5v);
+    uint64_t panel5=tex_content(bp5);
+    render_fill(g_main,sizeof g_main,0xABCDEF80u,32);
+    render_block_copy(g_main,scene_fixture_panel,sizeof scene_fixture_panel);
+    CHECK(scene_fixture_capture(6,1));
+    CHECK(dvr_scene_try_acquire(&c));
+    GLuint cp6=scene_fixture_panel_texture(c.current,&cp6v);
+    CHECK(cp6&&cp6!=bp5&&cp6v!=bp5v&&tex_content(bp5)==panel5&&tex_content(cp6)!=panel5);
+    dvr_scene_release(&c);
     dvr_scene_release(&b);
     if(g_failures){fprintf(stderr,"retained scene producer (%zu-bit): %d FAILED\n",sizeof(void*)*8,g_failures);return 1;}
-    printf("retained scene producer (%zu-bit): canonical capture, stereo closure, lease rotation, texture version reuse/mutation, failed seal and epoch cut PASS\n",sizeof(void*)*8);
+    printf("retained scene producer (%zu-bit): canonical capture, stereo closure, lease rotation, texture and held panel versions (transfer/block copy), failed seal and epoch cut PASS\n",sizeof(void*)*8);
     return 0;
 }
 
