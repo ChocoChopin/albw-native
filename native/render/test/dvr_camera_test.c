@@ -233,6 +233,14 @@ static void test_world_scale(void){
     }
 }
 int main(void){
+    check(!dvr_camera_trace_requested(dvr_camera_trace_mode(NULL),0),"unset physical trace off");
+    check(dvr_camera_trace_requested(dvr_camera_trace_mode(NULL),1),"unset forced visual receipts preserved");
+    check(!dvr_camera_trace_requested(dvr_camera_trace_mode("0"),0),"explicit zero physical trace off");
+    check(!dvr_camera_trace_requested(dvr_camera_trace_mode("0"),1),"explicit zero forced trace off");
+    check(dvr_camera_trace_requested(dvr_camera_trace_mode("1"),0),"explicit one physical trace on");
+    check(dvr_camera_trace_requested(dvr_camera_trace_mode("1"),1),"explicit one forced trace on");
+    check(dvr_camera_trace_requested(dvr_camera_trace_mode(""),0),"legacy nonzero string setting preserved");
+    check(dvr_camera_trace_requested(dvr_camera_trace_mode("00"),1),"only exact zero opts out");
     test_pivot();test_dialogue();test_context();test_world_scale();
     printf("DVR camera: %u checks passed (default identity, player-height pivot, stereo, dialogue and native stack)\n",checks);
     return 0;

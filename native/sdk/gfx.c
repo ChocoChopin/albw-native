@@ -1978,11 +1978,11 @@ static float dvr_camera_effective_pitch(const float base[12],float user){
 static void dvr_camera_trace(const float base[12],const float stage[12],float scale,
                              float pan_x,float pan_y,float distance,float user,float applied,int force){
     extern long g_plat_frames;
-    static int enabled=-1,last_dialogue=-1;
+    static int mode=-2,last_dialogue=-1;
     static long frame=-1;
     static unsigned lines;
-    if(enabled<0){const char *e=getenv("ALBW_DVR_CAMERA_TRACE");enabled=e&&strcmp(e,"0");}
-    if((!enabled&&!force)||frame==g_plat_frames||lines>=4096)return;
+    if(mode==-2)mode=dvr_camera_trace_mode(getenv("ALBW_DVR_CAMERA_TRACE"));
+    if(!dvr_camera_trace_requested(mode,force)||frame==g_plat_frames||lines>=4096)return;
     frame=g_plat_frames;
     if(!force && !g_dvr_dialogue_active && last_dialogue==g_dvr_dialogue_active &&
        g_plat_frames%120!=0)return;

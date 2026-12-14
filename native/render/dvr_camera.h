@@ -5,6 +5,16 @@
 #include "dvr_adapt.h"
 #include "dvr_projection.h"
 #include <stdint.h>
+#include <string.h>
+
+/* Unset keeps the offline sweep's diagnostic default. An explicit zero
+ * disables even forced receipts, without changing optical placement. */
+static inline int dvr_camera_trace_mode(const char *env){
+    return !env ? -1 : strcmp(env,"0") != 0;
+}
+static inline int dvr_camera_trace_requested(int mode,int force){
+    return mode==1 || (mode==-1 && force);
+}
 
 typedef struct {
     uint32_t controller, follow_id, active_id;
