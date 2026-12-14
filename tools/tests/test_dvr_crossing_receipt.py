@@ -59,6 +59,9 @@ class CrossingReceipt(unittest.TestCase):
         self.assertEqual([r["frame"] for r in result["edge_samples"]],[4790,4791])
         self.assertEqual([r["frame"] for r in result["observed_stalls"]],[4790])
         self.assertIn("crossing_profile_edge_mismatch",analyze(frames,samples,capture=4800,edges=[(4790,0,17,0,25)])["failures"])
+        partial=[samples[0],samples[1].replace("samples=3","samples=2"),*samples[2:4]]
+        self.assertIn("crossing_profile_coverage_incomplete",analyze(frames,partial,capture=4800,edges=edges)["failures"])
+        self.assertIn("crossing_profile_edge_mismatch",analyze(frames,samples,capture=4800,edges=edges+[edges[0]])["failures"])
 
     def test_real_edges_required(self):
         for name in CASES:

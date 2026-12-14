@@ -53,7 +53,17 @@ VISUAL_CASE = os.environ.get("DVR_SWEEP_VISUAL_CASE", "")
 CROSSING_CASE = os.environ.get("DVR_SWEEP_CROSSING_CASE", "")
 CROSSING_VISUAL = os.environ.get("DVR_SWEEP_CROSSING_VISUAL", "") == "1"
 BREAKWALL_MODE = os.environ.get("DVR_SWEEP_BREAKWALL_MODE", "")
+ACCEPTED_BASELINE = os.environ.get("DVR_SWEEP_ACCEPTED_BASELINE", "")
+ACCEPTED_RECEIPT = "1797215110110501600"
+ACCEPTED_GAME = {
+    "ALBW.exe": "307671b2f7d98fb721e86a094357a89966a69665812f8044912550a30823ec93",
+    "albw": "1083e264073a521d62833ed190f24f9526816593d319b3d1c691d54176ceb14f",
+    "albw.ssmap": "9471c8d053f78d0a1bff15a8f01abe1cef8b6615182fa59fb3bdaedf4e09ad64",
+    "SDL3.dll": "3b5ca86bd54fbad150599ba353619ebdc8ebd8a7671d7d6991c9544f1fcc16e2",
+}
 ROOMVIS_CAPACITY = os.environ.get("DVR_SWEEP_ROOMVIS_CAPACITY", "")
+if ACCEPTED_BASELINE and (ACCEPTED_BASELINE!=ACCEPTED_RECEIPT or CROSSING_CASE!="castle-transition" or CROSSING_VISUAL or BREAKWALL_MODE or os.environ.get("DVR_SWEEP_ACCEPTANCE")!="1" or os.environ.get("DVR_SWEEP_CROSSING_GUEST")!=ACCEPTED_GAME["albw"]):
+    raise SystemExit("Accepted baseline requires the exact isolated castle fixture and accepted receipt")
 if BREAKWALL_MODE not in ("", "0", "1") or (BREAKWALL_MODE and (CROSSING_CASE!="crash-north" or CROSSING_VISUAL)):
     raise SystemExit("Breakwall mode requires the fixed crash-north isolated route")
 if ROOMVIS_CAPACITY not in ("", "512"):
@@ -164,6 +174,20 @@ def stage_package():
     assert set(rows)=={"ALBW.exe","albw","albw.ssmap","SDL3.dll"}
     for n,h in rows.items(): assert digest(STAGE/n)==h,n
     return rows
+
+
+def accepted_package(source):
+    # A deliberately narrow, read-only snapshot of the one accepted package.
+    # Do not execute from the owner's install, copy any owner logs/profile,
+    # or replace the current staged candidate.
+    provenance=source/"build-provenance.json"
+    manifest=source/"installed-sha256.json"
+    p=json.loads(provenance.read_text(encoding="utf-8"))
+    m=json.loads(manifest.read_text(encoding="utf-8"))
+    if (p.get("receipt")!=ACCEPTED_RECEIPT or p.get("state")!="compiled" or
+            p.get("package")!=m or any(m.get(n)!=h or digest(source/n)!=h for n,h in ACCEPTED_GAME.items())):
+        raise RuntimeError("Accepted baseline installed provenance or game bytes differ")
+    return {"provenance":digest(provenance),"manifest":digest(manifest)}
 
 def fixture(case_dir, source):
     # Complete independent archive. No game process ever opens the live data directory.
@@ -584,6 +608,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if res["failures"]:res["status"]="fail"
     if CROSSING_CASE:
         res["crossing_case"]=CROSSING_CASE
+        if ACCEPTED_BASELINE:res["accepted_baseline_receipt"]=ACCEPTED_RECEIPT
         res["crossing_route"]=env["ALBW_ROUTE"]
         if BREAKWALL_MODE:
             res["breakwall_mode"]=BREAKWALL_MODE
@@ -858,7 +883,7 @@ def report(inventory):
     for p in pairs:print(p["scene"],p["point"],p["view"],p["story"] or "", "same actors",p["same_actors"],"same images",p["same_images"],"both smoke",p["both_smoke_pass"])
     return summary
 
-def main():
+def run_main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rom",type=Path,default=ROM)
     ap.add_argument("--fixture-source",type=Path,default=ROOT/"native-resident-acceptance-data" if BENCHMARK or PLAYER_CAMERA or VISUAL_CASE else PROFILE)
@@ -965,5 +990,30 @@ def main():
 
     if not BENCHMARK_PROFILE and not PLAYER_CAMERA and not VISUAL_CASE:report(inventory)
     return 0 if all(r["status"]=="smoke_pass" for r in results) else 1
+
+def main():
+    global STAGE
+    if not ACCEPTED_BASELINE:
+        return run_main()
+    source=ROOT/"native-vr-active"
+    identity=accepted_package(source)
+    scratch=WORK/"scratch";scratch.mkdir(parents=True,exist_ok=True)
+    original_stage=STAGE
+    with tempfile.TemporaryDirectory(prefix="accepted-baseline-",dir=scratch) as name:
+        copy=Path(name)
+        for n,h in ACCEPTED_GAME.items():
+            shutil.copy2(source/n,copy/n)
+            if digest(copy/n)!=h:raise RuntimeError("Accepted baseline copy differs: "+n)
+        (copy/"SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n,h in ACCEPTED_GAME.items()),encoding="ascii")
+        if accepted_package(source)!=identity:raise RuntimeError("Accepted baseline source changed during copy")
+        STAGE=copy
+        try:
+            rc=run_main()
+            if stage_package()!=ACCEPTED_GAME:raise RuntimeError("Accepted baseline copy changed during fixture")
+            return rc
+        finally:
+            STAGE=original_stage
+            if accepted_package(source)!=identity:raise RuntimeError("Accepted baseline source changed during fixture")
+
 
 if __name__=="__main__":sys.exit(main())

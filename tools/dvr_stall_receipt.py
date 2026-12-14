@@ -51,11 +51,11 @@ def analyze(frame_lines, sample_lines, area=16, capture=5700, edges=None):
         # unchanged-area frame is not evidence about a requested crossing.
         eligible=[]
         for f,c,prev,nc,sc in edges:
-            if c!=0 or nc!=0 or f>=capture or f not in frames or frames[f][:2]!=(sc,prev) or frames[f][2]&1:
+            if c!=0 or nc!=0 or f>=capture or f in eligible or f not in frames or frames[f][:2]!=(sc,prev) or frames[f][2]&1:
                 errors.append("crossing_profile_edge_mismatch")
             else:eligible.append(f)
     covered=[f for f in eligible if f-1 in by_frame]
-    if not eligible or not covered or not by_frame or max(by_frame)<capture-60:
+    if not eligible or not covered or not by_frame or max(by_frame)<capture-60 or (edges is not None and (len(eligible)!=len(edges) or len(covered)!=len(eligible))):
         errors.append("crossing_profile_coverage_incomplete")
     stalls=[]; edge_samples=[]
     for f in sorted(eligible):
