@@ -1575,6 +1575,112 @@ static void test_native_resource_collision(void) {
     if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
 }
 
+/* A native owner is not the consumer dictionary key. Two owners can emit
+ * the same descriptor with different immutable bytes; A/B/A must publish
+ * all three generations. Direct uploads and a fresh candidate also reset
+ * the witness for the relevant key. */
+static void test_native_definition_alias(void) {
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid==0) {
+        int failures=g_failures;
+        DvrCmdLimits limits={256,32768,256,1u<<20};
+        DvrCmdResourceBinding b={.kind=DVR_CMD_RES_VERTEX,.source=0x5000,.bytes=12,
+            .u.buffer={.layout=0x6000,.element_count=1,.stride=12}};
+        float a[3]={1,0,0},v[3]={2,0,0},direct[3]={3,0,0};
+        CHECK(dvr_native_test_begin(limits,1));
+        CHECK(dvr_native_cache_upload(&b,a,0x1000,7,1)!=a);
+        CHECK(dvr_native_cache_upload(&b,v,0x2000,8,1)!=v);
+        for(unsigned i=0;i<2;i++)dvr_native_select_resource(&b,0x1000,7);
+        for(unsigned i=0;i<2;i++)dvr_native_select_resource(&b,0x2000,8);
+        for(unsigned i=0;i<2;i++)dvr_native_select_resource(&b,0x1000,7);
+        DvrNativeUpload u=dvr_native_upload(&b,direct);CHECK(u.ref.generation);
+        dvr_native_upload_done(&u);
+        for(unsigned i=0;i<2;i++)dvr_native_select_resource(&b,0x1000,7);
+        a[0]=4;
+        CHECK(dvr_native_cache_upload(&b,a,0x1000,7,1)!=a);
+        for(unsigned i=0;i<2;i++)dvr_native_select_resource(&b,0x1000,7);
+        DvrCmdPresent p={0};dvr_native_present(&p,1100);
+        DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease old=DVR_CMD_LEASE_INIT;
+        if(!dvr_cmd_acquire_candidate(j,&old))_exit(1);
+        static const float expected[]={1,2,1,3,1,4};
+        uint64_t gen[6]={0};unsigned n=0;
+        for(uint32_t i=0;i<old.current->event_count;i++) {
+            const DvrCmdEvent *e=&old.current->events[i];if(e->location.kind!=DVR_CMD_RESOURCE)continue;
+            const DvrCmdVersion *q=dvr_cmd_event_version(j,e);CHECK(q&&n<6);
+            if(q&&n<6){CHECK(((const float *)q->data)[0]==expected[n]);gen[n]=q->generation;}
+            ++n;
+        }
+        CHECK(n==6&&gen[0]&&gen[0]==gen[2]&&gen[0]==gen[4]&&gen[0]!=gen[1]&&gen[0]!=gen[3]&&gen[0]!=gen[5]);
+        CHECK(dvr_native_test_begin(limits,2));
+        for(unsigned i=0;i<3;i++)dvr_native_select_resource(&b,0x1000,7);
+        dvr_native_present(&p,2100);
+        DvrCmdLease now=DVR_CMD_LEASE_INIT;if(!dvr_cmd_acquire_candidate(j,&now))_exit(1);
+        n=0;
+        for(uint32_t i=0;i<now.current->event_count;i++) {
+            const DvrCmdEvent *e=&now.current->events[i];if(e->location.kind!=DVR_CMD_RESOURCE)continue;
+            const DvrCmdVersion *q=dvr_cmd_event_version(j,e);CHECK(q&&q->generation==gen[5]);++n;
+        }
+        CHECK(n==1);dvr_cmd_release(j,&now);
+        /* A changed descriptor is not interchangeable even at the same
+         * consumer lookup key. Emit it, and retain the old leased bytes. */
+        CHECK(dvr_native_test_begin(limits,3));
+        dvr_native_select_resource(&b,0x1000,7);
+        DvrCmdResourceBinding bigger=b;bigger.bytes=24;bigger.u.buffer.element_count=2;
+        float span[6]={5,0,0,6,0,0};
+        CHECK(dvr_native_cache_upload(&bigger,span,0x1000,7,1)!=span);
+        dvr_native_select_resource(&bigger,0x1000,7);dvr_native_select_resource(&bigger,0x1000,7);
+        dvr_native_present(&p,3100);
+        if(!dvr_cmd_acquire_candidate(j,&now))_exit(1);
+        n=0;
+        for(uint32_t i=0;i<now.current->event_count;i++) {
+            const DvrCmdEvent *e=&now.current->events[i];if(e->location.kind!=DVR_CMD_RESOURCE)continue;
+            DvrCmdResourceBinding got;memcpy(&got,now.current->bytes+e->offset,sizeof got);
+            const DvrCmdVersion *q=dvr_cmd_event_version(j,e);CHECK(q&&got.bytes==(n?24:12));++n;
+        }
+        CHECK(n==2);dvr_cmd_release(j,&now);
+        dvr_native_discontinuity();CHECK(dvr_native_test_begin(limits,4));
+        dvr_native_select_resource(&bigger,0x1000,7); /* pre-cut owner is gone */
+        CHECK(dvr_native_cache_upload(&bigger,span,0x1000,7,1)!=span);
+        dvr_native_select_resource(&bigger,0x1000,7);dvr_native_present(&p,4100);
+        if(!dvr_cmd_acquire_candidate(j,&now))_exit(1);
+        n=0;unsigned miss=0;
+        for(uint32_t i=0;i<now.current->event_count;i++) {
+            const DvrCmdEvent *e=&now.current->events[i];
+            if(e->location.kind==DVR_CMD_RESOURCE)++n;
+            if(e->location.kind==DVR_CMD_OBSERVATION){DvrCmdObservation o;memcpy(&o,now.current->bytes+e->offset,sizeof o);if(o.kind==DVR_CMD_OBS_MISSING&&o.u.missing.binding.kind==DVR_CMD_RES_VERTEX)++miss;}
+        }
+        CHECK(n==1&&miss==1&&!dvr_cmd_can_apply(now.current,NULL));
+        dvr_cmd_release(j,&now);
+        /* The definition append itself rejects an unpositioned invocation.
+         * Its attempted witness must not suppress the next candidate's
+         * definition, even though the actual immutable upload survives. */
+        CHECK(dvr_native_test_begin(limits,5));
+        DvrCmdSource *s=dvr_native_source();uint32_t raw[2]={0,0};
+        dvr_cmd_source_raw(s,0x9000,raw,sizeof raw);
+        DvrCmdSourceStats before=dvr_native_test_stats();
+        dvr_native_select_resource(&bigger,0x1000,7);
+        CHECK(dvr_native_test_stats().rejected==before.rejected+1);
+        DvrCmdStats rejected=dvr_cmd_stats(j);
+        dvr_native_present(&p,5100);
+        CHECK(dvr_cmd_stats(j).candidates==rejected.candidates);
+        CHECK(dvr_native_test_begin(limits,6));
+        dvr_native_select_resource(&bigger,0x1000,7);dvr_native_select_resource(&bigger,0x1000,7);
+        dvr_native_present(&p,6100);
+        if(!dvr_cmd_acquire_candidate(j,&now))_exit(1);
+        n=0;
+        for(uint32_t i=0;i<now.current->event_count;i++) {
+            const DvrCmdEvent *e=&now.current->events[i];if(e->location.kind!=DVR_CMD_RESOURCE)continue;
+            const DvrCmdVersion *q=dvr_cmd_event_version(j,e);CHECK(q&&q->size==sizeof span&&!memcmp(q->data,span,sizeof span));++n;
+        }
+        CHECK(now.current->tick.tick==6&&n==1&&!dvr_cmd_can_apply(now.current,NULL));
+        for(uint32_t i=0,k=0;i<old.current->event_count;i++)if(old.current->events[i].location.kind==DVR_CMD_RESOURCE){const DvrCmdVersion *q=dvr_cmd_event_version(j,&old.current->events[i]);CHECK(q&&k<6);if(q&&k<6)CHECK(((const float *)q->data)[0]==expected[k]);++k;}
+        dvr_cmd_release(j,&now);dvr_cmd_release(j,&old);dvr_native_test_stop();
+        if(g_failures==failures)printf("native definition reuse: exact A/B/A alias replacement, direct upload, descriptor change, rejected append, new candidate, cut and immutable lease PASS\n");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
 /* Exercise the production executor's actual marker/return/decoded upload
  * hooks, not a synthetic replacement dispatcher. The test-only closure
  * switch permits inspection of ownership, not an assertion of a full
@@ -1654,17 +1760,24 @@ static void test_native_command_observer(void) {
         CHECK(old_texture&&actual_tex&&!memcmp(g_tex[actual_tex].px,old_texture->data,old_texture->size));
         memcpy(raw,root,sizeof root);
         CHECK(dvr_native_test_begin(limits,2));
-        CHECK(render_exec_cmds(raw,16)==3 && g_draws==before+2);
+        for(unsigned i=0;i<8;i++)CHECK(render_exec_cmds(raw,16)==3 && g_draws==before+2+i);
         CHECK(dvr_native_test_finish(2100,1));
         DvrCmdLease pair=DVR_CMD_LEASE_INIT;
         if(!dvr_cmd_acquire(j,&pair))_exit(1);
         CHECK(pair.previous==l.current);
-        unsigned matched=0;
+        unsigned matched=0,layouts2=0,vertices2=0,indices2=0;uint64_t last_draw=0;
         for(uint32_t i=0;i<pair.current->event_count;i++) {
             const DvrCmdEvent *e=&pair.current->events[i]; const DvrCmdVersion *v=dvr_cmd_event_version(j,e);
             if(v&&(v->generation==blob_generation||v->generation==index_generation||v->generation==vertex_generation||v->generation==texture_generation))++matched;
+            if(e->location.kind==DVR_CMD_RESOURCE){
+                DvrCmdResourceBinding b;memcpy(&b,pair.current->bytes+e->offset,sizeof b);
+                if(b.kind==DVR_CMD_RES_H3D_LAYOUT)++layouts2;
+                if(b.kind==DVR_CMD_RES_VERTEX)++vertices2;
+                if(b.kind==DVR_CMD_RES_INDEX){CHECK(e->location.at.kind==DVR_CMD_CURSOR_DECODED&&e->location.at.offset==1&&e->location.occurrence>last_draw);last_draw=e->location.occurrence;++indices2;}
+            }
         }
-        CHECK(matched==4);
+        CHECK(matched==18&&layouts2==1&&vertices2==1&&indices2==8);
+        printf("native selected geometry: 8 actual draws, layout/index/vertex events 1/8/1 vs 8/8/8; every exact draw cursor preserved\n");
         CHECK(dvr_cmd_stats(j).version_bytes_copied==first.version_bytes_copied);
         dvr_cmd_release(j,&pair); dvr_cmd_release(j,&l);
         /* Re-registration of the exact same address changes blob identity.
@@ -5506,6 +5619,7 @@ static int run_suite(void) {
     test_native_command_observer();
     test_native_command_registry();
     test_native_resource_collision();
+    test_native_definition_alias();
     test_native_surface_outcomes();
     test_native_missing_generation();
     test_native_fractional_post_clear();

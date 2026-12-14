@@ -20,6 +20,12 @@ static uint32_t blob_slots;
 typedef struct { uintptr_t owner; uint32_t name; DvrCmdResourceBinding binding; DvrCmdRef ref; uint64_t emitted_tick; uint16_t emitted_levels; } ResourceCache;
 static ResourceCache *resources;
 static uint32_t resource_slots;
+/* The consumer replaces exact descriptor generations, independently of the
+ * native cache owner. This is a witness of emitted definitions in this one
+ * candidate, not a second resource ownership cache. A collision merely
+ * forgets an optimization; it cannot suppress a required definition. */
+typedef struct { DvrCmdResourceBinding binding; DvrCmdRef ref; uint64_t epoch; } DefinitionCache;
+static DefinitionCache *definitions;
 static uint64_t resource_uploads, resource_reuse, resource_misses, unproven;
 static uint64_t resource_miss_kind[DVR_CMD_RES_LIGHT_LUT+1], resource_copy_failures;
 static uint64_t startup_uploads,startup_bytes,startup_cuts;
@@ -67,8 +73,9 @@ static int start(DvrCmdLimits limits) {
     resource_slots=blob_slots;
     if(resource_slots>=4)resource_slots&=~3u;
     resources=calloc(resource_slots,sizeof *resources);
-    if (!blobs || !resources) {
-        free(blobs); free(resources); blobs=NULL; resources=NULL;
+    definitions=calloc(resource_slots,sizeof *definitions);
+    if (!blobs || !resources || !definitions) {
+        free(blobs); free(resources); free(definitions); blobs=NULL; resources=NULL; definitions=NULL;
         dvr_cmd_source_destroy(source); source=NULL; return 0;
     }
     owner=pthread_self();
@@ -319,6 +326,37 @@ void dvr_native_blob_leave(void) {
     if(s)dvr_cmd_source_leave(s);
     dvr_native_profile_end(p);
 }
+static int same_buffer(const DvrCmdResourceBinding *a,const DvrCmdResourceBinding *b);
+static int reusable_definition(const DvrCmdResourceBinding *b) {
+    return b->kind==DVR_CMD_RES_H3D_LAYOUT || b->kind==DVR_CMD_RES_VERTEX;
+}
+static int same_definition_key(const DvrCmdResourceBinding *a,const DvrCmdResourceBinding *b) {
+    return a->kind==b->kind && a->source==b->source &&
+        (b->kind!=DVR_CMD_RES_VERTEX || (a->u.buffer.layout==b->u.buffer.layout && a->u.buffer.buffer==b->u.buffer.buffer));
+}
+static void emit_resource(DvrCmdSource *s,const DvrCmdResourceBinding *b,DvrCmdRef ref,int reuse) {
+    /* Index selection is intentionally excluded: relative PICA indices can
+     * select a relocated address, and the consumer needs the exact draw
+     * cursor even when the immutable bytes have already been defined. */
+    if (reusable_definition(b)) {
+        uint64_t h=b->source*UINT64_C(0x9e3779b185ebca87)+b->kind;
+        if(b->kind==DVR_CMD_RES_VERTEX)h^=b->u.buffer.layout*UINT64_C(0xc2b2ae3d27d4eb4f)+b->u.buffer.buffer;
+        h^=h>>33; h*=UINT64_C(0xff51afd7ed558ccd); h^=h>>33;
+        uint32_t ways=resource_slots<4?resource_slots:4;
+        DefinitionCache *set=&definitions[(h%(resource_slots/ways))*ways],*d=NULL,*empty=NULL;
+        for(uint32_t i=0;i<ways;i++) {
+            if(set[i].epoch!=author_epoch) { if(!empty)empty=&set[i]; continue; }
+            if(same_definition_key(&set[i].binding,b)) { d=&set[i]; break; }
+        }
+        if(!d)d=empty?empty:&set[(h>>32)%ways];
+        if(reuse && d->epoch==author_epoch && d->ref.generation==ref.generation && d->ref.slot==ref.slot &&
+           same_buffer(&d->binding,b)) return;
+        /* An unsuccessful source append poisons the entire candidate. No
+         * later usable candidate can inherit this witness (new epoch). */
+        dvr_cmd_source_resource(s,b,b->source,ref);
+        *d=(DefinitionCache){.binding=*b,.ref=ref,.epoch=author_epoch};
+    } else dvr_cmd_source_resource(s,b,b->source,ref);
+}
 static DvrNativeUpload upload(const DvrCmdResourceBinding *b,const void *bytes) {
     DvrNativeUpload u={.bytes=bytes};
     DvrCmdSource *s=dvr_native_source(); if (!s) return u;
@@ -327,7 +365,7 @@ static DvrNativeUpload upload(const DvrCmdResourceBinding *b,const void *bytes) 
     u.ref=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,b->source,bytes,(size_t)b->bytes);
     const DvrCmdVersion *v=dvr_cmd_version_owned(j,u.ref);
     if (!v) { dvr_cmd_source_reject(s); return u; }
-    dvr_cmd_source_resource(s,b,b->source,u.ref);
+    emit_resource(s,b,u.ref,0);
     u.bytes=v->data;
     return u;
 }
@@ -431,7 +469,7 @@ static void select_resource(const DvrCmdResourceBinding *b,uintptr_t owner_id,ui
     uint16_t levels=b->kind==DVR_CMD_RES_TEXTURE_LEVEL?
         ((uint16_t)b->u.texture.uploaded_levels<<8)|b->u.texture.selected_levels:0;
     if (!persistent_definition || c->emitted_tick!=tick || c->emitted_levels!=levels) {
-        dvr_cmd_source_resource(s,b,b->source,c->ref);
+        emit_resource(s,b,c->ref,1);
         c->emitted_tick=tick;
         c->emitted_levels=levels;
     }
@@ -484,6 +522,7 @@ void dvr_native_test_stop(void) {
     if(!dvr_cmd_source_destroy(source))abort();
     free(blobs); blobs=NULL; blob_slots=0;
     free(resources); resources=NULL; resource_slots=0;
+    free(definitions); definitions=NULL;
     source=NULL; active=0; attempted=0; depth=0;
     __atomic_store_n(&dvr_native_observer_enabled,0,__ATOMIC_RELEASE);
     __atomic_store_n(&dvr_native_resource_enabled,0,__ATOMIC_RELEASE);
