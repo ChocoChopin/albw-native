@@ -11,6 +11,10 @@ typedef struct {
     uint32_t owner, mesh, material, kind;
     long frame;
     float xyz[3];
+    uint64_t lifetime;
+    uint32_t proof;
+    /* A native marker was observed, not necessarily every raw overwrite. */
+    uint32_t command_proven;
 } DvrTemporalTag;
 
 static inline int dvr_temporal_same(const DvrTemporalTag *a,const DvrTemporalTag *b) {

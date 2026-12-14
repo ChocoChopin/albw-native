@@ -15,6 +15,7 @@
 #include "dvr_replay_range.h"
 #include "dvr_temporal_index.h"
 #include "dvr_replay_compare.h"
+#include "dvr_model_lifetime.h"
 
 #include <SDL3/SDL.h>
 #include <pthread.h>
@@ -185,6 +186,8 @@ typedef struct {
     uint64_t t_begin;
     uint64_t capture_ns,closure_ns,upload_ns,raw_bytes_omitted;
     uint64_t range_requests,range_hits,range_reused,range_copied;
+    uint64_t capture_epoch;
+    uint32_t observers;
     uint64_t last_replay_fence;   /* fence point after the last replay of this frame (0 none) */
 } Frame;
 
@@ -192,6 +195,7 @@ static Frame g_fr[3];
 /* One table belongs only to the currently building capture. Retained
    frames reference their own byte arenas; nothing here survives rotation. */
 static DvrReplayRangeCache g_capture_ranges;
+static uint64_t g_capture_epoch;
 static DvrTemporalIndex g_temporal_index;
 static int g_curr = -1, g_prev = -1, g_build = -1;
 static int g_cap_on;        /* a submission is open (g_build) */
@@ -213,6 +217,30 @@ static TemporalMark *g_temporal_marks;
 static unsigned g_temporal_mark_count;
 static int g_temporal_overflow,g_temporal_armed;
 static float (*g_temporal_offsets)[3];
+static DvrModelLifetime g_model_lifetime;
+static pthread_mutex_t g_model_lifetime_mx=PTHREAD_MUTEX_INITIALIZER;
+
+void interp_model_register(uint32_t node,uint32_t owner) {
+    pthread_mutex_lock(&g_model_lifetime_mx);
+    dvr_model_lifetime_register(&g_model_lifetime,node,owner);
+    pthread_mutex_unlock(&g_model_lifetime_mx);
+}
+void interp_model_retire(uint32_t node) {
+    pthread_mutex_lock(&g_model_lifetime_mx);
+    dvr_model_lifetime_retire(&g_model_lifetime,node);
+    pthread_mutex_unlock(&g_model_lifetime_mx);
+}
+uint64_t interp_model_lifetime(uint32_t node,uint32_t owner) {
+    pthread_mutex_lock(&g_model_lifetime_mx);
+    uint64_t gen=dvr_model_lifetime_lookup(&g_model_lifetime,node,owner);
+    pthread_mutex_unlock(&g_model_lifetime_mx);
+    return gen;
+}
+void interp_model_reset(void) {
+    pthread_mutex_lock(&g_model_lifetime_mx);
+    dvr_model_lifetime_reset(&g_model_lifetime);
+    pthread_mutex_unlock(&g_model_lifetime_mx);
+}
 
 void interp_temporal_set_probe(int pair) {
     /* A single opt-in diagnostic per process; storage is never freed
@@ -285,8 +313,8 @@ int interp_temporal_capturing(void) {
 DvrTemporalTag interp_temporal_marker_enter(uintptr_t address,uint32_t token) {
     DvrTemporalTag saved=g_temporal_exec;
     TemporalMark *m=temporal_marker(address,0);
+    g_temporal_exec=(DvrTemporalTag){0};
     if(m) {
-        g_temporal_exec=(DvrTemporalTag){0};
         if(m->token==token && m->tag.frame==g_fr[g_build].temporal_frame)
             g_temporal_exec=m->tag;
     }
@@ -343,6 +371,18 @@ static bool ip_tref_has(const Frame *f, uint32_t tex) {
 }
 
 static Frame *ip_building(void) { return g_cap_on && g_build >= 0 ? &g_fr[g_build] : NULL; }
+uint64_t interp_cap_arena_stamp(size_t *bytes) {
+    Frame *f=ip_building();
+    if(bytes)*bytes=f&&!f->failed?f->alen:0;
+    return f&&!f->failed?f->capture_epoch:0;
+}
+void interp_temporal_observer(unsigned kind,uintptr_t src,uintptr_t dst,size_t bytes) {
+    Frame *f=ip_building();
+    if(!f||f->temporal_frame<0)return;
+    if(f->observers<256)fprintf(stderr,"DVR_TEMPORAL_OBSERVER: pair=%u node=%u kind=%u src=%llx dst=%llx bytes=%llu\n",
+        f->submission_id,f->nnode,kind,(unsigned long long)src,(unsigned long long)dst,(unsigned long long)bytes);
+    if(f->observers<UINT32_MAX)f->observers++;
+}
 
 /* ================================================================== fence timeline + retirement queue
  *
@@ -828,6 +868,8 @@ __attribute__((noinline)) void interp_submission_begin(uint32_t submission_id) {
     Frame *f = &g_fr[b];
     ip_frame_clear(f);
     dvr_replay_range_reset(&g_capture_ranges);
+    f->capture_epoch=g_capture_epoch==UINT64_MAX?0:++g_capture_epoch;
+    f->observers=0;
     f->state = FR_BUILDING;
     f->submission_id = submission_id;
     f->cfg_gen = interp_cfg_gen();
@@ -925,6 +967,28 @@ static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, u
         ip_closure(f, top_display, right_display);
     }
     uint64_t t_upload=ip_now_ns();f->closure_ns=t_upload-t0;
+    if(f->temporal_frame>=0){
+        /* Exact versioned dependencies; conservative unknown external
+           consumers remain unknown, even if the output closure prunes a node. */
+        int complete=f->eligible&&f->nsurf<=128&&f->nnode<=2048&&f->observers<=256;
+        fprintf(stderr,"DVR_TEMPORAL_DEP: pair=%u frame=%ld area=%d surfaces=%u nodes=%u left=%d right=%d observers=%u complete=%d external_unknown=1\n",
+            f->submission_id,f->temporal_frame,f->temporal_area,f->nsurf,f->nnode,f->out_node,f->right_out_node,f->observers,complete);
+        if(complete){
+            for(unsigned i=0;i<f->nsurf;i++){
+                const Surf *s=&f->surf[i];
+                fprintf(stderr,"DVR_TEMPORAL_SURF: pair=%u id=%u addr=%llx ver=%u size=%d/%d/%d fmt=%d scale=%d depth=%u display=%u seed=%u\n",
+                    f->submission_id,i,(unsigned long long)s->d.addr,s->ver,s->d.w,s->d.h,s->d.ph,s->d.fmt,s->d.scale,s->d.depth,s->d.display,s->need0);
+            }
+            for(unsigned i=0;i<f->nnode;i++){
+                const Node *n=&f->node[i];
+                fprintf(stderr,"DVR_TEMPORAL_NODE: pair=%u id=%u type=%u keep=%u eyes=%u writes=",f->submission_id,i,n->type,n->keep,n->eye_mask);
+                for(unsigned k=0;k<n->nw;k++)fprintf(stderr,"%s%d:%u:%u",k?",":"",n->w[k].surf,n->w[k].ver,n->w[k].load);
+                fputs(" reads=",stderr);
+                for(unsigned k=0;k<n->nr;k++)fprintf(stderr,"%s%d:%u",k?",":"",n->r[k].surf,n->r[k].ver);
+                fputc('\n',stderr);
+            }
+        }
+    }
     /* the staged vertices / indices into the frame's own buffers: a failed upload (allocation, GL error)
        leaves nothing to replay from */
     if (f->eligible && (!render_replay_upload(0, f->vst, f->vlen, &f->vbo, &f->vbo_cap) ||
@@ -1321,16 +1385,23 @@ static int ip_temporal_geometry(const Frame *a,const InterpDraw *x,const Frame *
     return equal;
 }
 
-/* Only a draw feeding the final world attachment of exactly one eye is
- * eligible for the sparse motion proof. Shared RTT/depth dependency nodes
- * and secondary passes stay at the current endpoint. Match the actual
- * source/target surfaces, not the draw order or local graph indices. */
+/* Output association and dependency ownership are different. A shared
+ * source's partial post-transfer clear conservatively retains versions
+ * from the first eye for the second. For the offline motion probe only,
+ * associate direct world draws by the actual ordered transfer that
+ * consumes that source and by membership in its version closure. Keep
+ * the full eye_mask for strict admission (shared attachment hazards). */
 static int ip_temporal_eye(const Frame *f,const Node *n,const InterpDraw *d){
-    if(n->eye_mask!=1&&n->eye_mask!=2)return 0;
-    int32_t transfer=n->eye_mask==1?f->out_node:f->right_out_node;
-    if(transfer<0||d->surf_c<0)return 0;
+    int32_t ordinal=(int32_t)(n-f->node);
+    if(f->out_node<0||f->right_out_node<0||ordinal<0||d->surf_c<0)return 0;
+    int first=f->out_node<f->right_out_node?1:2;
+    int32_t first_transfer=first==1?f->out_node:f->right_out_node;
+    int32_t last_transfer=first==1?f->right_out_node:f->out_node;
+    int eye=ordinal<first_transfer?first:3-first;
+    int32_t transfer=eye==first?first_transfer:last_transfer;
+    if(ordinal>=transfer||!(n->eye_mask&eye))return 0;
     InterpBlit bl;memcpy(&bl,f->arena+f->node[transfer].rec,sizeof bl);
-    return d->surf_c==bl.src?n->eye_mask:0;
+    return d->surf_c==bl.src?eye:0;
 }
 static int ip_temporal_pass(const Frame *a,const Node *nx,const InterpDraw *x,
                            const Frame *b,const Node *ny,const InterpDraw *y){
@@ -1340,6 +1411,20 @@ static int ip_temporal_pass(const Frame *a,const Node *nx,const InterpDraw *x,
     if((x->surf_d<0)!=(y->surf_d<0))return 0;
     if(x->surf_d>=0&&a->surf[x->surf_d].d.addr!=b->surf[y->surf_d].d.addr)return 0;
     return 1;
+}
+
+static int ip_temporal_rigid(const Frame *p,const Node *pn,const InterpDraw *y,
+                            const Frame *c,const Node *cn,const InterpDraw *x,
+                            unsigned eye,float alpha,float out[3]) {
+    if(!eye||pn->eye_mask!=eye||cn->eye_mask!=eye)return 0;
+    /* Native primary attachment identity, not a local arena ID. */
+    uint64_t color=c->surf[x->surf_c].d.addr;
+    uint64_t depth=x->surf_d>=0?c->surf[x->surf_d].d.addr:0;
+    if(!color||color>UINT32_MAX||depth>UINT32_MAX)return 0;
+    if(ip_gens_check(p)||ip_gens_check(c))return 0;
+    return render_temporal_rigid_admit(y,p->arena,x,c->arena,
+        (color<<32)|depth,eye-1,p->submission_id,c->submission_id,c->temporal_area,
+        c->cfg_gen,c->inval_gen,alpha,out);
 }
 
 int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport *report,InterpFallback *why) {
@@ -1375,7 +1460,7 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
         int eye=ip_temporal_eye(c,&c->node[i],&x);
         if(!eye||x.kind!=INTERP_DRAW_EXT||x.instance_count||x.shadow_receiver||
            render_replay_program_id(&x,c->arena)!=RPROG_H3D_DEFAULT){r.rejected++;continue;}
-        DvrTemporalTag match={0};int ambiguous=0;
+        DvrTemporalTag match={0};int ambiguous=0;unsigned matches=0;uint32_t match_node=0;
         uint32_t handle=0,j=0;
         if(dvr_temporal_index_find(&g_temporal_index,&x.temporal,&handle)<0){free(offset);if(why)*why=INTERP_FB_OVERFLOW;return 0;}
         while(dvr_temporal_index_next(&g_temporal_index,&handle,&j)>0) {
@@ -1384,13 +1469,23 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
             if(!dvr_temporal_same(&x.temporal,&y.temporal)||!ip_temporal_pass(c,&c->node[i],&x,p,&p->node[j],&y)||
                !ip_temporal_geometry(c,&x,p,&y,&r))continue;
             if(match.owner && memcmp(match.xyz,y.temporal.xyz,sizeof match.xyz)){ambiguous=1;break;}
-            match=y.temporal;
+            match=y.temporal;match_node=j;matches++;
         }
         if(!match.owner){r.unmatched++;continue;}
         if(ambiguous||!dvr_temporal_delta(&match,&x.temporal,alpha,offset[i])){r.rejected++;continue;}
         r.matched++;
         float mag=sqrtf(offset[i][0]*offset[i][0]+offset[i][1]*offset[i][1]+offset[i][2]*offset[i][2]);
         if(mag>0.f){r.moving++;r.moving_eye[eye-1]++;}
+        InterpDraw y;memcpy(&y,p->arena+p->node[match_node].rec,sizeof y);
+        float strict_offset[3];
+        if(matches==1 && ip_temporal_rigid(p,&p->node[match_node],&y,c,&c->node[i],&x,eye,alpha,strict_offset)) {
+            r.rigid_ok++;
+            if(mag>0.f)r.rigid_moving++;
+        }else r.rigid_rejected++;
+        if(mag>0.f&&(c->node[i].eye_mask!=eye||p->node[match_node].eye_mask!=eye))r.shared_moving++;
+        /* Raw marker overwrite/copy coverage is not established by the
+           registration or shader proof. Count separately; no live admission. */
+        if(!x.temporal.command_proven||!y.temporal.command_proven)r.unproven_command++;
         if(mag>r.max_offset)r.max_offset=mag;
     }
     r.match_ns=ip_now_ns()-start;

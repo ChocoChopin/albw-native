@@ -33,6 +33,7 @@
  */
 #define _GNU_SOURCE
 #include "fraglight.h"
+#include "dvr_lut_row_memo.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -493,13 +494,22 @@ static void fl_snap_logical(FLSnap *s) {
    version) into the building frame's arena - exactly the bytes upload_rows gives the canonical texture */
 __attribute__((noinline)) void fraglight_snapshot(void *out) {
     FLSnap s;
+    static DvrLutRowMemo memo;
     fl_snap_logical(&s);
     pthread_mutex_lock(&g_mx);
-    for (int i = 0; i < 24; i++) {
+    size_t bytes=0;
+    uint64_t epoch=interp_cap_arena_stamp(&bytes);
+    if(!dvr_lut_row_memo_get(&memo,epoch,g_lut_ver_next,g_nlut,s.bound,bytes,s.row_off)){
+      for (int i = 0; i < 24; i++) {
         uint32_t h = S.bound[i];
         if (!h || h > g_nlut || h > g_capver) continue;   /* a zero row */
-        s.row_off[i] = interp_cap_keyed(FL_ROW_KEY(g_lut_ver[h - 1]), g_lut[h - 1].e, sizeof g_lut[h - 1].e);
+        uint64_t version=g_lut_ver[h-1];
+        if(version>=(UINT64_C(1)<<56)){interp_cap_fail(INTERP_FB_OVERFLOW);continue;}
+        s.row_off[i] = interp_cap_keyed(FL_ROW_KEY(version), g_lut[h - 1].e, sizeof g_lut[h - 1].e);
         if (!s.row_off[i]) interp_cap_fail(INTERP_FB_OVERFLOW);   /* never a silently zeroed row */
+      }
+      epoch=interp_cap_arena_stamp(&bytes);
+      if(g_nlut<=g_capver)dvr_lut_row_memo_put(&memo,epoch,g_lut_ver_next,g_nlut,s.bound,s.row_off,bytes);
     }
     pthread_mutex_unlock(&g_mx);
     memcpy(out, &s, sizeof s);

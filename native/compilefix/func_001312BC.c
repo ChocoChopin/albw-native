@@ -120,6 +120,7 @@ static void push_along_z(char *sp, int m, int tmp_in, int tmp_out, float k)
 
 static void model_erase(char *sb, int32_t i)
 {
+    extern void interp_model_retire(uint32_t node);
     char *arr = sb + 0x5C;
     int32_t ip = i + 1;
     if (RF(arr, 0, int32_t) >= ip) {
@@ -127,6 +128,7 @@ static void model_erase(char *sb, int32_t i)
         do {
             uint32_t node = GPTR_TO(uint32_t, RF(arr, 8, uint32_t))[j];
             j++;
+            interp_model_retire(node);
             RF(GPTR_TO(char, node), 0, uint32_t) = RF(arr, 0xC, uint32_t); /* vldr/vstr: bit copy */
             RF(arr, 0xC, uint32_t) = node;
         } while (ip > j);

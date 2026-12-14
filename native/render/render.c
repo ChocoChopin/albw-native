@@ -61,6 +61,14 @@ __attribute__((weak)) void albw_perf_dvr_pair(unsigned epoch, unsigned serial, u
     unsigned long long scene, unsigned flags, unsigned cameras, int ok) {
     (void)epoch; (void)serial; (void)lo; (void)hi; (void)scene; (void)flags; (void)cameras; (void)ok;
 }
+__attribute__((weak)) void albw_perf_dvr_simulation(unsigned tick,int area,unsigned long long input_qpc,
+                             unsigned long long complete_qpc,unsigned long long qpc_hz){
+    (void)tick;(void)area;(void)input_qpc;(void)complete_qpc;(void)qpc_hz;
+}
+__attribute__((weak)) void albw_perf_dvr_sample(unsigned epoch,unsigned serial,unsigned prev_tick,unsigned curr_tick,
+                         unsigned alpha_q16,char mode,int area,unsigned lo,unsigned hi){
+    (void)epoch;(void)serial;(void)prev_tick;(void)curr_tick;(void)alpha_q16;(void)mode;(void)area;(void)lo;(void)hi;
+}
 
 /* ================================================================== GL functions beyond gl.h */
 
@@ -6298,6 +6306,7 @@ void render_ss_loaded(void) {
     g_spec_state_gen++;
     g_spec_cache_gen++;
     /* lock-free: game memory replaced - retained frames are stale (render/ is not in save states) */
+    interp_model_reset();
     interp_notify_inval();
     interp_notify_cfg_change();
 }
@@ -6372,6 +6381,29 @@ int render_replay_program_id(const InterpDraw *d, const uint8_t *arena) {
     RRState st;
     memcpy(&st, arena + d->blk[INTERP_BLK_STATE], sizeof st);
     return st.prog_id;
+}
+#include "dvr_rigid_admission.h"
+int render_temporal_rigid_admit(const InterpDraw *p,const uint8_t *pa,
+                               const InterpDraw *c,const uint8_t *ca,
+                               uint64_t pass,unsigned eye,uint32_t prev,uint32_t curr,
+                               int32_t area,uint32_t cfg,uint32_t inval,float alpha,float out[3]) {
+    if(!p->blk[INTERP_BLK_STATE]||!c->blk[INTERP_BLK_STATE]||
+       !p->blk[INTERP_BLK_VSF]||!c->blk[INTERP_BLK_VSF])return 0;
+    RRState ps,cs;RRVsf pv,cv;
+    memcpy(&ps,pa+p->blk[INTERP_BLK_STATE],sizeof ps);
+    memcpy(&cs,ca+c->blk[INTERP_BLK_STATE],sizeof cs);
+    if(memcmp(&ps,&cs,sizeof ps))return 0;
+    memcpy(&pv,pa+p->blk[INTERP_BLK_VSF],sizeof pv);
+    memcpy(&cv,ca+c->blk[INTERP_BLK_VSF],sizeof cv);
+    DvrRigidEndpoint pe={.tag=p->temporal,.lifetime=p->temporal.lifetime,.pass=pass,
+        .submesh=p->index_generation,.submission=prev,.cfg_gen=cfg,.inval_gen=inval,
+        .area=area,.eye=eye,.proof=p->temporal.proof,.sealed=1,.eligible=1,
+        .prog_id=ps.prog_id,.variant=ps.prog_variant,.vsb=pv.vsb,.vsf=pv.vsf,.vsf_count=RENDER_VS_FLOATS*4};
+    DvrRigidEndpoint ce={.tag=c->temporal,.lifetime=c->temporal.lifetime,.pass=pass,
+        .submesh=c->index_generation,.submission=curr,.cfg_gen=cfg,.inval_gen=inval,
+        .area=area,.eye=eye,.proof=c->temporal.proof,.sealed=1,.eligible=1,
+        .prog_id=cs.prog_id,.variant=cs.prog_variant,.vsb=cv.vsb,.vsf=cv.vsf,.vsf_count=RENDER_VS_FLOATS*4};
+    return dvr_rigid_admit(&pe,&ce,cfg,inval,1,alpha,out)==DVR_RIGID_OK;
 }
 static void rrp_state_apply(const RRState *st) {
     memcpy(R.vp, st->vp, sizeof R.vp);
@@ -6768,11 +6800,24 @@ __attribute__((noinline)) void render_cap_ext_draw_owned(int prim, uint32_t coun
     /* between render_draw_bind and render_draw_done: the GL thread already holds the (recursive) lock. Never waits
        for another thread's hold (never_blocks[]): the capture fails instead */
     if (!lock_try()) { g_cap_pending = false; interp_cap_fail(INTERP_FB_REENTRANT); return; }
-    if (!g_cap_pending || g_cap_d.kind != INTERP_DRAW_EXT || !indices || !count || nbufs <= 0) {
+    if (!g_cap_pending || g_cap_d.kind != INTERP_DRAW_EXT || !indices || !count || !bufs || !attr || nbufs <= 0 || nbufs > 8) {
         g_cap_pending = false;
         interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW);
         unlock();
         return;
+    }
+    /* The staged range ends at the final indexed vertex's stride boundary.
+       Never read a crossing attribute from the next packed staging range.
+       Such layouts can still execute canonically; only capture rejects. */
+    static const unsigned widths[]={1,1,2,4};
+    for(int i=0;i<RENDER_MAX_ATTRIBS;i++) {
+        const InterpAttr *a=&attr[i];
+        if(!a->enabled)continue;
+        if(a->buf>=nbufs || a->type>3 || !a->count || a->count>4 ||
+           !a->stride || a->stride!=bufs[a->buf].bytes ||
+           a->offset>a->stride || a->count*widths[a->type]>a->stride-a->offset) {
+            g_cap_pending=false;interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW);unlock();return;
+        }
     }
     uint32_t mn = 0xFFFFFFFFu, mx = 0;
     if(upload){
@@ -6832,6 +6877,9 @@ __attribute__((noinline)) void render_cap_ext_draw_owned(int prim, uint32_t coun
     g_cap_d.prim = (uint8_t)prim;   /* EXT: the GL primitive itself */
     g_cap_d.count = count;
     g_cap_d.index_type = u16 ? 2 : 1;
+    g_cap_d.vertex_generation=upload?upload->vertex_generation:0;
+    g_cap_d.index_generation=upload?upload->index_generation:0;
+    g_cap_d.index_min=mn;g_cap_d.index_max=mx;
     g_cap_d.ioff = (uint32_t)io;
     g_cap_d.basevertex = 0;
     g_cap_d.basevertex -= (int32_t)mn;

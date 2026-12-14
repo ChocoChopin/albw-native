@@ -657,6 +657,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
     switch (r->type) {
     case RQ_DMA:
         if (r->u.dma.src && r->u.dma.dst && r->u.dma.size) {
+            if(on_gl_thread())interp_temporal_observer(1,(uintptr_t)r->u.dma.src,(uintptr_t)r->u.dma.dst,r->u.dma.size);
             memmove(r->u.dma.dst, r->u.dma.src, r->u.dma.size);
             render_mem_written(r->u.dma.dst, r->u.dma.size);
         }
@@ -681,7 +682,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
         { static int ft = -1; if (ft < 0) ft = getenv("ALBW_FRAME_TRACE") != NULL;
           if (ft) gfx_log("  B2L %#x -> %#x%s (%dx%d)", (unsigned)r->u.xfer.src, (unsigned)r->u.xfer.dst,
                           b ? " [display]" : "", r->u.xfer.dw, r->u.xfer.dh); }
-        if (b) frame_into(b, r->u.xfer.src, r->u.xfer.sfmt);
+        if (b){if(on_gl_thread())interp_temporal_observer(2,r->u.xfer.src,r->u.xfer.dst,0);frame_into(b, r->u.xfer.src, r->u.xfer.sfmt);}
         render_transfer((const void *)r->u.xfer.src, r->u.xfer.sw, r->u.xfer.sh, r->u.xfer.sfmt,
                         (void *)r->u.xfer.dst, r->u.xfer.dw, r->u.xfer.dh, r->u.xfer.dfmt, r->u.xfer.flip,
                         r->u.xfer.aa);
@@ -693,6 +694,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
         { static int ft = -1; if (ft < 0) ft = getenv("ALBW_FRAME_TRACE") != NULL;
           if (ft) gfx_log("  COPY %#lx -> %#lx size %#x (list %u req %u)", (unsigned long)r->u.copy.src,
                           (unsigned long)r->u.copy.dst, (unsigned)r->u.copy.size, l->id, l->req_run); }
+        if(on_gl_thread())interp_temporal_observer(3,r->u.copy.src,r->u.copy.dst,r->u.copy.size);
         render_block_copy((const void *)r->u.copy.src, (void *)r->u.copy.dst, r->u.copy.size);
         texture_copy(r->u.copy.src, r->u.copy.dst, r->u.copy.size, r->u.copy.sw, r->u.copy.sgap,
                      r->u.copy.dw, r->u.copy.dgap);
@@ -705,7 +707,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
 typedef struct { void (*fn)(int32_t); int32_t arg; } Callback;
 
 static void fire(Callback cb) {
-    if (cb.fn) cb.fn(cb.arg);
+    if (cb.fn) {if(on_gl_thread())interp_temporal_observer(4,0,0,0);cb.fn(cb.arg);}
 }
 
 /* run every pending request of the running list (nngx dispatcher + completion interrupt) */
@@ -2034,6 +2036,12 @@ static int g_dvr_has_pose,g_dvr_scene_latched,g_dvr_scene_pose_valid;
 
 static int (*g_dvr_begin)(DvrGlRing*,DvrGlRingFrame*);
 static int (*g_dvr_finish)(DvrGlRing*,uint32_t,uint32_t,uint32_t);
+static int (*g_dvr_finish_sample)(DvrGlRing*,uint32_t,uint32_t,uint32_t,const DvrWireSample*);
+static int (*g_dvr_qpc)(uint64_t*,uint64_t*);
+static uint32_t g_dvr_tick,g_dvr_tick_depth,g_dvr_tick_finished;
+static uint64_t g_dvr_tick_input,g_dvr_tick_complete,g_dvr_tick_hz;
+static int32_t g_dvr_tick_area=-1;
+static int g_dvr_live_temporal;
 static int (*g_dvr_poll)(DvrGlRing*);
 static int (*g_dvr_controls)(DvrGlRing*,uint32_t,uint32_t);
 void plat_dvr_controls_snapshot(uint32_t*,uint32_t*);
@@ -2051,11 +2059,44 @@ static void dvr_direct_attach(void) {
     DvrGlRing *(*attach)(uint32_t,uint32_t)=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_attach");
     g_dvr_begin=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_try_begin");
     g_dvr_finish=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_finish");
+    g_dvr_finish_sample=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_finish_sample");
+    g_dvr_qpc=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_qpc");
     g_dvr_poll=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_poll");
     g_dvr_controls=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_controls");
     if (!attach || !g_dvr_begin || !g_dvr_finish || !g_dvr_poll || !g_dvr_controls) return;
+    if(!g_dvr_finish_sample||!g_dvr_qpc)return;
+    const char *temporal=getenv("ALBW_DVR_TEMPORAL_LIVE");
+    g_dvr_live_temporal=temporal&&!strcmp(temporal,"1");
     g_dvr_ring=attach((uint32_t)strtoul(p,NULL,10),(uint32_t)strtoul(h,NULL,10));
     fprintf(stderr,"DVR_DIRECT: native GL ring %s\n",g_dvr_ring?"attached":"failed");
+}
+void albw_gfx_dvr_tick_begin(void){
+    if(!on_gl_thread())return;
+    dvr_direct_attach();
+    if(!g_dvr_ring)return;
+    if(g_dvr_tick_depth++==0){
+        if(g_dvr_tick!=UINT32_MAX)g_dvr_tick++;
+        g_dvr_tick_finished=0;g_dvr_tick_input=0;g_dvr_tick_complete=0;g_dvr_tick_hz=0;g_dvr_tick_area=-1;
+    }
+}
+void albw_gfx_dvr_tick_end(void){
+    if(on_gl_thread()&&g_dvr_tick_depth)g_dvr_tick_depth--;
+}
+void albw_gfx_dvr_input_sample(void){
+    if(!on_gl_thread()||!g_dvr_tick_depth||!g_dvr_ring||!g_dvr_qpc)return;
+    uint64_t q=0,hz=0;
+    if(g_dvr_qpc(&q,&hz)>0&&(!g_dvr_tick_hz||g_dvr_tick_hz==hz)){
+        g_dvr_tick_input=q;g_dvr_tick_hz=hz;
+    }
+}
+static void dvr_tick_resolved(void){
+    if(g_dvr_tick_depth!=1||!g_dvr_tick||g_dvr_tick==UINT32_MAX||g_dvr_tick_finished==g_dvr_tick||!g_dvr_qpc)return;
+    uint64_t q=0,hz=0;
+    extern int32_t albw_perf_area_key(void) __attribute__((weak));
+    if(g_dvr_qpc(&q,&hz)<=0||!hz||(g_dvr_tick_hz&&g_dvr_tick_hz!=hz)||q<g_dvr_tick_input)return;
+    g_dvr_tick_finished=g_dvr_tick;g_dvr_tick_complete=q;g_dvr_tick_hz=hz;
+    g_dvr_tick_area=albw_perf_area_key?albw_perf_area_key():-1;
+    albw_perf_dvr_simulation(g_dvr_tick,g_dvr_tick_area,g_dvr_tick_input,g_dvr_tick_complete,hz);
 }
 extern void func_003E1E9C(float*,float,float,float,float,float,float);
 /* Offline regression camera: same native projection builder and stereo
@@ -2350,11 +2391,22 @@ static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_t
             fprintf(stderr,"DVR_PANEL: flags=%u layouts=%u/%u rejected=%u bottom=%d tex=%u\n",
                     flags,counts[0],counts[1],counts[2],bottom,bottom_tex);
         }
-        int finish_ok=g_dvr_finish(g_dvr_ring,(uint32_t)g_dvr_scene,(uint32_t)(g_dvr_scene>>32),flags)>=0;
+        DvrWireSample sample={0};
+        /* Current live fallback is the actual native raster. An unproven
+           fractional scene is never relabelled with a newer pose ticket. */
+        if(good&&g_dvr_tick_depth==1&&g_dvr_tick_finished==g_dvr_tick&&g_dvr_tick&&g_dvr_tick_area>=0){
+            sample.prev_tick=sample.curr_tick=g_dvr_tick;sample.alpha_q16=65536;
+            sample.area=g_dvr_tick_area;sample.pose=g_dvr_frame.request.ticket;
+            sample.mode=g_dvr_live_temporal?DVR_SAMPLE_FALLBACK:DVR_SAMPLE_NATIVE;
+        }
+        int finish_ok=g_dvr_finish_sample(g_dvr_ring,(uint32_t)g_dvr_scene,(uint32_t)(g_dvr_scene>>32),flags,&sample)>=0;
         if(!finish_ok)g_dvr_ring_fault=1;
         albw_perf_dvr_pair(g_dvr_frame.request.ticket.epoch,g_dvr_frame.request.ticket.serial,
             g_dvr_frame.request.ticket.time_lo,g_dvr_frame.request.ticket.time_hi,
             (unsigned long long)g_dvr_scene,flags,g_dvr_camera_count,finish_ok);
+        if(finish_ok&&good&&sample.mode)albw_perf_dvr_sample(sample.pose.epoch,sample.pose.serial,
+            sample.prev_tick,sample.curr_tick,sample.alpha_q16,sample.mode==DVR_SAMPLE_FALLBACK?'F':'N',sample.area,
+            sample.pose.time_lo,sample.pose.time_hi);
         if(g_dvr_scene==1 || g_dvr_scene%120==0)
             fprintf(stderr,"DVR_DIRECT: scene=%llu ticket=%u cameras=%d complete=%d\n",(unsigned long long)g_dvr_scene,g_dvr_frame.request.ticket.serial,g_dvr_camera_count,good);
         g_dvr_active=0;g_dvr_camera_count=0;
@@ -2366,6 +2418,10 @@ static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_t
     if(!g_dvr_ring_fault && g_dvr_poll(g_dvr_ring)<0)g_dvr_ring_fault=1;
 }
 #else
+void albw_gfx_dvr_tick_begin(void){}
+void albw_gfx_dvr_tick_end(void){}
+void albw_gfx_dvr_input_sample(void){}
+static void dvr_tick_resolved(void){}
 void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float convergence) {
     (void)pl;(void)vl;(void)pr;(void)vr;(void)convergence;
 }
@@ -2415,6 +2471,7 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
         }
         func_00601390();
         func_00601600();
+        dvr_tick_resolved();
         render_dvr_panel_end();
         const void *mem[2] = {0},*bottom_mem=NULL;
         uint64_t serial[2] = {0};
@@ -2495,6 +2552,8 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
                 fprintf(stderr,"DVR_TEMPORAL_COST: candidates=%llu compare_requested=%llu compare_actual=%llu moving_eye=%u/%u match_ms=%.3f replay_ms=%.3f\n",
                     (unsigned long long)report.candidate_visits,(unsigned long long)report.compare_requested,(unsigned long long)report.compare_actual,
                     report.moving_eye[0],report.moving_eye[1],report.match_ns/1e6,report.replay_ns/1e6);
+                fprintf(stderr,"DVR_TEMPORAL_ADMISSION: rigid_ok=%u rigid_moving=%u rigid_rejected=%u shared_moving=%u unproven_command=%u live=0\n",
+                    report.rigid_ok,report.rigid_moving,report.rigid_rejected,report.shared_moving,report.unproven_command);
                 interp_reset();interp_set_enabled(temporal_previous_interp);interp_temporal_set_probe(0);
             }
         }
