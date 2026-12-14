@@ -51,7 +51,10 @@ static int uv_equal(const DvrStreamUVProof *a,const DvrStreamUVProof *b){
     }
     return 1;
 }
-static int attribute(const DvrCmdH3dLayout *l,const DvrStreamGeometryView *g,unsigned reg,unsigned vertex,float out[4]){
+int dvr_stream_geometry_attribute(const DvrStreamGeometryView *g,unsigned reg,unsigned vertex,float out[4]){
+    if(!g||!g->layout.data||!g->layout.generation||reg>=RENDER_MAX_ATTRIBS)return 0;
+    const DvrCmdH3dLayout *l=g->layout.data;
+    if(l->nattr>RENDER_MAX_ATTRIBS||l->nbuffers>H3D_MAX_VBUF)return 0;
     const H3dAttr *a=NULL;for(unsigned i=0;i<l->nattr;i++)if(l->attr[i].reg==reg){if(a)return 0;a=&l->attr[i];}
     out[0]=out[1]=out[2]=0;out[3]=1;
     if(!a)return 1;
@@ -84,16 +87,15 @@ int dvr_stream_palette_mask(const DvrStreamState *s,const DvrStreamGeometryView 
     int smooth=skin==H3D_SKIN_SS||skin==H3D_SKIN_S2||((skin==H3D_SKIN_ANY||skin==H3D_SKIN_U2)&&(s->bools&2));
     if(!smooth&&!(s->bools&4)){*out=1;return 1;}
     if(!g->layout.data||!g->index.data||!g->index.generation)return 0;
-    const DvrCmdH3dLayout *l=g->layout.data;
     unsigned n=g->index.binding.u.buffer.element_count,u16=g->index.binding.u.buffer.index_u16!=0,mask=0;
     if(!n||n>(1u<<20)||(uint64_t)n*(u16?2:1)!=g->index.binding.bytes)return 0;
     const unsigned char *ix=g->index.data;
     int four=skin==H3D_SKIN_SS||skin==H3D_SKIN_ANY;
     for(unsigned i=0;i<n;i++){
         unsigned vi=u16?(unsigned)ix[2*i]|(unsigned)ix[2*i+1]<<8:ix[i];float idx[4],w[4];
-        if(!attribute(l,g,7,vi,idx)||!add_bone(idx[0],&mask))return 0;
+        if(!dvr_stream_geometry_attribute(g,7,vi,idx)||!add_bone(idx[0],&mask))return 0;
         if(!smooth)continue;
-        if(!attribute(l,g,8,vi,w)||!dvr_rt64_finite(w,4)||!add_bone(idx[1],&mask))return 0;
+        if(!dvr_stream_geometry_attribute(g,8,vi,w)||!dvr_rt64_finite(w,4)||!add_bone(idx[1],&mask))return 0;
         if(four&&w[2]!=0&&!add_bone(idx[2],&mask))return 0;
         if(four&&(s->bools&(1u<<8))&&w[3]!=0&&!add_bone(idx[3],&mask))return 0;
     }

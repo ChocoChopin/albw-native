@@ -383,7 +383,8 @@ static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmd
     else{for(unsigned i=0;i<c->nr;i++)if(!c->res[i].b.kind){r=&c->res[i];break;}if(!r){if(c->nr==c->opt.max_resources)return fail(c,"resource capacity");r=&c->res[c->nr++];}}
     /* Keep one consumer-only immutable source copy per index/vertex
      * version for actual shader attribute inspection. Never per draw. */
-    unsigned inspect=b->kind==DVR_CMD_RES_INDEX||b->kind==DVR_CMD_RES_VERTEX;
+    unsigned inspect=b->kind==DVR_CMD_RES_INDEX||b->kind==DVR_CMD_RES_VERTEX||
+        (c->diagnostic&&b->kind==DVR_CMD_RES_STREAM);
     size_t available=c->opt.max_resource_bytes-c->resource_bytes;
     if(v->size>PTRDIFF_MAX||v->size>available/(1u+inspect))return fail(c,"resource byte capacity");
     r->b=*b;r->generation=v->generation;r->bytes=v->size;r->accounted=v->size*(1u+inspect);r->occurrence=locn->occurrence;r->cursor=locn->at;c->resource_bytes+=r->accounted;
@@ -660,6 +661,95 @@ static int generic_geometry(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrS
         Resource *r=generic_span(c,start,(size_t)n);if(!r||!bind_attrib(c,i,r,a->type,a->count,st,(size_t)(start-r->b.source),mx-mn))return missing(c,"missing generic vertex span",start,i);
     }return 1;
 }
+/* Read the same immutable generic attribute bytes as the bound VAO. The
+ * logical vertex index is the original index, not the rebased GL index. */
+static int generic_component(DvrStreamGl *c,const DvrStreamAttr *a,unsigned vertex,unsigned component,float *out){
+    if(component>=4)return 0;
+    if(!a->array){*out=a->k[component];return 1;}
+    if(a->type>3||!a->count||a->count>4)return 0;
+    if(component>=a->count){*out=component==3?1.f:0.f;return 1;}
+    unsigned sz=attr_size[a->type],stride=a->stride?a->stride:a->count*sz;
+    uint64_t off=(uint64_t)vertex*stride+component*sz;
+    if(off>UINT64_MAX-a->key)return 0;
+    uint64_t start=a->key+off;Resource *r=generic_span(c,start,sz);
+    if(!r||!r->cpu)return 0;
+    const unsigned char *p=(const unsigned char*)r->cpu+(size_t)(start-r->b.source);
+    if(a->type==RATTR_BYTE){int8_t x;memcpy(&x,p,1);*out=x;}
+    else if(a->type==RATTR_UBYTE)*out=*p;
+    else if(a->type==RATTR_SHORT){int16_t x;memcpy(&x,p,2);*out=x;}
+    else memcpy(out,p,4);
+    return 1;
+}
+static int font_rows(DvrStreamGl *c,const DvrStreamState *s,int first,unsigned n){
+    /* The authored shader M(r) clamps its row index. Reject arithmetic
+     * outside the finite authored index domain before converting to int. */
+    for(unsigned i=0;i<n;i++){
+        int row=first+(int)i;
+        if(row<0)row=0;
+        if(row>95)row=95;
+        if(!known_rows(c,s,(unsigned)row,1))return 0;
+    }
+    return 1;
+}
+static int font_index(float x,int *i){
+    if(!isfinite(x)||x<0.f||x>95.f)return 0;
+    *i=(int)x;return 1;
+}
+static float fractf_(float x){return x-floorf(x);}
+static int font_record(DvrStreamGl *c,const DvrStreamState *s,unsigned slot){
+    unsigned row=9+slot;if(row>31)return missing(c,"unproved font record index",0,slot);
+    if(!known_rows(c,s,row,1))return 0;
+    const float *r=s->vsf+row*4; /* M(row) = register.wzyx */
+    float x=r[3],y=r[2],z=r[1],w=r[0];int ia,ib,ix,ic;
+    if(!font_index(x,&ia)||!font_index(y,&ib)||!font_index(z,&ix)||!isfinite(w))
+        return missing(c,"unproved font pool index",0,row);
+    if(!font_rows(c,s,32+ib,1)||!font_rows(c,s,32+ia,3))return 0;
+    if(s->bools&1u){
+        if(!font_rows(c,s,35+ia,2))return 0;
+        if(s->bools&4u)ic=ia+5;
+        else if(!font_index(w,&ic))return missing(c,"unproved font color index",0,row);
+        return font_rows(c,s,32+ix,1)&&font_rows(c,s,32+ic,2);
+    }
+    if(w>1.f){
+        if(!font_index(w,&ic))return missing(c,"unproved font color index",0,row);
+        if(fractf_(y)>=.5f&&!font_rows(c,s,31+ia,1))return 0;
+        if(!font_rows(c,s,32+ic,4))return 0;
+    }
+    /* Exact three TexCoord calls: each consumes one or two pool rows,
+     * advancing its own t, while flags advance through the fraction of z. */
+    float t=z,f=z;int fit=fractf_(x)>=.5f;
+    for(unsigned u=0;u<3;u++){
+        float fy=2.f*fractf_(f),fx=2.f*fractf_(2.f*f);
+        unsigned n=fy<1.f?1u:2u;
+        if(!font_index(t,&ix))return missing(c,"unproved font texture index",0,row);
+        if(fit&&(!known_rows(c,s,6,1)||((fy<1.f||fx<1.f)&&!known_rows(c,s,6+u,1))))return 0;
+        if(!font_rows(c,s,32+ix,n))return 0;
+        t+=(float)n;f=fx;
+    }
+    return 1;
+}
+static int dynamic_rows(DvrStreamGl *c,const DvrStreamState *s,const ROp *op,const DvrStreamGeometryView *geo,const Resource *index,unsigned u16,unsigned mn,unsigned count){
+    int font=s->program==RPROG_FONT_RECT,ext=op->type==ROP_EXT;
+    if(!font&&(s->program!=RPROG_EFT||!(s->bools&16u)))return 1;
+    if(count>(1u<<20))return missing(c,"dynamic shader index budget",0,count);
+    unsigned seen[3]={0};
+    for(unsigned i=0;i<count;i++){
+        unsigned vertex=mn+i;
+        if(index){const unsigned char *p=index->cpu;if(!p)return missing(c,"missing dynamic shader index bytes",index->b.source,i);
+            vertex=u16?(unsigned)p[2*i]|(unsigned)p[2*i+1]<<8:p[i];}
+        float x;
+        if(ext){float a[4];if(!dvr_stream_geometry_attribute(geo,0,vertex,a))return missing(c,"unproved dynamic H3D attribute",s->h3d_layout,vertex);x=a[font?0:2];}
+        else if(!generic_component(c,&s->attr[0],vertex,font?0:2,&x))return missing(c,"unproved dynamic generic attribute",s->attr[0].key,vertex);
+        if(!font)x+=.5f;
+        if(!isfinite(x)||x<0.f||x>(font?22.f:86.f))return missing(c,"dynamic shader register index out of range",0,vertex);
+        unsigned slot=(unsigned)x,bit=1u<<(slot%32);
+        if(seen[slot/32]&bit)continue;
+        seen[slot/32]|=bit;
+        if(font){if(!font_record(c,s,slot))return 0;}
+        else if(!known_rows(c,s,1+slot,10))return 0;
+    }
+    return 1;
+}
 static int same_draw_location(const DvrCmdLocation *a,const DvrCmdLocation *b){
     return a->occurrence==b->occurrence&&a->source==b->source&&a->at.kind==b->at.kind&&
         a->at.segment==b->at.segment&&a->at.offset==b->at.offset&&
@@ -723,12 +813,9 @@ static int draw_closure(DvrStreamGl *c,const DvrStreamState *s,const ROp *op){
     if(s->program==RPROG_GR_DEFAULT)return known_rows(c,s,0,8);
     if(s->program==RPROG_PRIMITIVE)return known_rows(c,s,0,12);
     if(!known(c,k->state,K_BOOL,"unknown vertex boolean uniforms"))return 0;
-    if(s->program==RPROG_EFT){
-        if(s->bools&16u)return missing(c,"unproved dynamic effect register read set",0,0);
-        return known_rows(c,s,1,10)&&known_rows(c,s,82,11);
-    }
-    if(s->program==RPROG_FONT_RECT)
-        return missing(c,"unproved dynamic font register read set",0,0);
+    if(s->program==RPROG_EFT)
+        return known_rows(c,s,82,11)&&((s->bools&16u)||known_rows(c,s,1,10));
+    if(s->program==RPROG_FONT_RECT)return known_rows(c,s,0,5);
     if(s->program!=RPROG_H3D_DEFAULT)return missing(c,"unproved shader register read set",0,s->program);
     if(!ext)return missing(c,"unproved generic H3D register read set",0,0);
     if(!known_rows(c,s,6,2)||!known_rows(c,s,86,7)||!known_rows(c,s,21,1))return 0;
@@ -785,6 +872,7 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     G(BindVertexArray)(c->vao);Resource *index=NULL;unsigned u16=0,mn=0;
     if(ext){if(!h3d_geometry(c,locn,s,op,&index,&u16,(c->collector||c->diagnostic)?&geo:NULL))return 0;}
     else if(!generic_geometry(c,locn,s,op,&index,&u16,&mn))return 0;
+    if(c->diagnostic&&!dynamic_rows(c,s,op,&geo,index,u16,mn,count))return 0;
     if(c->diagnostic&&ext&&s->program==RPROG_H3D_DEFAULT){
         unsigned mask=0;
         if(!dvr_stream_palette_mask(s,&geo,&mask))return missing(c,"unproved H3D palette register read set",s->h3d_layout,0);
