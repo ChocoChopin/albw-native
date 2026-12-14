@@ -2554,6 +2554,9 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
                     report.moving_eye[0],report.moving_eye[1],report.match_ns/1e6,report.replay_ns/1e6);
                 fprintf(stderr,"DVR_TEMPORAL_ADMISSION: rigid_ok=%u rigid_moving=%u rigid_rejected=%u shared_moving=%u unproven_command=%u live=0\n",
                     report.rigid_ok,report.rigid_moving,report.rigid_rejected,report.shared_moving,report.unproven_command);
+                fprintf(stderr,"DVR_TEMPORAL_GEOMETRY: vertex_proven=%llu index_proven=%llu index_compared=%llu index_scanned=%llu\n",
+                    (unsigned long long)report.vertex_proven,(unsigned long long)report.index_proven,
+                    (unsigned long long)report.index_compared,(unsigned long long)report.index_scanned);
                 interp_reset();interp_set_enabled(temporal_previous_interp);interp_temporal_set_probe(0);
             }
         }

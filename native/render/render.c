@@ -6382,11 +6382,11 @@ int render_replay_program_id(const InterpDraw *d, const uint8_t *arena) {
     memcpy(&st, arena + d->blk[INTERP_BLK_STATE], sizeof st);
     return st.prog_id;
 }
-#include "dvr_rigid_admission.h"
+#include "dvr_rigid_rt64.h"
 int render_temporal_rigid_admit(const InterpDraw *p,const uint8_t *pa,
                                const InterpDraw *c,const uint8_t *ca,
                                uint64_t pass,unsigned eye,uint32_t prev,uint32_t curr,
-                               int32_t area,uint32_t cfg,uint32_t inval,float alpha,float out[3]) {
+                               int32_t area,uint32_t cfg,uint32_t inval,float alpha,float out[12],int *changed) {
     if(!p->blk[INTERP_BLK_STATE]||!c->blk[INTERP_BLK_STATE]||
        !p->blk[INTERP_BLK_VSF]||!c->blk[INTERP_BLK_VSF])return 0;
     RRState ps,cs;RRVsf pv,cv;
@@ -6403,7 +6403,11 @@ int render_temporal_rigid_admit(const InterpDraw *p,const uint8_t *pa,
         .submesh=c->index_generation,.submission=curr,.cfg_gen=cfg,.inval_gen=inval,
         .area=area,.eye=eye,.proof=c->temporal.proof,.sealed=1,.eligible=1,
         .prog_id=cs.prog_id,.variant=cs.prog_variant,.vsb=cv.vsb,.vsf=cv.vsf,.vsf_count=RENDER_VS_FLOATS*4};
-    return dvr_rigid_admit(&pe,&ce,cfg,inval,1,alpha,out)==DVR_RIGID_OK;
+    DvrRt64RigidPair pair;
+    if(dvr_rigid_prepare_rt64(&pe,&ce,cfg,inval,1,1.0471975512f,&pair)!=DVR_RIGID_OK||
+       !dvr_rigid_eval_rt64(&pair,alpha,out))return 0;
+    *changed=memcmp(pair.previous,pair.current,sizeof pair.previous)!=0;
+    return 1;
 }
 static void rrp_state_apply(const RRState *st) {
     memcpy(R.vp, st->vp, sizeof R.vp);
@@ -6863,6 +6867,14 @@ __attribute__((noinline)) void render_cap_ext_draw_owned(int prim, uint32_t coun
             interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW);
             unlock();
             return;
+        }
+        if(upload&&upload->vertex_generation){
+            uint64_t source=(uint64_t)upload->buffer_off[a->buf]+(uint64_t)mn*a->stride+a->offset;
+            uint64_t extent=(uint64_t)(mx-mn+1)*a->stride-a->offset;
+            if(source<=UINT32_MAX&&extent<=UINT32_MAX){
+                g_cap_d.attr_source[i]=(uint32_t)source;
+                g_cap_d.attr_extent[i]=(uint32_t)extent;
+            }
         }
         a->offset = (uint32_t)boff[a->buf] + attr[i].offset;
         a->buf = 0;
@@ -7486,6 +7498,7 @@ int render_dvr_camera_read(const InterpDraw *d, const uint8_t *arena, float view
 }
 static const float *g_dvr_world_clip;
 static const float *g_dvr_temporal_offset;
+static const float *g_dvr_temporal_affine;
 static uintptr_t g_dvr_hud_target;
 /* Only tagged native DVR draws use these private vertex-shader uniforms.
    Match the canonical scoped overrides and restore them after every draw. */
@@ -7544,6 +7557,12 @@ __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint
         memcpy(&vsb, arena + d->blk[INTERP_BLK_VSF] + offsetof(RRVsf, vsb), sizeof vsb);
         R.vsb = (uint16_t)vsb;
         g_rrp_blk[INTERP_BLK_VSF] = d->blk[INTERP_BLK_VSF];
+    }
+    if(g_dvr_temporal_affine){
+        if(R.prog_id!=RPROG_H3D_DEFAULT||d->kind!=INTERP_DRAW_EXT||d->instance_count||d->shadow_receiver)return 0;
+        memcpy(R.vsf+25*4,g_dvr_temporal_affine,12*sizeof(float));
+        /* An override must never alias the cached original state block. */
+        g_rrp_blk[INTERP_BLK_VSF]=0;
     }
     if (d->blk[INTERP_BLK_FL] && d->blk[INTERP_BLK_FL] != g_rrp_blk[INTERP_BLK_FL]) {
         if (!fraglight_replay_apply(arena + d->blk[INTERP_BLK_FL], arena)) return 0;
@@ -7644,10 +7663,18 @@ int render_dvr_world_draw(const InterpDraw *d, const uint8_t *arena,
 }
 int render_replay_temporal_draw(const InterpDraw *d,const uint8_t *arena,const uintptr_t *twins,
                                 unsigned vbo,unsigned ibo,const float offset[3]) {
-    if(!offset||g_dvr_temporal_offset||g_dvr_world_clip||g_dvr_hud_target)return 0;
+    if(!offset||g_dvr_temporal_offset||g_dvr_temporal_affine||g_dvr_world_clip||g_dvr_hud_target)return 0;
     g_dvr_temporal_offset=offset;
     int ok=render_replay_draw(d,arena,twins,vbo,ibo);
     g_dvr_temporal_offset=NULL;
+    return ok;
+}
+int render_replay_affine_draw(const InterpDraw *d,const uint8_t *arena,const uintptr_t *twins,
+                            unsigned vbo,unsigned ibo,const float matrix[12]) {
+    if(!matrix||g_dvr_temporal_affine||g_dvr_temporal_offset||g_dvr_world_clip||g_dvr_hud_target)return 0;
+    g_dvr_temporal_affine=matrix;
+    int ok=render_replay_draw(d,arena,twins,vbo,ibo);
+    g_dvr_temporal_affine=NULL;
     return ok;
 }
 int render_dvr_hud_draw(const InterpDraw *d, const uint8_t *arena,

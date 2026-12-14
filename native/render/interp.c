@@ -217,6 +217,8 @@ static TemporalMark *g_temporal_marks;
 static unsigned g_temporal_mark_count;
 static int g_temporal_overflow,g_temporal_armed;
 static float (*g_temporal_offsets)[3];
+typedef struct { float matrix[12]; uint8_t use; } TemporalAffine;
+static TemporalAffine *g_temporal_affines;
 static DvrModelLifetime g_model_lifetime;
 static pthread_mutex_t g_model_lifetime_mx=PTHREAD_MUTEX_INITIALIZER;
 
@@ -967,6 +969,13 @@ static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, u
         ip_closure(f, top_display, right_display);
     }
     uint64_t t_upload=ip_now_ns();f->closure_ns=t_upload-t0;
+    /* the staged vertices / indices into the frame's own buffers */
+    if (f->eligible && (!render_replay_upload(0, f->vst, f->vlen, &f->vbo, &f->vbo_cap) ||
+                        !render_replay_upload(1, f->ist, f->ilen, &f->ibo, &f->ibo_cap))) {
+        f->eligible = 0;
+        f->why = INTERP_FB_MISSING_RESOURCE;
+    }
+    f->upload_ns=ip_now_ns()-t_upload;
     if(f->temporal_frame>=0){
         /* Exact versioned dependencies; conservative unknown external
            consumers remain unknown, even if the output closure prunes a node. */
@@ -989,14 +998,6 @@ static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, u
             }
         }
     }
-    /* the staged vertices / indices into the frame's own buffers: a failed upload (allocation, GL error)
-       leaves nothing to replay from */
-    if (f->eligible && (!render_replay_upload(0, f->vst, f->vlen, &f->vbo, &f->vbo_cap) ||
-                        !render_replay_upload(1, f->ist, f->ilen, &f->ibo, &f->ibo_cap))) {
-        f->eligible = 0;
-        f->why = INTERP_FB_MISSING_RESOURCE;
-    }
-    f->upload_ns=ip_now_ns()-t_upload;
     if (f->eligible) {
         g_perf.eligible++;
         g_perf.nodes_kept += f->kept;
@@ -1254,6 +1255,8 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
             else if (g_dvr_eye_clip && d.surf_c == hud_plan.source &&
                      render_replay_program_id(&d,f->arena)==RPROG_H3D_DEFAULT)
                 ok = render_dvr_world_draw(&d,f->arena,g_twins,f->vbo,f->ibo,g_dvr_eye_clip);
+            else if(g_temporal_affines&&g_temporal_affines[i].use)
+                ok=render_replay_affine_draw(&d,f->arena,g_twins,f->vbo,f->ibo,g_temporal_affines[i].matrix);
             else if(g_temporal_offsets && (g_temporal_offsets[i][0] || g_temporal_offsets[i][1] || g_temporal_offsets[i][2]))
                 ok=render_replay_temporal_draw(&d,f->arena,g_twins,f->vbo,f->ibo,g_temporal_offsets[i]);
             else ok = render_replay_draw(&d, f->arena, g_twins, f->vbo, f->ibo);
@@ -1350,38 +1353,31 @@ int interp_replay_native_pair(unsigned tex[2], InterpFallback *why) {
 
 /* Exact captured index bytes and vertex attributes, independent of their
  * allocation offsets. Compare only the indexed extent, including constants. */
+#include "dvr_temporal_geometry.h"
+static void ip_geometry_provenance(const InterpDraw *d,DvrGeometryProvenance *p,
+                                  DvrImmutableSlice slices[1+RENDER_MAX_ATTRIBS]) {
+    memset(p,0,sizeof *p);
+    uint64_t bytes=(uint64_t)d->count*d->index_type;
+    if(d->index_generation&&bytes<=UINT32_MAX){
+        slices[0]=(DvrImmutableSlice){d->index_generation,0,d->ioff,(uint32_t)bytes,DVR_RANGE_INDEX};
+        p->index=&slices[0];
+        p->extrema=(DvrExactIndexExtrema){d->index_generation,0,d->count,d->index_min,d->index_max,d->index_type,1};
+    }
+    for(unsigned i=0;i<RENDER_MAX_ATTRIBS;i++)if(d->attr[i].enabled&&d->vertex_generation&&d->attr_extent[i]){
+        slices[i+1]=(DvrImmutableSlice){d->vertex_generation,d->attr_source[i],d->attr[i].offset,d->attr_extent[i],DVR_RANGE_VERTEX};
+        p->attr[i]=&slices[i+1];
+    }
+}
 static int ip_temporal_geometry(const Frame *a,const InterpDraw *x,const Frame *b,const InterpDraw *y,InterpTemporalReport *report) {
-    if(x->kind!=INTERP_DRAW_EXT || y->kind!=x->kind || x->prim!=y->prim ||
-       x->count!=y->count || !x->count || x->index_type!=y->index_type ||
-       (x->index_type!=1 && x->index_type!=2) || x->basevertex!=y->basevertex ||
-       x->prog_name!=y->prog_name || x->instance_count || y->instance_count ||
-       x->shadow_receiver || y->shadow_receiver) return 0;
-    if(x->count>SIZE_MAX/x->index_type)return 0;
-    size_t bytes=(size_t)x->count*x->index_type;
-    if(x->ioff>a->ilen||bytes>a->ilen-x->ioff||y->ioff>b->ilen||bytes>b->ilen-y->ioff ||
-       memcmp(a->ist+x->ioff,b->ist+y->ioff,bytes))return 0;
-    uint32_t max=0,min=UINT32_MAX;
-    for(uint32_t i=0;i<x->count;i++) {
-        uint32_t v=a->ist[x->ioff+i*x->index_type];
-        if(x->index_type==2)v|=(uint32_t)a->ist[x->ioff+2*i+1]<<8;
-        if(v>max)max=v;
-        if(v<min)min=v;
-    }
-    if((int64_t)min+x->basevertex<0)return 0;
-    static const unsigned widths[]={1,1,2,4};
-    DvrReplayCompareSpan spans[DVR_COMPARE_SPANS];unsigned nspan=0;
-    for(unsigned i=0;i<RENDER_MAX_ATTRIBS;i++) {
-        const InterpAttr *u=&x->attr[i],*v=&y->attr[i];
-        if(u->enabled!=v->enabled)return 0;
-        if(!u->enabled){if(memcmp(u->k,v->k,sizeof u->k))return 0;continue;}
-        if(u->count!=v->count||u->type!=v->type||u->stride!=v->stride||u->type>3||!u->count||u->count>4)return 0;
-        uint64_t len=((int64_t)max+x->basevertex)*(uint64_t)u->stride+u->count*widths[u->type];
-        if(len>SIZE_MAX||nspan==DVR_COMPARE_SPANS||u->offset>a->vlen||len>a->vlen-u->offset||v->offset>b->vlen||len>b->vlen-v->offset)return 0;
-        spans[nspan++]=(DvrReplayCompareSpan){u->offset,v->offset,(size_t)len};
-    }
-    DvrReplayCompareStats stats;
-    int equal=dvr_replay_compare_ranges(a->vst,a->vlen,b->vst,b->vlen,spans,nspan,&stats);
-    report->compare_requested+=stats.requested;report->compare_actual+=stats.compared;
+    DvrCapturedGeometry ag={a->vst,a->ist,a->vlen,a->ilen},bg={b->vst,b->ist,b->vlen,b->ilen};
+    DvrGeometryProvenance ap,bp;
+    DvrImmutableSlice as[1+RENDER_MAX_ATTRIBS],bs[1+RENDER_MAX_ATTRIBS];
+    ip_geometry_provenance(x,&ap,as);ip_geometry_provenance(y,&bp,bs);
+    DvrGeometryWork work;
+    int equal=dvr_temporal_geometry_equal_proven(&ag,x,&ap,&bg,y,&bp,&work);
+    report->compare_requested+=work.vertex.requested;report->compare_actual+=work.vertex.compared;
+    report->index_proven+=work.index_proven;report->vertex_proven+=work.vertex_proven;
+    report->index_compared+=work.index_compared;report->index_scanned+=work.index_scanned;
     return equal;
 }
 
@@ -1415,7 +1411,7 @@ static int ip_temporal_pass(const Frame *a,const Node *nx,const InterpDraw *x,
 
 static int ip_temporal_rigid(const Frame *p,const Node *pn,const InterpDraw *y,
                             const Frame *c,const Node *cn,const InterpDraw *x,
-                            unsigned eye,float alpha,float out[3]) {
+                            unsigned eye,float alpha,float out[12],int *changed) {
     if(!eye||pn->eye_mask!=eye||cn->eye_mask!=eye)return 0;
     /* Native primary attachment identity, not a local arena ID. */
     uint64_t color=c->surf[x->surf_c].d.addr;
@@ -1424,7 +1420,7 @@ static int ip_temporal_rigid(const Frame *p,const Node *pn,const InterpDraw *y,
     if(ip_gens_check(p)||ip_gens_check(c))return 0;
     return render_temporal_rigid_admit(y,p->arena,x,c->arena,
         (color<<32)|depth,eye-1,p->submission_id,c->submission_id,c->temporal_area,
-        c->cfg_gen,c->inval_gen,alpha,out);
+        c->cfg_gen,c->inval_gen,alpha,out,changed);
 }
 
 int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport *report,InterpFallback *why) {
@@ -1451,7 +1447,8 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
         }
     }
     float (*offset)[3]=calloc(c->nnode,sizeof *offset);
-    if(!offset){if(why)*why=INTERP_FB_OVERFLOW;return 0;}
+    TemporalAffine *affine=calloc(c->nnode,sizeof *affine);
+    if(!offset||!affine){free(offset);free(affine);if(why)*why=INTERP_FB_OVERFLOW;return 0;}
     for(uint32_t i=0;i<c->nnode;i++) {
         if(!c->node[i].keep||c->node[i].type!=REC_DRAW)continue;
         InterpDraw x;memcpy(&x,c->arena+c->node[i].rec,sizeof x);
@@ -1462,7 +1459,7 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
            render_replay_program_id(&x,c->arena)!=RPROG_H3D_DEFAULT){r.rejected++;continue;}
         DvrTemporalTag match={0};int ambiguous=0;unsigned matches=0;uint32_t match_node=0;
         uint32_t handle=0,j=0;
-        if(dvr_temporal_index_find(&g_temporal_index,&x.temporal,&handle)<0){free(offset);if(why)*why=INTERP_FB_OVERFLOW;return 0;}
+        if(dvr_temporal_index_find(&g_temporal_index,&x.temporal,&handle)<0){free(affine);free(offset);if(why)*why=INTERP_FB_OVERFLOW;return 0;}
         while(dvr_temporal_index_next(&g_temporal_index,&handle,&j)>0) {
             r.candidate_visits++;
             InterpDraw y;memcpy(&y,p->arena+p->node[j].rec,sizeof y);
@@ -1475,13 +1472,13 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
         if(ambiguous||!dvr_temporal_delta(&match,&x.temporal,alpha,offset[i])){r.rejected++;continue;}
         r.matched++;
         float mag=sqrtf(offset[i][0]*offset[i][0]+offset[i][1]*offset[i][1]+offset[i][2]*offset[i][2]);
-        if(mag>0.f){r.moving++;r.moving_eye[eye-1]++;}
         InterpDraw y;memcpy(&y,p->arena+p->node[match_node].rec,sizeof y);
-        float strict_offset[3];
-        if(matches==1 && ip_temporal_rigid(p,&p->node[match_node],&y,c,&c->node[i],&x,eye,alpha,strict_offset)) {
+        int changed=0;
+        if(matches==1 && ip_temporal_rigid(p,&p->node[match_node],&y,c,&c->node[i],&x,eye,alpha,affine[i].matrix,&changed)) {
             r.rigid_ok++;
-            if(mag>0.f)r.rigid_moving++;
+            if(changed){r.rigid_moving++;affine[i].use=1;memset(offset[i],0,sizeof offset[i]);}
         }else r.rigid_rejected++;
+        if(mag>0.f||changed){r.moving++;r.moving_eye[eye-1]++;}
         if(mag>0.f&&(c->node[i].eye_mask!=eye||p->node[match_node].eye_mask!=eye))r.shared_moving++;
         /* Raw marker overwrite/copy coverage is not established by the
            registration or shader proof. Count separately; no live admission. */
@@ -1492,13 +1489,15 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
     int ok=0;
     if((r.moving_eye[0]&&r.moving_eye[1])||alpha==1.f) {
         g_temporal_offsets=offset;
+        g_temporal_affines=affine;
         uint64_t replay_start=ip_now_ns();
         ok=interp_replay_native_pair(tex,why);
         r.replay_ns=ip_now_ns()-replay_start;
         g_temporal_offsets=NULL;
+        g_temporal_affines=NULL;
     } else if(why)*why=INTERP_FB_ALPHA;
     if(report)*report=r;
-    free(offset);return ok;
+    free(affine);free(offset);return ok;
 }
 
 unsigned interp_replay_output_tex(void) { return g_out_tex; }
