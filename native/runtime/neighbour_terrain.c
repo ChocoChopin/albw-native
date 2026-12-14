@@ -92,6 +92,7 @@
 #include "dvr_visual_trace.h"
 #include "dvr_terrain_light.h"
 #include "dvr_terrain_draw_trace.h"
+#include "dvr_house_terrain_story.h"
 #include "dvr_periodic_detail.h"
 
 /* Decompiler-derived shadow draw translation uses ghidra_types.h, so keep
@@ -169,6 +170,7 @@ typedef struct {
     uint32_t block;    /* arena block (game address) holding the heap */
     uint32_t heap, res, model;
     int hidden;
+    int house_story;    /* exact original asset verified before clipping */
 } NtSlot;
 static NtSlot g_slot[NT_SLOTS] = {[0 ... NT_SLOTS - 1] = {.area = -1}};
 /* per area: the frame before which a failed load is not tried again */
@@ -178,8 +180,8 @@ static int g_full_reported=-1;
 /* Immutable, unrelocated terrain bytes survive native scene graph teardown.
  * The game-address arena and these offsets are both serialized by save states.
  * No raw host pointer is retained. No actor or simulation object is cached. */
-/* policy occupies the original cut field: preserve the saved layout. */
-typedef struct {uint32_t data,size;int policy,kept,dropped,other;} NtAsset;
+/* The story proof travels with the immutable cached bytes, not the live mask. */
+typedef struct {uint32_t data,size;int policy,kept,dropped,other,house_story;} NtAsset;
 static NtAsset g_asset[NT_SLOTS];
 static size_t g_asset_bytes;
 static int g_area_slot[NT_SLOTS],g_native_covered[NT_SLOTS];
@@ -857,6 +859,21 @@ static const uint8_t *nt_trace_guest(uint32_t va,size_t bytes){
     }
     return NULL;
 }
+
+static void nt_refresh_house_story(NtSlot *s){
+    if(!s->house_story||g_full_course!=0)return;
+    extern char data_0070B728[];
+    uint32_t manager=0;memcpy(&manager,data_0070B728,4);
+    const uint8_t *p=nt_trace_guest(manager,0x48+DVR_HOUSE_EVENT_BIT/8+1);
+    /* The original category4 route returns false for a null manager.
+     * A non-null but unobservable bank is unknown, not a false receipt. */
+    int event=p?!!(p[0x48+DVR_HOUSE_EVENT_BIT/8]&(1u<<(DVR_HOUSE_EVENT_BIT%8))):manager?-1:0;
+    size_t bytes=(DVR_HOUSE_TERRAIN_BYTES*2+0x100000+0xffff)&~(size_t)0xffff;
+    int changed=dvr_house_story_apply(s->block,bytes,s->model,event);
+    if(changed||dvr_visual_trace_frame(g_plat_frames))
+        fprintf(stderr,"DVR_HOUSE_TERRAIN_STORY: f=%ld model=%08x event221=%d changed=%d\n",
+            g_plat_frames,s->model,event,changed);
+}
 /* Independent identity at frame entry. A missing per-model submission
  * cannot distinguish a culled player from a model absent in TaskRender's
  * registration list without these live player slots. 004BFD14 uses the
@@ -1232,6 +1249,7 @@ void albw_neighbour_finish_native_submission(void){
     for(int i=0;i<NT_SLOTS;i++){
         NtSlot *slot=&g_slot[i];
         if(slot->area<0||!slot->model)continue;
+        nt_refresh_house_story(slot);
         /* The resident pass has not built any draw elements yet. Correct
          * only our own model's material binding, using the native routine
          * that preserves its authored per-material light offsets. */
@@ -1372,6 +1390,10 @@ static int slot_load(NtSlot *s, int ai) {
         fprintf(stderr, "neighbours: %s: cannot read World/MapActor/%s.bch from the ROM\n", a->archive, a->model);
         return -1;
     }
+    int house_story=0;
+    if(a->course==0&&a->scene==26&&!strcmp(a->model,"fld_o_2C")&&
+       !strcmp(a->archive,"FieldLight27"))
+        house_story=cache_hit?asset->house_story:dvr_house_story_asset(bch,n);
     if(!cached){
         dropped=cut?clip_to_square(bch,n,a,&kept,&other):0;
         /* The cache owns unrelocated bytes; every live slot has a separate
@@ -1390,7 +1412,7 @@ static int slot_load(NtSlot *s, int ai) {
             void *raw=pmem_try_alloc(n,48u<<20);
             if(raw){
                 memcpy(raw,bch,n);
-                *asset=(NtAsset){GPTR_OF(raw),(uint32_t)n,policy,kept,dropped,other};
+                *asset=(NtAsset){GPTR_OF(raw),(uint32_t)n,policy,kept,dropped,other,house_story};
                 g_asset_bytes+=n;free(bch);bch=raw;cached=1;
             }
         }
@@ -1410,6 +1432,7 @@ static int slot_load(NtSlot *s, int ai) {
     s->area = ai;
     s->block = GPTR_OF(block);
     s->heap = GPTR_OF(heap);
+    s->house_story = house_story;
     void *prev = func_0010983C(heap_mgr(), heap);
 
     uint8_t *data = func_0010CF28((uint32_t)n, heap, 0x80);
@@ -1453,6 +1476,7 @@ static int slot_load(NtSlot *s, int ai) {
         l[11] = a->z;
         RF(m, M_FLAGS, uint32_t) |= M_FLAG_DIRTY;
         func_004CEAF0((int)model);
+        nt_refresh_house_story(s);
     }
     func_0010983C(heap_mgr(), prev);
     if(!cached)free(bch);
