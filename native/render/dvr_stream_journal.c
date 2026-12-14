@@ -1,0 +1,253 @@
+#include "dvr_stream_journal.h"
+#include "dvr_command_payloads.h"
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint32_t token;
+    uint8_t occupied, live;
+    uint64_t generation;
+    ROp op;
+} Token;
+
+struct DvrStreamInterpreter {
+    Token *tokens;
+    size_t capacity;
+    DvrCmdTick applied;
+};
+
+DvrStreamInterpreter *dvr_stream_interpreter_create(size_t n) {
+    if (!n || (n & (n-1)) || n > SIZE_MAX / sizeof(Token)) return NULL;
+    DvrStreamInterpreter *i = calloc(1,sizeof *i);
+    if (!i) return NULL;
+    i->tokens = calloc(n,sizeof *i->tokens);
+    if (!i->tokens) { free(i); return NULL; }
+    i->capacity = n;
+    return i;
+}
+
+void dvr_stream_interpreter_destroy(DvrStreamInterpreter *i) {
+    if (i) { free(i->tokens); free(i); }
+}
+
+void dvr_stream_interpreter_invalidate(DvrStreamInterpreter *i) {
+    if (!i) return;
+    memset(i->tokens,0,i->capacity*sizeof *i->tokens);
+    i->applied = (DvrCmdTick){0};
+}
+
+const DvrCmdTick *dvr_stream_interpreter_applied(const DvrStreamInterpreter *i) {
+    return i && i->applied.tick ? &i->applied : NULL;
+}
+
+static Token *find_token(DvrStreamInterpreter *i, uint32_t token, int create) {
+    uint32_t h = token;
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+    Token *vacant = NULL;
+    for (size_t probe=0; probe<i->capacity; ++probe) {
+        Token *t = &i->tokens[(h+probe)&(i->capacity-1)];
+        if (t->occupied && t->token==token) return t;
+        if (!t->live && !vacant) vacant=t;
+        if (!t->occupied) break;
+    }
+    if (!create || !vacant) return NULL;
+    *vacant=(Token){.token=token,.occupied=1};
+    return vacant;
+}
+
+typedef struct {
+    DvrStreamInterpreter *i;
+    const DvrCmdJournal *journal;
+    const DvrCmdFrame *frame;
+    const DvrStreamInterpreterOps *ops;
+    void *context;
+    uint32_t next;
+} Apply;
+
+static const DvrCmdEvent *peek(const Apply *a) {
+    return a->next < a->frame->event_count ? &a->frame->events[a->next] : NULL;
+}
+
+static int equal_cursor(DvrCmdCursor a, DvrCmdCursor b) {
+    return a.kind==b.kind && a.segment==b.segment && a.offset==b.offset;
+}
+
+static int location(const Apply *a,const DvrStreamCommandLocation *at,DvrCmdLocation *out) {
+    if (at->depth > DVR_STREAM_CALL_DEPTH) return 0;
+    const DvrStreamCommandSite *site=&at->path[at->depth];
+    if (!site->version || site->version>a->frame->event_count || site->offset>UINT32_MAX) return 0;
+    *out=a->frame->events[site->version-1].location;
+    out->at.offset=(uint32_t)site->offset;
+    return 1;
+}
+
+static int bytes(const Apply *a,const DvrCmdEvent *e,const void **out) {
+    if (e->offset>a->frame->byte_count || e->size>a->frame->byte_count-e->offset ||
+        (e->size&&!a->frame->bytes)) return 0;
+    *out=e->size?a->frame->bytes+e->offset:NULL;
+    return 1;
+}
+
+static const DvrCmdVersion *version(const Apply *a,const DvrCmdEvent *e,uint32_t kind) {
+    const DvrCmdVersion *v=dvr_cmd_event_version(a->journal,e);
+    return v&&v->generation==e->version.generation&&v->key==e->location.source&&
+        v->kind==kind&&(!v->size||v->data)?v:NULL;
+}
+
+static int backend_event(Apply *a,const DvrCmdEvent *e) {
+    const void *b=NULL;
+    if (!bytes(a,e,&b)) return 0;
+    const DvrCmdVersion *v=NULL;
+    if (e->location.kind==DVR_CMD_RESOURCE) {
+        v=version(a,e,DVR_CMD_V_RESOURCE);
+        if (!v) return 0;
+    } else if (e->version.generation) return 0;
+    return a->ops->event(a->context,e,b,v);
+}
+
+static int view(Apply *a,const DvrCmdEvent *e,DvrStreamCommandView *v) {
+    const void *b=NULL;
+    if (!e || !bytes(a,e,&b) || !e->location.occurrence || e->location.at.offset) return 0;
+    uint64_t id=(uint64_t)(e-a->frame->events)+1;
+    if (e->location.kind==DVR_CMD_RANGE) {
+        if (e->location.at.kind!=DVR_CMD_CURSOR_RAW) return 0;
+        size_t n=e->size;
+        if (e->version.generation) {
+            const DvrCmdVersion *r=version(a,e,DVR_CMD_V_RANGE);
+            if (!r||n) return 0;
+            b=r->data; n=r->size;
+        }
+        if (n>UINT32_MAX || (n&&!b)) return 0;
+        *v=(DvrStreamCommandView){.version=id,.kind=DVR_STREAM_RAW_COMMANDS,
+            .data.raw=b,.extent=n,.length=n,.alignment_skip=(unsigned)(0-e->location.source)&3u};
+    } else if (e->location.kind==DVR_CMD_BLOB) {
+        const DvrCmdVersion *r=version(a,e,DVR_CMD_V_BLOB);
+        if (!r||e->location.at.kind!=DVR_CMD_CURSOR_DECODED||r->size%sizeof(ROp)||
+            (uintptr_t)r->data%_Alignof(ROp)) return 0;
+        size_t n=r->size/sizeof(ROp);
+        *v=(DvrStreamCommandView){.version=id,.kind=DVR_STREAM_DECODED_COMMANDS,
+            .data.decoded=r->data,.extent=n,.length=n};
+    } else return 0;
+    ++a->next;
+    return 1;
+}
+
+/* Consume ordered bindings at the exact op occurrence. A repeated token
+ * may resolve to a different immutable generation at a later occurrence;
+ * the dictionary is copied consumer data, never a pointer into a lease. */
+static int bindings(Apply *a,const DvrCmdLocation *loc,int raw,uint32_t token,int *stale) {
+    const DvrCmdEvent *e;
+    int token_seen=0;
+    while ((e=peek(a))&&e->location.occurrence==loc->occurrence&&equal_cursor(e->location.at,loc->at)) {
+        switch(e->location.kind) {
+        case DVR_CMD_TOKEN: {
+            if (!raw||token_seen++||e->location.source!=token) return 0;
+            if (e->location.flags&DVR_CMD_TOKEN_STALE) {
+                if (e->version.generation||e->size) return 0;
+                Token *t=find_token(a->i,token,0);
+                if (t) t->live=0;
+                *stale=1;
+            } else {
+                const DvrCmdVersion *v=version(a,e,DVR_CMD_V_TOKEN);
+                ROp decoded;
+                if (!dvr_cmd_token_decode(v,&decoded)) return 0;
+                Token *t=find_token(a->i,token,1);
+                if (!t) return 0;
+                t->op=decoded;
+                t->generation=v->generation; t->live=1;
+            }
+            break;
+        }
+        case DVR_CMD_RESOURCE: case DVR_CMD_UNBIND:
+            if (!backend_event(a,e)) return 0;
+            break;
+        default: return 1;
+        }
+        ++a->next;
+    }
+    return 1;
+}
+
+static DvrStreamMarkerResult marker(void *ctx,const DvrStreamCommandLocation *at,uint32_t token,ROp *out) {
+    Apply *a=ctx; DvrCmdLocation loc; int stale=0;
+    if (!location(a,at,&loc)||!bindings(a,&loc,1,token,&stale)) return DVR_STREAM_MARKER_MISSING;
+    if (stale) return DVR_STREAM_MARKER_STALE;
+    Token *t=find_token(a->i,token,0);
+    if (!t||!t->live) return DVR_STREAM_MARKER_MISSING;
+    *out=t->op; return DVR_STREAM_MARKER_LIVE;
+}
+
+static int operation(void *ctx,const DvrStreamCommandLocation *at,const ROp *op) {
+    Apply *a=ctx; DvrCmdLocation loc; int stale=0;
+    if (!location(a,at,&loc)||!bindings(a,&loc,0,0,&stale)) return 0;
+    return a->ops->op(a->context,&loc,op);
+}
+
+static int child(void *ctx,const DvrStreamCommandLocation *at,const ROp *op,DvrStreamCommandView *v) {
+    Apply *a=ctx; DvrCmdLocation loc;
+    const DvrCmdEvent *e=peek(a);
+    if (!location(a,at,&loc)||!e||e->location.parent!=loc.occurrence||
+        e->location.occurrence==loc.occurrence||!equal_cursor(e->location.caller,loc.at)||
+        e->location.source!=(uint64_t)op->u.call.addr||e->location.at.segment||
+        (e->location.kind!=DVR_CMD_RANGE&&e->location.kind!=DVR_CMD_BLOB)) return 0;
+    if (!view(a,e,v)) return 0;
+    return v->kind!=DVR_STREAM_RAW_COMMANDS||v->length==op->u.call.size;
+}
+
+static int continuation(void *ctx,const DvrStreamCommandLocation *at,DvrStreamCommandView *v) {
+    Apply *a=ctx; DvrCmdLocation loc;
+    const DvrCmdEvent *e=peek(a);
+    if (!location(a,at,&loc)) return -1;
+    /* The native executor explicitly journals its terminal CALL size-slot
+     * read, even when outside the nominal retained segment. No inference
+     * from absence, no adjacent live-memory access. */
+    const DvrCmdEvent *range=&a->frame->events[at->path[at->depth].version-1];
+    uint32_t units;
+    if (!e||!equal_cursor(e->location.at,loc.at)||
+        !dvr_cmd_return_value(a->journal,a->frame,range,e,&units)) return -1;
+    ++a->next;
+    if (!units||units>DVR_CMD_RETURN_MAX_UNITS) return 0;
+    e=peek(a);
+    int next=e&&e->location.kind==DVR_CMD_RANGE&&e->location.occurrence==loc.occurrence&&
+        e->location.parent==loc.occurrence&&equal_cursor(e->location.caller,loc.at)&&
+        e->location.at.segment==loc.at.segment+1;
+    if (!next||loc.source>UINT64_MAX-(uint64_t)loc.at.offset-16||
+        e->location.source!=loc.source+loc.at.offset+16||!view(a,e,v)||v->length!=(size_t)units*8) return -1;
+    return 1;
+}
+
+DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *i,const DvrCmdJournal *j,
+        const DvrCmdFrame *f,const DvrStreamInterpreterOps *ops,void *context,size_t budget,DvrStreamWalkStats *stats) {
+    DvrStreamWalkStats total={0};
+    if (stats) *stats=total;
+    if (!i||!j||!f||!ops||!ops->begin||!ops->event||!ops->op||!ops->end||
+        (f->event_count&&!f->events)||!dvr_cmd_can_apply(f,dvr_stream_interpreter_applied(i))) return DVR_STREAM_FRAME_BASE;
+    if (!f->tick.base_tick) dvr_stream_interpreter_invalidate(i);
+    Apply a={.i=i,.journal=j,.frame=f,.ops=ops,.context=context};
+    DvrStreamFrameResult result=DVR_STREAM_FRAME_OK;
+    const DvrStreamCommandCallbacks callbacks={.marker=marker,.child=child,.op=operation,.continuation=continuation};
+    if (!ops->begin(context,f)) result=DVR_STREAM_FRAME_BACKEND;
+    while (result==DVR_STREAM_FRAME_OK&&a.next<f->event_count) {
+        const DvrCmdEvent *e=peek(&a);
+        if (e->location.kind==DVR_CMD_RANGE) {
+            DvrStreamCommandView v;
+            if (e->location.parent||e->location.at.segment||!view(&a,e,&v)) { result=DVR_STREAM_FRAME_EVENT; break; }
+            DvrStreamWalkStats sub;
+            DvrStreamWalkResult r=dvr_stream_walk_commands(&v,e->location.occurrence,&callbacks,&a,budget,&sub);
+            total.ops+=sub.ops; total.stale_markers+=sub.stale_markers; total.calls+=sub.calls; total.continuations+=sub.continuations;
+            budget-=sub.ops;
+            if (r!=DVR_STREAM_WALK_OK) result=DVR_STREAM_FRAME_WALK;
+        } else if (e->location.at.kind==DVR_CMD_CURSOR_NONE&&!e->location.parent&&
+            (e->location.kind==DVR_CMD_REQUEST||e->location.kind==DVR_CMD_PRESENT||
+             e->location.kind==DVR_CMD_RESOURCE||e->location.kind==DVR_CMD_UNBIND)) {
+            if (!backend_event(&a,e)) result=DVR_STREAM_FRAME_BACKEND;
+            ++a.next;
+        } else result=DVR_STREAM_FRAME_EVENT;
+    }
+    int ok=ops->end(context,result==DVR_STREAM_FRAME_OK);
+    if (!ok&&result==DVR_STREAM_FRAME_OK) result=DVR_STREAM_FRAME_BACKEND;
+    if (result==DVR_STREAM_FRAME_OK) i->applied=f->tick;
+    else dvr_stream_interpreter_invalidate(i);
+    if (stats) *stats=total;
+    return result;
+}
