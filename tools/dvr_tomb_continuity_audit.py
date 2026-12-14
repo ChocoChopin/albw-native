@@ -12,9 +12,10 @@ import argparse
 
 from extract_code import EU_SHA1
 from event_catalog import byaml
-from dvr_tree_authored_audit import ROOT, ROM, romfs_files, relocated, u32
+from dvr_tree_authored_audit import ROOT, ROM, romfs_files, relocated, u32, u16, bones
 from dvr_tree_resource_audit import sarc, models
 from dvr_actor_native_audit import model_detail
+from dvr_map_animation_audit import declarations
 from dvr_entry_slot_audit import original_route
 from dvr_tree_boundary_audit import REPO, load_tiles
 from dvr_house_fixture_audit import SAVE, SLOTS, LAYOUT, proof as save_proof, inspect as inspect_save
@@ -91,6 +92,38 @@ def state_proof(code):
                 common_update='EU004bc9c0 always calls base 0014e138, then gates secondary attachment/position update on +0x860/+0x85e/+0x915; animation-only isolation unresolved')
 
 
+def identity_proof(code):
+    w=lambda a:struct.unpack_from('<I',code,a-0x100000)[0]
+    words={0x279f48:0x00514e55,0x279f4c:0x00524553,
+           0x279d08:0xe59d00b4,0x279d10:0xe1c405b4,
+           0x279ccc:0xe59d111c,0x279cd0:0xe1c415b6,
+           0x4ed014:0xe2840004,0x4ed018:0xe3a02fb1,0x4ed020:0xebf084e7,
+           0x4ed05c:0xe1d116ba,0x4ed060:0xe5c412d4}
+    require(all(w(a)==v for a,v in words.items()),'Native authored identity offsets differ')
+    return dict(words={hex(a):hex(v) for a,v in words.items()},
+                authored_unq_actor_offset=0x58,authored_ser_actor_offset=0x5a,
+                identity_type='signed 16-bit stage fields; SpawnParam copied to actor+4',
+                native_generation_offset=0x2d4,
+                lifetime_note='native generation is a double-buffer selector, not a monotonically unique lifetime')
+
+
+def pose_source(raw,name):
+    data=declarations(raw)
+    a,=data['animations'];e,=a['elements']
+    require(a['section']=='skeletal_animations' and a['name']=='TombOpen' and
+            a['frame_extent']==90. and a['header_flags']=='00030000' and
+            e['target']=='Tomb' and e['slot']==0 and e['kind']==4 and
+            e['flags']=='003f0000' and e['candidates']==[dict(model=name,indices=[1])],
+            'Unexpected TombOpen animation declaration')
+    b,c,_=relocated(raw);table,n=struct.unpack_from('<2I',b,c)
+    require(n==1,'Unexpected tomb model count');m=u32(b,table)
+    mesh,nmesh=struct.unpack_from('<2I',b,m+0x40)
+    indices=[(u16(b,mesh+i*0x38+4),u16(b,mesh+i*0x38)) for i in range(nmesh)]
+    require(indices==[(0,0),(1,0)],'Unexpected tomb node/material indices')
+    return dict(animation=a,mesh_node_material=indices,bind_world=bones(b,m),
+                live_pose='unresolved',live_material='unresolved')
+
+
 def private_fixture(code):
     root=ROOT/'native-resident-acceptance-data'
     p=save_proof(code)
@@ -145,7 +178,8 @@ def audit(code, files, tiles):
         pr,=[byaml(raw) for _,n,raw in profiles if n=='Moj'+name+'.byaml']
         require(pr['General']['MassByteSize']==4 and pr['Collision'][0]['Type']==8,'Native actor profile changed')
         resources[name]=dict(**proof[name],member_hash=hex(member_hash),sha256=digest,bytes=size,
-                             profile_general=pr['General'],collision=pr['Collision'],content_counts=counts,**detail)
+                             profile_general=pr['General'],collision=pr['Collision'],content_counts=counts,
+                             pose_source=pose_source(raw,name),**detail)
         rows=[r for r in grave['Objs'] if r['ID']==key]
         require(tuple(sorted(r['UNQ'] for r in rows))==unqs,'Unexpected tomb instance inventory')
         for r in rows:
@@ -165,7 +199,7 @@ def audit(code, files, tiles):
         routes.append(dict(source=name,adjacent='FieldLight12',**route(neighbor,11,return_arg),debug_start=entry(neighbor,neighbor_start)))
     return dict(source_sha256={'FieldLight12':grave_hash,'FieldLight27':house_hash,'FieldLight33':south_hash},
                 house_sign=sign,graveyard=placements,resources=resources,routes=routes,
-                native_state_proof=state_proof(code),
+                native_state_proof=state_proof(code),native_identity_proof=identity_proof(code),
                 runtime_admitted=False,reason='Pushable model has mutable pose/collision/quest state; native lifetime must be observed')
 
 

@@ -4,9 +4,28 @@ from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from dvr_crossing_receipt import CASES, recognize
+from dvr_stall_receipt import analyze
 
 
 class CrossingReceipt(unittest.TestCase):
+    def test_stall_profile_is_counter_association_not_pc_timing(self):
+        def frame(f,ms,game):
+            p=["F",str(f),"1000","16","16","0","16666667"]+["0"]*32
+            p[7]=str(ms);p[21]=str(game)
+            return "\t".join(p)
+        frames=[frame(5690,16,3),frame(5691,400,390),frame(5692,16,3)]
+        samples=["# header","# qpc_hz=10000000 samples=3 dropped=0 raced=1",
+                 "5690\t100000\t08101234\t900000\t1\talbw\t08101234",
+                 "5690\t200000\t08101234\t1000\t1\talbw\t08101234",
+                 "5691\t300000\t08101235\t900000\t1\talbw\t08101235"]
+        r=analyze(frames,samples)
+        self.assertEqual(r["failures"],[])
+        self.assertEqual(r["status"],"observed")
+        self.assertEqual(r["observed_stalls"][0]["same_counter_cycle_intervals"],1)
+        self.assertEqual(r["observed_stalls"][0]["cycle_delta_sum"],1000)
+        self.assertEqual(analyze([frame(5691,16,3)],samples)["status"],"not_observed")
+        self.assertEqual(analyze(frames,samples[:-1])["failures"],["crossing_profile_incomplete"])
+
     def fixture(self,name):
         case=CASES[name]
         capture=case.get("capture",4200)
