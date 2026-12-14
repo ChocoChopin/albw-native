@@ -1,0 +1,175 @@
+#include "dvr_command_source.h"
+#include <stdlib.h>
+
+enum { SOURCE_DEPTH=9, TOKEN_SLOT_MASK=0xfffff };
+typedef struct { uint64_t revision, epoch; uint32_t token; } SeenToken;
+typedef struct { DvrCmdLocation loc; uint32_t extent; int at_valid; } Invocation;
+struct DvrCmdSource {
+    DvrCmdJournal *journal;
+    SeenToken *tokens;
+    uint32_t token_slots;
+    uint64_t epoch, occurrence, world, camera;
+    uint32_t pass, depth;
+    Invocation stack[SOURCE_DEPTH];
+    int active, bad;
+    DvrCmdSourceStats stats;
+};
+static int ready(const DvrCmdSource *s) { return s && s->active && !s->bad; }
+static void epoch(DvrCmdSource *s) {
+    if (++s->epoch==0) { memset(s->tokens,0,s->token_slots*sizeof *s->tokens); s->epoch=1; }
+}
+void dvr_cmd_source_reject(DvrCmdSource *s) {
+    if (s && s->active && !s->bad) { s->bad=1; ++s->stats.rejected; }
+}
+static int append(DvrCmdSource *s,DvrCmdLocation l,const void *bytes,uint32_t size,DvrCmdRef ref) {
+    if (!ready(s)) return 0;
+    if (dvr_cmd_append(s->journal,l,bytes,size,ref)) return 1;
+    dvr_cmd_source_reject(s); return 0;
+}
+DvrCmdSource *dvr_cmd_source_create(DvrCmdLimits limits,uint32_t token_slots) {
+    if (!token_slots || token_slots>TOKEN_SLOT_MASK) return NULL;
+    DvrCmdSource *s=calloc(1,sizeof *s);
+    if (!s) return NULL;
+    s->tokens=calloc(token_slots,sizeof *s->tokens);
+    s->journal=dvr_cmd_create(limits);
+    if (!s->tokens || !s->journal) { free(s->tokens); dvr_cmd_destroy(s->journal); free(s); return NULL; }
+    s->token_slots=token_slots; s->epoch=1; return s;
+}
+int dvr_cmd_source_destroy(DvrCmdSource *s) {
+    if (!s) return 1;
+    if (s->active || !dvr_cmd_destroy(s->journal)) return 0;
+    free(s->tokens); free(s); return 1;
+}
+DvrCmdJournal *dvr_cmd_source_journal(DvrCmdSource *s) { return s?s->journal:NULL; }
+DvrCmdSourceStats dvr_cmd_source_stats(const DvrCmdSource *s) { return s->stats; }
+int dvr_cmd_source_begin(DvrCmdSource *s,DvrCmdTick tick) {
+    if (!s || s->active) return 0;
+    if (!dvr_cmd_begin(s->journal,tick)) { epoch(s); ++s->stats.rejected; return 0; }
+    if (!tick.base_tick) epoch(s);
+    s->active=1; s->bad=0; s->depth=0; s->occurrence=0;
+    s->world=s->camera=0; s->pass=0; return 1;
+}
+void dvr_cmd_source_scope(DvrCmdSource *s,uint64_t world,uint64_t camera,uint32_t pass) {
+    if (!ready(s)) return;
+    if (s->depth) { dvr_cmd_source_reject(s); return; }
+    s->world=world; s->camera=camera; s->pass=pass;
+}
+static DvrCmdLocation root(DvrCmdSource *s,uint32_t kind,uint64_t address) {
+    return (DvrCmdLocation){.occurrence=++s->occurrence,.source=address,.kind=kind,
+                            .world=s->world,.camera=s->camera,.pass=s->pass};
+}
+static Invocation *top(DvrCmdSource *s) { return s->depth?&s->stack[s->depth-1]:NULL; }
+static Invocation *enter(DvrCmdSource *s,uint32_t kind,uint64_t address,uint32_t extent) {
+    if (!ready(s)) return NULL;
+    Invocation *p=top(s);
+    if (s->depth==SOURCE_DEPTH || (p&&!p->at_valid) || (!p&&kind==DVR_CMD_BLOB)) {
+        dvr_cmd_source_reject(s); return NULL;
+    }
+    DvrCmdLocation l=root(s,kind,address);
+    if (p) { l.parent=p->loc.occurrence; l.caller=p->loc.at; }
+    l.at.kind=kind==DVR_CMD_BLOB?DVR_CMD_CURSOR_DECODED:DVR_CMD_CURSOR_RAW;
+    Invocation *i=&s->stack[s->depth++]; *i=(Invocation){.loc=l,.extent=extent}; return i;
+}
+void dvr_cmd_source_request(DvrCmdSource *s,const DvrCmdGraphicsRequest *r) {
+    if (!ready(s)) return;
+    if (s->depth || !r) { dvr_cmd_source_reject(s); return; }
+    if (append(s,root(s,DVR_CMD_REQUEST,0),r,sizeof *r,DVR_CMD_NO_REF)) ++s->stats.requests;
+}
+void dvr_cmd_source_raw(DvrCmdSource *s,uint64_t address,const void *bytes,uint32_t size) {
+    Invocation *i=enter(s,DVR_CMD_RANGE,address,size);
+    if (i&&append(s,i->loc,bytes,size,DVR_CMD_NO_REF)) ++s->stats.ranges;
+}
+void dvr_cmd_source_blob(DvrCmdSource *s,uint64_t address,DvrCmdRef ref,uint32_t ops) {
+    if (!ready(s)) return;
+    const DvrCmdVersion *v=dvr_cmd_version_owned(s->journal,ref);
+    if (!v || v->kind!=DVR_CMD_V_BLOB || v->key!=address || (uint64_t)ops*sizeof(ROp)!=v->size) {
+        dvr_cmd_source_reject(s); return;
+    }
+    Invocation *i=enter(s,DVR_CMD_BLOB,address,ops);
+    if (i&&append(s,i->loc,NULL,0,ref)) ++s->stats.blobs;
+}
+static Invocation *at(DvrCmdSource *s,uint32_t kind,uint32_t offset) {
+    if (!ready(s)) return NULL;
+    Invocation *i=top(s);
+    if (!i || i->loc.at.kind!=kind || offset>=i->extent ||
+        (kind==DVR_CMD_CURSOR_RAW && (i->extent-offset<8 || ((i->loc.source+offset)&3)))) {
+        dvr_cmd_source_reject(s); return NULL;
+    }
+    i->loc.at.offset=offset; i->at_valid=1; return i;
+}
+void dvr_cmd_source_marker(DvrCmdSource *s,uint32_t offset,uint32_t token,uint64_t revision,const ROp *op) {
+    Invocation *i=at(s,DVR_CMD_CURSOR_RAW,offset);
+    if (!i) return;
+    ++s->stats.markers;
+    uint32_t slot=token&TOKEN_SLOT_MASK;
+    SeenToken *t=slot&&slot<=s->token_slots?&s->tokens[slot-1]:NULL;
+    DvrCmdLocation l=i->loc; l.kind=DVR_CMD_TOKEN; l.source=token;
+    if (!op) {
+        l.flags=DVR_CMD_TOKEN_STALE;
+        if (t&&t->token==token) t->epoch=0;
+        if (append(s,l,NULL,0,DVR_CMD_NO_REF)) ++s->stats.stale;
+        return;
+    }
+    if (!t || !revision) { dvr_cmd_source_reject(s); return; }
+    if (t->epoch==s->epoch && t->token==token && t->revision==revision) return;
+    size_t n=dvr_cmd_token_size(op);
+    DvrCmdRef r=n?dvr_cmd_version_copy(s->journal,DVR_CMD_V_TOKEN,token,op,n):DVR_CMD_NO_REF;
+    if (!r.generation) { dvr_cmd_source_reject(s); return; }
+    if (append(s,l,NULL,0,r)) { *t=(SeenToken){revision,s->epoch,token}; ++s->stats.definitions; }
+    dvr_cmd_version_release(s->journal,r);
+}
+void dvr_cmd_source_decoded(DvrCmdSource *s,uint32_t index) { (void)at(s,DVR_CMD_CURSOR_DECODED,index); }
+void dvr_cmd_source_return(DvrCmdSource *s,uint32_t offset,uint32_t units,const void *next) {
+    Invocation *i=at(s,DVR_CMD_CURSOR_RAW,offset);
+    if (!i) return;
+    if (i->extent-offset>16 || i->loc.source>UINT64_MAX-offset-16) { dvr_cmd_source_reject(s); return; }
+    DvrCmdLocation l=i->loc; l.kind=DVR_CMD_RETURN; l.source+=offset+8;
+    if (!append(s,l,&units,sizeof units,DVR_CMD_NO_REF)) return;
+    ++s->stats.returns;
+    if (!units || units>DVR_CMD_RETURN_MAX_UNITS) return;
+    l.kind=DVR_CMD_RANGE; l.source+=8; l.parent=l.occurrence; l.caller=l.at;
+    l.at.segment++; l.at.offset=0;
+    i->loc=l; i->extent=units*8; i->at_valid=0;
+    if (append(s,l,next,i->extent,DVR_CMD_NO_REF)) ++s->stats.ranges;
+}
+void dvr_cmd_source_resource(DvrCmdSource *s,const DvrCmdResourceBinding *b,uint64_t key,DvrCmdRef ref) {
+    if (!ready(s)) return;
+    Invocation *i=top(s);
+    const DvrCmdVersion *v=dvr_cmd_version_owned(s->journal,ref);
+    if (!v || v->key!=key || !dvr_cmd_resource_size_valid(b,v) || (i&&!i->at_valid)) {
+        dvr_cmd_source_reject(s); return;
+    }
+    DvrCmdLocation l=i?i->loc:root(s,DVR_CMD_RESOURCE,key);
+    l.kind=DVR_CMD_RESOURCE; l.source=key;
+    if (append(s,l,b,sizeof *b,ref)) ++s->stats.resources;
+}
+void dvr_cmd_source_unbind(DvrCmdSource *s,const DvrCmdResourceBinding *b,uint64_t key) {
+    if (!ready(s)) return;
+    Invocation *i=top(s);
+    if (!b || b->flags!=DVR_CMD_UNBIND_EXACT || !b->kind || (i&&!i->at_valid)) {
+        dvr_cmd_source_reject(s); return;
+    }
+    DvrCmdLocation l=i?i->loc:root(s,DVR_CMD_UNBIND,key);
+    l.kind=DVR_CMD_UNBIND; l.source=key;
+    append(s,l,b,sizeof *b,DVR_CMD_NO_REF);
+}
+void dvr_cmd_source_leave(DvrCmdSource *s) {
+    if (!ready(s)) return;
+    if (!s->depth) { dvr_cmd_source_reject(s); return; }
+    --s->depth;
+}
+void dvr_cmd_source_cut(DvrCmdSource *s) {
+    if (!s) return;
+    dvr_cmd_cut(s->journal); epoch(s); s->active=s->bad=0; s->depth=0;
+}
+int dvr_cmd_source_finish(DvrCmdSource *s,const DvrCmdPresent *present,uint64_t seal,int closure_proven) {
+    if (!s || !s->active) return 0;
+    if (s->depth || !present) dvr_cmd_source_reject(s);
+    if (!s->bad) append(s,root(s,DVR_CMD_PRESENT,0),present,sizeof *present,DVR_CMD_NO_REF);
+    int ok=0;
+    if (!closure_proven) ++s->stats.incomplete;
+    if (s->bad || !closure_proven) dvr_cmd_abort(s->journal);
+    else ok=dvr_cmd_commit(s->journal,seal);
+    if (!ok) epoch(s);
+    s->active=s->bad=0; s->depth=0; return ok;
+}

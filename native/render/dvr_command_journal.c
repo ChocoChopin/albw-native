@@ -199,6 +199,10 @@ int dvr_cmd_version_release(DvrCmdJournal *j,DvrCmdRef ref) {
     if (!v || !v->owned) return 0;
     v->owned=0; retire_version(j,v); return 1;
 }
+const DvrCmdVersion *dvr_cmd_version_owned(DvrCmdJournal *j,DvrCmdRef ref) {
+    VersionSlot *v=find_version(j,ref);
+    return v&&v->owned?&v->view:NULL;
+}
 
 static int same_epoch(DvrCmdTick a,DvrCmdTick b) { return a.scene==b.scene && a.cut==b.cut; }
 static int adjacent(DvrCmdTick a,DvrCmdTick b) {

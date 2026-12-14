@@ -75,6 +75,10 @@ typedef struct {
         } texture;
     } u;
 } DvrCmdResourceBinding;
+/* DVR_CMD_UNBIND uses this same descriptor and no version. flags=0 means
+ * remove precisely the complete typed binding key. No range wildcard or
+ * address-only deletion; namespace discontinuities require a journal cut. */
+enum { DVR_CMD_UNBIND_EXACT=0 };
 /* DVR_CMD_RESOURCE inline DvrCmdResourceBinding plus exact V_RESOURCE:
  * H3D_LAYOUT: DvrCmdH3dLayout; PROGRAM_ALIAS: DvrCmdProgramAlias (original
  * program key; logical program+variant); FOG_LUT: float[128][2] (fog key);
