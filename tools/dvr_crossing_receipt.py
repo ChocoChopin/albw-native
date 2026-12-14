@@ -14,9 +14,12 @@ CASES = {
         areas=(9,16,9,10), capture=4800, visual_window=(3570,3625),
         # Exact first two edges confirmed on a76fff3b. On return, turn
         # before the blocked (-52,-38) target and the sign at (-49,-36.75);
-        # approach the authored east-exit road from the south. The last
-        # leg is still a candidate until the native edge receipt passes.
-        route="at 3300;scene 0 10 3 0;at 3540;log;at 3560;goto -52 -27 0.5;wait 90;log;goto -52 -34.5 0.8;wait 90;log;goto -43 -34.5 0.8;goto -39 -41 0.8;goto -34.5 -46.5 0.8;goto -29.5 -47 0.8;wait 90;log;at 4796;log;actors;at 4860;quit"),
+        # approach the authored east-exit road from the south. The accepted
+        # 1083e264 run reached (-35.801,-45.395) and (-29.792,-43.754)
+        # but blocked on the previous two targets beyond those positions.
+        # Aim at the measured reachable points; retain the strict no-block
+        # and all-native-edges gate. This revised path is still a candidate.
+        route="at 3300;scene 0 10 3 0;at 3540;log;at 3560;goto -52 -27 0.5;wait 90;log;goto -52 -34.5 0.8;wait 90;log;goto -43 -34.5 0.8;goto -39 -41 0.8;goto -35.8 -45.4 0.8;goto -29.8 -43.7 0.8;wait 90;log;at 4796;log;actors;at 4860;quit"),
     "sanctuary-stall": dict(scene="FieldLight17", view="authored", initial_room=10, initial_point=3,
         areas=(9,16), capture=5700, profile=True,
         route="at 3300;scene 0 10 3 0;at 3540;log;at 3560;goto -52 -27 0.5;wait 90;log;at 5696;log;actors;at 5760;quit"),
