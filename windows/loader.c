@@ -805,12 +805,15 @@ static DWORD WINAPI watchdog_main(void *p) {
                                 counts them in albw_prof_frames), every 10 s when no frames are presented, and when
                                 the game exits. A relative path is relative to the working directory (logged).
      ALBW_PROFILE_HZ=<n>        ticks per second (default 1000, 10..10000)
+     ALBW_PROFILE_THREADS=main  sample only the main game thread
      ALBW_PROFILE_THREADS=game  sample only the game's threads: the main thread, threads from pthread_create and the
                                 thread running the audio callback. Default: every thread of the process (SDL, the
                                 OpenGL driver's workers, ...), which is what SIGPROF sees on Linux
      ALBW_PROFILE_WALL=1        also sample threads that used no CPU since the last tick (blocked threads: wall-clock
                                 time). By default such a thread is counted as "idle" and not sampled: a profile of
                                 CPU time, like ITIMER_PROF
+     ALBW_PROFILE_FRAME_TRACE=1 with main/wall mode: bounded frame-correlated PCs and cycle deltas, written to
+                                <file>.frames.tsv. Diagnostic only; not a CPU timing benchmark.
 
    Only the process that runs the game starts it: launch_reserved()'s outer process exits (or waits for the child)
    before prof_start(). It sets ALBW_PROFILE_LOADER=1 for the game's prof_init(), which then only counts frames and
@@ -826,6 +829,7 @@ static DWORD WINAPI watchdog_main(void *p) {
 #define PROF_MAX_THREADS 128
 #define PROF_REG 64
 #define PROF_STATS 256
+#define PROF_FRAME_CAP 16384
 /* a thread that used fewer CPU cycles than this since its last check is idle (blocked): the tail of the previous
    suspension (finishing its APC, waiting again) costs a few thousand; real work in a 1 ms tick costs millions */
 #define PROF_IDLE_CYCLES 50000u
@@ -842,14 +846,18 @@ static uint32_t g_prof_lo, g_prof_hi;
 static uint32_t g_prof_total, g_prof_outside, g_prof_idle, g_prof_ticks;
 static uint32_t g_prof_out_pc[PROF_OUT_RING];
 static unsigned g_prof_hz = 1000;
-static int g_prof_wall, g_prof_game_only;
+static int g_prof_wall, g_prof_game_only, g_prof_main_only;
 static LARGE_INTEGER g_prof_t0, g_prof_qpf;
 static volatile uint32_t *g_prof_frames;  /* the game's albw_prof_frames (native/runtime/prof.c), NULL if absent */
+static volatile uint32_t *g_prof_platform_frames;
+typedef struct { uint32_t frame, pc; uint64_t qpc, cycles; unsigned valid; } ProfFrameSample;
+static ProfFrameSample *g_prof_frame_rows;
+static unsigned g_prof_frame_n, g_prof_frame_dropped, g_prof_frame_raced;
 /* threads that said what they are (main, pthread, audio): written by those threads, read by the sampler */
 static struct { volatile LONG tid, role; } g_prof_reg[PROF_REG];
 static volatile LONG g_prof_reg_gen;
 /* the sampler's own state (only the sampler thread touches it, and prof_dump after the sampler ended) */
-typedef struct { DWORD tid; HANDLE h; ULONG64 cycles; int stat; } ProfThread;
+typedef struct { DWORD tid; HANDLE h; ULONG64 cycles; int stat, cycles_valid; } ProfThread;
 static ProfThread g_prof_t[PROF_MAX_THREADS];
 static int g_prof_nt;
 typedef struct { DWORD tid; int role; uint32_t samples, idle; } ProfStat;
@@ -894,7 +902,8 @@ static void prof_refresh(DWORD self) {
     if (g_prof_game_only) {
         for (int i = 0; i < PROF_REG && nw < PROF_MAX_THREADS; i++) {
             DWORD t = (DWORD)g_prof_reg[i].tid;
-            if (t && t != self && (!wtid || t != wtid)) want[nw++] = t;
+            if (t && t != self && (!wtid || t != wtid) &&
+                (!g_prof_main_only || g_prof_reg[i].role == PROF_ROLE_MAIN)) want[nw++] = t;
         }
     } else {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -923,7 +932,7 @@ static void prof_refresh(DWORD self) {
         t->tid = want[k];
         t->h = h;
         t->cycles = 0;
-        QueryThreadCycleTime(h, &t->cycles);   /* the first tick compares against now */
+        t->cycles_valid = QueryThreadCycleTime(h, &t->cycles);   /* the first tick compares against now */
         t->stat = prof_stat(want[k]);
     }
     for (int i = 0; i < PROF_REG; i++) {   /* roles (a thread sets its role just after its id: read it each time) */
@@ -943,6 +952,10 @@ static void prof_tick(void) {
     for (int i = 0; i < g_prof_nt; i++) {
         ProfThread *t = &g_prof_t[i];
         ProfStat *st = t->stat >= 0 ? &g_prof_st[t->stat] : NULL;
+        int frame_sample = g_prof_frame_rows && st && st->role == PROF_ROLE_MAIN;
+        ULONG64 frame_cycles = 0;
+        int frame_cycles_valid = frame_sample && t->cycles_valid && QueryThreadCycleTime(t->h, &frame_cycles) && frame_cycles >= t->cycles;
+        uint32_t before = frame_sample ? __atomic_load_n(g_prof_platform_frames, __ATOMIC_RELAXED) : 0;
         if (!g_prof_wall) {   /* no CPU used since the last tick: blocked, not sampled */
             ULONG64 cyc = 0;
             if (!QueryThreadCycleTime(t->h, &cyc)) continue;
@@ -957,8 +970,17 @@ static void prof_tick(void) {
         ResumeThread(t->h);
         /* the suspension itself runs on the target (a kernel APC wakes even a waiting thread): baseline after it,
            or a blocked thread, once sampled, would look busy on every tick from then on */
-        if (!g_prof_wall) QueryThreadCycleTime(t->h, &t->cycles);
+        ULONG64 delta = frame_cycles_valid ? frame_cycles - t->cycles : 0;
+        if (!g_prof_wall || frame_sample) t->cycles_valid = QueryThreadCycleTime(t->h, &t->cycles);
         if (!ok) continue;
+        if (frame_sample) {
+            LARGE_INTEGER now;
+            uint32_t after = __atomic_load_n(g_prof_platform_frames, __ATOMIC_RELAXED);
+            QueryPerformanceCounter(&now);
+            if (before != after) ++g_prof_frame_raced;
+            else if (g_prof_frame_n == PROF_FRAME_CAP) ++g_prof_frame_dropped;
+            else g_prof_frame_rows[g_prof_frame_n++] = (ProfFrameSample){before, (uint32_t)c.Eip, (uint64_t)now.QuadPart, delta, frame_cycles_valid};
+        }
         prof_record((uint32_t)c.Eip);
         if (st) st->samples++;
     }
@@ -1043,6 +1065,28 @@ static int prof_cmp_u32(const void *a, const void *b) {
     uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
     return x < y ? -1 : x > y;
 }
+/* The extra trace is sampled only on explicit isolated diagnostic runs. Resolve modules outside suspension;
+   use raw EIP for exact ELF symbolization and module-relative offsets for native waits. */
+static void prof_dump_frames(void) {
+    if (!g_prof_frame_rows) return;
+    char path[MAX_PATH * 2 + 32], tmp[MAX_PATH * 2 + 40];
+    snprintf(path, sizeof path, "%s.frames.tsv", g_prof_path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "# prior_frame\tqpc\tpc_hex\tcycle_delta\tcycle_valid\tmodule\toffset_hex\n");
+    fprintf(f, "# qpc_hz=%llu samples=%u dropped=%u raced=%u\n", (unsigned long long)g_prof_qpf.QuadPart,
+            g_prof_frame_n, g_prof_frame_dropped, g_prof_frame_raced);
+    for (unsigned i = 0; i < g_prof_frame_n; ++i) {
+        ProfFrameSample *s = &g_prof_frame_rows[i];
+        int mod = in_elf(s->pc) ? -2 : prof_module(s->pc);
+        fprintf(f, "%u\t%llu\t%08x\t%llu\t%u\t%s\t%08x\n", s->frame, (unsigned long long)s->qpc,
+                s->pc, (unsigned long long)s->cycles, s->valid,
+                mod == -2 ? "albw" : mod >= 0 ? g_prof_mod[mod].path : "[anonymous]",
+                mod >= 0 ? s->pc - (uint32_t)g_prof_mod[mod].base : s->pc);
+    }
+    if (fclose(f) == 0) MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);
+}
 /* write <file> (prof.c's format; tmp + replace). Runs on the sampler thread with nothing suspended, or after it
    ended. Outside samples become "@ <module path> <export or +offset> <count>" (offset from the module base, in
    256-byte blocks, as prof.c); EIPs in no module: "@ [anonymous] +<address> <count>"; the game program outside
@@ -1059,7 +1103,7 @@ static void prof_dump(void) {
     uint32_t total = g_prof_total, out = g_prof_outside;
     fprintf(f, "# samples %u in_text %u outside %u frames %lu idle %u threads %d hz %u ticks %u seconds %.1f mode %s%s platform windows\n",
             total, total - out, out, g_prof_frames ? (unsigned long)__atomic_load_n(g_prof_frames, __ATOMIC_RELAXED) : 0ul,
-            g_prof_idle, g_prof_nst, g_prof_hz, g_prof_ticks, secs, g_prof_game_only ? "game" : "all", g_prof_wall ? "-wall" : "");
+            g_prof_idle, g_prof_nst, g_prof_hz, g_prof_ticks, secs, g_prof_main_only ? "main" : g_prof_game_only ? "game" : "all", g_prof_wall ? "-wall" : "");
     size_t n = (g_prof_hi - g_prof_lo) >> 4;
     for (size_t i = 0; i <= n; i++)
         if (g_prof_hist[i]) fprintf(f, "%x %u\n", (unsigned)(g_prof_lo + (i << 4)), g_prof_hist[i]);
@@ -1102,6 +1146,7 @@ static void prof_dump(void) {
             fprintf(f, "@ %s %s %u\n", agg[k].mod >= 0 ? g_prof_mod[agg[k].mod].path : agg[k].mod == -2 ? "albw" : "[anonymous]",
                     agg[k].sym, agg[k].n);
     }
+    prof_dump_frames();
     for (int i = 0; i < g_prof_nmod; i++) FreeLibrary(g_prof_mod[i].mod);
     g_prof_nmod = 0;
     for (int i = 0; i < g_prof_nst; i++)
@@ -1200,11 +1245,21 @@ static void prof_start(void) {
     long h = hz ? atol(hz) : 0;
     g_prof_hz = h <= 0 ? 1000u : h < 10 ? 10u : h > 10000 ? 10000u : (unsigned)h;
     const char *th = getenv("ALBW_PROFILE_THREADS");
-    g_prof_game_only = th && !_stricmp(th, "game");
+    g_prof_main_only = th && !_stricmp(th, "main");
+    g_prof_game_only = g_prof_main_only || (th && !_stricmp(th, "game"));
     const char *wall = getenv("ALBW_PROFILE_WALL");
     g_prof_wall = wall && *wall == '1';
     uint32_t fa = elf_symbol("albw_prof_frames");
     g_prof_frames = fa ? (volatile uint32_t *)(uintptr_t)fa : NULL;
+    const char *frame_trace = getenv("ALBW_PROFILE_FRAME_TRACE");
+    if (frame_trace && !strcmp(frame_trace, "1") && g_prof_main_only && g_prof_wall) {
+        uint32_t pa = elf_symbol("g_plat_frames");
+        if (pa && readable((void *)(uintptr_t)pa, sizeof(uint32_t))) {
+            g_prof_platform_frames = (volatile uint32_t *)(uintptr_t)pa;
+            g_prof_frame_rows = calloc(PROF_FRAME_CAP, sizeof *g_prof_frame_rows);
+        }
+        if (!g_prof_frame_rows) fprintf(stderr, "albw: profile: frame trace unavailable\n");
+    }
     if (!GetFullPathNameA(p, sizeof g_prof_path, g_prof_path, NULL)) snprintf(g_prof_path, sizeof g_prof_path, "%s", p);
     QueryPerformanceFrequency(&g_prof_qpf);
     QueryPerformanceCounter(&g_prof_t0);
@@ -1223,7 +1278,7 @@ static void prof_start(void) {
     atexit(prof_stop_atexit);   /* a CRT exit that bypasses lx_exit */
     _putenv("ALBW_PROFILE_LOADER=1");
     fprintf(stderr, "albw: profile: sampling %s threads at %u Hz (%s), text %#x..%#x%s -> %s\n",
-            g_prof_game_only ? "the game's" : "all", g_prof_hz, g_prof_wall ? "wall clock" : "CPU time", g_prof_lo, g_prof_hi,
+            g_prof_main_only ? "main game" : g_prof_game_only ? "the game's" : "all", g_prof_hz, g_prof_wall ? "wall clock" : "CPU time", g_prof_lo, g_prof_hi,
             g_prof_frames ? "" : " (no albw_prof_frames in the game program: dumps every 10 s)", g_prof_path);
 }
 

@@ -30,6 +30,7 @@ import zlib
 from event_catalog import romfs_files, byaml
 from dvr_camera_receipt import camera_receipt
 from dvr_wall_receipt import CASES as WALL_SOURCE_CASES, recognize as wall_source_recognize
+from dvr_crossing_receipt import CASES as CROSSING_CASES, recognize as crossing_recognize
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO.parent
@@ -48,6 +49,14 @@ REPLAY_PAIR = os.environ.get("DVR_SWEEP_REPLAY_PAIR")=="1"
 TEMPORAL_PAIR = os.environ.get("DVR_SWEEP_TEMPORAL_PAIR")=="1"
 PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
 VISUAL_CASE = os.environ.get("DVR_SWEEP_VISUAL_CASE", "")
+CROSSING_CASE = os.environ.get("DVR_SWEEP_CROSSING_CASE", "")
+if CROSSING_CASE:
+    if CROSSING_CASE not in CROSSING_CASES or BENCHMARK or VISUAL_CASE or PLAYER_CAMERA or REPLAY_PAIR or TEMPORAL_PAIR or os.environ.get("DVR_SWEEP_ACCEPTANCE")!="1":
+        raise SystemExit("Crossing regression requires its own isolated acceptance case")
+    if any(k.startswith("DVR_SWEEP_ALBW_") or k.startswith("DVR_SWEEP_TRANSITION_") for k in os.environ):
+        raise SystemExit("Crossing regression pins its route and render settings")
+    FRAME_TRACE=True
+    PLAYER_CAMERA=True
 VISUAL_CASES = ("shadow-candidate", "shadow-legacy", "flash-light", *WALL_SOURCE_CASES)
 WALL_SOURCE_CASE = VISUAL_CASE in WALL_SOURCE_CASES
 if VISUAL_CASE and (VISUAL_CASE not in VISUAL_CASES or BENCHMARK or PLAYER_CAMERA or FRAME_TRACE or REPLAY_PAIR or TEMPORAL_PAIR):
@@ -66,6 +75,7 @@ if BENCHMARK_PROFILE and BENCHMARK_MODE!="stereo-full-side":
 # benchmark-only case without replacing the ordinary acceptance evidence.
 WORK = ROOT / ("native-scene-sweep" if BENCHMARK else "native-dev-builds/acceptance-smoke" if os.environ.get("DVR_SWEEP_ACCEPTANCE")=="1" else "native-fog-regression/scene-evidence" if os.environ.get("DVR_SWEEP_WORLD_PROBE")=="1" else "native-scene-sweep")
 if VISUAL_CASE:WORK=ROOT/"native-dev-builds/visual-evidence"
+if CROSSING_CASE:WORK=ROOT/"native-dev-builds/crossing-evidence"
 STAGE = ROOT / "native-dev-builds/staged"
 PROFILE = ROOT / "native-viewport-test-data"
 ROM = Path(r"C:\Emulation\ROMs\3DS\00040000000EC400 The Legend of Zelda - A Link Between Worlds (Europe).cci")
@@ -83,6 +93,7 @@ EVIDENCE_CAP = 96 * 1024 * 1024
 BOOT = 3300
 CAMERA_START = 3500 if BENCHMARK else 3900
 CAPTURE = 4560 if BENCHMARK else 4200
+if CROSSING_CASE:CAPTURE=CROSSING_CASES[CROSSING_CASE].get("capture",4200)
 END = CAPTURE+60
 VISUAL_WINDOW = (3635,3714) if VISUAL_CASE=="flash-light" else (3599,3601)
 if WALL_SOURCE_CASE:
@@ -346,6 +357,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if VISUAL_CASE:
         key+="-visual-"+VISUAL_CASE+"-"+build["albw"][:12]
         if (WORK/"evidence"/key).exists():raise SystemExit("Visual evidence already exists; archive it explicitly before rerun")
+    if CROSSING_CASE:
+        key+="-crossing-"+CROSSING_CASE+"-"+build["albw"][:12]
+        if (WORK/"evidence"/key).exists():raise SystemExit("Crossing evidence already exists; archive it explicitly before rerun")
     # Replace only artifacts owned by this harness under this case key.
     evidence=WORK/"evidence"/key;evidence.mkdir(parents=True,exist_ok=True)
     scratch=WORK/"scratch";scratch.mkdir(exist_ok=True)
@@ -432,6 +446,15 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if os.environ.get("DVR_SWEEP_TRANSITION_ROUTE"):
         env["ALBW_ROUTE"]=os.environ["DVR_SWEEP_TRANSITION_ROUTE"]
         env["ALBW_DVR_SWEEP_DRAW_AT"]=os.environ["DVR_SWEEP_TRANSITION_FRAMES"]
+    if CROSSING_CASE:
+        env["ALBW_ROUTE"]=CROSSING_CASES[CROSSING_CASE]["route"]
+        env["ALBW_FRAME_MS"]="25"
+        if CROSSING_CASES[CROSSING_CASE].get("profile"):
+            env.update(ALBW_SPEED="100",ALBW_PROFILE=str(evidence/"profile-current.txt"),
+                       ALBW_PROFILE_HZ="100",ALBW_PROFILE_THREADS="main",ALBW_PROFILE_WALL="1",
+                       ALBW_PROFILE_FRAME_TRACE="1")
+            for name in ("ALBW_H3D_MODELS","ALBW_H3D_MODELS_BT","ALBW_DVR_HUD_TRACE","ALBW_DVR_FOG_PROBE","ALBW_DVR_FOG_COLOR_AT","ALBW_DVR_SHADOW_PROBE_AT"):
+                env.pop(name,None)
     if story=="gulley-lead":
         event="FieldLight_2B_BlackSmithKid_Lead_00"
         env["ALBW_ROUTE"]=f"at {BOOT};scene {scene['course_id']} {scene['room']} {point} 0;at {CAMERA_START-60};log;event {event};at {CAPTURE-4};log;actors;at {END};quit"
@@ -506,7 +529,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                     except OSError:pass # the sampler atomically replaces its file
                     time.sleep(.35)
                 rc=proc.returncode
-            else:rc=proc.wait(timeout=82 if benchmark_repeat else 75)
+            else:rc=proc.wait(timeout=140 if CROSSING_CASE and CROSSING_CASES[CROSSING_CASE].get("profile") else 82 if benchmark_repeat else 75)
         except subprocess.TimeoutExpired:
             subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=out,stderr=subprocess.STDOUT,check=False)
             rc=124
@@ -521,6 +544,23 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             candidate=p.read_text(errors="replace")
             if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
     res=parse_log(log,scene,view,rc)
+    if CROSSING_CASE:
+        res["crossing_case"]=CROSSING_CASE
+        res["crossing_route"]=env["ALBW_ROUTE"]
+        res["crossing_receipt"]=crossing_recognize(log,CROSSING_CASE,res["stereo"],rc)
+        res["failures"].extend(res["crossing_receipt"]["failures"])
+        if CROSSING_CASES[CROSSING_CASE].get("profile"):
+            trace=evidence/"profile-current.txt.frames.tsv"
+            if not trace.is_file():res["failures"].append("crossing_profile_missing")
+            else:
+                lines=trace.read_text(encoding="utf-8",errors="replace").splitlines()
+                meta=re.fullmatch(r"# qpc_hz=(\d+) samples=(\d+) dropped=(\d+) raced=(\d+)",lines[1]) if len(lines)>1 else None
+                rows=[l.split("\t") for l in lines[2:]]
+                if not meta or int(meta[1])<=0 or int(meta[2])!=len(rows) or int(meta[3]) or any(len(r)!=7 for r in rows) or not rows:
+                    res["failures"].append("crossing_profile_incomplete")
+                else:res["frame_profile"]={"qpc_hz":int(meta[1]),"samples":len(rows),"dropped":int(meta[3]),"boundary_races":int(meta[4]),"timing_equivalent":False}
+        if res["failures"]:res["status"]="fail"
+        (evidence/"crossing-full-trace.txt").write_text(log,encoding="utf-8")
     if PLAYER_CAMERA:
         res["player_camera"]=camera_receipt(log,pose[0],BOOT+60,CAPTURE,
             bool(story) or os.environ.get("DVR_SWEEP_CAMERA_REQUIRE_DIALOGUE")=="1")
@@ -729,7 +769,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         res["frame_trace"]={"frames":len(frames),"bad_rows":bad,"gpu_samples":len(gpu),"gpu_missing":len(missing),
             "interval":[lo,hi],"cpu":{name:stats([v[i] for v in chosen]) for i,name in enumerate(names)},
             "gpu_timestamp_span_ms":stats(gpu_ms)}
-        if bad or len(chosen)!=hi-lo or len(gpu_ms)!=hi-lo:
+        if bad or len(chosen)!=hi-lo or (not CROSSING_CASE and len(gpu_ms)!=hi-lo):
             res["failures"].append("frame_trace_incomplete");res["status"]="fail"
         res["render_options"]["ALBW_DVR_FRAME_TRACE"]="1"
     atomic_json(evidence/"result.json",res)
@@ -797,6 +837,12 @@ def main():
         if view:=os.environ.get("DVR_SWEEP_CAMERA_VIEW"):
             if view not in VIEWS:raise SystemExit("Unknown camera diagnostic view")
             args.views=[view]
+    if CROSSING_CASE:
+        if args.catalog or args.report or args.story or args.all or args.all_entries or args.offset:
+            raise SystemExit("Crossing diagnostic uses exactly one fixed route")
+        case=CROSSING_CASES[CROSSING_CASE]
+        args.scenes=[case["scene"]];args.modes=["neighbours"];args.views=[case["view"]];args.limit=1
+        args.fixture_source=ROOT/"native-resident-acceptance-data"
     if PLAYER_CAMERA and any(VIEWS[v] and VIEWS[v][1]!=0 for v in args.views):
         raise SystemExit("Player camera diagnostic supports authored, low, high or wide views")
     if BENCHMARK:
@@ -817,6 +863,10 @@ def main():
     if args.report:report(inventory);return 0
     if not 1<=args.limit<=RUN_MAX or args.offset<0:raise SystemExit("Bounded batch: 1..24 cases; offset >=0")
     build=stage_package()
+    if CROSSING_CASE:
+        expected_guest=os.environ.get("DVR_SWEEP_CROSSING_GUEST","")
+        if not re.fullmatch(r"[0-9a-f]{64}",expected_guest) or build["albw"]!=expected_guest:
+            raise SystemExit("Crossing diagnostic requires the exact approved sealed guest SHA256")
     if VISUAL_CASE:
         expected_guest=os.environ.get("DVR_SWEEP_VISUAL_GUEST","")
         if not re.fullmatch(r"[0-9a-f]{64}",expected_guest) or build["albw"]!=expected_guest:
