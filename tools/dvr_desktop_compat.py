@@ -40,6 +40,19 @@ for resident in (False, True):
         phases=(26,32,32,26), route=CROSSINGS["crash-north"]["route"],
         resident=resident)
 
+# The north crossing reaches the cliff corridor, not the house facade.
+# These stationary entries are independently verified in the original stage.
+# Keep the old crossing unchanged as a lifetime control.
+for resident in (False, True):
+    suffix="resident" if resident else "local"
+    c=static_case("FieldLight27",0,27,5,kind="sign",entry_position=(12.,3.,50.5))
+    c["resident"]=resident
+    CASES["house-p5-"+suffix]=c
+    for point,pos in ((9,(15.,0.,99.)),(8,(23.25,-3.,110.))):
+        c=static_case("FieldLight33",0,33,point,kind="player",entry_position=pos)
+        c["resident"]=resident
+        CASES[f"downhill-p{point}-"+suffix]=c
+
 # The authored camera follows the real player at the specified source entry.
 # Native high and retained high are separate positive controls. The two
 # retained cells have identical camera/entry/route; only one restore flag varies.
@@ -103,6 +116,10 @@ def render_environment(case, inherited, profile, scratch):
                ALBW_DVR_SWEEP_DRAW_AT=",".join(map(str,case["probes"])),
                ALBW_SHOT=",".join(str(f+1) for f in case["probes"]), ALBW_SHOT_DIR=str(scratch))
     if case["kind"]=="sign":env["ALBW_DVR_SIGN_BIND_TRACE"]="1"
+    # These existing frame-entry / post-submit receipts are emitted only
+    # by full-course mode. No stereo capture or replacement camera is used.
+    if case["kind"]=="player" and case["resident"]:
+        env["ALBW_DVR_VISUAL_FRAMES"]="4199:4199"
     for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
                  "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
                  "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"):
@@ -130,11 +147,19 @@ def at(row,frame):
     return number(row,"f")==frame
 
 
-def house_pos(row):
+def position_close(actual, expected, tolerance=.12):
+    return (actual is not None and len(actual)==len(expected)==3 and
+            all(math.isfinite(x) and abs(x-y)<=tolerance for x,y in zip(actual,expected)))
+
+
+def draw_position(row):
     try:
-        xyz=tuple(map(float,row["pos"].split(",")))
-        return len(xyz)==3 and all(math.isfinite(x) and abs(x-y)<.12 for x,y in zip(xyz,HOUSE))
-    except (KeyError,ValueError):return False
+        return tuple(map(float,row["pos"].split(",")))
+    except (KeyError,ValueError):return None
+
+
+def house_pos(row):
+    return position_close(draw_position(row),HOUSE)
 
 
 def texture_payload(t):
@@ -182,6 +207,11 @@ def recognize(case, log, exit_code):
         if not observed or observed[-1]!=s:observed.append(s)
     # The route executes before the next presentation; 'at N' logs N+1.
     require(tuple(observed)==case["areas"] and bool(route) and route[0][0]==3541 and route[-1][0]==4197,"route_progression")
+    if "entry_position" in case:
+        # Settled, stationary entries: permit a small ground/contact
+        # adjustment, not a different corridor or another gameplay route.
+        require(all(position_close(positions.get(f),case["entry_position"],.75)
+                    for f in (3541,4197)), "authored_entry_position")
     require(all(a[0]<b[0] for a,b in zip(route,route[1:])),"route_order")
     edges=[(int(f),int(c),int(s),int(nc),int(ns)) for c,s,nc,ns,f in re.findall(
         r"(?m)^perf: area (-?\d+):(-?\d+)->(-?\d+):(-?\d+) f=(\d+)$",log)
@@ -207,6 +237,10 @@ def recognize(case, log, exit_code):
     signs=rows(log,"DVR_SIGN_SCENERY")
     coverage=rows(log,"DVR_WORLD_COVERAGE")
     restores=rows(log,"DVR_TREE_"+case.get("rule","SOURCE_ONLY")+"_RESTORE")
+    player_frames=rows(log,"DVR_WORLD_VISUAL_PLAYER_FRAME") if case["kind"]=="player" else []
+    player_slots=rows(log,"DVR_WORLD_VISUAL_PLAYER_SLOT") if case["kind"]=="player" else []
+    player_submits=rows(log,"DVR_WORLD_VISUAL_PLAYER") if case["kind"]=="player" else []
+    player_queues=rows(log,"DVR_WORLD_VISUAL_QUEUE") if case["kind"]=="player" else []
     selected=[]
     for frame,phase in zip(case["probes"],case["phases"]):
         require(area_at(frame)==phase,f"phase_{frame}")
@@ -236,6 +270,52 @@ def recognize(case, log, exit_code):
                     selected.extend(ts)
             require(not any(at(s,frame) and house_pos(s) and number(s,"profile")!=277 and number(s,"added")>0
                             for s in signs),f"wrong_sign_profile_{frame}")
+        elif case["kind"]=="player":
+            # Original ActorCommon c2692a4c Link_model mesh0/material4 is
+            # 'main', not the separate flattened/sl wall representation.
+            body=[d for d in ds if d.get("model")=="Link_model" and
+                  number(d,"mesh")==0 and number(d,"material")==4]
+            ids={address(d,"instance") for d in body}
+            require(len(ids)==1 and min(ids,default=0)>0,f"player_body_{frame}")
+            terminal=positions.get(4197)
+            require(bool(body) and terminal is not None and
+                    all(position_close(draw_position(d),terminal,.25) for d in body),
+                    f"player_body_position_{frame}")
+            if case["resident"]:
+                # A native render registration, owner/handle and actual
+                # queued primitives at the selected frame, not merely the
+                # existence of a named actor in an actor-list dump.
+                for ident in ids:
+                    owners=[r for r in player_frames if at(r,frame) and
+                            number(r,"data_valid")==number(r,"actor_valid")==1 and
+                            min(address(r,k) for k in ("data","actor","handle"))>0 and
+                            ident in (address(r,"primary"),address(r,"secondary"))]
+                    def owned_slot(r,o):
+                        slot=number(r,"slot")
+                        return (slot in (0,1) and
+                            address(o,("primary","secondary")[slot])==ident and
+                            address(r,"model")==address(r,"node_model")==ident and
+                            address(r,"pair1")==address(o,"handle") and
+                            min(address(r,k) for k in ("owner","pair0","node"))>0 and
+                            all(number(r,k)==1 for k in ("model_valid","owner_valid","handle_match","node_valid","registered","enabled")) and
+                            number(r,"dead")==0)
+                    def submitted(r,o,slot):
+                        return (at(r,frame) and address(r,"model")==ident and
+                            r.get("name")=="Link_model" and
+                            all(address(r,k)==address(o,k) for k in ("actor","handle","data")) and
+                            all(address(r,k)==address(slot,k) for k in ("owner","pair0","pair1")) and
+                            number(r,"native_ok")==1 and number(r,"optical_rejected")==0 and
+                            address(r,"optical_passes")>0 and number(r,"added")>0 and
+                            number(r,"resident")==-1 and number(r,"pass")==0)
+                    valid=[r for o in owners for slot in player_slots if at(slot,frame) and owned_slot(slot,o)
+                           for r in player_submits if submitted(r,o,slot)]
+                    require(bool(valid),f"player_live_owner_{frame}")
+                    require(any(at(q,frame) and address(q,"model")==ident and number(q,"pass")==0 and
+                                q.get("name")=="Link_model" and number(q,"unknown")==0 and
+                                number(q,"duplicate")==0 and number(q,"saturated")==0 and
+                                number(q,"after")-number(q,"before") in {number(r,"added") for r in valid}
+                                for q in player_queues),f"player_queued_body_{frame}")
+            selected.extend(body)
         else:
             hits=[d for d in ds if d.get("model")==case["model"] and
                   number(d,"mesh")==case["mesh"] and number(d,"material")==case["material"]]
@@ -263,7 +343,9 @@ def recognize(case, log, exit_code):
                 sign_receipts=[s for s in signs if case["kind"]=="sign" and house_pos(s) and number(s,"f") in case["probes"]],
                 coverage=[r for r in coverage if r.get("area")==case.get("target") and number(r,"f") in case["probes"]],
                 restore_receipts=[r for r in restores if r.get("area")==case.get("target")],
-                scope="authored mono producer evidence; optical recovery and actual sign/seam pixels not certified")
+                player_receipts=dict(frames=player_frames,slots=player_slots,submits=player_submits,
+                                     queues=[r for r in player_queues if r.get("name")=="Link_model"]),
+                scope="authored mono producer evidence; optical recovery and actual sign/seam/player pixels not certified")
 
 
 def capture_archive(case, scratch, evidence, log, sweep):
@@ -359,6 +441,9 @@ def run(sweep, argv=None):
     markers=[b"DVR_SWEEP_DRAW:"]
     if case["kind"]=="sign":markers.extend((b"DVR_SIGN_TEX_DRAW",b"DVR_SIGN_RESOURCE:"))
     if case["kind"]=="foliage":markers.append(("DVR_TREE_"+case["rule"]+"_RESTORE:").encode())
+    if case["kind"]=="player" and case["resident"]:
+        markers.extend((b"DVR_WORLD_VISUAL_PLAYER_FRAME:",b"DVR_WORLD_VISUAL_PLAYER_SLOT:",
+                        b"DVR_WORLD_VISUAL_PLAYER:",b"DVR_WORLD_VISUAL_QUEUE:"))
     if case["resident"]:markers.append(b"DVR_WORLD_COVERAGE:")
     binary=(stage/"albw").read_bytes()
     if not all(m in binary for m in markers):raise SystemExit("Required compiled desktop fixture probes are absent")
