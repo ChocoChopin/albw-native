@@ -4264,28 +4264,67 @@ static void dump_read(uint8_t **buf);
 static void dump_draw_after(const uint8_t *before, const char *kind, uint32_t count);
 static uint8_t *g_ext_before;
 
-/* Only depth-independent and blended/non-opaque top-screen draws need a
- * detailed state receipt. The underlying native terrain submission trace
- * supplies individual terrain ownership and effective model alpha. Keep
- * the render trace bounded, and explicitly report overflow. */
+/* Top-screen draw state: retain bounded viewport/attachment transitions
+ * even for opaque H3D. A partial viewport used to bypass this diagnostic
+ * completely, including the reported lower-screen mask. Full overlay
+ * receipts remain separate from the sampled GL region transitions. */
 static void visual_overlay_trace(const char *kind,uint32_t count,int routed){
     extern long g_plat_frames __attribute__((weak));
     long f=&g_plat_frames?g_plat_frames:-1;
-    if(!dvr_visual_trace_frame(f)||!R.cur_c||R.cur_c->addr!=0x1f000080u||
-       R.cur_c->w!=240||R.cur_c->h!=400||R.vp[0]||R.vp[1]||R.vp[2]!=240||R.vp[3]!=400)return;
+    if(!dvr_visual_trace_frame(f)||!R.cur_c||
+       (R.cur_c->addr!=0x1f000080u&&(R.cur_c->w!=240||R.cur_c->h!=400)))return;
     const RFragState *s=&R.frag;
+    const Surface *c=R.cur_c,*d=R.cur_d;
+    const uint64_t region[]={g_dvr_ui_eye,(uint64_t)c->addr,d?(uint64_t)d->addr:0,
+        R.cur_fbo,c->tex,d?d->tex:0,c->w,c->h,sph(c),c->fmt,
+        d?d->w:0,d?d->h:0,d?sph(d):0,d?d->fmt:-1,R.scale,
+        R.vp[0],R.vp[1],R.vp[2],R.vp[3],R.scissor,
+        R.sc[0],R.sc[1],R.sc[2],R.sc[3],routed,
+        g_frag_gl.valid,g_frag_gl.vp[0],g_frag_gl.vp[1],g_frag_gl.vp[2],g_frag_gl.vp[3],
+        g_frag_gl.scissor_en,g_frag_gl.scissor_rect_valid,
+        g_frag_gl.sc[0],g_frag_gl.sc[1],g_frag_gl.sc[2],g_frag_gl.sc[3]};
+    static uint64_t previous[sizeof region/sizeof *region];
+    static long region_frame=-1;static unsigned regions;
+    int changed=region_frame!=f||memcmp(previous,region,sizeof region)!=0;
+    if(region_frame!=f){region_frame=f;regions=0;}
+    if(changed){
+        memcpy(previous,region,sizeof region);
+        if(regions++<128){
+            /* Read-only GL queries on transitions only, inside the opt-in
+             * capture window. These are the applied values at this bind,
+             * rather than an assumption from the logical viewport cache. */
+            GLint vp[4]={0},sc[4]={0},fbo=0;
+            glGetIntegerv(0x0BA2 /* GL_VIEWPORT */,vp);
+            glGetIntegerv(0x0C10 /* GL_SCISSOR_BOX */,sc);
+            glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */,&fbo);
+            fprintf(stderr,"DVR_VISUAL_REGION: f=%ld ordinal=%u eye_order=%d kind=%s routed=%d draws=%lu color=%08lx/%u/%d/%dx%d/%dx%d depth=%08lx/%u/%d/%dx%d/%dx%d fbo=%u gl_fbo=%d vp=%d,%d,%d,%d sc=%d:%d,%d,%d,%d gl_vp=%d,%d,%d,%d gl_sc=%d:%d,%d,%d,%d depth_state=%u/%u/%u gl_depth=%d stencil=%u gl_stencil=%d\n",
+                f,regions-1,g_dvr_ui_eye,kind,routed,(unsigned long)R.st.draws,
+                (unsigned long)c->addr,c->tex,c->fmt,c->w,c->h,c->w*R.scale,sph(c)*R.scale,
+                d?(unsigned long)d->addr:0ul,d?d->tex:0,d?d->fmt:-1,d?d->w:0,d?d->h:0,
+                d?d->w*R.scale:0,d?sph(d)*R.scale:0,R.cur_fbo,fbo,
+                R.vp[0],R.vp[1],R.vp[2],R.vp[3],R.scissor,R.sc[0],R.sc[1],R.sc[2],R.sc[3],
+                vp[0],vp[1],vp[2],vp[3],(int)rglIsEnabled(GL_SCISSOR_TEST),sc[0],sc[1],sc[2],sc[3],
+                s->depth_test,s->depth_write,s->depth_func,(int)rglIsEnabled(GL_DEPTH_TEST),
+                s->stencil_test,(int)rglIsEnabled(GL_STENCIL_TEST));
+        }else if(regions==129)fprintf(stderr,"DVR_VISUAL_REGION_OVERFLOW: f=%ld limit=128\n",f);
+    }
+    if(c->addr!=0x1f000080u||c->w!=240||c->h!=400)return;
+    int partial=R.vp[0]||R.vp[1]||R.vp[2]!=c->w||R.vp[3]!=c->h||
+        (R.scissor&&(R.sc[0]||R.sc[1]||R.sc[2]!=c->w||R.sc[3]!=c->h));
     if(R.prog_id==RPROG_H3D_DEFAULT&&s->depth_test&&s->depth_write&&
        (!s->blend_enable||(s->src_rgb==1&&s->dst_rgb==0)))return;
     static long last=-1;static unsigned n;
     if(last!=f){last=f;n=0;}
     if(n++>=512){if(n==513)fprintf(stderr,"DVR_VISUAL_OVERLAY_OVERFLOW: f=%ld limit=512\n",f);return;}
-    fprintf(stderr,"DVR_VISUAL_OVERLAY: f=%ld ordinal=%u eye_order=%d kind=%s count=%u routed=%d target=%08lx fbo=%u program=%d/%d depth=%u/%u/%u blend=%u/%u/%u/%u/%u/%u/%u rgba=%u,%u,%u,%u alpha=%u/%u/%u stencil=%u/%u/%u mask=%u tex=%x/%08lx/%08lx/%08lx h3d_alpha=%g tev0=%u,%u,%u,%u tev5=%u,%u,%u,%u\n",
+    fprintf(stderr,"DVR_VISUAL_OVERLAY: f=%ld ordinal=%u eye_order=%d kind=%s count=%u routed=%d target=%08lx fbo=%u program=%d/%d depth=%u/%u/%u blend=%u/%u/%u/%u/%u/%u/%u rgba=%u,%u,%u,%u alpha=%u/%u/%u stencil=%u/%u/%u mask=%u tex=%x/%08lx/%08lx/%08lx h3d_alpha=%g tev0=%u,%u,%u,%u tev5=%u,%u,%u,%u draws=%lu partial=%d vp=%d,%d,%d,%d sc=%d:%d,%d,%d,%d\n",
         f,n-1,g_dvr_ui_eye,kind,count,routed,(unsigned long)R.cur_c->addr,R.cur_fbo,R.prog_id,R.prog_variant,
         s->depth_test,s->depth_write,s->depth_func,s->blend_enable,s->eq_rgb,s->eq_a,s->src_rgb,s->dst_rgb,s->src_a,s->dst_a,
         s->blend_color[0],s->blend_color[1],s->blend_color[2],s->blend_color[3],s->alpha_test,s->alpha_func,s->alpha_ref,
         s->stencil_test,s->stencil_func,s->stencil_ref,s->color_mask,R.tex_enable,(unsigned long)R.unit[0].addr,(unsigned long)R.unit[1].addr,(unsigned long)R.unit[2].addr,
         (double)R.vsf[21*4+3],R.tev.stage[0].konst[0],R.tev.stage[0].konst[1],R.tev.stage[0].konst[2],R.tev.stage[0].konst[3],
-        R.tev.stage[5].konst[0],R.tev.stage[5].konst[1],R.tev.stage[5].konst[2],R.tev.stage[5].konst[3]);
+        R.tev.stage[5].konst[0],R.tev.stage[5].konst[1],R.tev.stage[5].konst[2],R.tev.stage[5].konst[3],
+        (unsigned long)R.st.draws,partial,R.vp[0],R.vp[1],R.vp[2],R.vp[3],
+        R.scissor,R.sc[0],R.sc[1],R.sc[2],R.sc[3]);
 }
 
 int render_draw_bind(void) {

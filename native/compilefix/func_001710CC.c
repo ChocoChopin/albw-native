@@ -1,5 +1,6 @@
 #include "ghidra_types.h"
 #include <stdint.h>
+#include "roomvis_slot.h"
 extern int albw_dvr_actor_mesh_optical(uint32_t);
 
 extern int *DAT_001712a8;
@@ -18,7 +19,6 @@ undefined4 func_001710CC(int *param_1,int param_2)
   bool bVar2;
   int iVar3;
   uint uVar4;
-  char *pcVar5;
   ushort *puVar6;
   int iVar7;
   int iVar8;
@@ -39,27 +39,10 @@ undefined4 func_001710CC(int *param_1,int param_2)
     if (*(char *)(iVar9 + 0x8c) == '\0') {
       iVar9 = iVar8 + (1 - (uint)*(byte *)(DAT_001712b0 + iVar8)) * DAT_001712ac * 4;
     }
-    if (uVar4 < *(uint *)(iVar9 + 0x90)) {
-      iVar8 = *(int *)(iVar9 + 0x98) + uVar4 * 0x70;
-    }
-    else {
-      iVar8 = *(int *)(iVar9 + 0x98);
-    }
-    if (*(char *)(iVar8 + 0x6c) != '\0') {
-      if (uVar4 < *(uint *)(iVar9 + 0x90)) {
-        iVar8 = *(int *)(iVar9 + 0x98) + uVar4 * 0x70;
-      }
-      else {
-        iVar8 = *(int *)(iVar9 + 0x98);
-      }
-      pcVar5 = *(char **)(iVar8 + 0x18);
-      if ((uint)param_1[0x28] < *(uint *)(iVar8 + 0x10)) {
-        pcVar5 = pcVar5 + param_1[0x28];
-      }
-      if (*pcVar5 != '\0') {
-        bVar2 = false;
-        goto LAB_00171198;
-      }
+    if (rv_cached_hidden(GPTR_TO(char, iVar9) + 0x10, (uint32_t)iVar7,
+                         uVar4, (uint32_t)param_1[0x28])) {
+      bVar2 = false;
+      goto LAB_00171198;
     }
   }
   bVar2 = true;
