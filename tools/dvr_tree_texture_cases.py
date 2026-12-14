@@ -33,6 +33,8 @@ CASES = {
                  incoming=[]),
     "dark-authored": dict(course=1, source="FieldDark18", source_point=4,
                           dest="FieldDark18", dest_point=4, model="TreeDark"),
+    "apple-branches": dict(course=0, source="FieldLight26", source_point=0,
+                           dest="FieldLight26", dest_point=0, model="TreeApple"),
 }
 PROBES = (3602, 3820, 3899)
 BOOT, CAMERA_START, CAPTURE, END = 3300, 3500, 3900, 3950
@@ -62,6 +64,14 @@ def original_plan(name, rom):
     from event_catalog import byaml, romfs_files
     from dvr_tree_boundary_audit import load_tiles, REPO
     s=CASES[name]
+    if name=='apple-branches':
+        from dvr_apple_flag_audit import proof, entry_plan, verified_fixtures, ROOT, RECEIPT_SHA
+        p=proof((ROOT/'albw-native/build/rom/eu_code.bin').read_bytes())
+        return dict(case=name,**s,entry=entry_plan(rom),route=route(s),
+                    draw_probe_frames=list(PROBES),fixture_hashes=verified_fixtures(p),
+                    fixture_receipt_sha256=RECEIPT_SHA,expected_evidence_key=case_key(s),
+                    evidence_root_pattern='native-tree-sweep/apple-flag902-<guest12>-<false|true>',
+                    plan_launches_game=False,live_constructor_flag_probe_available=False)
     if name=='dark-authored':
         from dvr_tree_profile_audit import dark_assets
         placements,registered=dark_assets(rom)
@@ -232,6 +242,8 @@ def run_case(name,guest,rom):
     sweep=t.sweep;spec=CASES[name]
     print('Tree guard:',json.dumps(t.require_private_isolation()),flush=True)
     plan=original_plan(name,rom)
+    if name=='apple-branches':
+        return run_apple_pair(t,guest,rom,plan)
     key=plan['expected_evidence_key']
     with (t.WORK/'tree-sweep.lock').open('a+b') as lock:
         lock.seek(0);t.msvcrt.locking(lock.fileno(),t.msvcrt.LK_NBLCK,1)
@@ -263,9 +275,63 @@ def run_case(name,guest,rom):
         return 0 if audit['passed'] else 1
 
 
+def run_apple_pair(t,guest,rom,plan):
+    """Explicit bounded tree experiment; reuse the same private runner/lock."""
+    from dvr_apple_flag_audit import FIXTURE,SOURCE,proof,verified_fixtures,pair_audit
+    sweep=t.sweep;spec=CASES['apple-branches'];hashes=plan['fixture_hashes']
+    p=proof((t.ROOT/'albw-native/build/rom/eu_code.bin').read_bytes())
+    roots={state:t.WORK/f'apple-flag902-{guest[:12]}-{str(state).lower()}' for state in (False,True)}
+    with (t.WORK/'tree-sweep.lock').open('a+b') as lock:
+        lock.seek(0);t.msvcrt.locking(lock.fileno(),t.msvcrt.LK_NBLCK,1)
+        if any(root.exists() or root.is_symlink() for root in roots.values()):
+            raise RuntimeError('Apple evidence already exists; preserve prior results')
+        if verified_fixtures(p)!=hashes:
+            raise RuntimeError('Apple fixture changed')
+        accepted=json.loads((t.WORK/'latest-placement-acceptance.json').read_text())
+        if len(accepted)!=2 or any(not r['placement_audit']['passed'] or r['save_fixture']!=hashes[False] for r in accepted):
+            raise RuntimeError('Frozen false fixture does not match accepted placement baseline')
+        manifest_path=t.SOURCE/'build-provenance.json';raw=manifest_path.read_bytes();manifest=json.loads(raw)
+        if manifest.get('state')!='compiled' or manifest.get('package',{}).get('albw')!=guest:
+            raise RuntimeError('Expected compiled sealed guest')
+        build=t.verify_package('staged','scenery',False,guest,True)
+        if manifest_path.read_bytes()!=raw or any(manifest['package'].get(k)!=v for k,v in build.items()):
+            raise RuntimeError('Seal changed before snapshot')
+        sweep.BOOT,sweep.CAMERA_START,sweep.CAPTURE,sweep.END=BOOT,CAMERA_START,CAPTURE,END
+        os.environ.update(DVR_SWEEP_ALBW_DVR_TREE_BIND_TRACE='1',
+                          DVR_SWEEP_TRANSITION_ROUTE=route(spec),
+                          DVR_SWEEP_TRANSITION_FRAMES=','.join(map(str,PROBES)))
+        scene,=[s for s in sweep.catalog(rom)['scenes'] if s['scene']==spec['dest'] and s['debug_warpable']]
+        results={}
+        for state,source in ((False,SOURCE),(True,FIXTURE)):
+            evidence_roots=[t.WORK/'evidence',*t.WORK.glob('apple-flag902-*/evidence')]
+            if sum(f.stat().st_size for root in evidence_roots for f in root.rglob('*') if f.is_file())>t.CAP:
+                raise RuntimeError('Tree evidence budget reached')
+            if verified_fixtures(p)!=hashes:raise RuntimeError('Apple fixtures changed before case')
+            work=roots[state];work.mkdir();sweep.WORK=work
+            with tempfile.TemporaryDirectory(prefix='fixture-',dir=work) as tmp:
+                fixture=sweep.fixture(Path(tmp),source)
+                if t.fixture_hashes(fixture)!=hashes[state]:raise RuntimeError('Apple snapshot differs')
+                results[state]=sweep.run_case(scene,0,'neighbours','authored',rom,build,hashes[state],fixture,None)
+                if t.fixture_hashes(fixture)!=hashes[state] or verified_fixtures(p)!=hashes:
+                    raise RuntimeError('Apple source or snapshot changed')
+            print(json.dumps(dict(branch=state,status=results[state]['status'],evidence=str(work)),sort_keys=True),flush=True)
+            if results[state]['status']!='smoke_pass':
+                return 1
+        report=dict(plan=plan,receipt=manifest.get('receipt'),build=build,
+                    audit=pair_audit(results[False],results[True],guest,hashes,PROBES),
+                    capture_quality={str(s):t.capture_quality(r) for s,r in results.items()},
+                    evidence_roots={str(s):str(root) for s,root in roots.items()})
+        sweep.atomic_json(roots[True]/'branch-acceptance.json',report)
+        print(json.dumps(report,indent=2),flush=True)
+        return 0 if report['audit']['passed'] else 1
+
+
 def self_test(name):
     """Synthetic controls only; never substitute for real runtime receipts."""
     if name=='dark-authored':return self_test_authored_dark()
+    if name=='apple-branches':
+        from dvr_apple_flag_audit import self_test as apple_self_test
+        print(json.dumps(apple_self_test(),indent=2));return 0
     spec=CASES[name];model=spec['model'];guest='a'*64
     src,dst=spec['source'],spec['dest'];course=spec['course']
     expected=[course,scene_index(dst)]
@@ -368,6 +434,7 @@ def main():
     ap.add_argument('mode',choices=('plan','check','run','self-test'))
     ap.add_argument('case',choices=tuple(CASES))
     ap.add_argument('--guest-sha256');ap.add_argument('--result',type=Path)
+    ap.add_argument('--control-result',type=Path)
     ap.add_argument('--rom',type=Path,default=ROM)
     a=ap.parse_args()
     if a.mode=='plan':print(json.dumps(original_plan(a.case,a.rom),indent=2));return 0
@@ -376,6 +443,11 @@ def main():
     if a.mode=='run':return run_case(a.case,a.guest_sha256,a.rom)
     if a.result is None:ap.error('check requires --result')
     r=json.loads(a.result.read_text())
+    if a.case=='apple-branches':
+        if a.control_result is None:ap.error('apple check requires --control-result and --result (true)')
+        from dvr_apple_flag_audit import pair_audit
+        report=pair_audit(json.loads(a.control_result.read_text()),r,a.guest_sha256,original_plan(a.case,a.rom)['fixture_hashes'],PROBES)
+        print(json.dumps(report,indent=2));return 0 if report['passed'] else 1
     report=authored_dark_audit(r,a.guest_sha256,original_plan(a.case,a.rom)) if a.case=='dark-authored' else crossing_audit(r,a.guest_sha256,a.case)
     print(json.dumps(report,indent=2));return 0 if report['passed'] else 1
 
