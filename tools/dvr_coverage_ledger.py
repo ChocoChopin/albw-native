@@ -19,6 +19,13 @@ from dvr_tree_resource_audit import sarc
 from dvr_tree_profile_audit import original_profiles, dark_assets, apple_asset
 from dvr_actor_native_audit import original_code, original_props
 from dvr_bch_exception_audit import audit as legacy_bch_audit
+from dvr_stage_factory_audit import factory_map, annotate_system
+from dvr_map_actor_audit import annotate as annotate_map_actors
+from dvr_room_slot_audit import annotate as annotate_room_slots
+from dvr_special_route_audit import annotate as annotate_special_routes
+from dvr_entry_slot_audit import annotate as annotate_entry_slots
+from dvr_event_resource_audit import audit as audit_event_resources
+from dvr_challenge_flow_audit import audit as audit_challenge_flow
 from dvr_tree_acceptance import exact_positions, placement_audit, records, close
 from dvr_tree_texture_cases import CASES, case_key, crossing_audit, authored_dark_audit
 
@@ -76,6 +83,24 @@ def exact_record(index, area, section, unq):
 
 def annotate_sources(rom, code, tiles, stages, index):
     mapping,condition=original_profiles(code.read_bytes())
+    factory,factory_evidence=factory_map(code.read_bytes())
+    negative=Counter()
+    for stage in stages.values():
+        for row in stage['records']['Objs']:
+            obj=row['original']; m=factory.get(obj['ID'])
+            if obj['ID']<0:
+                negative[obj['TYP'],obj['ID']]+=1
+                row.update(source_audit='native_negative_id_skipped',
+                           source_evidence='original EU 0027b038-0027b044 -> 0027b078',
+                           factory_exclusion='signed ID < 0 skips this original Objs loader iteration')
+            elif m is not None:
+                row.update(source_audit='native_factory_candidate_resolved',factory_candidate=m,
+                           source_evidence='dvr_stage_factory_audit.factory_map')
+            else:
+                row['factory_unresolved']='missing native factory assignment'
+    if negative!=Counter({(8,-1):11,(8,-2):14}):
+        raise ValueError(f'Unexpected original negative Objs ID inventory {negative}')
+    factory_evidence['negative_id_records']={f'{typ}/{ident}':n for (typ,ident),n in sorted(negative.items())}
     prop_mapping,_=original_code(code)
     verified_props=original_props(rom,prop_mapping)
     # Resolve only the specifically audited type-9 families in registered
@@ -122,7 +147,8 @@ def annotate_sources(rom, code, tiles, stages, index):
         row.update(source_audit='original_resource_verified_state_unresolved',profile=p['profile'],profile_name=p['name'],
                    model=p['model'],world=p['world'],asset_sha256=p['asset_sha256'],
                    source_evidence='dvr_actor_native_audit.original_props',unresolved=p['reason'])
-    return placements, dark, light, condition
+    factory_evidence['system']=annotate_system(code.read_bytes(),stages)
+    return placements, dark, light, condition, factory_evidence
 
 
 def evidence_inventory(root, stages):
@@ -247,7 +273,7 @@ def materials_inventory(root, files, model_names):
 def build_ledger(rom,code,root):
     files=dict(romfs_files(str(rom)));tiles=load_tiles(REPO/'native/runtime/field_areas.h')
     inv,stages,courses,index,families=stage_inventory(rom,files,tiles)
-    placements,dark,light,condition=annotate_sources(rom,code,tiles,stages,index)
+    placements,dark,light,condition,factory_evidence=annotate_sources(rom,code,tiles,stages,index)
     cases,actor_names,model_names,errors=evidence_inventory(root,stages)
     for stage in stages.values():
         refs=stage['runtime_cases']
@@ -255,11 +281,32 @@ def build_ledger(rom,code,root):
     accepted,rejected=annotate_exact_runtime(root,index,placements,dark,light,cases)
     profiles=profiles_inventory(files,actor_names)
     resources=materials_inventory(root,files,model_names)
+    map_actor_evidence=annotate_map_actors(files,code.read_bytes(),stages,resources['material_rows'])
+    room_slot_evidence=annotate_room_slots(files,code.read_bytes(),stages)
+    special_route_evidence=annotate_special_routes(files,code.read_bytes(),stages,courses)
+    entry_slot_evidence=annotate_entry_slots(code.read_bytes(),stages)
+    event_resource_evidence=audit_event_resources(files,code.read_bytes())
+    challenge_flow_evidence=audit_challenge_flow(files,code.read_bytes())
     rows=[r for s in stages.values() for records_ in s['records'].values() for r in records_]
     statuses=Counter(r['source_audit'] for r in rows)
     runtime=Counter(x['kind'] for r in rows for x in r['runtime'])
     summary=dict(stages=len(stages),debug_rooms=inv['debug_warpable'],debug_entries=inv['entry_points'],courses=len(courses),resident_tiles=len(tiles),
                  stage_records=len(rows),object_records=sum(len(s['records']['Objs']) for s in stages.values()),system_records=sum(len(s['records']['System']) for s in stages.values()),
+                 object_factory_candidates=sum('factory_candidate' in r for s in stages.values() for r in s['records']['Objs']),
+                 named_map_actor_records=map_actor_evidence['counts']['records'],
+                 named_map_actor_unique_stage_members=map_actor_evidence['counts']['unique_same_stage_member'],
+                 map_dungeon_exact_slots=room_slot_evidence['counts']['exact_source_slot_and_kcl'],
+                 native_scene_slots_with_stage_assets=special_route_evidence['counts']['debug_and_native_table']+special_route_evidence['counts']['native_table_not_in_debug_menu'],
+                 native_scene_slots_outside_debug=special_route_evidence['counts']['native_table_not_in_debug_menu'],
+                 stage_assets_absent_from_native_table=special_route_evidence['counts']['asset_absent_from_native_table'],
+                 native_exit_records=special_route_evidence['counts']['exit_records'],
+                 native_source_sample_slots=entry_slot_evidence['counts']['source_slots'],
+                 native_source_sample_overwrites=entry_slot_evidence['counts']['overwrites'],
+                 native_exit_point_fallbacks=entry_slot_evidence['counts']['exit_first_valid_sample_fallback'],
+                 event_source_members=event_resource_evidence['counts'].get('source_member_verified',0),
+                 event_entry_references=event_resource_evidence['counts']['verified_entry_references'],
+                 event_indexed_entries_without_source_label=event_resource_evidence['counts']['indexed_entries_without_verified_label'],
+                 challenge_scene_request_nodes=challenge_flow_evidence['counts']['scene_request_nodes'],
                  rails=sum(len(s['rails']) for s in stages.values()),record_families=len(families),record_source_status=dict(statuses),exact_runtime_samples=dict(runtime),
                  records_with_exact_runtime=len([r for r in rows if r['runtime']]),records_visual_certified=0,
                  profile_members=len(profiles['archive_members']),registry_slots=len(profiles['native_registry']),
@@ -273,7 +320,7 @@ def build_ledger(rom,code,root):
         raise ValueError('Coverage families do not partition exact stage record identities')
     return dict(schema=1,scope='Original inventory and historical sampled evidence; no inferred visual or current-build certification',
                 summary=summary,courses=courses,stages=stages,record_families={f'{s}/{t}/{i}':ids for (s,t,i),ids in sorted(families.items())},
-                actor_profiles=profiles,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
+                actor_profiles=profiles,stage_factory_evidence=factory_evidence,map_actor_evidence=map_actor_evidence,room_slot_evidence=room_slot_evidence,special_route_evidence=special_route_evidence,entry_slot_evidence=entry_slot_evidence,event_resource_evidence=event_resource_evidence,challenge_flow_evidence=challenge_flow_evidence,resources=resources,cases=cases,exact_acceptance=accepted,exact_acceptance_rejected=rejected,receipt_errors=errors,apple_native_condition=condition)
 
 
 def main():
@@ -287,7 +334,7 @@ def main():
     atomic_json(out,ledger)
     print(json.dumps(ledger['summary'],indent=2))
     print('Ledger:',out,'sha256',sha(out.read_bytes()))
-    return int(bool(ledger['receipt_errors'] or ledger['exact_acceptance_rejected']))
+    return int(bool(ledger['receipt_errors'] or ledger['exact_acceptance_rejected'] or ledger['event_resource_evidence']['errors']))
 
 
 if __name__=='__main__':raise SystemExit(main())
