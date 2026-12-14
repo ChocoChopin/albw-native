@@ -95,6 +95,10 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef DVR_H3D_REAL_PMEM_TEST
+#include "../../runtime/runtime.h"
+#include <stdarg.h>
+#endif
 
 static int g_failures;
 #define CHECK(cond)                                                                           \
@@ -1202,12 +1206,22 @@ void h3d_mem_written(uintptr_t addr, size_t size);
 void h3d_mem_written(uintptr_t addr, size_t size) { U(addr); U(size); }
 int h3d_translate_call(uint32_t addr, uint32_t bytes, ROp **out);
 int h3d_translate_call(uint32_t addr, uint32_t bytes, ROp **out) { U(addr); U(bytes); U(out); return 0; }
+#ifdef DVR_H3D_REAL_PMEM_TEST
+_Noreturn void runtime_fatal(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    abort();
+}
+#else
 void *pmem_calloc(size_t a, size_t b);
 void *pmem_calloc(size_t a, size_t b) { return calloc(a, b); }
 void *pmem_realloc(void *p, size_t n);
 void *pmem_realloc(void *p, size_t n) { return realloc(p, n); }
 void pmem_free(void *p);
 void pmem_free(void *p) { free(p); }
+#endif
 
 static struct {
     int active, async;
@@ -2386,6 +2400,129 @@ static void test_h3d_forget_overlap(void) {
     CHECK(inval_bumped());
     render_frame_end();
 }
+
+/* The registry must remain a precise ownership index after table growth,
+ * replacement, collision-chain removal and arbitrary overlapping reloads. */
+static void test_h3d_blob_regions(void) {
+    enum { N = 2300 };
+    uintptr_t keys[N];
+    uint32_t lengths[N];
+    bool live[N];
+    ROp op = {0}; op.type = ROP_FOG;
+    for (unsigned i = 0; i < N; ++i) {
+        keys[i] = 0x90000000u + i * 0x40000u + ((i * 13u) & 0x3fffu) * 4u;
+        lengths[i] = i % 257;
+        live[i] = true;
+        h3d_blob_set(keys[i], lengths[i], &op, 1);
+    }
+    for (unsigned i = 0; i < N; ++i) CHECK(h3d_blob_known(keys[i]));
+    uint64_t gen = interp_inval_gen();
+    h3d_forget_range(0xd0000000u, 0xd0001000u);
+    CHECK(interp_inval_gen() == gen);
+    CHECK(h3d_debug_blob_forget_visits() == 0);
+    /* Starts in a preceding region; exact upper boundary is exclusive. */
+    uintptr_t edge = 0xd007fff0u;
+    h3d_blob_set(edge, 16, &op, 1);
+    h3d_forget_range(edge + 16, edge + 17);
+    CHECK(h3d_blob_known(edge));
+    h3d_blob_set(edge, 64, &op, 1);
+    gen = interp_inval_gen();
+    h3d_forget_range(edge + 16, edge + 17);
+    CHECK(!h3d_blob_known(edge));
+    CHECK(interp_inval_gen() == gen + 1);
+    CHECK(h3d_debug_blob_forget_visits() <= 2);
+    h3d_blob_set(edge, 0, &op, 1);
+    h3d_forget_range(edge + 1, edge + 2);
+    CHECK(h3d_blob_known(edge));
+    h3d_forget_range(edge, edge + 1);
+    CHECK(!h3d_blob_known(edge));
+
+    /* Force clustered keys near the end of the grown power-of-two table.
+     * They span the wraparound; remove the middle and check all survivors. */
+    uintptr_t cluster = 0xd1000000u;
+    while ((((cluster >> 2) * 2654435761u) & 8191u) != 8190u) cluster += 4;
+    for (unsigned i = 0; i < 8; ++i) h3d_blob_set(cluster + i * 0x40000u, 16, &op, 1);
+    h3d_blob_drop(cluster + 3 * 0x40000u);
+    for (unsigned i = 0; i < 8; ++i) CHECK(h3d_blob_known(cluster + i * 0x40000u) == (i != 3));
+    for (unsigned i = 0; i < 8; ++i) h3d_blob_drop(cluster + i * 0x40000u);
+
+    uint32_t rng = 0x47f231a9u;
+    for (unsigned step = 0; step < 240; ++step) {
+        rng = rng * 1664525u + 1013904223u;
+        unsigned k = (rng >> 8) % N;
+        if (step % 4 == 0) {
+            lengths[k] = (rng >> 16) & 0x3ffu;
+            h3d_blob_set(keys[k], lengths[k], &op, 1);
+            live[k] = true;
+        } else if (step % 4 == 1) {
+            h3d_blob_drop(keys[k]); live[k] = false;
+        } else {
+            uintptr_t lo = keys[k] + (rng & 127u), hi = lo + (step % 5 ? 1u : 0x80001u);
+            bool hit = false;
+            for (unsigned i = 0; i < N; ++i) {
+                uint64_t end = (uint64_t)keys[i] + (lengths[i] ? lengths[i] : 1u);
+                if (live[i] && keys[i] < hi && end > lo) { live[i] = false; hit = true; }
+            }
+            gen = interp_inval_gen();
+            h3d_forget_range(lo, hi);
+            CHECK(interp_inval_gen() == gen + hit);
+        }
+        for (unsigned i = 0; i < N; ++i) CHECK(h3d_blob_known(keys[i]) == live[i]);
+    }
+#if UINTPTR_MAX > UINT32_MAX
+    uintptr_t wide = (uintptr_t)UINT64_C(0x120007fff0);
+    h3d_blob_set(wide, 64, &op, 1);
+    h3d_forget_range(wide + 32, wide + 33);
+    CHECK(!h3d_blob_known(wide));
+#endif
+    /* Broad fallback deletes all exact overlaps and preserves outside keys. */
+    h3d_forget_range(0x90000000u, 0xc0000000u);
+    for (unsigned i = 0; i < N; ++i) CHECK(!h3d_blob_known(keys[i]));
+    CHECK(h3d_debug_blob_forget_visits() >= 1000);
+    printf("h3d blob regions: %u live-key growth + 240 oracle operations, exact disjoint/edge/cluster/bulk\n", N);
+}
+
+#ifdef DVR_H3D_REAL_PMEM_TEST
+/* Exercise the real arena restore, including table reallocation after the
+ * saved state. Run in a child: restoring GL cache names is intentionally
+ * destructive to the mock context's current upload state. */
+static void test_h3d_blob_region_restore(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        int prior = g_failures;
+        ROp op = {0}; op.type = ROP_FOG;
+        uintptr_t a = 0xd207fff0u, b = 0xd3000040u;
+        h3d_blob_set(a, 64, &op, 1);
+        size_t n = h3d_ss_state(NULL, 0, 0), used = pmem_arena_used();
+        void *state = malloc(n), *arena = malloc(used);
+        CHECK(state && arena);
+        if (!state || !arena) _exit(1);
+        CHECK(h3d_ss_state(state, n, 0) == n);
+        memcpy(arena, pmem_area(PMEM_ARENA, NULL), used);
+        h3d_blob_drop(a);
+        h3d_blob_set(b, 32, &op, 1);
+        for (unsigned i = 0; i < 4500; ++i) h3d_blob_set(0xe0000000u + 16u * i, 8, &op, 1);
+        CHECK(!h3d_blob_known(a) && h3d_blob_known(b));
+        pmem_arena_restore(arena, used);
+        CHECK(h3d_ss_state(state, n, 1) == n);
+        CHECK(h3d_blob_known(a) && !h3d_blob_known(b));
+        CHECK(!h3d_blob_known(0xe0000000u));
+        uint64_t gen = interp_inval_gen();
+        h3d_forget_range(a + 32, a + 33);
+        CHECK(!h3d_blob_known(a));
+        CHECK(interp_inval_gen() == gen + 1);
+        CHECK(h3d_debug_blob_forget_visits() <= 2);
+        h3d_blob_set(b, 32, &op, 1);
+        h3d_forget_range(b, b + 1);
+        CHECK(!h3d_blob_known(b));
+        printf("h3d blob regions: real pmem snapshot/rehash/restore lifetime PASS\n");
+        fflush(stdout); fflush(stderr);
+        _exit(g_failures != prior);
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
 
 /* 3a. a draw with depth AND stencil tests off does not depend on its depth attachment's version: with seeding off
    (an unseeded depth from before the capture) it is still eligible and exact */
@@ -4145,6 +4282,10 @@ static int run_suite(void) {
     test_invalidation();
     test_h3d_replay();
     test_h3d_forget_overlap();
+    test_h3d_blob_regions();
+#ifdef DVR_H3D_REAL_PMEM_TEST
+    test_h3d_blob_region_restore();
+#endif
     test_depth_untested();
     test_depth_feedback();
     test_blit_errors();
