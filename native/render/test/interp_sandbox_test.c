@@ -3776,6 +3776,68 @@ static void draw_units_into(const void *color, const RTexUnit *u0, const RTexUni
     render_draw(RPRIM_STRIP, 0, 4);
 }
 
+/* Actual native upload, decode, dirty index, draw and capture lifetime. A
+ * level-zero hash alone cannot establish equality of the lower mip. */
+static void test_native_texture_upload_reuse(void) {
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (pid == 0) {
+        static uint8_t raw[16 * 16 * 4 + 8 * 8 * 4 + 16 * 16 * 4];
+        for (size_t i = 0; i < sizeof raw; i++) raw[i] = (uint8_t)(i * 13 + 7);
+        RTexUnit u = tex_unit(raw, 16, 16);
+        u.min = 1; u.max_level = 1;
+        bool reuse = !getenv("ALBW_NO_TEXUPLOAD_REUSE") && !getenv("ALBW_TEX_DUMP_DIR");
+        interp_submission_begin(1200);
+        draw_units_into(g_main, &u, NULL);
+        top_transfer_of(g_main);
+        CHECK(interp_submission_seal((uintptr_t)g_disp_top) == 1);
+        size_t idx = tex_index_of(raw);
+        CHECK(idx != (size_t)-1);
+        if (idx == (size_t)-1) _exit(1);
+        GLuint tex = render_debug_tex_gl(idx);
+        uint64_t digest = tex_content(tex);
+        CHECK(g_tex[tex].w == 16 && g_tex[tex].h == 16 && g_tex[tex].mip != 0);
+        render_frame_end();
+        uint64_t uploads = render_stats().tex_uploads;
+        /* Notifications inside the decoded bytes and outside the actual
+         * mip chain (but inside the conservative dirty span). */
+        for (int i = 0; i < 20; i++) {
+            render_mem_written(raw + (i & 1 ? 0 : 16*16*4+8*8*4), 1);
+            draw_units_into(g_main, &u, NULL);
+            CHECK(render_debug_tex_gl(idx) == tex && tex_content(tex) == digest);
+        }
+        CHECK(render_stats().tex_uploads - uploads == (reuse ? 0u : 20u));
+        InterpFrameInfo fi;
+        CHECK(interp_debug_frame_info(0, &fi) && fi.eligible == reuse);
+        /* Lower mip only: identical level-zero hash, different exact bytes. */
+        raw[16*16*4+9] ^= 0x55;
+        render_mem_written(raw + 16*16*4+9, 1);
+        uploads = render_stats().tex_uploads;
+        draw_units_into(g_main, &u, NULL);
+        CHECK(render_stats().tex_uploads == uploads + 1 && tex_content(tex) != digest);
+        CHECK(interp_debug_frame_info(0, &fi) && !fi.eligible);
+        digest = tex_content(tex);
+        /* Save load explicitly drops every proof. */
+        render_ss_loaded();
+        uploads = render_stats().tex_uploads;
+        draw_units_into(g_main, &u, NULL);
+        CHECK(render_stats().tex_uploads == uploads + 1 && tex_content(tex) == digest);
+        /* A failed GL upload must never establish a proof of those bytes. */
+        raw[0] ^= 0x71;
+        render_mem_written(raw, 1);
+        g_inject_teximage_oom = 1;
+        draw_units_into(g_main, &u, NULL);
+        CHECK(g_inject_teximage_oom == 0);
+        render_mem_written(raw, 1);
+        uploads = render_stats().tex_uploads;
+        draw_units_into(g_main, &u, NULL);
+        CHECK(render_stats().tex_uploads == uploads + 1 && tex_content(tex) != digest);
+        if (!g_failures) fprintf(stderr, "Native upload reuse: %u/20 unchanged uploads avoided; exact mip mutation, capture, state load and failed upload PASS\n", reuse ? 20 : 0);
+        _exit(g_failures ? 1 : 0);
+    }
+    if (pid < 0) return;
+    int status = 0; CHECK(waitpid(pid, &status, 0) == pid); CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 /* probe 1: a rejected canonical draw whose error a program-binary save drains (platform.c's drain / get / drain
    around glGetProgramBinary) before anything of the renderer checks: the capture still fails (sticky window flag) */
 static void test_probe_shader_cache_drain(void) {
@@ -4756,6 +4818,7 @@ static int run_suite(void) {
     render_display_register(g_disp_bot, sizeof g_disp_bot, TOP_W, 320, RFMT_RGBA8);
     for (size_t i = 0; i < sizeof g_tex1; i++) g_tex1[i] = (uint8_t)(i * 7);
     for (size_t i = 0; i < sizeof g_tex2; i++) g_tex2[i] = (uint8_t)(i * 13 + 1);
+    test_native_texture_upload_reuse();
 
     test_r4_first_replay();   /* forks: each child's replay is its process's first */
     test_rc_h3d_ibo_bind();   /* forks: each child's first H3D index upload */

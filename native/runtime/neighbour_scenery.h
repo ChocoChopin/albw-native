@@ -79,6 +79,88 @@ static void sc_index_copy(unsigned i){
 static unsigned g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses;
 static unsigned g_sc_tree_area_offscreen[NT_SLOTS];
 
+/* Records are append-only until sc_clear; area and kind are assigned once.
+ * Keep both orders because continuous tree identity may span two area
+ * rectangles, while ordinary observations and authored placement lookup
+ * can only match their own area. Indices are 1-based, never guest pointers.
+ * Appending preserves the original first-match choice even for duplicates. */
+enum { SC_KINDS=sizeof sc_names/sizeof *sc_names };
+_Static_assert(SC_MAX_RECORDS<UINT16_MAX,"scenery identity index width");
+typedef struct {uint16_t first,last;} ScIdentityList;
+static ScIdentityList g_sc_kind_list[SC_KINDS],g_sc_area_kind_list[NT_SLOTS][SC_KINDS];
+static uint16_t g_sc_kind_next[SC_MAX_RECORDS],g_sc_area_kind_next[SC_MAX_RECORDS];
+static unsigned g_sc_identity_count;
+static void sc_identity_clear(void){
+    memset(g_sc_kind_list,0,sizeof g_sc_kind_list);
+    memset(g_sc_area_kind_list,0,sizeof g_sc_area_kind_list);
+    memset(g_sc_kind_next,0,sizeof g_sc_kind_next);
+    memset(g_sc_area_kind_next,0,sizeof g_sc_area_kind_next);
+    g_sc_identity_count=0;
+}
+static void sc_identity_append(ScIdentityList *list,uint16_t *next,unsigned i){
+    uint16_t entry=(uint16_t)(i+1);
+    next[i]=0;
+    if(list->last)next[list->last-1]=entry;else list->first=entry;
+    list->last=entry;
+}
+static void sc_identity_sync(void){
+    if(g_sc_identity_count>g_sc_count)sc_identity_clear();
+    while(g_sc_identity_count<g_sc_count){
+        unsigned i=g_sc_identity_count++;
+        const ScRecord *s=g_sc_record+i;
+        if((unsigned)s->kind>=SC_KINDS)continue;
+        sc_identity_append(&g_sc_kind_list[s->kind],g_sc_kind_next,i);
+        if((unsigned)s->area<NT_SLOTS)
+            sc_identity_append(&g_sc_area_kind_list[s->area][s->kind],g_sc_area_kind_next,i);
+    }
+}
+static unsigned sc_find_kind(int kind,int authored){
+    sc_identity_sync();
+    for(unsigned entry=g_sc_kind_list[kind].first;entry;entry=g_sc_kind_next[entry-1]){
+        unsigned i=entry-1;
+        if(!authored||g_sc_record[i].authored)return i;
+    }
+    return g_sc_count;
+}
+static unsigned sc_find_native(uint32_t model,int kind,int *area,unsigned sign_key,int tree_compat,const float *w){
+    sc_identity_sync();
+    int across=sign_key||tree_compat;
+    const uint16_t *next=across?g_sc_kind_next:g_sc_area_kind_next;
+    unsigned entry=across?g_sc_kind_list[kind].first:g_sc_area_kind_list[*area][kind].first;
+    for(;entry;entry=next[entry-1]){
+        unsigned i=entry-1;
+        const ScRecord *s=g_sc_record+i;
+        if(sign_key){if(s->sign_key==sign_key)return i;continue;}
+        if(s->sign_key)continue;
+        if(s->source==model&&s->seen+1==g_sc_epoch&&s->area==*area)return i;
+        if(tree_compat&&s->source==model&&s->area>=0&&s->area<NT_SLOTS){
+            const FieldArea *old=field_areas+s->area;
+            int inside=old->course==g_full_course&&
+                fabsf(w[3]-old->x)<=old->half_x+.25f&&
+                fabsf(w[11]-old->z)<=old->half_z+.25f;
+            if(dvr_tree_scenery_keep_area(s->source,s->seen,g_sc_epoch,model,
+                                         1,inside,s->home,w)){
+                if(*area!=s->area)g_sc_tree_boundary_reuses++;
+                *area=s->area;
+                return i;
+            }
+        }
+    }
+    return g_sc_count;
+}
+static unsigned sc_find_home(int area,int kind,const float *w,int seeding){
+    sc_identity_sync();
+    for(unsigned entry=g_sc_area_kind_list[area][kind].first;entry;entry=g_sc_area_kind_next[entry-1]){
+        unsigned i=entry-1;
+        const ScRecord *s=g_sc_record+i;
+        if(seeding){
+            if(fabsf(s->home[0]-w[3])<.08f&&fabsf(s->home[2]-w[11])<.08f)return i;
+        }else if(s->seen!=g_sc_epoch&&fabsf(s->home[0]-w[3])<.12f&&
+                 (s->authored||fabsf(s->home[1]-w[7])<.2f)&&fabsf(s->home[2]-w[11])<.12f)return i;
+    }
+    return g_sc_count;
+}
+
 static int sc_kind(const char *name){
     if(!name)return -1;
     for(unsigned i=0;i<sizeof sc_names/sizeof *sc_names;i++)
@@ -338,13 +420,12 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         /* Only the verified authored record may have a resident backup.
          * Native state/transform remains untouched, even when hidden or
          * rejected by the native optical pass. */
-        for(unsigned i=0;i<g_sc_count;i++){
+        unsigned i=sc_find_kind(kind,1);
+        if(i<g_sc_count){
             ScRecord *s=g_sc_record+i;
-            if(s->kind!=kind||!s->authored)continue;
             s->submitted=(s->seen==g_sc_epoch&&s->submitted)||added>0;
             s->seen=g_sc_epoch;s->source=model;s->observed=1;
             sc_trace_wall(s,"native",added,model,0);
-            break;
         }
         return;
     }
@@ -363,9 +444,10 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
             /* A moving/broken half observed in its active stage invalidates
              * its original snapshot. Don't mistake a later pointer reuse
              * in another stage for a state change of the old sign. */
-            for(unsigned j=0;j<g_sc_count;j++){
-                ScRecord *s=g_sc_record+j;
-                if(s->sign_key&&s->area==g_sc_current&&s->kind==kind&&s->source==model&&
+            sc_identity_sync();
+            for(unsigned entry=g_sc_area_kind_list[g_sc_current][kind].first;entry;entry=g_sc_area_kind_next[entry-1]){
+                ScRecord *s=g_sc_record+entry-1;
+                if(s->sign_key&&s->source==model&&
                    (s->seen==g_sc_epoch||s->seen+1==g_sc_epoch))s->enabled=0;
             }
             return;
@@ -375,35 +457,10 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         if(!sc_sign_allowed(sign_key))return;
     }
     if(area<0)return;
-    unsigned i;
     /* First use a continuously observed live identity. Never dereference
      * a saved source pointer: allocator reuse after teardown is normal. */
-    for(i=0;i<g_sc_count;i++){
-        ScRecord *s=g_sc_record+i;
-        if(sign_key){if(s->sign_key==sign_key&&s->kind==kind)break;continue;}
-        if(s->sign_key)continue;
-        if(s->source==model&&s->kind==kind&&s->seen+1==g_sc_epoch&&s->area==area)break;
-        if(tree_compat&&s->source==model&&s->kind==kind&&s->area>=0&&s->area<NT_SLOTS){
-            const FieldArea *old=field_areas+s->area;
-            int inside=old->course==g_full_course&&
-                fabsf(w[3]-old->x)<=old->half_x+.25f&&
-                fabsf(w[11]-old->z)<=old->half_z+.25f;
-            if(dvr_tree_scenery_keep_area(s->source,s->seen,g_sc_epoch,model,
-                                         s->kind==kind,inside,s->home,w)){
-                if(area!=s->area)g_sc_tree_boundary_reuses++;
-                area=s->area;
-                break;
-            }
-        }
-    }
-    if(!sign_key&&i==g_sc_count){
-        for(i=0;i<g_sc_count;i++){
-            ScRecord *s=g_sc_record+i;
-            if(s->area==area&&s->kind==kind&&s->seen!=g_sc_epoch&&
-               fabsf(s->home[0]-w[3])<.12f&&(s->authored||fabsf(s->home[1]-w[7])<.2f)&&
-               fabsf(s->home[2]-w[11])<.12f)break;
-        }
-    }
+    unsigned i=sc_find_native(model,kind,&area,sign_key,tree_compat,w);
+    if(!sign_key&&i==g_sc_count)i=sc_find_home(area,kind,w,0);
     int enabled=RF(m,0x30,uint8_t)!=0&&!(RF(m,M_FLAGS,uint32_t)&M_FLAG_HIDDEN);
     if(i==g_sc_count){
         /* A verified optical rejection also proves that an enabled tree
@@ -948,8 +1005,7 @@ static void sc_seed_records(const DvrByaml *b,DvrByValue list,int a,int system){
             unsigned key=dvr_breakwall_authored(b,e,field_areas[a].course,field_areas[a].scene,g_sc_origin[a],world);
             if(key){
                 int kind=SC_BREAKWALL_FIRST+(int)key-1;
-                unsigned j=0;
-                for(;j<g_sc_count;j++)if(g_sc_record[j].kind==kind)break;
+                unsigned j=sc_find_kind(kind,0);
                 if(j==g_sc_count){
                     if(g_sc_count==SC_MAX_RECORDS)return;
                     ScRecord *s=g_sc_record+g_sc_count++;
@@ -973,12 +1029,7 @@ static void sc_seed_records(const DvrByaml *b,DvrByValue list,int a,int system){
         float srt[9],world[12];
         if(!dby_floats(b,dby_get(b,e.value,"SRT"),srt,9)||
            !dvr_authored_matrix(srt,g_sc_origin[a],world)){++g_sc_unsupported_srt;continue;}
-        unsigned j;
-        for(j=0;j<g_sc_count;j++){
-            ScRecord *s=g_sc_record+j;
-            if(s->area==a&&s->kind==kind&&fabsf(s->home[0]-world[3])<.08f&&
-               fabsf(s->home[2]-world[11])<.08f)break;
-        }
+        unsigned j=sc_find_home(a,kind,world,1);
         if(j==g_sc_count){
             if(g_sc_count==SC_MAX_RECORDS)return;
             ScRecord *s=g_sc_record+g_sc_count++;
@@ -1118,6 +1169,7 @@ static void sc_clear(void){
         pmem_free(GPTR_TO(void,g_sc_block));
     }
     g_sc_count=g_sc_res_count=g_sc_copy_count=g_sc_epoch=0;
+    sc_identity_clear();
     g_sc_heap=g_sc_block=0;g_sc_current=-1;g_sc_enabled=0;
     g_sc_have_view=0;g_sc_registry_count=g_sc_registry_cap=0;
     g_sc_tree_compat=0;g_sc_tree_offscreen_records=g_sc_tree_boundary_reuses=0;
