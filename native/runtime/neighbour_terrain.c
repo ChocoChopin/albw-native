@@ -257,6 +257,9 @@ static double now_ms(void) {
     return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+/* Extract only exact verified raw scenery from an already parsed terrain
+ * archive; implemented with the scenery resource selection policy. */
+static void sc_cache_terrain_scarecrow(const FieldArea *a,const Sarc *s);
 /* the BCH bytes of an area's terrain (malloc'd), NULL on failure */
 static uint8_t *read_terrain(const FieldArea *a, size_t *size) {
     /* no "opened" flag here: statics of this file are saved with states, the romfs table is not
@@ -279,6 +282,7 @@ static uint8_t *read_terrain(const FieldArea *a, size_t *size) {
         if (f && (out = malloc(f->size))) {
             memcpy(out, f->data, f->size);
             *size = f->size;
+            sc_cache_terrain_scarecrow(a,&s);
         }
         sarc_close(&s);
     }

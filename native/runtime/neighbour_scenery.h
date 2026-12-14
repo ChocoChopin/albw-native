@@ -550,20 +550,51 @@ static int sc_bch_has_model(const uint8_t *b,size_t n,const char *name){
     }
     return 0;
 }
-typedef struct {double read_ms,decompress_ms,parse_ms;unsigned attempts;} ScArchiveProfile;
+typedef struct {double read_ms,decompress_ms,parse_ms;unsigned attempts,cache_hits;} ScArchiveProfile;
+static void sc_cache_terrain_scarecrow(const FieldArea *a,const Sarc *s){
+    if(a->course!=0||strcmp(a->archive,"FieldLight18")||!env_int("ALBW_DVR_SCARECROW_CACHE",1))return;
+    int timed=env_int("ALBW_DVR_TRANSITION_PROFILE",0)>0;
+    double started=timed?now_ms():0.;
+    const SarcFile *f=sarc_find(s,"World/Actor/Scarecrow.bch");
+    if(f&&f->size==ROMFS_SCARECROW_BYTES&&sc_bch_has_model(f->data,f->size,"Scarecrow")){
+        int stored=romfs_scarecrow_store(f->data,f->size);
+        if(timed&&stored==1)
+            fprintf(stderr,"DVR_TRANSITION_SCENERY_CACHE_SEED: f=%ld area=%s model=Scarecrow bytes=%u ms=%.3f\n",
+                g_plat_frames,a->archive,ROMFS_SCARECROW_BYTES,now_ms()-started);
+    }
+}
 static uint8_t *sc_read_archive_profiled(const char *archive,const char *name,int sign_profile,unsigned wall_key,size_t *size,ScArchiveProfile *profile){
     double started=profile?now_ms():0.;
     if(profile)++profile->attempts;
     if(romfs_open(albw_rom_path())!=0){if(profile)profile->read_ms+=now_ms()-started;return NULL;}
+    if(!sign_profile&&!wall_key&&!strcmp(archive,"FieldLight18")&&!strcmp(name,"Scarecrow")&&
+       env_int("ALBW_DVR_SCARECROW_CACHE",1)>0){
+        size_t n=0;
+        uint8_t *raw=romfs_scarecrow_copy(&n);
+        if(raw&&sc_bch_has_model(raw,n,name)){
+            *size=n;
+            if(profile){++profile->cache_hits;profile->read_ms+=now_ms()-started;}
+            return raw;
+        }
+        free(raw); /* original archive lookup remains the fallback */
+    }
     char path[96];
     snprintf(path,sizeof path,"Archive/%s.szs",archive);
     size_t zn=0,n=0;
-    uint8_t *z=romfs_read(path,&zn);
-    if(profile)profile->read_ms+=now_ms()-started;
-    if(!z)return NULL;
-    started=profile?now_ms():0.;
-    uint8_t *arc=yaz0_decompress_alloc(z,zn,&n);free(z);
-    if(profile)profile->decompress_ms+=now_ms()-started;
+    int cache_enabled=!strcmp(archive,"ActorCommon")&&env_int("ALBW_DVR_ACTORCOMMON_CACHE",1)>0;
+    const uint8_t *arc=cache_enabled?romfs_actorcommon_cached(&n):NULL;
+    uint8_t *owned_arc=NULL;
+    if(arc){
+        if(profile){++profile->cache_hits;profile->read_ms+=now_ms()-started;}
+    }else{
+        uint8_t *z=romfs_read(path,&zn);
+        if(profile)profile->read_ms+=now_ms()-started;
+        if(!z)return NULL;
+        started=profile?now_ms():0.;
+        owned_arc=yaz0_decompress_alloc(z,zn,&n);free(z);
+        arc=owned_arc;
+        if(profile)profile->decompress_ms+=now_ms()-started;
+    }
     if(!arc)return NULL;
     started=profile?now_ms():0.;
     uint8_t *out=NULL;Sarc sarc;
@@ -593,7 +624,10 @@ static uint8_t *sc_read_archive_profiled(const char *archive,const char *name,in
         if(f&&(out=malloc(f->size))!=NULL){memcpy(out,f->data,f->size);*size=f->size;}
         sarc_close(&sarc);
     }
-    free(arc);
+    /* Keep only a successfully parsed, demanded archive. Model bytes are
+     * already copied and every subsequent hit still runs SARC validation. */
+    if(out&&owned_arc&&cache_enabled&&romfs_actorcommon_adopt_validated(owned_arc,n))owned_arc=NULL;
+    free(owned_arc);
     if(profile)profile->parse_ms+=now_ms()-started;
     return out;
 }
@@ -1023,9 +1057,9 @@ static int sc_create(ScRecord *s){
     if(timed){
         double total=now_ms()-started;
         if(total>=1.||!s->authored)
-            fprintf(stderr,"DVR_TRANSITION_SCENERY_CREATE: f=%ld area=%s model=%s authored=%u cache=%d ok=%d total_ms=%.3f resource_ms=%.3f archive_ms=%.3f archive_attempts=%u read_ms=%.3f decompress_ms=%.3f parse_ms=%.3f alloc_ms=%.3f relocate_ms=%.3f lookup_ms=%.3f construct_ms=%.3f apply_ms=%.3f receipt_ms=%.3f\n",
+            fprintf(stderr,"DVR_TRANSITION_SCENERY_CREATE: f=%ld area=%s model=%s authored=%u cache=%d ok=%d total_ms=%.3f resource_ms=%.3f archive_ms=%.3f archive_attempts=%u archive_hits=%u read_ms=%.3f decompress_ms=%.3f parse_ms=%.3f alloc_ms=%.3f relocate_ms=%.3f lookup_ms=%.3f construct_ms=%.3f apply_ms=%.3f receipt_ms=%.3f\n",
                 g_plat_frames,field_areas[s->area].archive,sc_names[s->kind],s->authored,profile.cache,s->copy!=0,total,resource_ms,
-                profile.read_ms,profile.archive.attempts,profile.archive.read_ms,profile.archive.decompress_ms,profile.archive.parse_ms,
+                profile.read_ms,profile.archive.attempts,profile.archive.cache_hits,profile.archive.read_ms,profile.archive.decompress_ms,profile.archive.parse_ms,
                 profile.alloc_ms,profile.relocate_ms,profile.lookup_ms,construct_ms,apply_ms,receipt_ms);
     }
     return s->copy!=0;
@@ -1238,6 +1272,7 @@ uint32_t albw_neighbour_detached_at(unsigned i,const void *packet){
 #include "dvr_scenery_schedule.h"
 static void sc_clear(void){
     g_sc_batch_prepared=0;
+    romfs_actorcommon_cache_clear();
     if(g_sc_heap){
         void *prev=func_0010983C(heap_mgr(),GPTR_TO(void,g_sc_heap));
         for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy){
