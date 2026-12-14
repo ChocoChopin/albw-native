@@ -2,6 +2,7 @@
  * The original selected independently and returned one index, permitting
  * a partial allocation or a different owner in the other buffer. */
 #include "roomvis_sphere.h"
+#include <stdio.h>
 
 uint32_t func_0023328C(int manager,uint32_t model)
 {
@@ -23,6 +24,9 @@ uint32_t func_0023328C(int manager,uint32_t model)
         }
         result=i; break;
     }
+    uint32_t n0=rv_sphere_count(buf[0]),n1=rv_sphere_count(buf[1]);
     func_0010EEE0(cs);
+    if(result==UINT32_MAX)
+        fprintf(stderr,"DVR_ROOMVIS_SPHERE_ADMISSION: model=%08x count=%u/%u cap=%u/%u unavailable\n",model,n0,n1,cap0,cap1);
     return result;
 }
