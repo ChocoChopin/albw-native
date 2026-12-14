@@ -51,6 +51,9 @@ TEMPORAL_PAIR = os.environ.get("DVR_SWEEP_TEMPORAL_PAIR")=="1"
 PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
 VISUAL_CASE = os.environ.get("DVR_SWEEP_VISUAL_CASE", "")
 CROSSING_CASE = os.environ.get("DVR_SWEEP_CROSSING_CASE", "")
+CROSSING_VISUAL = os.environ.get("DVR_SWEEP_CROSSING_VISUAL", "") == "1"
+if CROSSING_VISUAL and (not CROSSING_CASE or not CROSSING_CASES.get(CROSSING_CASE,{}).get("visual_window")):
+    raise SystemExit("Crossing visual capture requires the measured Sanctuary crossing case")
 if CROSSING_CASE:
     if CROSSING_CASE not in CROSSING_CASES or BENCHMARK or VISUAL_CASE or PLAYER_CAMERA or REPLAY_PAIR or TEMPORAL_PAIR or os.environ.get("DVR_SWEEP_ACCEPTANCE")!="1":
         raise SystemExit("Crossing regression requires its own isolated acceptance case")
@@ -97,6 +100,7 @@ CAPTURE = 4560 if BENCHMARK else 4200
 if CROSSING_CASE:CAPTURE=CROSSING_CASES[CROSSING_CASE].get("capture",4200)
 END = CAPTURE+60
 VISUAL_WINDOW = (3635,3714) if VISUAL_CASE=="flash-light" else (3599,3601)
+if CROSSING_VISUAL:VISUAL_WINDOW=CROSSING_CASES[CROSSING_CASE]["visual_window"]
 if WALL_SOURCE_CASE:
     VISUAL_WINDOW=(CAPTURE-2,CAPTURE)
 elif VISUAL_CASE:
@@ -360,11 +364,12 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         if (WORK/"evidence"/key).exists():raise SystemExit("Visual evidence already exists; archive it explicitly before rerun")
     if CROSSING_CASE:
         key+="-crossing-"+CROSSING_CASE+"-"+build["albw"][:12]
+        if CROSSING_VISUAL:key+="-visual"
         if (WORK/"evidence"/key).exists():raise SystemExit("Crossing evidence already exists; archive it explicitly before rerun")
     # Replace only artifacts owned by this harness under this case key.
     evidence=WORK/"evidence"/key;evidence.mkdir(parents=True,exist_ok=True)
     scratch=WORK/"scratch";scratch.mkdir(exist_ok=True)
-    if VISUAL_CASE:
+    if VISUAL_CASE or CROSSING_VISUAL:
         for frame in range(VISUAL_WINDOW[0],VISUAL_WINDOW[1]+1):
             for eye in ("left","right"):(scratch/f"dvr-visual-{frame:08d}-{eye}.pam").unlink(missing_ok=True)
     for n in ("dvr-guest-frames.tsv","dvr-guest-frames.tsv.1"):
@@ -450,6 +455,12 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if CROSSING_CASE:
         env["ALBW_ROUTE"]=CROSSING_CASES[CROSSING_CASE]["route"]
         env["ALBW_FRAME_MS"]="25"
+        if CROSSING_VISUAL:
+            env["ALBW_DVR_VISUAL_FRAMES"]="%d:%d"%VISUAL_WINDOW
+            # Measured 9->16 transition at f3593. The native draw probe
+            # is separate from the consecutive pixel capture receipts.
+            env["ALBW_DVR_SWEEP_DRAW_AT"]="3593"
+            env.pop("ALBW_DVR_SHADOW_PROBE_AT",None)
         if CROSSING_CASES[CROSSING_CASE].get("profile"):
             env.update(ALBW_SPEED="100",ALBW_PROFILE=str(evidence/"profile-current.txt"),
                        ALBW_PROFILE_HZ="100",ALBW_PROFILE_THREADS="main",ALBW_PROFILE_WALL="1",
@@ -545,6 +556,11 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             candidate=p.read_text(errors="replace")
             if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
     res=parse_log(log,scene,view,rc)
+    res["roomvis_admission"]=[l for l in log.splitlines() if l.startswith("DVR_ROOMVIS_ADMISSION:")]
+    res["roomvis_read_reject"]=[l for l in log.splitlines() if l.startswith("DVR_ROOMVIS_READ_REJECT:")]
+    if res["roomvis_admission"]:res["failures"].append("roomvis_admission_rejected")
+    if res["roomvis_read_reject"]:res["failures"].append("roomvis_read_rejected")
+    if res["failures"]:res["status"]="fail"
     if CROSSING_CASE:
         res["crossing_case"]=CROSSING_CASE
         res["crossing_route"]=env["ALBW_ROUTE"]
@@ -653,12 +669,12 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         res["failures"].append("capture_missing");res["status"]="fail"
     if any(x["unique_rgb"]<8 for x in res["images"].values()):
         res["failures"].append("nearly_blank_capture");res["status"]="fail"
-    if VISUAL_CASE:
+    if VISUAL_CASE or CROSSING_VISUAL:
         from dvr_visual_evidence import analyze
-        res["visual_case"]=VISUAL_CASE
+        res["visual_case"]=VISUAL_CASE or CROSSING_CASE
         res["visual_review"]={"actual_raster":"pending manual review"}
         res["fixture_layout_sha256"]=digest(fixture_source/"config/albw-port/layout.cfg")
-        res["visual_options"]={k:env[k] for k in ("ALBW_ROUTE","ALBW_DVR_VISUAL_FRAMES","ALBW_DVR_SHADOW_RANGE_LEGACY")}
+        res["visual_options"]={k:env[k] for k in ("ALBW_ROUTE","ALBW_DVR_VISUAL_FRAMES","ALBW_DVR_SHADOW_RANGE_LEGACY","ALBW_DVR_SWEEP_DRAW_AT") if k in env}
         visual_lines=[l for l in log.splitlines() if l.startswith(("DVR_VISUAL_","DVR_WORLD_VISUAL_","DVR_WORLD_LIGHT","DVR_WORLD_HANDOFF","DVR_SHADOW_","DVR_WALL_","DVR_SWEEP_DRAW:","DVR_ACTOR_GATE:","route:","actor ","neighbours:"))]
         (evidence/"visual-trace.txt").write_text("\n".join(visual_lines),encoding="utf-8")
         for eye in ("left","right"):
@@ -670,11 +686,16 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                 if src.exists():shutil.move(str(src),str(evidence/src.name))
         # Current sealed shadow fix supports single-pair A/B before the
         # consecutive capture hook is compiled. Never certify flash from it.
-        if VISUAL_CASE=="flash-light" or "DVR_VISUAL_PAIR:" in log:
+        if CROSSING_VISUAL or VISUAL_CASE=="flash-light" or "DVR_VISUAL_PAIR:" in log:
             review=analyze(evidence,log,*VISUAL_WINDOW)
             atomic_json(evidence/"visual-analysis.json",review)
             res["visual_capture"]={k:v for k,v in review.items() if k!="frames"}
             if not review["capture_complete"]:res["failures"].append("visual_pair_sequence_incomplete")
+        if CROSSING_VISUAL:
+            edges=res["crossing_receipt"]["native_edges"]
+            if not any(VISUAL_WINDOW[0]<f<VISUAL_WINDOW[1] and (c,s,nc,ns)==(0,9,0,16) for f,c,s,nc,ns in edges):
+                res["failures"].append("visual_window_does_not_bracket_crossing")
+            if "DVR_VISUAL_OVERLAY_OVERFLOW:" in log:res["failures"].append("visual_overlay_trace_overflow")
         if VISUAL_CASE=="flash-light":
             rooms=[(int(f),int(c),int(s)) for f,c,s in re.findall(r"DVR_WORLD_VISUAL_FRAME: f=(\d+) course=(-?\d+) scene=(-?\d+)",log) if VISUAL_WINDOW[0]<=int(f)<=VISUAL_WINDOW[1]]
             res["visual_room_frames"]=rooms
