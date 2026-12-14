@@ -81,23 +81,25 @@ def nonmap_queue(records,condition,soldier,pickup,hashes):
 
 def wall_area_queue(records,area,hashes):
     require(area['ledger_sha256']==hashes['coverage-ledger'] and area['condition_sha256']==hashes['nonmap-condition-audit'],'Wall area sidecar inputs differ')
-    expected={k for k,r in records.items() if r.get('factory_candidate',{}).get('profile')==30};owned={}
-    for r in area['rows']:
+    expected={k for k,r in records.items() if r.get('factory_candidate',{}).get('profile') in (30,31,169)};owned={}
+    for r in [*area['rows'],*area['related']['rows']]:
         k=r['key'];o=records[k]['original']
-        require(k in expected and k not in owned and r['profile']==30,'Wall area profile mismatch')
+        require(k in expected and k not in owned and r['profile']==records[k]['factory_candidate']['profile'],'Wall area profile mismatch')
         require((r['unq'],r['clp'],r['srt'],r['flags'],r['args'])==(o['UNQ'],o['CLP'],o['SRT'],o['FLG'],o['ARG']),'Wall area source mismatch')
-        require(r['local_box']==source_box(o['SRT']) and r['secondary']==dict(category=o['ARG'][4],id=o['ARG'][6]),'Wall area geometry/predicate mismatch')
+        box=None if r['profile']==169 else source_box(o['SRT'])
+        require(r['local_box']==box and r['secondary']==dict(category=o['ARG'][4],id=o['ARG'][6]),'Wall area geometry/predicate mismatch')
         require(r['live_bounds']==r['live_callback']==r['live_store']=='unresolved','Wall area runtime promoted')
         owned[k]=r
-    require(set(owned)==expected and len(owned)==51,'Wall area coverage mismatch')
-    candidate=area['candidate'];volumes=[owned[k] for k in owned if k.startswith(candidate['scene']+'/')]
+    require(set(owned)==expected and Counter(r['profile'] for r in owned.values())==Counter({30:51,31:6,169:18}),'Wall area coverage mismatch')
+    require(area['related']['conditional_tag']==owned['FieldLight18/Objs/125'],'Conditional tag identity mismatch')
+    candidate=area['candidate'];volumes=[owned[k] for k in owned if k.startswith(candidate['scene']+'/') and owned[k]['profile']==30]
     require(candidate['scene']=='DungeonEast1' and candidate['runtime']=='unresolved' and candidate['volumes']==volumes,'Wall area candidate mismatch')
     for e in candidate['entries']:
         o=records[e['key']]['original']
         require((e['point'],e['unq'],e['clp'],e['position'])==(o['ARG'][0],o['UNQ'],o['CLP'],o['SRT'][6:]) and o['ID']==7 and not any(o['FLG']),'Wall area candidate source entry mismatch')
         require(e['source_membership']==[v['unq'] for v in volumes if inside(v['local_box'],e['position'])],'Wall area candidate geometry mismatch')
     require([(e['point'],e['source_membership']) for e in candidate['entries']]==[(23,[297]),(18,[])],'Wall area candidate pair missing')
-    return dict(source_control_verified=len(owned),owned=owned,candidate=candidate,live_state='unresolved')
+    return dict(source_control_verified=len(owned),owned=owned,candidate=candidate,conditional_tag=area['related']['conditional_tag'],live_state='unresolved')
 
 
 def make_queue(data,hashes):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Source proof of the AreaDisableWallIn gameplay control, not a fade policy."""
+"""Source proof of native wall gameplay controls, not a fade policy."""
 import argparse
 from collections import Counter
 import json
@@ -78,6 +78,79 @@ def source_box(srt):
     return [[x-halfx,y+min(0,sy),z-halfz],[x+halfx,y+max(0,sy),z+halfz]]
 
 
+def related_proof(code):
+    words={
+        0x693304:169,0x5e36a8:0x693304,0x5e36ac:0x607fac,
+        0x607fb4:0xe3a00e32,0x607fc8:0xebfb9405,0x607fd4:0xe3a01001,
+        0x607fd8:0xe5840000,0x607fdc:0xe59f0010,0x607fe0:0xe5900000,
+        0x607fe4:0xebf56589,0x607ff0:0x6e09ac,0x607ff4:0x70fb60,
+        0x6e09b8:0x323320,0x6e09c8:0x3232e8,
+        0x3232f0:0xe3a01000,0x3232f4:0xeb099633,0x3232f8:0xe3500000,
+        0x3232fc:0x0a000005,0x323304:0xe3a01000,0x32330c:0xeb00f8bf,
+        0x323310:0xe3a00001,0x323314:0xe5c402d7,0x32331c:0x70fb60,
+        0x323330:0xe5841000,0x323338:0xe3500000,0x32333c:0x13a01000,
+        0x323340:0x1b00f8b2,0x32334c:0xea07276a,0x323350:0x6e09ac,
+        0x361610:0xe5900010,0x361614:0xe5c016c5,0x361618:0xe12fff1e,
+        0x6930dc:31,0x5e4fc0:0x6930dc,0x5e4fc4:0x608154,
+        0x60815c:0xe59f0074,0x608170:0xebed2332,0x608184:0xe5830320,
+        0x608190:0xe5831000,0x608194:0xed800a00,0x608198:0xed800a01,
+        0x60819c:0xed800a02,0x6081a8:0xed800a03,0x6081ac:0xed800a04,
+        0x6081b0:0xed800a05,0x6081b8:0xebf47de5,0x6081c4:0xe4832320,
+        0x6081cc:0xe4831104,0x6081d0:0xe5834000,0x6081d8:0x438,
+        0x6081dc:0x6e0d98,0x6081e8:0x6e1088,
+        0x6e109c:0x327b9c,0x6e10a4:0x327a54,0x6e10d4:0x327c18,
+        0x327ba8:0xe1d502bc,0x327bac:0xe3500001,0x327bb0:0x1a000017,
+        0x327bb4:0xe3a0000c,0x327bb8:0xebf78fbd,0x327bc8:0xe5807000,
+        0x327bcc:0xe5807004,0x327bd0:0xe5807008,0x327bd8:0xe5850424,
+        0x327c10:0xea000005,0x327c18:0xe5901424,0x327c20:0xe5900000,
+        0x327c24:0xea00e673,0x327c28:0x70fb60,
+        0x327c30:0xe5901424,0x327c40:0xe5813000,0x327c90:0xed810a00,
+        0x3615f8:0xe5900010,0x3615fc:0xe3a02001,0x361600:0xe5900604,
+        0x361604:0xe5c0252e,0x361608:0xe5801030,0x36160c:0xe12fff1e,
+    }
+    for a,v in words.items():
+        if struct.unpack_from('<I',code,a-0x100000)[0]!=v:raise ValueError(f'Related control instruction differs at {a:x}')
+    for a,name in ((0x5e3694,b'TagDisableWallIn\0'),(0x5e4fac,b'AreaNoCalcWallNrm\0')):
+        if code[a-0x100000:a-0x100000+len(name)]!=name:raise ValueError('Related control name differs')
+    return dict(words={hex(k):hex(v) for k,v in words.items()},
+                tag=dict(constructor='00607fac calls 00361610(player,1)',setter='00361610 writes player subobject+6c5',
+                         lifecycle='003232e8: true secondary predicate calls setter with 0 and sets actor+2d7=1; 00323320 teardown clears 6c5 when player exists',
+                         distinction='Constructor and lifecycle, not player membership in a volume; do not treat source translation as bounds'),
+                normal=dict(constructor='00608154 initializes inherited AABB, derives vtable 6e1088 and clears actor+424',
+                            initialization='00327b9c branches on actor+2bc==1, allocates 12-byte storage, stores actor+424, calls 00327c2c; actual allocation/lifetime unresolved',
+                            callback='Inherited 00327a54 checks player position and secondary gate, virtual +4c resolves 00327c18',
+                            effect='00327c18 calls 003615f8(player, actor+424); player subobject+604 target gets byte+52e=1 and pointer+30=actor+424'))
+
+
+def related_rows(code,files,ledger,flagged):
+    proof=related_proof(code);rows=[]
+    for scene,stage in ledger['stages'].items():
+        targets=[r for r in stage['records']['Objs'] if r.get('factory_candidate',{}).get('profile') in (31,169)]
+        if not targets:continue
+        raw=files[stage['stage']]()
+        if sha(raw)!=stage['stage_sha256']:raise ValueError('Related control source bytes differ')
+        original=byaml(raw)['Objs']
+        for r in targets:
+            o=r['original'];p=r['factory_candidate']['profile'];a=o['ARG'];f=o['FLG']
+            if original[int(r['key'].rsplit('/',1)[1])]!=o or (o['ID'],o['TYP'])!={31:(569,6),169:(556,5)}[p]:raise ValueError('Related control identity differs')
+            if any(f) and flagged[r['key']]['flags']!=f:raise ValueError('Related control flags differ')
+            if p==31:
+                if a[0]!=1 or any(a[1:]) or any(f) or o['NME']!='Invalid':raise ValueError('AreaNoCalcWallNrm source inputs differ')
+                box=source_box(o['SRT'])
+            else:
+                if o['SRT'][:6]!=[1,1,1,0,0,0] or 'NME' in o:raise ValueError('Tag source fields differ')
+                box=None
+            rows.append(dict(key=r['key'],profile=p,unq=o['UNQ'],clp=o['CLP'],srt=o['SRT'],args=a,flags=f,
+                             local_box=box,secondary=dict(category=a[4],id=a[6]),
+                             stage_gate_projection=flagged[r['key']]['persisted_only'] if any(f) else 'unconditional_generic_gate',
+                             live_bounds='unresolved',live_callback='unresolved',live_store='unresolved'))
+    if Counter(r['profile'] for r in rows)!=Counter({31:6,169:18}):raise ValueError('Related control count differs')
+    special=[r for r in rows if any(r['flags']) or r['secondary']['id']]
+    if len(special)!=1 or special[0]['key']!='FieldLight18/Objs/125' or special[0]['unq']!=501 or special[0]['flags']!=[4,4,251,410] or special[0]['secondary']!=dict(category=4,id=410):
+        raise ValueError('Conditional tag identity differs')
+    return dict(proof=proof,rows=rows,conditional_tag=special[0],scope='Separate native gameplay effects; no runtime or resource binding admission')
+
+
 def inside(box,position):
     p=[position[0],position[1]+.1,position[2]]
     return all(lo<=v<=hi for lo,v,hi in zip(box[0],p,box[1]))
@@ -135,8 +208,10 @@ def audit(code,files,ledger_raw,condition_raw):
         membership=[v['unq'] for v in volumes if inside(v['local_box'],o['SRT'][6:])]
         if membership!=expected:raise ValueError('Source route membership differs')
         entries.append(dict(key=key,point=point,unq=unq,clp=5,position=o['SRT'][6:],source_membership=membership))
+    related=related_rows(code,files,ledger,flagged)
     return dict(scope='Native gameplay volume source proof and candidate entry geometry only; no runtime or visual certification',
                 ledger_sha256=sha(ledger_raw),condition_sha256=sha(condition_raw),proof=proof,rows=rows,
+                related=related,
                 candidate=dict(scene=scene,slot=slot,entries=entries,volumes=volumes,
                                required_live=['actual scene and CLP','actor UNQ and allocation lifetime','actual actor AABB','actual Link xyz','secondary predicate result and +28->+4 state','callback and 6c7 store before/after; independent of any wall fade'],
                                runtime='unresolved'))
@@ -149,7 +224,7 @@ def main():
     root=ROOT/'native-scene-sweep';code=(ROOT/'albw-native/build/rom/eu_code.bin').read_bytes()
     r=audit(code,dict(romfs_files(str(ROM))),(root/'coverage-ledger.json').read_bytes(),(root/'nonmap-condition-audit.json').read_bytes())
     path=root/'wall-area-state-audit.json';tmp=path.with_suffix('.json.tmp');tmp.write_text(json.dumps(r,indent=2),encoding='utf-8');tmp.replace(path)
-    print(json.dumps(dict(checks=checks,records=len(r['rows']),scenes=len({v['key'].split('/')[0] for v in r['rows']}),candidate=r['candidate'],sha256=sha(path.read_bytes())),indent=2));return 0
+    print(json.dumps(dict(checks=checks,records=len(r['rows']),related_counts=dict(Counter(v['profile'] for v in r['related']['rows'])),scenes=len({v['key'].split('/')[0] for v in r['rows']}),candidate=r['candidate'],sha256=sha(path.read_bytes())),indent=2));return 0
 
 
 if __name__=='__main__':raise SystemExit(main())
