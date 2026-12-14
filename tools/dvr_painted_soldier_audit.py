@@ -96,6 +96,81 @@ def curve(raw):
                 dictionary=[tex[n] for n in names],static_refs=refs,live_binding='unresolved')
 
 
+def hyrule(code,files,ledger,condition):
+    """Distinct profile307: two-state constructor and two-entry packed curve."""
+    def w(a):return struct.unpack_from('<I',code,a-0x100000)[0]
+    words={0x69352c:307,0x5f4cb8:0x69352c,0x5f4cbc:0x609ba0,0x5f4ccc:0x70c048,
+           0x5f4c44:0xebee9a34,0x5f4c54:0xe59f0070,0x5f4c58:0xe28f1070,
+           0x5f4c60:0xe5801004,0x609bc0:0xeaf646f5,0x609bc8:0x488,
+           0x39b828:0xebf6cafe,0x39b82c:0xe5840430,0x39b850:0xebf73aa9,
+           0x39b858:0xe584c480,0x39b85c:0xe59402d0,0x39b864:0xe3a01000,
+           0x39b868:0xe59031c8,0x39b870:0xebf73764,0x39bc48:0x70c048,
+           0x39bda0:0xebfffe4b,0x39bdfc:0xe1d002f8,0x39be00:0xe3500000,
+           0x39be04:0xb1a00002,0x39be0c:0xe1510000,0x39be10:0xb1a00001,
+           0x39be18:0xe5941480,0x39be30:0x1d800a02,0x39be34:0x15c09026,
+           0x39be4c:0xebf7370b,0x39be5c:0xebf7340e,0x39be90:0xe5d50010,
+           0x39be98:0xe3500000,0x39bea4:0xe3a01000,0x39bea8:0xeb04cd68,
+           0x39bec0:0xe3a01001,0x39bec4:0xeb04cd61,0x39bed0:0xebfffdff}
+    names={0x5f4ca0:'MojHyruleSoliderPaint',0x5f4cd0:'SoliderPaintHyrule',
+           0x39bc64:'cState_Appear',0x39bc78:'cState_Disappear'}
+    for a,v in words.items():
+        if w(a)!=v:raise ValueError(f'Original Hyrule instruction differs at {a:x}')
+    for a,s in names.items():
+        if code[a-0x100000:a-0x100000+len(s)+1]!=s.encode()+b'\0':raise ValueError('Hyrule name differs')
+    name='SoliderPaintHyrule';member=f'World/Actor/{name}.bch';archives={};rows=[];data=None
+    flagged={r['key']:r for r in condition['flagged_rows']}
+    for scene in ('Demo2','IndoorLight11','IndoorLight12'):
+        stage=ledger['stages'][scene];original_raw=files[f'World/Byaml/{scene}_stage.byaml']()
+        if sha(original_raw)!=stage['stage_sha256']:raise ValueError('Hyrule stage hash differs')
+        originals=byaml(original_raw)['Objs'];path=f'Archive/{scene}.szs';mult,entries=sarc(files[path]())
+        h=sarc_hash(member,mult);matches=[b for k,n,b in entries if k==h and n in (None,member)]
+        if len(matches)!=1:raise ValueError('Hyrule member missing/ambiguous')
+        raw=matches[0];digest=sha(raw)
+        if digest!='2f4ad3b6056fd7ee474b8ea00d153433b8aafe6f0552aecce2504a1b54fdb655':raise ValueError('Hyrule payload changed')
+        archives[scene]=dict(path=path,member=member,hash=f'{h:08x}',bytes=len(raw),sha256=digest)
+        if data is None:
+            b,c,v=relocated(raw);decl=declarations(raw);meta=inspect(raw)
+            if decl['models']!=[dict(name=name,material_count=1,bone_count=0)] or len(decl['animations'])!=1:raise ValueError('Hyrule model/animation shape differs')
+            anim=decl['animations'][0];element,=anim['elements']
+            if anim['name']!=name or anim['frame_extent']!=2. or element['candidates']!=[dict(model=name,indices=[0])]:raise ValueError('Hyrule animation target differs')
+            a=u32(b,u32(b,c+9*12));q=u32(b,u32(b,a+12));p=u32(b,q+12);span(b,p,36)
+            if (struct.unpack_from('<HHI',b,q+4),struct.unpack_from('<2f',b,p),struct.unpack_from('<BBH',b,p+12))!=((13,6,0xe00),(0.,1.),(0,7,2)):
+                raise ValueError('Hyrule packed curve layout differs')
+            np,n=struct.unpack_from('<2I',b,a+24);k=u32(b,p+32);span(b,np,n*4);span(b,k,8)
+            s=u32(raw,12);sl=u32(raw,36 if v==0x21 else 32)
+            def string(ptr):
+                if not s<=ptr<s+sl:raise ValueError('Hyrule string outside source')
+                return bytes(b[ptr:b.index(0,ptr,s+sl)]).decode('utf-8')
+            dictionary=[string(u32(b,np+i*4)) for i in range(n)]
+            if dictionary!=[name,name+'_commander']:raise ValueError('Hyrule dictionary differs')
+            scale,bias,frame_scale,inv=struct.unpack_from('<4f',b,p+16)
+            f32=lambda x:struct.unpack('<f',struct.pack('<f',x))[0]
+            keys=[]
+            for i in range(2):
+                word=u32(b,k+4*i);frame=f32((word&0xfff)*frame_scale);value=f32(bias+f32((word>>12)*scale))
+                if value not in (0.,1.):raise ValueError('Nonintegral Hyrule texture index')
+                keys.append(dict(word=f'{word:08x}',frame=frame,index=int(value),texture=dictionary[int(value)]))
+            if [(k['frame'],k['index']) for k in keys]!=[(0.,0),(1.,1)]:raise ValueError('Hyrule packed keys differ')
+            tex={t['name']:t for t in meta['textures']};refs=meta['models'][0]['materials'][0]['refs']
+            if len(tex)!=3 or len({tex[n]['identity'] for n in dictionary})!=2 or [r['name'] for r in refs]!=[name,'stone_nrm']:
+                raise ValueError('Hyrule texture closure differs')
+            data=dict(declaration=decl,encoding=7,keys=keys,dictionary=[tex[n] for n in dictionary],static_refs=refs)
+        for r in stage['records']['Objs']:
+            if r.get('factory_candidate',{}).get('profile')!=307:continue
+            o=r['original'];i=int(r['key'].rsplit('/',1)[1]);a=o['ARG'];flags=o['FLG']
+            if o!=originals[i] or o['ID']!=543 or o['TYP']!=1 or a[0] not in (0,1):raise ValueError('Hyrule placement differs')
+            if any(flags) and flagged[r['key']]['flags']!=flags:raise ValueError('Hyrule condition differs')
+            rows.append(dict(key=r['key'],unq=o['UNQ'],srt=o['SRT'],flags=flags,args=a,
+                             initial_frame_candidate=a[0],initial_texture_candidate=data['keys'][a[0]]['texture'],
+                             persisted_projection=flagged[r['key']]['persisted_only'] if any(flags) else 'unconditional_generic_gate',runtime='unresolved'))
+    if Counter(r['key'].split('/')[0] for r in rows)!=Counter(Demo2=1,IndoorLight11=1,IndoorLight12=15):raise ValueError('Hyrule placement scope differs')
+    return dict(profile=307,proof=dict(words={hex(a):v for a,v in words.items()},names={hex(a):s for a,s in names.items()},
+                factory='00609ba0 -> EU0039b79c',model_instance='actor+0x430',material_animator='actor+0x480',
+                initial_frame='signed spawn ARG0 clamped to animator length',states=['Appear','Disappear'],
+                visibility='state zero calls 004cf450 with1 and updates collision; nonzero calls with0'),
+                archives=archives,payload=data,rows=rows,scope='Distinct native profile and source candidates; live state unresolved')
+
+
 def audit(code,files,ledger_raw,condition):
     proof=constructor(code);ledger=json.loads(ledger_raw)
     if condition['ledger_sha256']!=sha(ledger_raw):raise ValueError('Stale condition sidecar')
@@ -133,6 +208,7 @@ def audit(code,files,ledger_raw,condition):
     if len(entry)!=1 or entry[0]['flags']!=[0]*4:raise ValueError('Target entry no longer unconditional')
     return dict(scope='Source identity and initial candidates only; no live constructor state, texture bind, collision or draw certification',
                 ledger_sha256=sha(ledger_raw),proof=proof,archives=archives,payloads=payloads,rows=rows,
+                hyrule=hyrule(code,files,ledger,condition),
                 candidate_case=dict(scene='FieldLight18',entry=entry[0],pair=pair,
                     required_live_receipt=['actual stage UNQ and flag251 evaluation','secondary room flag42','native state byte and visibility/collision','animation frame and material texture payload','actual primitive and draw'],
                     existing_roster_limit='name/position does not disambiguate complementary co-located actors'))
@@ -147,6 +223,7 @@ def main():
     print(json.dumps(dict(placements=len(r['rows']),archives=len(r['archives']),payloads=len(r['payloads']),
                     frames=dict(Counter(x['initial_frame_candidate'] for x in r['rows'])),
                     secondary=sum(x['secondary_predicate'] is not None for x in r['rows']),
+                    hyrule_placements=len(r['hyrule']['rows']),hyrule_archives=len(r['hyrule']['archives']),
                     candidate=r['candidate_case'],sha256=sha(path.read_bytes())),indent=2))
     return 0
 
