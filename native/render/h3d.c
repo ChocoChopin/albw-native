@@ -1060,6 +1060,7 @@ static int vtx_upload(H3dVtx *v, uint32_t verts) {
         glGetIntegerv(0x8894 /* GL_ARRAY_BUFFER_BINDING */, &cur);
         if ((GLuint)cur != v->vbo) { glDeleteBuffers(1, &v->vbo); v->vbo = 0; v->dirty = 1; return 0; }
     }
+    render_h3d_geometry_invalidate();
     glBindVertexArray(v->vao);
     if (fresh_vao) {
         GLint cur = 0;
@@ -1712,8 +1713,11 @@ static void draw(const ROp *op) {
             bias=32.f; /* don't shift far geometry beyond the optical far plane */
         if (bias > 0 && albw_neighbour_draw(va)) render_draw_behind(bias);
     }
-    glBindVertexArray(v->vao);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->ibo);
+    if (tracked_attrs) render_draw_h3d_geometry(v->vao, ib->ibo);
+    else {
+        glBindVertexArray(v->vao);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->ibo);
+    }
     /* constant attributes, and (0, 0, 0, 1) for inputs the mesh does not provide */
     uint16_t have = 0, fixed = 0;
     for (int i = 0; i < v->nattr; i++) {

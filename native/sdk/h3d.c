@@ -1886,11 +1886,53 @@ static int dvr_model_incline(uint32_t res,const float m[12],float delta[12]){
     }
     return corrected;
 }
+/* Exact original Zelda/ZeldaDemo layout. Capture the same copied instance
+ * and animated world matrices that feed the real palette producer. The
+ * bind resource itself is never treated as evidence of the current pose. */
+typedef struct { float native[3][12],uploaded[3][12]; } DvrZeldaPose;
+static int dvr_zelda_pose_sample(uint32_t res,uint32_t skel,const float m[12],
+                                 const float *delta,DvrZeldaPose *out){
+    if(!res||!skel||G32(res,0)!=0x102||G32(res,0x74)!=28||G32(res,0x44)!=4)return 0;
+    uint32_t np=G32(res,0x84),bones=G32(res,0x70),world=G32(skel,0x14);
+    if(!np||!bones||!world)return 0;
+    const char *name=(const char*)GA(np);
+    if(strcmp(name,"Zelda")&&strcmp(name,"ZeldaDemo"))return 0;
+    uint32_t root_name=G32(bones,0x5c),spine_name=G32(bones+0x64,0x5c);
+    if(G16(bones,4)!=0xffff||G16(bones+0x64,4)!=0||!root_name||!spine_name||
+       strcmp((const char*)GA(root_name),"skl_root")||strcmp((const char*)GA(spine_name),"Spine"))return 0;
+    DvrZeldaPose sample;
+    memcpy(sample.native[0],m,12*sizeof(float));
+    read_mtx(world,sample.native[1],12);read_mtx(world+0x30,sample.native[2],12);
+    for(unsigned j=0;j<3;j++){
+        if(delta)dvr_mtx34_mul(delta,sample.native[j],sample.uploaded[j]);
+        else memcpy(sample.uploaded[j],sample.native[j],12*sizeof(float));
+        for(unsigned k=0;k<12;k++)if(!isfinite(sample.native[j][k])||!isfinite(sample.uploaded[j][k]))return 0;
+    }
+    *out=sample;return 1;
+}
+static void dvr_zelda_pose_receipt(uint32_t res,uint32_t mesh,uint32_t instance,
+                                  uint32_t skel,const float m[12],unsigned route,const float *delta){
+    if(!skel||!render_env(RENV_DVR_ACTOR_PROBE))return;
+    DvrZeldaPose pose;
+    if(!dvr_zelda_pose_sample(res,skel,m,delta,&pose))return;
+    const char *name=(const char*)GA(G32(res,0x84));
+    unsigned idx=(mesh-G32(res,0x40))/0x38;
+    static const char *part[3]={"instance","root","spine"};
+    /* List/raw/alternate identify the actual selected producer. Root/spine
+     * are before inverse bind; the palette fixture checks the subsequent
+     * native matrix multiplication. */
+    for(unsigned k=0;k<3;k++){
+        const float *a=pose.native[k],*b=pose.uploaded[k];
+        fprintf(stderr,"DVR_ZELDA_POSE: f=%ld name=%s instance=%08x skel=%08x mesh=%u route=%u part=%s ratio=%.7f corrected=%d native_up=%.7f,%.7f,%.7f native_pos=%.7f,%.7f,%.7f gpu_up=%.7f,%.7f,%.7f gpu_pos=%.7f,%.7f,%.7f\n",
+            g_plat_frames,name,instance,skel,idx,route,part[k],albw_dvr_incline_factor(),delta!=NULL,
+            a[1],a[5],a[9],a[3],a[7],a[11],b[1],b[5],b[9],b[3],b[7],b[11]);
+    }
+}
 /* Exact draw-producer inventory near the selected capture frame. Match
  * (BCH model name, mesh index, material index) to the static material
  * audit. The instance matrix is the original, not the modified palette.
  * A producer record is not a claim that pixels survived rasterization. */
-static void dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const float m[12],uint32_t draw_mat){
+static int dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const float m[12],uint32_t draw_mat){
     static int init;static long want[16],last=-1;static unsigned nw,n;
     if(!init){
         const char *e=getenv("ALBW_DVR_SWEEP_DRAW_AT");
@@ -1904,13 +1946,13 @@ static void dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const f
     }
     unsigned j;
     for(j=0;j<nw;j++)if(want[j]==g_plat_frames)break;
-    if(j==nw||!res||!mesh)return;
+    if(j==nw||!res||!mesh)return 0;
     if(last!=g_plat_frames){last=g_plat_frames;n=0;}
-    if(n>=8192)return;
+    if(n>=8192)return 0;
     uint32_t np=G32(res,0x84),first=G32(res,0x40);
-    if(mesh<first||(mesh-first)%0x38)return;
+    if(mesh<first||(mesh-first)%0x38)return 0;
     unsigned idx=(mesh-first)/0x38;
-    if(idx>=G32(res,0x44))return;
+    if(idx>=G32(res,0x44))return 0;
     ++n;
     fprintf(stderr,"DVR_SWEEP_DRAW: f=%ld model=%s mesh=%u material=%u instance=%#x pos=%.4f,%.4f,%.4f up=%.5f,%.5f,%.5f\n",
       g_plat_frames,np?(const char*)GA(np):"?",idx,G16(mesh,0),instance,m[3],m[7],m[11],m[1],m[5],m[9]);
@@ -1954,6 +1996,7 @@ static void dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const f
                 unit_blob,ukind,un,udata[0],udata[1],udata[2]);
         }
     }
+    return 1;
 }
 /* Experimental calibrated correction for the baked-in Kakariko arch.
  * The enclosing field model is otherwise unchanged. Exact model/mesh
@@ -2331,7 +2374,7 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
     uint32_t loc = G32(elem, 0x98), model = G32(elem, 0x8C);
     float instance[12],delta[12];const float *correction=NULL;
     read_mtx(model+0x104,instance,12);
-    dvr_sweep_trace(G32(G32(elem,0x90),0x2C),G32(elem,0x90),model,instance,G32(elem,0x94));
+    int sweep=dvr_sweep_trace(G32(G32(elem,0x90),0x2C),G32(elem,0x90),model,instance,G32(elem,0x94));
     if(dvr_model_incline(G32(G32(elem,0x90),0x2C),instance,delta))correction=delta;
     if (!prev || G32(prev, 0x8C) != model) {
         if (G8(model, 0x16B)) {
@@ -2395,6 +2438,8 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
     }
     const char *nc=render_env(RENV_NO_CULL_LISTS);
     if(nc && nc[0]=='1' && !nc[1] && !getenv("ALBW_DVR_RING_PID")) lists=0;
+    if(sweep&&G8(model,0x16B))dvr_zelda_pose_receipt(G32(mesh,0x2C),mesh,model,
+                    G32(model,0x24),instance,lists?0u:1u,correction);
     int temporal=bn<=1&&!gateway&&temporal_scope(model,mesh,G32(elem,0x94),1,instance,G32(mesh,0x2C),!G8(model,0x16B)&&!correction&&!lists);
     DvrRoomvisSnapshot snapshot;
     if(lists&&!dvr_roomvis_snapshot(data_0070B928,model,mesh,G32(elem,0xA0),&snapshot)){
@@ -2455,9 +2500,11 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
     uint32_t modelres=G32(G32(model,0x50),8);
     float m[12],delta[12];const float *correction=NULL;
     read_mtx(model+0x104,m,12);
-    {uint32_t first=G32(modelres,0x40),count=G32(modelres,0x44);
-     for(uint32_t i=0;i<count&&i<4096;i++)dvr_sweep_trace(modelres,first+i*0x38,model,m,0);}
     if(dvr_model_incline(modelres,m,delta))correction=delta;
+    {uint32_t first=G32(modelres,0x40),count=G32(modelres,0x44);
+     for(uint32_t i=0;i<count&&i<4096;i++)
+        if(dvr_sweep_trace(modelres,first+i*0x38,model,m,0)&&G8(model,0x16B))
+            dvr_zelda_pose_receipt(modelres,first+i*0x38,model,G32(model,0x24),m,2u,correction);}
     if (!G8(model, 0x16B)) {
         dvr_correct_matrix(correction,m);
         ctx_mtx34(ctx, G8(loc, 0x1A), m);

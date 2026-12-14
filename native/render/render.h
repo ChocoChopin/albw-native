@@ -366,6 +366,10 @@ void render_draw_done(void);
  * their current values are unspecified after a GL draw. Other external
  * drawers use the conservative bind/done interface above. */
 int render_draw_bind_h3d(void);
+/* Ordinary H3D geometry only: reuse the current VAO/EBO pair inside a root
+ * command submission. Invalidate before any raw H3D VAO writer (upload). */
+void render_h3d_geometry_invalidate(void);
+void render_draw_h3d_geometry(unsigned vao, unsigned ebo);
 void render_draw_h3d_constant(unsigned reg, const float value[4]);
 void render_draw_done_h3d(uint16_t arrays);
 /* Scoped world-plane expansion of verified named additive fog meshes. Called only
