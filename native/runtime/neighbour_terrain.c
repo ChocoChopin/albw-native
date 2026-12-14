@@ -92,6 +92,7 @@
 #include "dvr_visual_trace.h"
 #include "dvr_terrain_light.h"
 #include "dvr_terrain_draw_trace.h"
+#include "dvr_periodic_detail.h"
 
 /* Decompiler-derived shadow draw translation uses ghidra_types.h, so keep
  * the stdlib/environment parser in the native runtime translation unit. */
@@ -241,6 +242,13 @@ int albw_neighbour_draw(uint32_t a){
 static int env_int(const char *name, int dflt) {
     const char *v = getenv(name);
     return v && *v ? atoi(v) : dflt;
+}
+
+/* Detailed periodic output is diagnostic only. Native coverage and
+ * residency decisions still run; the explicit sweep-frame list below
+ * remains authoritative for a requested visual/compatibility probe. */
+static int nt_periodic_detail(void){
+    return g_plat_frames%600==0&&env_int("ALBW_DVR_PERIODIC_DETAIL",0)>0;
 }
 
 static double now_ms(void) {
@@ -1067,22 +1075,14 @@ void albw_neighbour_begin_submission(const void *packet,int count,int cap){
     g_nt_submit_light=dvr_terrain_light_begin(course==g_full_course?course:-1,scene);
     memset(g_native_submit_owner,0,sizeof g_native_submit_owner);
     memset(g_resident_complete,0,sizeof g_resident_complete);
-    g_nt_coverage_probe=g_plat_frames%600==0;
+    g_nt_coverage_probe=dvr_detail_probe_frame(g_plat_frames,nt_periodic_detail(),
+        getenv("ALBW_DVR_SWEEP_DRAW_AT"));
     if(dvr_visual_trace_frame(g_plat_frames)){
         const float *p=albw_debug_player_pos();
         fprintf(stderr,"DVR_WORLD_VISUAL_FRAME: f=%ld course=%d scene=%d pending=%d env=%d pos=%g,%g,%g count=%d cap=%d\n",
             g_plat_frames,g_full_course,sm?RF(sm,SM_SCENE,int32_t):-1,sm?(int)RF(sm,SM_PENDING,int8_t):-1,g_nt_light_id,
             p?(double)p[0]:0.,p?(double)p[1]:0.,p?(double)p[2]:0.,count,cap);
         nt_visual_player_frame();
-    }
-    /* Reuse the existing bounded sweep frame list. No per-mesh parsing
-     * and no retained host env pointer in save-state statics. */
-    const char *p=getenv("ALBW_DVR_SWEEP_DRAW_AT");
-    for(unsigned i=0;!g_nt_coverage_probe&&p&&*p&&i<16;i++){
-        char *end=NULL;long f=strtol(p,&end,10);
-        if(end==p||f<0)break;
-        g_nt_coverage_probe=f==g_plat_frames;
-        p=*end==','?end+1:NULL;
     }
     sc_begin(packet,count,cap);
 }
@@ -1459,6 +1459,8 @@ void albw_neighbour_terrain_frame(void) {
     const float *pp = albw_debug_player_pos();
     int course = sm ? RF(sm, SM_COURSE, int8_t) : -1;
     int full=vr&&env_int("ALBW_DVR_FULL_COURSE",1);
+    int timed=full&&env_int("ALBW_DVR_TRANSITION_PROFILE",0)>0;
+    double t0=timed?now_ms():0.0;
     /* Default VR maintenance budget. One monotonic wall budget includes
      * terrain construction, authored seeding and subsequent scenery work.
      * Zero remains the matched comparison control. */
@@ -1508,6 +1510,7 @@ void albw_neighbour_terrain_frame(void) {
     qsort(c, nc, sizeof *c, cand_cmp);
     int want[NT_SLOTS], nw = nc < max ? nc : max;
     for (int k = 0; k < nw; k++) want[k] = c[k].area;
+    double t_plan=timed?now_ms():0.0;
 
     /* drop what is no longer wanted (another course, or out of reach) */
     for (int i = 0; i < NT_SLOTS; i++) {
@@ -1519,6 +1522,7 @@ void albw_neighbour_terrain_frame(void) {
         }
         if (!keep) slot_free(&g_slot[i], "out of view");
     }
+    double t_retire=timed?now_ms():0.0;
 
     /* Where the game draws an area itself. With the depth push (default, render/h3d.c), every
      * game model wins over the neighbours where both draw, so a neighbour is loaded and drawn
@@ -1528,6 +1532,7 @@ void albw_neighbour_terrain_frame(void) {
      * left them blue past that (user, slot 2). Only with ALBW_NEIGHBOUR_DEPTH=0 (debug) is an
      * area the game draws skipped, and a loaded one hidden, to avoid two copies z-fighting. */
     if(full)nt_refresh_ownership();
+    double t_ownership=timed?now_ms():0.0;
     const char *dv = getenv("ALBW_NEIGHBOUR_DEPTH");
     int depth_push = !dv || !*dv || atof(dv) > 0;
     NtLightBatch light={.profile=-1};
@@ -1545,6 +1550,7 @@ void albw_neighbour_terrain_frame(void) {
         }
     }
     nt_light_batch_emit(&light,"frame");
+    double t_light=timed?now_ms():0.0;
 
     /* load the nearest wanted area that is neither loaded nor drawn by the game (one per frame) */
     unsigned char loaded[NT_SLOTS];
@@ -1560,7 +1566,14 @@ void albw_neighbour_terrain_frame(void) {
     }
 
     if(full){
+        double t_load=timed?now_ms():0.0;
         sc_frame(residency_start,residency_limit);
+        if(timed){
+            double t_sc=now_ms();
+            if(t_sc-t0>=2.0||g_plat_frames%600==0)
+                fprintf(stderr,"DVR_TRANSITION_TERRAIN_FRAME: f=%ld course=%d scene=%d total_ms=%.3f plan_ms=%.3f retire_ms=%.3f ownership_ms=%.3f light_ms=%.3f load_ms=%.3f scenery_ms=%.3f\n",
+                    g_plat_frames,course,scene,t_sc-t0,t_plan-t0,t_retire-t_plan,t_ownership-t_retire,t_light-t_ownership,t_load-t_light,t_sc-t_load);
+        }
         int resident=0,visible=0;
         for(int i=0;i<NT_SLOTS;i++)if(g_slot[i].area>=0&&field_areas[g_slot[i].area].course==course){
             resident++;visible+=!g_slot[i].hidden;

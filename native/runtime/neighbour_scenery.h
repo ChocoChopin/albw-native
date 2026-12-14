@@ -856,9 +856,12 @@ static uint32_t sc_resource(ScRecord *s){
     if(!mr)fprintf(stderr,"DVR_SCENERY_RESOURCE: missing model %s\n",name);
     return mr;
 }
-static void sc_apply(ScRecord *s){
+#include "dvr_scenery_apply_profile.h"
+static void sc_apply(ScRecord *s,DvrScApplyProfile *profile){
     char *m=GPTR_TO(char,s->copy);
-    if(!s->dirty&&g_nt_light_id==RF(m,0x15c,int32_t))return;
+    int light_mismatch=g_nt_light_id!=RF(m,0x15c,int32_t);
+    dvr_sc_apply_note(profile,s->dirty,light_mismatch);
+    if(!s->dirty&&!light_mismatch)return;
     if(memcmp(m+M_LOCAL,s->world,sizeof s->world)){
         memcpy(m+M_LOCAL,s->world,sizeof s->world);
         RF(m,0x74,float)=RF(m,0x78,float)=RF(m,0x7c,float)=1.f;
@@ -868,8 +871,10 @@ static void sc_apply(ScRecord *s){
     unsigned n=sc_mask_size(m);
     if(!sc_wall_key(s->kind)&&n&&n==s->mask_bytes)memcpy(RP(m,0x28),s->mask,n);
     RF(m,M_FLAGS,uint32_t)=(RF(m,M_FLAGS,uint32_t)&~0x7fu)|s->pass_mask;
-    if(g_nt_light_id>=0&&RF(m,0x15c,int32_t)!=g_nt_light_id)
+    if(g_nt_light_id>=0&&RF(m,0x15c,int32_t)!=g_nt_light_id){
+        if(profile)++profile->light_calls;
         func_004CE804((int)s->copy,g_nt_light_id,0,0,0.f);
+    }
     s->dirty=0;
 }
 static void sc_initial_state(ScRecord *s){
@@ -923,7 +928,7 @@ static int sc_create(ScRecord *s){
             if(s->authored&&(!s->observed||sc_wall_key(s->kind)))sc_initial_state(s);
             if(sc_wall_key(s->kind))sc_wall_refresh(s);
             s->dirty=1;
-            sc_apply(s);
+            sc_apply(s,NULL);
             sc_index_copy((unsigned)(s-g_sc_record));
             ++g_sc_copy_count;
             /* Preserve the individual receipt, but avoid a byte-at-a-time
