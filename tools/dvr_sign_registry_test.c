@@ -86,6 +86,14 @@ int main(int argc,char **argv){
     assert(sc_candidate(g_sc_record[0].copy,NULL)==0&&sc_candidate(g_sc_record[1].copy,NULL)==0);
     g_sc_current=find_area(0,25);assert(!sc_candidate(g_sc_record[0].copy,NULL));
     ++g_sc_epoch;assert(sc_candidate(g_sc_record[0].copy,NULL)==1&&sc_candidate(g_sc_record[1].copy,NULL)==1);
+    /* Exact post-submission receipt path, separately from allocation and
+     * candidate selection. This fixture supplies the synthetic added count. */
+    g_nt_coverage_probe=1;g_sc_drawn=g_sc_elements=0;
+    sc_finish();
+    albw_neighbour_note_resident_submission(g_sc_record[0].copy,1);
+    albw_neighbour_note_resident_submission(g_sc_record[1].copy,1);
+    assert(g_sc_drawn==2&&g_sc_elements==2);
+    g_nt_coverage_probe=0;
     g_sc_current=find_area(0,26);sc_note(new_upper,1,0);sc_note(lower,1,0);
     ++g_sc_epoch;RF(fixture.signs[3].model,M_WORLD+7*4,float)+=1;
     sc_note(new_upper,1,0);assert(g_sc_count==2&&!g_sc_record[0].enabled);

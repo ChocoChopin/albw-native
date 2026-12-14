@@ -18,6 +18,13 @@ ROW = re.compile(
     r'cursor=([-\d.]+),([-\d.]+) filter=([0-9a-f]+)/([0-9a-f]+) '
     r'wrap=([0-9a-f]+)/([0-9a-f]+) written=(\d+)/(\d+)')
 
+# The shader evaluates interpolated UV, normalized cursor uniforms, and
+# Manhattan distance in single precision. At an exact color threshold a
+# fragment can round to either adjacent band. Allow only the two legitimate
+# colors within this sub-pixel tolerance (including receipt rounding).
+CURSOR_EDGE_EPS = 1e-4
+CURSOR_COLORS = ((255, 250, 199), (255, 194, 56), (31, 18, 5))
+
 
 def pam(path):
     data = pathlib.Path(path).read_bytes()
@@ -66,6 +73,7 @@ def compare(source, panel, crop, cursor, tolerance=2):
     xa, ya = axis(sh, cw), axis(sw, h)
     stats = {name: {'samples': 0, 'bad': 0, 'max_error': 0, 'sum_error': 0}
              for name in ('body', 'gear', 'items', 'cursor')}
+    boundary_alternatives = 0
     # Every output pixel in both bottom button ROIs; sparse deterministic
     # coverage elsewhere. No interpolation across a letterbox boundary.
     stride = max(1, min(cw//320, h//240))
@@ -76,21 +84,39 @@ def compare(source, panel, crop, cursor, tolerance=2):
         for x in range(cw):
             native_x = (x+.5)*320/cw
             k = abs(native_x-cursor[0])+abs(native_y-cursor[1])
-            if k < 7:
-                expected = ((255, 250, 199) if k < 1.6 else
-                            (255, 194, 56) if k < 5 else (31, 18, 5))
+            if k < 7-CURSOR_EDGE_EPS:
+                band = 0 if k < 1.6 else 1 if k < 5 else 2
+                expected = CURSOR_COLORS[band]
                 name = 'cursor'
+                alternate = None
+                if abs(k-1.6) <= CURSOR_EDGE_EPS:
+                    alternate = CURSOR_COLORS[1-band]
+                elif abs(k-5) <= CURSOR_EDGE_EPS:
+                    alternate = CURSOR_COLORS[3-band]
             else:
-                if not buttons and (x % stride or y % stride):
+                edge = abs(k-7) <= CURSOR_EDGE_EPS
+                if not edge and not buttons and (x % stride or y % stride):
                     continue
                 ry0, ry1, fx = xa[x]
                 j00, j01 = (ry0*sw+cx0)*4, (ry0*sw+cx1)*4
                 j10, j11 = (ry1*sw+cx0)*4, (ry1*sw+cx1)*4
                 expected = tuple(round((a[j00+c]*(1-fy)+a[j01+c]*fy)*(1-fx)+
                                        (a[j10+c]*(1-fy)+a[j11+c]*fy)*fx) for c in range(3))
-                name = ('gear' if native_x < 160 else 'items') if buttons else 'body'
+                alternate = None
+                if edge:
+                    name = 'cursor'
+                    alternate = CURSOR_COLORS[2]
+                    if k < 7:
+                        expected, alternate = alternate, expected
+                else:
+                    name = ('gear' if native_x < 160 else 'items') if buttons else 'body'
             p = (y*w+off+x)*4
             error = max(abs(b[p+c]-expected[c]) for c in range(3))
+            if alternate is not None:
+                alt_error = max(abs(b[p+c]-alternate[c]) for c in range(3))
+                if error > tolerance and alt_error <= tolerance:
+                    boundary_alternatives += 1
+                error = min(error, alt_error)
             s = stats[name]
             s['samples'] += 1
             s['bad'] += error > tolerance
@@ -99,7 +125,8 @@ def compare(source, panel, crop, cursor, tolerance=2):
     for s in stats.values():
         s['mean_max_channel_error'] = s.pop('sum_error') / max(1, s['samples'])
     ok = not bad_alpha and not bad_border and all(s['samples'] and not s['bad'] for s in stats.values())
-    return {'pass': ok, 'alpha_errors': bad_alpha, 'border_error_rows': bad_border, 'regions': stats}
+    return {'pass': ok, 'alpha_errors': bad_alpha, 'border_error_rows': bad_border,
+            'cursor_boundary_alternatives': boundary_alternatives, 'regions': stats}
 
 
 def check(log, directory):
