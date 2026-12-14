@@ -40,6 +40,11 @@ const DvrCmdTick *dvr_stream_interpreter_applied(const DvrStreamInterpreter *);
 DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *,
     const DvrCmdJournal *, const DvrCmdFrame *, const DvrStreamInterpreterOps *,
     void *context, size_t op_budget, DvrStreamWalkStats *);
+/* Same normal admission and applied-tick rules, with exact read cursor
+ * evidence for the strict OBS reducer. This is not candidate promotion. */
+DvrStreamFrameResult dvr_stream_interpreter_apply_checked(DvrStreamInterpreter *,
+    const DvrCmdJournal *,const DvrCmdFrame *,const DvrStreamInterpreterOps *,
+    void *,size_t,DvrStreamWalkStats *,DvrStreamReadCursor *);
 /* Separate candidate inspection: only a candidate-only lease on a fresh
  * scratch interpreter, never records an applied tick, even on success. */
 DvrStreamFrameResult dvr_stream_interpreter_inspect_candidate(DvrStreamInterpreter *,

@@ -114,6 +114,8 @@ typedef struct {
     unsigned mode,registry,expected_surfaces,expected_displays,surfaces,displays,pending_mask;
     unsigned target_ready,depth_attached,target_seen,scan_seen,scan_valid;
     uint64_t max_generation,color,depth,rtt[3],scan_key[2];
+    uint64_t scan_generation[2];
+    unsigned scan_rotation[2];
     DvrCmdLocation target_at,rtt_at[3];
     unsigned rtt_executed;
     uint64_t request_id;
@@ -128,13 +130,14 @@ typedef struct {
     uint64_t authored_child;
     unsigned authored_pending, authored_palette_modified;
 } Observed;
-/* Only the dedicated diagnostic executor owns this predecessor. No frame,
- * version or native GL handle is borrowed beyond the inspected lease. */
+/* Exact verified private state, separately rooted for normal execution
+ * and candidate inspection. No frame, version or native GL handle is
+ * borrowed beyond the source lease. */
 typedef struct {
     const DvrCmdJournal *journal;
     DvrCmdTick tick;
     uint64_t seal_ns,max_generation,color,depth,mutation_epoch;
-    unsigned target_ready,depth_attached;
+    unsigned target_ready,depth_attached,normal;
 } VerifiedPredecessor;
 struct DvrStreamGl {
     Dispatch gl; DvrStreamGlOptions opt; DvrStreamInterpreter *interpreter; DvrStreamState state;
@@ -151,6 +154,7 @@ struct DvrStreamGl {
     const DvrStreamGlMatches *matches; const uint32_t *match_map;
     DvrStreamSemanticSet *collector;
     Closure closure; Observed obs; DvrStreamCandidateReport *diagnostic;
+    unsigned normal_observed,observed_endpoint_only;
     VerifiedPredecessor predecessor;
     const DvrCmdJournal *inspection_journal;
     unsigned lineage_only,lineage_attempt,linked,boundary_seen;
@@ -771,7 +775,10 @@ static Resource *index_resource(DvrStreamGl *c,const DvrCmdLocation *locn,uint64
         if(r->b.source==address){if(exact)return NULL;exact=r;}
         if(r->occurrence==locn->occurrence&&r->cursor.kind==locn->at.kind&&r->cursor.segment==locn->at.segment&&r->cursor.offset==locn->at.offset){if(at_draw)return NULL;at_draw=r;}
     }
-    return at_draw?at_draw:exact;
+    /* The observed producer emits index selection at every executed draw,
+     * even when the immutable definition did not change. A prior exact
+     * address can be the wrong native selected generation or substitution. */
+    return c->normal_observed?at_draw:at_draw?at_draw:exact;
 }
 static int bind_attrib(DvrStreamGl *c,unsigned reg,Resource *r,unsigned type,unsigned count,unsigned stride,size_t offset,unsigned max){
     if(!r||!r->buffer||type>3||count<1||count>4||!stride||stride>INT_MAX||offset>r->bytes||
@@ -1088,6 +1095,9 @@ static const DvrStreamStateOps state_ops={alias,lighting_op,draw};
 static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
     DvrStreamGl *c=ctx;
     if(c->obs.mode&&c->presented)return fail(c,"command after observed present");
+    if(c->normal_observed&&(c->obs.scan_seen||c->obs.registry!=2||!c->obs.request_id||
+       c->obs.request.kind!=DVR_CMD_REQ_COMMAND))
+        return missing(c,"command outside complete observed request",locn->source,0);
     if(c->linked&&c->obs.registry!=2)return missing(c,"predecessor registry not reconciled",locn->source,0);
     if(c->diagnostic)observe(c,op);
     if(c->obs.authored_pending){
@@ -1226,6 +1236,7 @@ static int same_cursor(const DvrCmdLocation *a,const DvrCmdLocation *b){
 }
 static int obs_request(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdGraphicsRequest *q){
     Observed *s=&c->obs;
+    if(c->normal_observed&&s->registry!=2)return fail(c,"request before complete initial registry");
     if(s->request_id||!locn->occurrence||q->kind<DVR_CMD_REQ_COMMAND||q->kind>DVR_CMD_REQ_DISPLAY_UNREGISTER)return fail(c,"observed request order");
     s->request_id=locn->occurrence;s->request=*q;s->request_outcomes=s->fill_done=s->fill_count=s->fill_pending=0;
     if(q->kind==DVR_CMD_REQ_FILL)++s->fill_serial;
@@ -1469,11 +1480,15 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
         s->rtt[i]=t->native_generation;s->rtt_at[i]=*locn;if(o->flags&DVR_CMD_OBS_EXECUTED)s->rtt_executed|=1u<<i;return 1;}
     case DVR_CMD_OBS_SCANOUT:{
         unsigned i=o->u.surface.slot;if(i>=2)return fail(c,"observed scanout slot");
+        if(c->normal_observed&&((s->scan_seen&(1u<<i))||s->request_id||locn->at.kind!=DVR_CMD_CURSOR_NONE||
+           locn->parent||locn->source!=o->u.surface.start||o->u.surface.count!=2||o->flags!=DVR_CMD_OBS_EXECUTED))
+            return missing(c,"invalid complete LCD scanout receipt",o->u.surface.start,i);
         s->scan_seen|=1u<<i;s->scan_valid&=~(1u<<i);s->scan_key[i]=o->u.surface.start;
         if(!(o->flags&DVR_CMD_OBS_EXECUTED))return 1;
         Target *reg=observed_lookup(c,dd),*img=observed_lookup(c,sd);
         if(!reg||!img||reg->native_kind!=DVR_CMD_SURF_DISPLAY_REG||img->native_kind!=DVR_CMD_SURF_DISPLAY_IMAGE||reg->image_generation!=img->native_generation||!reg->valid||!(dd->flags&DVR_CMD_SURF_VALID)||observed_display(c,o->u.surface.start)!=reg||o->u.surface.value>2)return missing(c,"unknown observed scanout image",o->u.surface.start,i);
         if(!img->known||!img->tex)return missing(c,"unknown observed scanout contents",img->key,i);
+        s->scan_generation[i]=img->native_generation;s->scan_rotation[i]=o->u.surface.value;
         s->scan_valid|=1u<<i;return 1;}
     default:return fail(c,"unsupported native observation");
     }
@@ -1482,14 +1497,23 @@ static const char scan_vs[]="#version 330 core\nout vec2 uv;void main(){vec2 p=v
 static const char scan_fs[]="#version 330 core\nin vec2 uv;out vec4 o;uniform sampler2D img;uniform int rot;void main(){vec2 t=rot==0?uv:rot==1?vec2(uv.y,1.-uv.x):vec2(uv.y,uv.x);o=vec4(texture(img,t).rgb,1.);}";
 static int present(DvrStreamGl *c,const DvrCmdPresent *p){
     if(c->presented||(p->valid_mask&~3u))return fail(c,"presentation selection");
+    Target *selected[2]={0};
     if(c->obs.mode){
         Observed *s=&c->obs;
         if(s->request_id||s->registry!=2||s->target_seen||s->rtt[0]||s->rtt[1]||s->rtt[2]||s->authored_pending)return missing(c,"incomplete observed command closure",s->request_id,0);
         if(s->scan_valid!=p->valid_mask)return missing(c,"unproved observed scanout mask",0,s->scan_valid^p->valid_mask);
         for(unsigned i=0;i<2;i++)if((p->valid_mask&(1u<<i))&&s->scan_key[i]!=p->display[i])return missing(c,"observed scanout selection mismatch",p->display[i],i);
-        c->presented=1;++c->diagnostic->presents_checked;return 1;
+        if(!c->normal_observed){c->presented=1;++c->diagnostic->presents_checked;return 1;}
+        if(s->scan_seen!=3||s->scan_valid!=3||p->valid_mask!=3)return missing(c,"incomplete two LCD scanout",0,s->scan_valid);
+        if((size_t)c->diagnostic->cursor.next_event+1!=s->frame->event_count)return fail(c,"complete present must be final event");
+        /* Prove both images before allocating either output. No observed
+         * image may be replaced by a legacy address or fallback clear. */
+        for(unsigned i=0;i<2;i++){
+            Target *t=selected[i]=observed_generation(c,s->scan_generation[i]);
+            if(!t||!t->valid||!t->tex||!t->known)return missing(c,"missing selected display",p->display[i],i);
+        }
     }
-    if(c->diagnostic){
+    if(c->diagnostic&&!c->normal_observed){
         for(unsigned i=0;i<2;i++)if(p->valid_mask&(1u<<i)){
             Target *t=find_target(c,p->display[i],0,1,1);
             if(!t)return missing(c,"unknown display registration",p->display[i],i);
@@ -1500,22 +1524,34 @@ static int present(DvrStreamGl *c,const DvrCmdPresent *p){
     }
     for(unsigned i=0;i<2;i++){
         Target *t=NULL;unsigned w=(i?320:c->opt.wide_rows)*c->opt.scale,h=240*c->opt.scale;
-        if(p->valid_mask&(1u<<i)){t=find_target(c,p->display[i],0,1,1);if(!t||!t->valid||!t->tex||!t->known)return fail(c,"missing selected display");}
+        if(p->valid_mask&(1u<<i)){
+            if(c->normal_observed)t=selected[i];
+            else t=find_target(c,p->display[i],0,1,1);
+            if(!t||!t->valid||!t->tex||!t->known)return fail(c,"missing selected display");
+        }
         if(!new_tex(c,&c->staged.texture[i],0,RFMT_RGBA8,w,h))return fail(c,"output texture");
         c->staged.width[i]=w;c->staged.height[i]=h;
         G(BindFramebuffer)(GL_FRAMEBUFFER,c->scan_fbo);G(FramebufferTexture2D)(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,c->staged.texture[i],0);
         if(G(CheckFramebufferStatus)(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)return fail(c,"output FBO");
         clear_masks(c);G(Disable)(GL_DEPTH_TEST);G(Disable)(GL_BLEND);G(Disable)(GL_CULL_FACE);G(Disable)(COLOR_LOGIC_OP);G(Disable)(STENCIL_TEST);G(Disable)(POLYGON_OFFSET_FILL);G(Viewport)(0,0,w,h);
-        if(t){G(UseProgram)(c->scan);int rot=c->opt.scanout_mode==1?0:c->opt.scanout_mode==2?1:c->opt.scanout_mode==3?2:t->w<t->h?1:0;
+        if(t){G(UseProgram)(c->scan);int rot=c->normal_observed?(int)c->obs.scan_rotation[i]:c->opt.scanout_mode==1?0:c->opt.scanout_mode==2?1:c->opt.scanout_mode==3?2:t->w<t->h?1:0;
             G(Uniform1i)(c->scan_rot,rot);bind_tex(c,0,GL_TEXTURE_2D,t->tex);G(BindSampler)(0,0);G(BindVertexArray)(c->vao);G(DrawArrays)(GL_TRIANGLE_STRIP,0,4);}
         else G(ClearBufferfv)(COLOR,0,p->clear[i]);
         G(FramebufferTexture2D)(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
     }
+    if(c->normal_observed)++c->diagnostic->presents_checked;
     c->presented=1;return !errors(c)||fail(c,"output GL error");
 }
 static int event(void *ctx,const DvrCmdEvent *e,const void *bytes,const DvrCmdVersion *v){
     DvrStreamGl *c=ctx;
     if(c->obs.mode&&c->presented)return fail(c,"event after observed present");
+    if(c->normal_observed&&c->obs.scan_seen&&e->location.kind!=DVR_CMD_PRESENT){
+        DvrCmdObservation o;
+        if(e->location.kind!=DVR_CMD_OBSERVATION||e->size!=sizeof o||!bytes)
+            return fail(c,"mutation after complete LCD scanout");
+        memcpy(&o,bytes,sizeof o);
+        if(o.kind!=DVR_CMD_OBS_SCANOUT)return fail(c,"mutation after complete LCD scanout");
+    }
     switch(e->location.kind){
     case DVR_CMD_RESOURCE:{DvrCmdResourceBinding b;if(e->size!=sizeof b||!bytes||!v)return fail(c,"resource event shape");memcpy(&b,bytes,sizeof b);return resource_event(c,&e->location,&b,v);}
     case DVR_CMD_REQUEST:{DvrCmdGraphicsRequest q;if(e->size!=sizeof q||!bytes)return fail(c,"request shape");memcpy(&q,bytes,sizeof q);return c->obs.mode?obs_request(c,&e->location,&q):request(c,&q);}
@@ -1577,15 +1613,16 @@ static int preflight_link(DvrStreamGl *c,const DvrCmdFrame *f){
         return missing(c,"invalid continuity receipt",0,0);
     const DvrCmdTick *prior=&o.u.continuity.previous;
     uint64_t seal=o.u.continuity.previous_seal_ns;
-    if(!tick_exact(&f->tick,&o.u.continuity.current)||!prior->tick||prior->base_tick||f->tick.base_tick||
+    if(!tick_exact(&f->tick,&o.u.continuity.current)||!prior->tick||
+       (c->normal_observed?f->tick.base_tick!=prior->tick:prior->base_tick||f->tick.base_tick)||
        prior->tick==UINT64_MAX||f->tick.tick!=prior->tick+1||f->tick.scene!=prior->scene||f->tick.cut!=prior->cut||
        f->tick.time_ns<=prior->time_ns||seal<prior->time_ns||seal>f->tick.time_ns||f->seal_ns<f->tick.time_ns)
         return missing(c,"invalid continuity tick lineage",prior->tick,0);
     c->boundary_seen=1;
     /* The original scratch inspector may still inspect a linked source as
      * an independent root. It never acquires predecessor knowledge. */
-    if(!c->lineage_attempt)return 1;
-    if(!p->tick.tick||p->journal!=c->inspection_journal||!tick_exact(&p->tick,prior)||p->seal_ns!=seal||
+    if(!c->lineage_attempt&&!c->normal_observed)return 1;
+    if(!p->tick.tick||p->normal!=c->normal_observed||p->journal!=c->inspection_journal||!tick_exact(&p->tick,prior)||p->seal_ns!=seal||
        (p->mutation_epoch&&p->mutation_epoch!=o.u.continuity.mutation_epoch))
         return missing(c,"unverified continuity predecessor",o.u.continuity.previous.tick,0);
     c->linked=1;c->boundary_epoch=o.u.continuity.mutation_epoch;return 1;
@@ -1596,8 +1633,23 @@ static int begin(void *ctx,const DvrCmdFrame *frame){
     if(!preflight_link(c,frame))return 0;
     if(c->linked)begin_linked(c);
     else if(!frame->tick.base_tick)reset(c);
+    if(c->normal_observed){
+        size_t first=c->linked?1:0;
+        if(frame->tick.base_tick&&!c->linked)return fail(c,"missing verified normal continuity");
+        if(c->matches||frame->event_count<=first||!frame->events)
+            return fail(c,"missing independent observed root");
+        const DvrCmdEvent *e=frame->events+first;DvrCmdObservation o;
+        if(e->location.kind!=DVR_CMD_OBSERVATION||e->location.occurrence!=first+1||e->location.source||
+           e->location.at.kind!=DVR_CMD_CURSOR_NONE||e->location.at.offset||e->location.at.segment||
+           e->location.parent||e->location.flags||e->version.generation||e->size!=sizeof o||!frame->bytes||
+           e->offset>frame->byte_count||e->size>frame->byte_count-e->offset)
+            return fail(c,"missing independent observed root");
+        memcpy(&o,frame->bytes+e->offset,sizeof o);
+        if(o.kind!=DVR_CMD_OBS_REGISTRY_BEGIN||o.request||o.flags)
+            return fail(c,"missing initial observed registry");
+    }
     for(size_t i=0;i<frame->event_count;i++)if(frame->events[i].location.kind==DVR_CMD_OBSERVATION){
-        if(!c->diagnostic||frame->tick.base_tick)return fail(c,"observed stream is candidate only");
+        if(!c->diagnostic||(frame->tick.base_tick&&!c->linked))return fail(c,"observed stream lacks verified base");
         c->obs.mode=1;c->obs.frame=frame;break;
     }
     for(unsigned i=0;i<c->nr;i++)c->res[i].occurrence=0;
@@ -1618,7 +1670,7 @@ static int end(void *ctx,int success){
     if(success&&!c->presented){success=0;fail(c,"missing present event");}
     if(success&&c->matches&&!c->sample_applied){success=0;fail(c,"no admitted fractional substitution");}
     if(errors(c)){success=0;fail(c,"endpoint GL error");}
-    if(c->diagnostic){
+    if(c->diagnostic&&!c->normal_observed){
         if(success&&c->lineage_attempt&&c->obs.mode&&c->obs.registry==2){
             c->predecessor=(VerifiedPredecessor){.journal=c->inspection_journal,.tick=c->tick,.seal_ns=c->obs.frame->seal_ns,
                 .max_generation=c->obs.max_generation,.color=c->obs.color,.depth=c->obs.depth,
@@ -1631,10 +1683,17 @@ static int end(void *ctx,int success){
         return success;
     }
     if(success){c->staged.fence=G(FenceSync)(0x9117,0);if(!c->staged.fence){success=0;fail(c,"output fence");}else G(Flush)();}
+    if(success&&c->normal_observed&&errors(c)){success=0;fail(c,"output fence GL error");}
     if(!success){dvr_stream_gl_output_release(c,&c->staged);reset(c);return 0;}
     c->staged.tick=c->tick.tick;c->staged.scene=c->tick.scene;c->staged.cut=c->tick.cut;
     c->staged.alpha=c->matches?c->sample_alpha:1.f;c->staged.previous_tick=c->matches?c->sample_previous:0;
     c->staged.generation=++c->generation;
+    if(c->normal_observed){
+        c->predecessor=(VerifiedPredecessor){.journal=c->inspection_journal,.tick=c->tick,.seal_ns=c->obs.frame->seal_ns,
+            .max_generation=c->obs.max_generation,.color=c->obs.color,.depth=c->obs.depth,
+            .target_ready=c->obs.target_ready,.depth_attached=c->obs.depth_attached,.mutation_epoch=c->boundary_epoch,.normal=1};
+        memset(&c->obs,0,sizeof c->obs); /* no borrowed lease data */
+    }
     return 1;
 }
 static const DvrStreamInterpreterOps replay_ops={begin,event,interpret,end};
@@ -1642,7 +1701,7 @@ static DvrStreamFrameResult inspect(DvrStreamGl *c,const DvrCmdJournal *j,const 
         size_t budget,DvrStreamWalkStats *stats,DvrStreamCandidateReport *report,int lineage){
     if(report)memset(report,0,sizeof *report);
     if(stats)memset(stats,0,sizeof *stats);
-    if(!c||!report||!j||!lease||c->active||c->diagnostic||c->collector||c->matches||
+    if(!c||!report||!j||!lease||c->active||c->diagnostic||c->collector||c->matches||c->observed_endpoint_only||c->opt.require_observed||
         dvr_stream_interpreter_applied(c->interpreter))return DVR_STREAM_FRAME_BASE;
     if(!lineage&&c->lineage_only)return DVR_STREAM_FRAME_BASE;
     if(lineage)c->lineage_only=1;
@@ -1673,8 +1732,26 @@ void dvr_stream_gl_candidate_lineage_reset(DvrStreamGl *c){
 DvrStreamFrameResult dvr_stream_gl_endpoint(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdFrame *f,DvrStreamGlOutput *out,size_t budget,DvrStreamWalkStats *stats){
     if(c&&c->lineage_only)return DVR_STREAM_FRAME_BASE;
     if(!c||!out||out->texture[0]||out->texture[1]||out->fence)return DVR_STREAM_FRAME_BACKEND;
-    c->error=NULL;DvrStreamFrameResult r=dvr_stream_interpreter_apply(c->interpreter,j,f,&replay_ops,c,budget,stats);
+    c->error=NULL;
+    /* A rejected candidate call must not convert a diagnostic executor
+     * into a normal one, or establish any predecessor or output. */
+    if(!f||f->flags){
+        if(c->observed_endpoint_only||c->opt.require_observed)dvr_stream_gl_endpoint_invalidate(c);
+        return DVR_STREAM_FRAME_BASE;
+    }
+    unsigned observed=c->opt.require_observed||c->observed_endpoint_only;
+    if(f&&f->events)for(size_t i=0;i<f->event_count&&!observed;i++)observed=f->events[i].location.kind==DVR_CMD_OBSERVATION;
+    DvrStreamCandidateReport report={0};DvrStreamFrameResult r;
+    if(observed){
+        c->normal_observed=c->observed_endpoint_only=1;c->diagnostic=&report;c->inspection_journal=j;
+        r=dvr_stream_interpreter_apply_checked(c->interpreter,j,f,&replay_ops,c,budget,stats,&report.cursor);
+        c->normal_observed=0;c->diagnostic=NULL;c->linked=c->boundary_seen=0;c->boundary_epoch=0;c->inspection_journal=NULL;
+        if(r!=DVR_STREAM_FRAME_OK){reset(c);dvr_stream_interpreter_invalidate(c->interpreter);}
+    }else r=dvr_stream_interpreter_apply(c->interpreter,j,f,&replay_ops,c,budget,stats);
     if(r==DVR_STREAM_FRAME_OK){*out=c->staged;memset(&c->staged,0,sizeof c->staged);}return r;
+}
+void dvr_stream_gl_endpoint_invalidate(DvrStreamGl *c){
+    if(c&&!c->active&&!c->diagnostic&&!c->lineage_only){reset(c);dvr_stream_interpreter_invalidate(c->interpreter);}
 }
 DvrStreamFrameResult dvr_stream_gl_endpoint_collect(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdFrame *f,DvrStreamGlOutput *out,size_t budget,DvrStreamWalkStats *stats,DvrStreamSemanticSet *set){
     if(!c||!j||!f||!set||c->collector||c->matches)return DVR_STREAM_FRAME_BACKEND;

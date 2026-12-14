@@ -13,6 +13,9 @@ typedef struct {
     int scanout_mode, force_linear, h3d_flipv, cull_flip, keep_scanout;
     unsigned eft_frag_mask;
     float polyofs_scale, texture_lod_bias;
+    /* Production OBS consumers must require the complete observed route.
+     * A missing registry must not downgrade to the legacy fixture path. */
+    unsigned require_observed;
 } DvrStreamGlOptions;
 typedef struct {
     unsigned texture[2], width[2], height[2];
@@ -41,6 +44,9 @@ DvrStreamGl *dvr_stream_gl_create(void *(*get_proc)(const char *),const DvrStrea
 void dvr_stream_gl_destroy(DvrStreamGl *);
 DvrStreamFrameResult dvr_stream_gl_endpoint(DvrStreamGl *,const DvrCmdJournal *,
     const DvrCmdFrame *,DvrStreamGlOutput *,size_t op_budget,DvrStreamWalkStats *);
+/* Invalidate private endpoint state on source loss/cut or journal change.
+ * Already returned output textures remain independently owned and valid. */
+void dvr_stream_gl_endpoint_invalidate(DvrStreamGl *);
 DvrStreamFrameResult dvr_stream_gl_endpoint_collect(DvrStreamGl *,const DvrCmdJournal *,
     const DvrCmdFrame *,DvrStreamGlOutput *,size_t op_budget,DvrStreamWalkStats *,DvrStreamSemanticSet *);
 typedef struct {

@@ -235,7 +235,11 @@ static DvrStreamFrameResult apply_frame(DvrStreamInterpreter *i,const DvrCmdJour
     if(candidate){
         if(f->flags!=DVR_CMD_FRAME_CANDIDATE||f->tick.base_tick||dvr_stream_interpreter_applied(i))return DVR_STREAM_FRAME_BASE;
     }else if(!dvr_cmd_can_apply(f,dvr_stream_interpreter_applied(i)))return DVR_STREAM_FRAME_BASE;
-    if (!f->tick.base_tick) dvr_stream_interpreter_invalidate(i);
+    /* Strict OBS publications reissue the current selected token
+     * definitions even across a covered state/pixel predecessor. Legacy
+     * deltas alone retain the old token dictionary. Admission was already
+     * checked against the actual prior applied tick above. */
+    if (!f->tick.base_tick || (diag&&!candidate)) dvr_stream_interpreter_invalidate(i);
     Apply a={.i=i,.journal=j,.frame=f,.ops=ops,.context=context,.diagnostic=diag};
     DvrStreamFrameResult result=DVR_STREAM_FRAME_OK;
     const DvrStreamCommandCallbacks callbacks={.marker=marker,.child=child,.op=operation,.continuation=continuation};
@@ -271,6 +275,13 @@ static DvrStreamFrameResult apply_frame(DvrStreamInterpreter *i,const DvrCmdJour
 DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *i,const DvrCmdJournal *j,
         const DvrCmdFrame *f,const DvrStreamInterpreterOps *ops,void *context,size_t budget,DvrStreamWalkStats *stats){
     return apply_frame(i,j,f,ops,context,budget,stats,NULL,0);
+}
+DvrStreamFrameResult dvr_stream_interpreter_apply_checked(DvrStreamInterpreter *i,const DvrCmdJournal *j,
+        const DvrCmdFrame *f,const DvrStreamInterpreterOps *ops,void *context,size_t budget,
+        DvrStreamWalkStats *stats,DvrStreamReadCursor *diag){
+    if(!diag)return DVR_STREAM_FRAME_BASE;
+    memset(diag,0,sizeof *diag);
+    return apply_frame(i,j,f,ops,context,budget,stats,diag,0);
 }
 DvrStreamFrameResult dvr_stream_interpreter_inspect_candidate(DvrStreamInterpreter *i,const DvrCmdJournal *j,
         const DvrCmdLease *lease,const DvrStreamInterpreterOps *ops,void *context,size_t budget,
