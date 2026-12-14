@@ -20,6 +20,12 @@ CASES = {
     "sanctuary-stall": dict(scene="FieldLight17", view="authored", initial_room=10, initial_point=3,
         areas=(9,16), capture=5700, profile=True,
         route="at 3300;scene 0 10 3 0;at 3540;log;at 3560;goto -52 -27 0.5;wait 90;log;at 5696;log;actors;at 5760;quit"),
+    # Authored FieldLight26 UNQ5 -> FieldLight18 point2, FieldLight18
+    # UNQ7 -> FieldLight26 point1, then UNQ227 -> FieldLight21 point5.
+    # Coordinates are world x/z, not the stage-local translations.
+    "castle-transition": dict(scene="FieldLight21", view="authored", initial_room=26, initial_point=1,
+        areas=(25,17,25,17,20), capture=4800, profile=True, profile_edges=True,
+        route="at 3300;scene 0 26 1 0;at 3540;log;at 3560;goto -22 29.5 0.5;wait 90;log;goto -23.5 34.5 0.5;wait 90;log;goto -22 29.5 0.5;wait 90;log;goto -29.5 26 0.5;goto -34.5 25.5 0.5;wait 90;log;at 4796;log;actors;at 4860;quit"),
 }
 
 

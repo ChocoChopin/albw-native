@@ -43,6 +43,23 @@ class CrossingReceipt(unittest.TestCase):
         log.extend([f'route: f={capture-4} course 0 scene {s} (file {s+1})',f'route: quit at f={capture+60}'])
         return '\n'.join(log)
 
+    def test_transition_profile_joins_exact_native_edge(self):
+        def frame(f,prev,scene,ms,game):
+            p=["F",str(f),"1000",str(scene),str(prev),"8","16666667"]+["0"]*32
+            p[7]=str(ms);p[21]=str(game)
+            return "\t".join(p)
+        frames=[frame(4790,25,17,201,185),frame(4791,17,20,16,3)]
+        samples=["# header","# qpc_hz=10000000 samples=3 dropped=0 raced=0",
+                 "4789\t100000\t08101234\t900000\t1\talbw\t08101234",
+                 "4789\t200000\t08101235\t1000\t1\talbw\t08101235",
+                 "4790\t300000\t08101236\t900000\t1\talbw\t08101236"]
+        edges=[(4790,0,25,0,17),(4791,0,17,0,20)]
+        result=analyze(frames,samples,capture=4800,edges=edges)
+        self.assertEqual(result["failures"],[])
+        self.assertEqual([r["frame"] for r in result["edge_samples"]],[4790,4791])
+        self.assertEqual([r["frame"] for r in result["observed_stalls"]],[4790])
+        self.assertIn("crossing_profile_edge_mismatch",analyze(frames,samples,capture=4800,edges=[(4790,0,17,0,25)])["failures"])
+
     def test_real_edges_required(self):
         for name in CASES:
             with self.subTest(name=name):
