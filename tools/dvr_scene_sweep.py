@@ -72,7 +72,7 @@ if BREAKWALL_MODE not in ("", "0", "1") or (BREAKWALL_MODE and (CROSSING_CASE!="
     raise SystemExit("Breakwall mode requires the fixed crash-north isolated route")
 if ROOMVIS_CAPACITY not in ("", "512"):
     raise SystemExit("Unknown paired room visibility capacity requirement")
-if CROSSING_TIMING and (CROSSING_TIMING not in ("1","detail") or CROSSING_CASE != "castle-transition" or CROSSING_VISUAL or BREAKWALL_MODE or ROOMVIS_CAPACITY != "512" or (ACCEPTED_BASELINE and CROSSING_TIMING!="1")):
+if CROSSING_TIMING and (CROSSING_TIMING not in ("1","detail","texture-off","frame-end") or CROSSING_CASE != "castle-transition" or CROSSING_VISUAL or BREAKWALL_MODE or ROOMVIS_CAPACITY != "512" or (ACCEPTED_BASELINE and CROSSING_TIMING!="1")):
     raise SystemExit("Timing-only control requires the exact castle route and paired512 gate")
 if CROSSING_VISUAL and (not CROSSING_CASE or not CROSSING_CASES.get(CROSSING_CASE,{}).get("visual_window")):
     raise SystemExit("Crossing visual capture requires the measured Sanctuary crossing case")
@@ -407,7 +407,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if CROSSING_CASE:
         key+="-crossing-"+CROSSING_CASE+"-"+build["albw"][:12]
         if CROSSING_VISUAL:key+="-visual"
-        if CROSSING_TIMING:key+="-timing-detail" if CROSSING_TIMING=="detail" else "-timing-only"
+        if CROSSING_TIMING:key+="-timing-"+("only" if CROSSING_TIMING=="1" else CROSSING_TIMING)
         if BREAKWALL_MODE:key+="-breakwall-"+BREAKWALL_MODE
         if (WORK/"evidence"/key).exists():raise SystemExit("Crossing evidence already exists; archive it explicitly before rerun")
     # Replace only artifacts owned by this harness under this case key.
@@ -447,6 +447,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     # guest can explicitly restore detailed reports for a causal control.
     if (not CROSSING_TIMING and not benchmark_repeat) or CROSSING_TIMING=="detail":
         env["ALBW_DVR_PERIODIC_DETAIL"]="1"
+    if CROSSING_TIMING=="texture-off":env["ALBW_NO_TEXUPLOAD_REUSE"]="1"
+    if CROSSING_TIMING=="frame-end":env["ALBW_DVR_FRAME_END_TRACE"]="1"
     if ZELDA_FIXTURE:
         env.update(ALBW_ROUTE="at 3300;scene 2 12 8 0;at 3479;log;at 3599;log;at 3899;log;at 4196;log;actors;at 4260;quit",
                    ALBW_DVR_SWEEP_DRAW_AT="3480,3600,3900,4199",ALBW_DVR_ACTOR_PROBE="1")
@@ -697,8 +699,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         res["render_options"].update(ALBW_DVR_HUD_OFFLINE_PROBE="absent",ALBW_FRAME_MS="absent",
             ALBW_DVR_NATIVE_DUMP_AT=env["ALBW_DVR_NATIVE_DUMP_AT"],ALBW_SHOT=env["ALBW_SHOT"],
             ALBW_DVR_SWEEP_DRAW_AT=env["ALBW_DVR_SWEEP_DRAW_AT"])
-    if "ALBW_DVR_PERIODIC_DETAIL" in env:
-        res["render_options"]["ALBW_DVR_PERIODIC_DETAIL"]=env["ALBW_DVR_PERIODIC_DETAIL"]
+    for name in ("ALBW_DVR_PERIODIC_DETAIL","ALBW_NO_TEXUPLOAD_REUSE","ALBW_DVR_FRAME_END_TRACE"):
+        if name in env:res["render_options"][name]=env[name]
     res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
     res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
     res["tree_gap_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_GAP_RESTORE:")]
@@ -992,6 +994,10 @@ def run_main():
             raise SystemExit("Crossing diagnostic requires the exact approved sealed guest SHA256")
         if CROSSING_TIMING=="detail" and b"ALBW_DVR_PERIODIC_DETAIL" not in (STAGE/"albw").read_bytes():
             raise SystemExit("Periodic detail control requires the compiled diagnostic switch")
+        if CROSSING_TIMING=="texture-off" and b"ALBW_NO_TEXUPLOAD_REUSE" not in (STAGE/"albw").read_bytes():
+            raise SystemExit("Texture opt-out requires the compiled reuse switch")
+        if CROSSING_TIMING=="frame-end" and b"ALBW_DVR_FRAME_END_TRACE" not in (STAGE/"albw").read_bytes():
+            raise SystemExit("Frame-end diagnosis requires the compiled trace switch")
     if VISUAL_CASE:
         expected_guest=os.environ.get("DVR_SWEEP_VISUAL_GUEST","")
         if not re.fullmatch(r"[0-9a-f]{64}",expected_guest) or build["albw"]!=expected_guest:
