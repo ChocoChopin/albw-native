@@ -8,7 +8,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from dvr_bottom_pair import compare, check
 
 
-def fixture():
+def fixture(cursor=(137.25, 109.125)):
     # Asymmetric, colored one-pixel marks model cropped glyph strokes.
     # Build an upright native LCD first, then independently rotate into
     # GL memory order. Native-sized export samples exact pixel centers.
@@ -29,7 +29,6 @@ def fixture():
             dst = ((cw-1-x)*sw+h-1-y)*4
             raw[dst:dst+4] = upright[src:src+4]
     panel = bytearray(w*h*4)
-    cursor = (137.25, 109.125)
     for y in range(h):
         for x in range(cw):
             src = (y*cw+x)*4
@@ -89,6 +88,32 @@ class BottomPanel(unittest.TestCase):
     def test_wrong_crop(self):
         with self.assertRaises(ValueError):
             compare(self.raw, self.panel, (39,320), self.cursor)
+
+    def test_integer_cursor_exact_threshold_rounding(self):
+        raw, panel, crop, cursor = fixture((160,120))
+        w,h,pixels = panel
+        def replace(x,y,rgb):
+            p=(y*w+crop[0]+x)*4
+            pixels[p:p+3]=bytes(rgb)
+        # Pixel centers at (164.5,120.5) and (166.5,120.5)
+        # land exactly on k=5 and k=7. Simulate the GPU rounding
+        # them to the other side of the strict shader comparison.
+        replace(164,120,(255,194,56))
+        replace(166,120,(31,18,5))
+        result=compare(raw,panel,crop,cursor)
+        self.assertTrue(result['pass'],result)
+        self.assertEqual(result['cursor_boundary_alternatives'],2)
+        # A third, unrelated color is still a hard failure on an edge.
+        replace(164,120,(0,255,0))
+        result=compare(raw,panel,crop,cursor)
+        self.assertFalse(result['pass'],result)
+        self.assertEqual(result['regions']['cursor']['bad'],1)
+        replace(164,120,(255,194,56))
+        # A color from the neighboring band away from the threshold fails.
+        replace(163,120,(31,18,5))
+        result=compare(raw,panel,crop,cursor)
+        self.assertFalse(result['pass'],result)
+        self.assertEqual(result['regions']['cursor']['bad'],1)
 
     def test_scaled_bilinear(self):
         # Independent integer four-tap 2x interpolation in upright space.
