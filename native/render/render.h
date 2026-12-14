@@ -361,6 +361,13 @@ RTexUnit *render_texunit(int unit);
  * (draw dropped) when there is no render target. */
 int render_draw_bind(void);
 void render_draw_done(void);
+/* Ordinary H3D owns its VAO but uses the renderer's context-global generic
+ * attribute shadow. The caller must report all array-backed registers;
+ * their current values are unspecified after a GL draw. Other external
+ * drawers use the conservative bind/done interface above. */
+int render_draw_bind_h3d(void);
+void render_draw_h3d_constant(unsigned reg, const float value[4]);
+void render_draw_done_h3d(uint16_t arrays);
 /* Scoped world-plane expansion of verified named additive fog meshes. Called only
  * between external draw bind/done; no projection/view/depth changes. */
 int render_dvr_fog_extension_allowed(unsigned flags);
