@@ -91,6 +91,7 @@
 #include "../render/dvr_visibility.h"
 #include "dvr_visual_trace.h"
 #include "dvr_terrain_light.h"
+#include "dvr_terrain_draw_trace.h"
 
 /* Decompiler-derived shadow draw translation uses ghidra_types.h, so keep
  * the stdlib/environment parser in the native runtime translation unit. */
@@ -753,6 +754,72 @@ static void nt_visual_model(const char *phase,const char *name,char *m,int added
     fprintf(stderr,"DVR_WORLD_VISUAL_MODEL: f=%ld phase=%s name=%s model=%08x owner=%08x enabled=%u flags=%08x passes=%02x base=%g alpha=%g env=%d tracked=%d table=%08x materials=%d light_first=%u light_last=%u light_hash=%08x added=%d rejected=%d covered=%d\n",
         g_plat_frames,phase,name,GPTR_OF(m),RF(m,0x54,uint32_t),(unsigned)RF(m,0x30,uint8_t),RF(m,M_FLAGS,uint32_t),(unsigned)RF(m,0x168,uint8_t),
         (double)RF(m,0x158,float),(double)RF(m,0x154,float),RF(m,0x15c,int32_t),g_nt_light_id,GPTR_OF(table),count,first,last,hash,added,rejected,covered);
+}
+/* Called under the existing render submission lock, immediately after
+ * 004D033C; sb+1870/74/78 is the exact queue used by 0012F880. All pointers
+ * are live only during this callback. Never call an eligibility vfunc again. */
+/* Only dereference committed game regions for the optional player probe.
+ * No fallback pointer cast: a missing mapping is an unknown observation. */
+static const uint8_t *nt_trace_guest(uint32_t va,size_t bytes){
+    extern int albw_mem_ss_region(int,uint8_t **,uint32_t *) __attribute__((weak));
+    if(!va||!albw_mem_ss_region)return NULL;
+    for(int i=0;i<2;i++){
+        uint8_t *base=NULL;uint32_t committed=0;
+        if(albw_mem_ss_region(i,&base,&committed)!=0||!base)continue;
+        uint64_t start=(uintptr_t)base;
+        if(va>=start&&(uint64_t)va-start<=committed&&bytes<=committed-((uint64_t)va-start))
+            return base+((uint64_t)va-start);
+    }
+    return NULL;
+}
+void albw_neighbour_trace_draw_submission(uint32_t model,const void *sb,int before,int pass,const DvrTerrainSubmitDecision *decision){
+    if(!dvr_visual_trace_frame(g_plat_frames)||!model||!sb||!decision)return;
+    char *m=GPTR_TO(char,model);
+    const char *name=nt_model_name(m);
+    extern char data_0070FB60[];
+    uint32_t player_data=0,player=0,handle=0,pair[2]={0};
+    memcpy(&player_data,data_0070FB60,4);
+    const uint8_t *root=nt_trace_guest(player_data,0x14);
+    if(root)memcpy(&player,root+0x10,4);
+    const uint8_t *actor=nt_trace_guest(player,0x2d0);
+    uint32_t owner=RF(m,0x54,uint32_t);
+    const uint8_t *owner_pair=nt_trace_guest(owner,sizeof pair);
+    if(actor)memcpy(&handle,actor+0x2cc,4);
+    if(owner_pair)memcpy(pair,owner_pair,sizeof pair);
+    int player_match=actor&&owner_pair&&dvr_terrain_player_owner(player,handle,pair[0],pair[1]);
+    if(player_match)fprintf(stderr,"DVR_WORLD_VISUAL_PLAYER: f=%ld data=%08x actor=%08x handle=%08x owner=%08x pair0=%08x pair1=%08x model=%08x name=%s native_ok=%d native_flags=%08x native_passes=%02x optical_flags=%08x optical_passes=%02x optical_rejected=%d added=%d resident=%d pass=%d\n",
+        g_plat_frames,player_data,player,handle,owner,pair[0],pair[1],model,name?name:"-",
+        decision->native_ok,decision->native_flags,decision->native_passes,decision->optical_flags,decision->optical_passes,
+        decision->optical_rejected,RF(sb,0x1870,int32_t)-before,decision->resident,pass);
+    if(!player_match&&(!name||strncmp(name,"fld_",4)))return;
+    int n=RF(m,0x5c,int32_t),s=RF(m,0x68,int32_t);
+    int after=RF(sb,0x1870,int32_t),cap=RF(sb,0x1874,int32_t);
+    const uint32_t *p=GPTR_TO(uint32_t,RF(m,0x64,uint32_t));
+    const uint32_t *secondary=GPTR_TO(uint32_t,RF(m,0x70,uint32_t));
+    const uint32_t *queue=GPTR_TO(uint32_t,RF(sb,0x1878,uint32_t));
+    DvrTerrainDrawTrace t;
+    if(!queue||before<0||after<before||after>cap||cap>4096||
+       !dvr_terrain_trace_classify(&t,p,n,secondary,s,queue+before,after-before)){
+        fprintf(stderr,"DVR_WORLD_VISUAL_QUEUE_INVALID: f=%ld model=%08x pass=%d before=%d after=%d cap=%d primary=%d secondary=%d\n",
+            g_plat_frames,model,pass,before,after,cap,n,s);
+        return;
+    }
+    fprintf(stderr,"DVR_WORLD_VISUAL_QUEUE: f=%ld name=%s model=%08x pass=%d before=%d after=%d cap=%d primary=%d secondary=%d primary_only=%d secondary_only=%d shared=%d unknown=%d duplicate=%d primary_missing=%d secondary_missing=%d saturated=%d\n",
+        g_plat_frames,name?name:"-",model,pass,before,after,cap,n,s,t.primary_only,t.secondary_only,t.shared,t.unknown,t.duplicate,t.primary_missing,t.secondary_missing,after==cap);
+    /* A bounded sample of individual elements retains original pointer and
+     * resource identity without interpreting the second list's role. */
+    if(!g_nt_coverage_probe)return;
+    for(int list=0;list<2;list++){
+        const uint32_t *a=list?secondary:p;int count=list?s:n;
+        for(int i=0;i<count;i++){
+            if(!a[i])continue;
+            const char *e=GPTR_TO(char,a[i]);
+            fprintf(stderr,"DVR_WORLD_VISUAL_ELEMENT: f=%ld model=%08x list=%d index=%d elem=%08x vtable=%08x owner=%08x resource=%08x eligible=%u forced=%u queued=%d\n",
+                g_plat_frames,model,list,i,a[i],RF(e,0,uint32_t),RF(e,0x8c,uint32_t),RF(e,0x90,uint32_t),
+                (unsigned)RF(e,0x9c,uint8_t),(unsigned)RF(e,0x9d,uint8_t),
+                dvr_terrain_trace_count(queue+before,after-before,a[i]));
+        }
+    }
 }
 static int game_has_terrain_at(const FieldArea *a) {
     extern uint32_t data_0070B960[];
