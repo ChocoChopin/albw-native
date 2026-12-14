@@ -98,6 +98,9 @@ int h3d_blob_known(uintptr_t addr);   /* a decode is registered at addr */
 void h3d_blob_drop(uintptr_t addr);   /* remove the decode at addr */
 /* forget every blob, vertex layout and buffer inside [lo, hi) (a file unloaded / reloaded) */
 void h3d_forget_range(uintptr_t lo, uintptr_t hi);
+#ifdef ALBW_TEST_HOOKS
+size_t h3d_debug_blob_forget_visits(void);
+#endif
 H3dVtx *h3d_vtx_new(void);
 /* the decoded blob containing game address a (0 = none) */
 int h3d_blob_containing(uintptr_t a, uintptr_t *start, uint32_t *bytes);

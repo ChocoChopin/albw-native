@@ -307,9 +307,11 @@ static void sc_trace_tree(const ScRecord *s,const char *event,int added,int opti
 static void sc_trace_sign(const ScRecord *s,const char *event,int added){
     const DvrSignPlacement *p=dvr_sign_placement(s->sign_key);
     if(!p||(!getenv("ALBW_DVR_SWEEP_DRAW_AT")&&!dvr_visual_trace_frame(g_plat_frames)))return;
-    fprintf(stderr,"DVR_SIGN_SCENERY: f=%ld event=%s course=%d scene=%d unq=%d profile=%d model=%s source=%#x copy=%#x enabled=%u added=%d allowed=%d pos=%.4f,%.4f,%.4f\n",
+    int current=g_sc_current>=0&&g_sc_current<NT_SLOTS?field_areas[g_sc_current].scene:-1;
+    fprintf(stderr,"DVR_SIGN_SCENERY: f=%ld event=%s course=%d scene=%d unq=%d profile=%d model=%s source=%#x copy=%#x enabled=%u added=%d allowed=%d pos=%.4f,%.4f,%.4f current_scene=%d epoch=%u native_submitted=%u flags_valid=%d\n",
         g_plat_frames,event,p->course,p->scene,p->unq,p->profile,sc_names[s->kind],s->source,s->copy,
-        s->enabled,added,sc_sign_allowed(s->sign_key),s->world[3],s->world[7],s->world[11]);
+        s->enabled,added,sc_sign_allowed(s->sign_key),s->world[3],s->world[7],s->world[11],current,g_sc_epoch,
+        (unsigned)(s->seen==g_sc_epoch&&s->submitted),g_sc_sign_events_valid);
 }
 static void sc_trace_wall(const ScRecord *s,const char *event,int added,uint32_t model,int owned){
     const DvrBreakwall *w=dvr_breakwall(sc_wall_key(s->kind));
@@ -448,12 +450,14 @@ static void sc_finish(void){
         if(sc_wall_key(s->kind)){sc_wall_refresh(s);continue;}
         /* Invalidated conditions do not resurrect an old broken/intact
          * observation if the flag returns. Require a fresh native state. */
-        if(s->sign_key&&!sc_sign_allowed(s->sign_key)){s->enabled=0;continue;}
+        if(s->sign_key&&!sc_sign_allowed(s->sign_key))s->enabled=0;
         /* Authored records are not a side effect of visibility: never
          * interpret absence from a render registry as actor destruction.
          * Explicit native node/enable state above still wins. */
         if(!s->authored&&s->area==g_sc_current&&s->seen!=g_sc_epoch&&
            (uint32_t)(g_sc_epoch-s->seen)>2)s->enabled=0;
+        if(s->sign_key&&(g_nt_coverage_probe||dvr_visual_trace_frame(g_plat_frames)))
+            sc_trace_sign(s,"state",0);
     }
 }
 static int sc_candidate(uint32_t model,const void *packet){

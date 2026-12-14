@@ -102,6 +102,10 @@ typedef struct {
 #define HDR ((ArenaHdr *)g_base[PMEM_ARENA])
 #define AT(off) ((Blk *)(g_base[PMEM_ARENA] + (off)))
 static pthread_mutex_t g_am = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+/* Upper bound of all free block sizes, protected by g_am. It may remain
+ * high after an allocation. Only a complete unsuccessful first-fit scan
+ * tightens it; a restore must invalidate it. Not part of the arena layout. */
+static uint32_t g_free_upper = UINT32_MAX;
 
 static void commit_to(uint32_t end) {
     if (end <= HDR->committed) return;
@@ -123,6 +127,7 @@ static void arena_init_locked(void) {
     HDR->committed = 0x100000;
     HDR->top = 64;
     HDR->free_head = 0;
+    g_free_upper = 0;
 }
 
 static void *pmem_alloc_internal(size_t n,size_t reserve) {
@@ -133,24 +138,29 @@ static void *pmem_alloc_internal(size_t n,size_t reserve) {
     arena_init_locked();
     uint32_t *pp = &HDR->free_head;
     Blk *b = NULL;
-    while (*pp) {
-        Blk *c = AT(*pp);
-        if (c->size >= need) {
-            uint32_t off = *pp;
-            if (c->size - need >= 64) {   /* split: the rest stays free */
-                Blk *r = AT(off + need);
-                r->size = c->size - need;
-                r->free = 1;
-                r->next = c->next;
-                *pp = off + need;
-                c->size = need;
-            } else {
-                *pp = c->next;
+    if (need <= g_free_upper) {
+        uint32_t max_seen = 0;
+        while (*pp) {
+            Blk *c = AT(*pp);
+            if (c->size > max_seen) max_seen = c->size;
+            if (c->size >= need) {
+                uint32_t off = *pp;
+                if (c->size - need >= 64) {   /* split: the rest stays free */
+                    Blk *r = AT(off + need);
+                    r->size = c->size - need;
+                    r->free = 1;
+                    r->next = c->next;
+                    *pp = off + need;
+                    c->size = need;
+                } else {
+                    *pp = c->next;
+                }
+                b = c;
+                break;
             }
-            b = c;
-            break;
+            pp = &c->next;
         }
-        pp = &c->next;
+        if (!b) g_free_upper = max_seen;
     }
     if (!b) {
         uint32_t off = HDR->top;
@@ -204,7 +214,9 @@ void pmem_free(void *p) {
         Blk *pb = AT(prev);
         pb->size += b->size;
         pb->next = b->next;
+        b = pb;
     }
+    if (b->size > g_free_upper) g_free_upper = b->size;
     pthread_mutex_unlock(&g_am);
 }
 
@@ -236,6 +248,7 @@ void pmem_arena_restore(const void *bytes, size_t n) {
     committed = HDR->committed > committed ? HDR->committed : committed;
     memcpy(g_base[PMEM_ARENA], bytes, n);
     HDR->committed = committed;   /* what is mapped here, not what was mapped in the saving run */
+    g_free_upper = UINT32_MAX;
     pthread_mutex_unlock(&g_am);
 }
 

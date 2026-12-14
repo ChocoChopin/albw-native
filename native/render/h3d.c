@@ -315,10 +315,78 @@ static H3dStats g_st;
 static VtxShadow *g_vsh; static size_t g_capvsh, g_nvsh;   /* open addressing on the H3dVtx pointer */
 static uint64_t g_upload_generation; /* process lifetime; never reset on load */
 
+/* Host-only index of live decode keys by guest address. Hash slots move on
+ * rehash/deletion and the pmem arena can be restored, so never retain Blob
+ * pointers here. A conservative maximum span includes keys starting before
+ * the requested interval; the original exact overlap predicate is final. */
+#define BLOB_REGION_SHIFT 18u
+#define BLOB_REGION_COUNT (1u << (32u - BLOB_REGION_SHIFT))
+typedef struct { uintptr_t *key; size_t n, cap; } BlobRegion;
+static BlobRegion g_blob_region[BLOB_REGION_COUNT];
+static uint32_t g_blob_max_span;
+static size_t g_blob_wide;
+#ifdef ALBW_TEST_HOOKS
+static size_t g_blob_forget_visits;
+size_t h3d_debug_blob_forget_visits(void) { return g_blob_forget_visits; }
+#define BLOB_VISIT() (++g_blob_forget_visits)
+#else
+#define BLOB_VISIT() ((void)0)
+#endif
+
 static void *xrealloc(void *p, size_t n) {
     void *q = realloc(p, n ? n : 1);
     if (!q) { fprintf(stderr, "h3d: out of memory\n"); abort(); }
     return q;
+}
+
+static int blob_guest_key(uintptr_t key) {
+#if UINTPTR_MAX > UINT32_MAX
+    return key <= UINT32_MAX;
+#else
+    (void)key;
+    return 1;
+#endif
+}
+
+static void blob_region_note_span(uint32_t bytes) {
+    uint32_t n = bytes ? bytes : 1;
+    if (n > g_blob_max_span) g_blob_max_span = n;
+}
+
+static void blob_region_add(uintptr_t key, uint32_t bytes) {
+    blob_region_note_span(bytes);
+    if (!blob_guest_key(key)) { ++g_blob_wide; return; }
+    BlobRegion *r = &g_blob_region[key >> BLOB_REGION_SHIFT];
+    if (r->n == r->cap) {
+        r->cap = r->cap ? r->cap * 2 : 16;
+        r->key = xrealloc(r->key, r->cap * sizeof *r->key);
+    }
+    r->key[r->n++] = key;
+}
+
+static void blob_region_remove_at(BlobRegion *r, size_t i) {
+    r->key[i] = r->key[--r->n];
+    if (!r->n) { free(r->key); *r = (BlobRegion){0}; }
+}
+
+static void blob_region_remove(uintptr_t key) {
+    if (!blob_guest_key(key)) { --g_blob_wide; return; }
+    BlobRegion *r = &g_blob_region[key >> BLOB_REGION_SHIFT];
+    for (size_t i = 0; i < r->n; ++i)
+        if (r->key[i] == key) { blob_region_remove_at(r, i); return; }
+    fprintf(stderr, "h3d: missing live blob region key\n");
+    abort();
+}
+
+static void blob_region_rebuild(void) {
+    for (size_t i = 0; i < BLOB_REGION_COUNT; ++i) {
+        free(g_blob_region[i].key);
+        g_blob_region[i] = (BlobRegion){0};
+    }
+    g_blob_max_span = 0;
+    g_blob_wide = 0;
+    for (size_t i = 0; i < g_capblob; ++i)
+        if (g_blob[i].addr) blob_region_add(g_blob[i].addr, g_blob[i].bytes);
 }
 
 /* The registry the recorded ops point into (vertex layouts, blob ops) lives in the fixed arena
@@ -362,21 +430,29 @@ static Blob *blob_find(uintptr_t addr) {
     }
 }
 
+/* The region entry is already removed. Backward-shift deletion preserves
+ * each survivor's probe chain, including wraparound, without a table rebuild. */
+static void blob_erase_repair(Blob *b) {
+    size_t mask = g_capblob - 1, hole = (size_t)(b - g_blob);
+    pf(b->ops);
+    --g_nblob;
+    for (size_t j = (hole + 1) & mask; g_blob[j].addr; j = (j + 1) & mask) {
+        size_t home = bhash(g_blob[j].addr, g_capblob);
+        if (((j - home) & mask) >= ((j - hole) & mask)) {
+            g_blob[hole] = g_blob[j];
+            hole = j;
+        }
+    }
+    g_blob[hole] = (Blob){0};
+}
+
 void h3d_blob_drop(uintptr_t addr) {   /* remove a decode: CALLs then run the words in place */
     pthread_mutex_lock(&g_mx);
     Blob *b = blob_find(addr);
     if (b) {
         interp_notify_inval();   /* an existing decode goes (inside g_mx, before it is observable) */
-        /* open addressing: re-insert the rest of the cluster after removing */
-        size_t cap = g_capblob, h = (size_t)(b - g_blob);
-        pf(b->ops); b->ops = NULL; b->addr = 0; b->n = 0; g_nblob--;
-        for (size_t j = (h + 1) & (cap - 1); g_blob[j].addr; j = (j + 1) & (cap - 1)) {
-            Blob e = g_blob[j];
-            g_blob[j].addr = 0;
-            size_t k = bhash(e.addr, cap);
-            while (g_blob[k].addr) k = (k + 1) & (cap - 1);
-            g_blob[k] = e;
-        }
+        blob_region_remove(addr);
+        blob_erase_repair(b);
     }
     pthread_mutex_unlock(&g_mx);
 }
@@ -427,6 +503,7 @@ void h3d_blob_set(uintptr_t addr, uint32_t bytes, const ROp *ops, int n) {
         while (g_blob[h].addr) h = (h + 1) & (g_capblob - 1);
         b = &g_blob[h];
         b->addr = addr;
+        blob_region_add(addr, bytes);
         g_nblob++;
         g_st.blobs++;
     } else {
@@ -437,6 +514,7 @@ void h3d_blob_set(uintptr_t addr, uint32_t bytes, const ROp *ops, int n) {
         }
         interp_notify_inval();   /* inside g_mx, before the new ops are observable */
         pf(b->ops);
+        blob_region_note_span(bytes);
     }
     b->bytes = bytes;
     b->n = n;
@@ -498,6 +576,59 @@ static __attribute__((noinline)) int h3d_vtx_hits(const H3dVtx *v, uintptr_t lo,
     return 0;
 }
 
+/* Very broad queries or non-guest-width host keys retain the bulk path. */
+static int blob_forget_linear(uintptr_t lo, uintptr_t hi) {
+    int hit = 0;
+    for (size_t i = 0; i < g_capblob; ++i) {
+        Blob *b = &g_blob[i];
+        if (!b->addr) continue;
+        BLOB_VISIT();
+        if (!h3d_span_hits(b->addr, b->bytes, lo, hi)) continue;
+        pf(b->ops);
+        *b = (Blob){0};
+        --g_nblob;
+        hit = 1;
+    }
+    if (hit) {
+        blob_rehash(g_capblob);
+        blob_region_rebuild();
+    }
+    return hit;
+}
+
+static int blob_forget(uintptr_t lo, uintptr_t hi) {
+#ifdef ALBW_TEST_HOOKS
+    g_blob_forget_visits = 0;
+#endif
+    if (!g_nblob) return 0;
+    if (g_blob_wide || !blob_guest_key(lo) || !blob_guest_key(hi))
+        return blob_forget_linear(lo, hi);
+    uint64_t back = (uint64_t)g_blob_max_span - 1;
+    size_t first = (size_t)(((uint64_t)lo > back ? (uint64_t)lo - back : 0) >> BLOB_REGION_SHIFT);
+    size_t last = (hi - 1) >> BLOB_REGION_SHIFT;
+    if (last - first + 1 > g_nblob) return blob_forget_linear(lo, hi);
+    size_t candidates = 0;
+    for (size_t i = first; i <= last; ++i) candidates += g_blob_region[i].n;
+    /* One bulk rehash for dense destruction; small reloads need neither a
+     * full scan nor a rehash. The candidate bound is purely a cost choice. */
+    if (candidates > 512 && candidates > g_nblob / 4)
+        return blob_forget_linear(lo, hi);
+    int hit = 0;
+    for (size_t i = first; i <= last; ++i) {
+        BlobRegion *r = &g_blob_region[i];
+        for (size_t j = 0; j < r->n;) {
+            Blob *b = blob_find(r->key[j]);
+            if (!b) { fprintf(stderr, "h3d: stale live blob region key\n"); abort(); }
+            BLOB_VISIT();
+            if (!h3d_span_hits(b->addr, b->bytes, lo, hi)) { ++j; continue; }
+            blob_region_remove_at(r, j);
+            blob_erase_repair(b);
+            hit = 1;
+        }
+    }
+    return hit;
+}
+
 /* A file unloaded / reloaded. Every entry whose memory OVERLAPS [lo, hi) goes - a blob decode, a vertex layout or
  * an index buffer that starts before the range but extends into it as well as one starting inside it - and the
  * interpolation invalidation is bumped only when one did, inside g_mx, before the change is observable (never
@@ -505,13 +636,7 @@ static __attribute__((noinline)) int h3d_vtx_hits(const H3dVtx *v, uintptr_t lo,
 void h3d_forget_range(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo) return;
     pthread_mutex_lock(&g_mx);
-    size_t keep = 0;
-    int hit = 0;
-    for (size_t i = 0; i < g_capblob; i++)
-        if (g_blob[i].addr && h3d_span_hits(g_blob[i].addr, g_blob[i].bytes, lo, hi)) { pf(g_blob[i].ops); g_blob[i].ops = NULL; g_blob[i].addr = 0; hit = 1; }
-        else if (g_blob[i].addr) keep++;
-    g_nblob = keep;
-    if (hit && g_capblob) blob_rehash(g_capblob);
+    int hit = blob_forget(lo, hi);
     /* vertex layouts and GL buffers of that memory are re-uploaded on their next use (they may be
        referenced by pooled ops, so the objects themselves stay); their upload copies go */
     for (size_t i = 0; i < g_nvtx; i++)
@@ -542,6 +667,7 @@ size_t h3d_ss_state(void *buf, size_t n, int restore) {
         *x = (H3dSsState){g_blob, g_nblob, g_capblob, g_vtx, g_nvtx, g_capvtx, g_mat_variant, g_st};
     } else {
         g_blob = x->blob; g_nblob = x->nblob; g_capblob = x->capblob;
+        blob_region_rebuild(); /* pmem bytes were restored before this call */
         g_vtx = x->vtx; g_nvtx = x->nvtx; g_capvtx = x->capvtx;
         g_mat_variant = x->mat_variant;
         g_st = x->st;
