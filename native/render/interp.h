@@ -126,6 +126,8 @@ typedef struct {
     uint32_t tagged, matched, moving, unmatched, rejected;
     uint32_t previous, current;
     float max_offset;
+    uint64_t candidate_visits,compare_requested,compare_actual,match_ns,replay_ns;
+    uint32_t moving_eye[2];
 } InterpTemporalReport;
 extern int interp_temporal_probe_frame;
 void interp_temporal_set_probe(int pair);
@@ -259,6 +261,8 @@ typedef struct {
     uint32_t ext_draws, kept_ext_draws;   /* extension (render/h3d.c) draws captured / in the closure */
     uint32_t replayed_ext_draws;          /* extension draws the last replay of this frame drew (0 after a fallback) */
     size_t arena_bytes, vtx_bytes, idx_bytes;
+    uint64_t range_requests,range_hits,range_reused,range_copied,raw_bytes_omitted;
+    uint64_t capture_ns,closure_ns,upload_ns;
 } InterpFrameInfo;
 /* which: 0 current, 1 previous, 2 building */
 int interp_debug_frame_info(int which, InterpFrameInfo *out);
@@ -367,6 +371,14 @@ typedef struct {
 } InterpClear;
 
 typedef struct { const void *src; uint32_t bytes; } InterpVSrc;
+/* Host-owned immutable upload snapshot; valid only synchronously under
+ * the H3D upload mutex. The capture stores offsets, never these pointers. */
+typedef struct {
+    const void *vertices;
+    size_t vertex_bytes,buffer_off[8];
+    uint64_t vertex_generation,index_generation;
+    uint32_t vertex_count,index_count,index_min,index_max;
+} InterpGeometryUpload;
 
 /* Inspect captured state, not current game registers. 0 non-layout,
    1 safe source-over layout, -1 layout with unsupported dependencies. */
@@ -381,6 +393,7 @@ int render_dvr_world_draw(const InterpDraw *, const uint8_t *, const uintptr_t *
 
 /* -- capture hooks (interp.c; render.c / render/h3d.c call them) */
 int interp_capturing(void);
+int interp_cap_raw_enabled(void);
 void interp_cap_fail(InterpFallback why);
 void interp_cap_chunk(uintptr_t addr, uint32_t size);           /* render_exec_cmds range */
 void interp_cap_op(const ROp *op, size_t len);                  /* leaf op, len = op_len(op) */
@@ -395,6 +408,8 @@ int interp_cap_first_touch(int surf, int how);                  /* 1: take a see
 void interp_cap_seed(int surf, uintptr_t seed);
 int64_t interp_cap_vtx(const void *src, size_t n);              /* staging offset (-1: overflow) */
 int64_t interp_cap_idx(const void *src, size_t n);
+int64_t interp_cap_owned_range(uint32_t kind,uint64_t generation,const void *source,
+                              size_t source_size,size_t offset,size_t length);
 void interp_cap_fill(const InterpFill *f);
 void interp_cap_blit(const InterpBlit *b);   /* post_clear: a separate INTERP_NODE_CLEAR of the source */
 void interp_cap_draw(const InterpDraw *d);   /* sampling a texture attached to the draw FBO: UNCAPTURED_DRAW */
@@ -410,6 +425,10 @@ void render_cap_ext_draw(int prim, uint32_t count, int u16, const void *indices,
 void render_cap_ext_draw_dvr(int prim, uint32_t count, int u16, const void *indices,
                              const InterpVSrc *bufs, int nbufs, const InterpAttr attr[RENDER_MAX_ATTRIBS],
                              const float *instances, unsigned instance_count, int receiver);
+void render_cap_ext_draw_owned(int prim,uint32_t count,int u16,const void *indices,
+                              const InterpVSrc *bufs,int nbufs,const InterpAttr attr[RENDER_MAX_ATTRIBS],
+                              const float *instances,unsigned instance_count,int receiver,
+                              const InterpGeometryUpload *upload);
 /* A second draw using the exact resolved material of the preceding extension draw. */
 void render_cap_ext_append(int prim, uint32_t count, int u16, const void *indices,
                            const InterpVSrc *bufs, int nbufs, const InterpAttr attr[RENDER_MAX_ATTRIBS]);

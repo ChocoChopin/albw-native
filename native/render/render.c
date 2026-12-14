@@ -36,6 +36,7 @@
 #include "h3d.h"
 #include "effects.h"
 #include "interp.h"
+#include "dvr_replay_range.h"
 #include "prim.h"
 #include "prog_cache.h"
 #include "spec_key.h"
@@ -6762,8 +6763,8 @@ static void rcap_dvr_panel_native(int routed) {
 }
 
 /* an extension draw (render_draw_bind .. render_draw_done): its own layout, read from the game's bytes */
-__attribute__((noinline)) void render_cap_ext_draw_dvr(int prim, uint32_t count, int u16, const void *indices, const InterpVSrc *bufs, int nbufs,
-                         const InterpAttr attr[RENDER_MAX_ATTRIBS], const float *instances, unsigned instance_count, int receiver) {
+__attribute__((noinline)) void render_cap_ext_draw_owned(int prim, uint32_t count, int u16, const void *indices, const InterpVSrc *bufs, int nbufs,
+                         const InterpAttr attr[RENDER_MAX_ATTRIBS], const float *instances, unsigned instance_count, int receiver,const InterpGeometryUpload *upload) {
     /* between render_draw_bind and render_draw_done: the GL thread already holds the (recursive) lock. Never waits
        for another thread's hold (never_blocks[]): the capture fails instead */
     if (!lock_try()) { g_cap_pending = false; interp_cap_fail(INTERP_FB_REENTRANT); return; }
@@ -6774,7 +6775,12 @@ __attribute__((noinline)) void render_cap_ext_draw_dvr(int prim, uint32_t count,
         return;
     }
     uint32_t mn = 0xFFFFFFFFu, mx = 0;
-    for (uint32_t i = 0; i < count; i++) {
+    if(upload){
+        mn=upload->index_min;mx=upload->index_max;
+        if(upload->index_count!=count||mn>mx||mx>=upload->vertex_count||!upload->vertices||nbufs>8){
+            g_cap_pending=false;interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW);unlock();return;
+        }
+    }else for (uint32_t i = 0; i < count; i++) {
         uint32_t v = u16 ? ((const uint16_t *)indices)[i] : ((const uint8_t *)indices)[i];
         if (v < mn) mn = v;
         if (v > mx) mx = v;
@@ -6785,9 +6791,22 @@ __attribute__((noinline)) void render_cap_ext_draw_dvr(int prim, uint32_t count,
         bool used = false;
         for (int i = 0; i < RENDER_MAX_ATTRIBS; i++) used |= attr[i].enabled && attr[i].buf == k;
         if (!used) continue;
-        if (!bufs[k].src || !bufs[k].bytes) break;
+        if (!bufs[k].src || !bufs[k].bytes || (uint64_t)(mx+1)*bufs[k].bytes>SIZE_MAX){
+            g_cap_pending=false;interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW);unlock();return;
+        }
         size_t n = (size_t)(mx - mn + 1) * bufs[k].bytes;
-        boff[k] = interp_cap_vtx((const uint8_t *)bufs[k].src + (size_t)mn * bufs[k].bytes, n);
+        size_t start=(size_t)mn*bufs[k].bytes;
+        if(upload){
+            size_t off=upload->buffer_off[k];
+            uint64_t extent=(uint64_t)upload->vertex_count*bufs[k].bytes;
+            size_t end=k+1<nbufs?upload->buffer_off[k+1]:upload->vertex_bytes;
+            if(off>end||end>upload->vertex_bytes||extent>end-off||
+                bufs[k].src!=(const uint8_t *)upload->vertices+off||start>extent||n>extent-start){
+                g_cap_pending=false;interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW);unlock();return;
+            }
+            boff[k]=interp_cap_owned_range(DVR_RANGE_VERTEX,upload->vertex_generation,
+                upload->vertices,upload->vertex_bytes,off+start,n);
+        }else boff[k] = interp_cap_vtx((const uint8_t *)bufs[k].src + start, n);
         if (boff[k] < 0) { g_cap_pending = false; unlock(); return; }
     }
     for (int i = 0; i < RENDER_MAX_ATTRIBS; i++) {
@@ -6803,7 +6822,12 @@ __attribute__((noinline)) void render_cap_ext_draw_dvr(int prim, uint32_t count,
         a->offset = (uint32_t)boff[a->buf] + attr[i].offset;
         a->buf = 0;
     }
-    int64_t io = interp_cap_idx(indices, (size_t)count * (u16 ? 2 : 1));
+    if(count>SIZE_MAX/(u16?2u:1u)){
+        g_cap_pending=false;interp_cap_fail(INTERP_FB_OVERFLOW);unlock();return;
+    }
+    size_t ibytes=(size_t)count*(u16?2u:1u);
+    int64_t io=upload?interp_cap_owned_range(DVR_RANGE_INDEX,upload->index_generation,
+                            indices,ibytes,0,ibytes):interp_cap_idx(indices,ibytes);
     if (io < 0) { g_cap_pending = false; unlock(); return; }
     g_cap_d.prim = (uint8_t)prim;   /* EXT: the GL primitive itself */
     g_cap_d.count = count;
@@ -6826,6 +6850,11 @@ __attribute__((noinline)) void render_cap_ext_draw_dvr(int prim, uint32_t count,
     rcap_finish();
     g_cap_ext_complete = true;
     unlock();
+}
+
+void render_cap_ext_draw_dvr(int prim,uint32_t count,int u16,const void *indices,const InterpVSrc *bufs,int nbufs,
+                         const InterpAttr attr[RENDER_MAX_ATTRIBS],const float *instances,unsigned instance_count,int receiver){
+    render_cap_ext_draw_owned(prim,count,u16,indices,bufs,nbufs,attr,instances,instance_count,receiver,NULL);
 }
 
 void render_cap_ext_draw(int prim, uint32_t count, int u16, const void *indices, const InterpVSrc *bufs, int nbufs,
@@ -6900,6 +6929,7 @@ __attribute__((noinline)) void render_cap_entry(void) {
         interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW);
     }
     static RREntry e;
+    if(interp_cap_raw_enabled()){
     memset(&e, 0, sizeof e);
     e.version = 1;
     rcap_state(&e.st);
@@ -6913,12 +6943,13 @@ __attribute__((noinline)) void render_cap_entry(void) {
         e.attr[i].array = R.attr[i].array;
         memcpy(e.attr[i].k, R.attr[i].k, sizeof e.attr[i].k);
     }
+    }
     InterpDraw fl;
     memset(&fl, 0, sizeof fl);
     rcap_fl_block(&fl);
     e.fl_off = fl.blk[INTERP_BLK_FL];
     e.fl_bytes = (uint32_t)fraglight_snapshot_size();
-    if (R.ext.entry) {
+    if (interp_cap_raw_enabled() && R.ext.entry) {
         size_t n = R.ext.entry(e.ext, sizeof e.ext);
         e.ext_bytes = (uint32_t)(n <= sizeof e.ext ? n : 0);
     }
