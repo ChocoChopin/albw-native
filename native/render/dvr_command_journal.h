@@ -123,6 +123,8 @@ DvrCmdRef dvr_cmd_version_adopt(DvrCmdJournal *j, uint32_t kind, uint64_t key,
                                void *data, size_t size, DvrCmdDispose dispose, void *context);
 DvrCmdRef dvr_cmd_version_copy(DvrCmdJournal *j, uint32_t kind, uint64_t key,
                               const void *data, size_t size);
+/* A zero-byte BLOB copy denotes an existing empty decoded registration,
+ * not a missing/raw CALL. Other version kinds require nonzero bytes. */
 int dvr_cmd_version_release(DvrCmdJournal *j, DvrCmdRef ref);
 /* Reclaim only unpublished, unleased frames. Bounded by configured limits. */
 void dvr_cmd_collect(DvrCmdJournal *j);

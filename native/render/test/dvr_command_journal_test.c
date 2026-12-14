@@ -250,6 +250,18 @@ static void bounds(void) {
     puts("bounds: exact version count/byte cap, failed adopt, slot generation reuse, stale/key/overflow rejection PASS");
 }
 
+static void empty_blob(void) {
+    DvrCmdJournal *j=dvr_cmd_create((DvrCmdLimits){4,32,1,8}); assert(j);
+    DvrCmdRef r=dvr_cmd_version_copy(j,DVR_CMD_V_BLOB,0x1000,NULL,0); assert(r.generation);
+    assert(dvr_cmd_begin(j,tick(1,0)));
+    assert(dvr_cmd_append(j,loc(DVR_CMD_BLOB,2,1,0x1000,0),NULL,0,r));
+    assert(dvr_cmd_version_release(j,r) && dvr_cmd_commit(j,seal(1)));
+    DvrCmdLease l=DVR_CMD_LEASE_INIT; assert(dvr_cmd_acquire(j,&l));
+    const DvrCmdVersion *v=ver(j,l.current,0);
+    assert(v->kind==DVR_CMD_V_BLOB && !v->size && !v->data);
+    dvr_cmd_release(j,&l); assert(dvr_cmd_destroy(j));
+}
+
 static void chains(void) {
     DvrCmdJournal *j=dvr_cmd_create((DvrCmdLimits){8,128,2,128}); assert(j);
     uint32_t root[2]={0x1234,RENDER_MARK}, tail[2]={0x5678,RENDER_MARK}, units=1;
@@ -350,5 +362,5 @@ static void benchmark(void) {
     assert(dvr_cmd_version_release(j,v) && dvr_cmd_destroy(j));
 }
 int main(void) {
-    ownership(); pressure(); bounds(); chains(); concurrent(); benchmark(); return 0;
+    ownership(); pressure(); bounds(); empty_blob(); chains(); concurrent(); benchmark(); return 0;
 }

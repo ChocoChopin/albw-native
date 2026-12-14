@@ -182,7 +182,11 @@ DvrCmdRef dvr_cmd_version_adopt(DvrCmdJournal *j,uint32_t kind,uint64_t key,
 static void dispose_copy(void *p,void *context) { (void)context; free(p); }
 DvrCmdRef dvr_cmd_version_copy(DvrCmdJournal *j,uint32_t kind,uint64_t key,
                               const void *data,size_t size) {
-    if (!valid_version_kind(kind) || !data || !size || !version_room(j,size)) return DVR_CMD_NO_REF;
+    if (!valid_version_kind(kind) || (size && !data) || (!size && kind!=DVR_CMD_V_BLOB) ||
+        !version_room(j,size)) return DVR_CMD_NO_REF;
+    /* A registered empty decode still wins over a raw CALL. Preserve the
+     * existence of that version, without inventing command bytes. */
+    if (!size) return store_version(j,kind,key,NULL,0,NULL,NULL);
     void *p=malloc(size);
     if (!p) return DVR_CMD_NO_REF;
     memcpy(p,data,size);
