@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include "../runtime/dvr_visual_trace.h"
 #include "../runtime/dvr_npc_trace.h"
+#include "../runtime/dvr_indoor_actor_view.h"
+#include <pthread.h>
 
 int func_00324A1C(int actor);
 int func_004CF478(int model,int enabled);
@@ -23,6 +25,9 @@ int func_00581C9C(int manager,int room);
 int albw_neighbour_full_course_active(void);
 int albw_neighbour_local_bounds(float box[6]);
 extern uint32_t data_0070C8E0;
+extern uint32_t data_00709DF8[];
+extern uint32_t data_00706E20[];
+int func_0052FBA0(int,uint32_t);
 extern long g_plat_frames;
 
 static const uint8_t *dvr_npc_read(uint32_t va,size_t bytes){
@@ -37,9 +42,138 @@ static const uint8_t *dvr_npc_read(uint32_t va,size_t bytes){
     return NULL;
 }
 
+/* Only the common actor gate records these model identities. The draw
+ * producer consumes them under its own native render lock. Never hold
+ * this small host lock while invoking the native registration method. */
+enum { INDOOR_MODEL_SLOTS=2048, INDOOR_MODEL_PROBES=8 };
+static pthread_mutex_t indoor_lock=PTHREAD_MUTEX_INITIALIZER;
+static DvrIndoorPacket indoor_packet;
+static DvrIndoorModel indoor_models[INDOOR_MODEL_SLOTS];
+static int indoor_seen;
+
+static int indoor_scope(DvrIndoorScope *out){
+    uint32_t scene_manager=data_00709DF8[0];
+    const uint8_t *s=dvr_npc_read(scene_manager,0x6b);
+    if(!s)return 0;
+    DvrIndoorScope v={.scene_manager=scene_manager,.map=data_0070C8E0,
+        .course=(int8_t)s[0x18],.scene=(int32_t)dvr_npc_u32(s,0x1c),.generation=s[0x6a]};
+    const uint8_t *map=dvr_npc_read(v.map,0x3c);
+    if(!map)return 0;
+    v.rooms=dvr_npc_u32(map,0x38);
+    if(!dvr_indoor_scope_valid(v,(int8_t)s[0x48])||!dvr_npc_read(v.rooms,0x15b42))return 0;
+    *out=v;return 1;
+}
+
+int albw_dvr_indoor_actor_packet(int have_optical){
+    const char *off=getenv("ALBW_DVR_ACTOR_VIEW");
+    DvrIndoorScope scope={0};
+    int valid=have_optical&&(!off||strcmp(off,"0"))&&indoor_scope(&scope);
+    if(!valid&&!__atomic_load_n(&indoor_seen,__ATOMIC_RELAXED))return 0;
+    pthread_mutex_lock(&indoor_lock);
+    indoor_packet=(DvrIndoorPacket){scope,g_plat_frames,valid};
+    if(valid)__atomic_store_n(&indoor_seen,1,__ATOMIC_RELAXED);
+    pthread_mutex_unlock(&indoor_lock);
+    return valid;
+}
+
+static int indoor_model_key(uint32_t actor,const uint8_t *a,uint32_t model,DvrIndoorModelKey *out){
+    uint32_t handle=dvr_npc_u32(a,0x2cc);
+    const uint8_t *m=dvr_npc_read(model,0x16c);
+    if(!handle||!m)return 0;
+    uint32_t owner=dvr_npc_u32(m,0x54),holder=dvr_npc_u32(m,0x50);
+    const uint8_t *pair=dvr_npc_read(owner,8);
+    const uint8_t *h=dvr_npc_read(holder,12);
+    if(!pair||!dvr_npc_u32(pair,0)||dvr_npc_u32(pair,4)!=handle)return 0;
+    *out=(DvrIndoorModelKey){actor,handle,model,owner,dvr_npc_u32(pair,0),holder,h?dvr_npc_u32(h,8):0};return 1;
+}
+
+static uint32_t indoor_actor_lookup(uint32_t handle){
+    uint32_t mgr=data_00706E20[0];
+    if(!mgr||!dvr_npc_read(mgr,0x3dbcc))return 0;
+    return (uint32_t)func_0052FBA0((int)(mgr+0x3dbbc),handle);
+}
+
+/* The fixed table only holds observations, never borrowed resources. A
+ * collision cannot evict an override still owned by a live actor. */
+static DvrIndoorModel *indoor_find(uint32_t model,int allocate){
+    unsigned first=((model>>4)*2654435761u)&(INDOOR_MODEL_SLOTS-1);
+    DvrIndoorModel *spare=NULL;
+    for(unsigned i=0;i<INDOOR_MODEL_PROBES;i++){
+        DvrIndoorModel *p=&indoor_models[(first+i)&(INDOOR_MODEL_SLOTS-1)];
+        if(p->key.model==model)return p;
+        if(!spare&&(!p->key.model||(!p->recovered&&g_plat_frames-p->frame>1)))spare=p;
+    }
+    if(!allocate)return NULL;
+    if(!spare)for(unsigned i=0;i<INDOOR_MODEL_PROBES;i++){
+        DvrIndoorModel *p=&indoor_models[(first+i)&(INDOOR_MODEL_SLOTS-1)];
+        if(g_plat_frames-p->frame>1&&indoor_actor_lookup(p->key.handle)!=p->key.actor){spare=p;break;}
+    }
+    if(spare)memset(spare,0,sizeof *spare);
+    return spare;
+}
+
+static int indoor_slot(uint32_t actor,const uint8_t *a,uint32_t model,DvrIndoorScope scope,
+        int eligible,int native_visible,int native_changed,int hidden){
+    DvrIndoorModelKey key={0};
+    if(!eligible){
+        pthread_mutex_lock(&indoor_lock);
+        int known=indoor_find(model,0)!=NULL;
+        pthread_mutex_unlock(&indoor_lock);
+        if(!known){if(native_changed&&!hidden)func_004CF478((int)model,native_visible);return native_visible;}
+    }
+    int valid=indoor_model_key(actor,a,model,&key);
+    if(!valid){if(native_changed&&!hidden)func_004CF478((int)model,native_visible);return native_visible;}
+    eligible=eligible&&key.holder&&key.resource;
+    pthread_mutex_lock(&indoor_lock);
+    DvrIndoorModel *p=indoor_find(model,eligible&&!hidden);
+    if(p&&p->key.model&&!dvr_indoor_registration_same(p->key,key)&&(!eligible||hidden))p=NULL;
+    int recovered=p&&dvr_indoor_registration_same(p->key,key)&&p->recovered;
+    int optical=eligible&&!hidden&&p&&dvr_indoor_packet_current(indoor_packet,scope,g_plat_frames);
+    int want=native_visible||optical;
+    int was=RF(GPTR_TO(char,model),0x30,uint8_t)!=0;
+    int change=!hidden&&(native_changed||(!native_visible&&((optical&&!was)||recovered)));
+    int remove_recovery=p&&recovered&&!hidden&&!want&&change;
+    if(p){
+        if(hidden){if(dvr_indoor_registration_same(p->key,key))p->admitted=0;}
+        else *p=(DvrIndoorModel){key,scope,g_plat_frames,(unsigned)optical,
+            (unsigned)(remove_recovery||(!native_visible&&optical&&(recovered||native_changed||!was)))};
+    }
+    pthread_mutex_unlock(&indoor_lock);
+    if(change&&(native_changed||was!=want))func_004CF478((int)model,want);
+    if(remove_recovery){
+        pthread_mutex_lock(&indoor_lock);
+        p=indoor_find(model,0);
+        if(p&&dvr_indoor_registration_same(p->key,key)&&!p->admitted)p->recovered=0;
+        pthread_mutex_unlock(&indoor_lock);
+    }
+    if(change&&want&&!native_visible&&!was)
+        fprintf(stderr,"DVR_ACTOR_GATE: f=%ld actor=%08x model=%08x room=%d native=0 render=1 indoor=1\n",
+            g_plat_frames,actor,model,(int)(int16_t)dvr_npc_u16(a,0x54));
+    return want;
+}
+
+int albw_dvr_indoor_actor_draw(uint32_t model,int optical){
+    if(!__atomic_load_n(&indoor_seen,__ATOMIC_RELAXED))return 0;
+    pthread_mutex_lock(&indoor_lock);
+    DvrIndoorModel *p=indoor_find(model,0);
+    DvrIndoorModel r=p?*p:(DvrIndoorModel){0};
+    DvrIndoorPacket packet=indoor_packet;
+    pthread_mutex_unlock(&indoor_lock);
+    if(!r.key.model||indoor_actor_lookup(r.key.handle)!=r.key.actor)return 0;
+    const uint8_t *a=dvr_npc_read(r.key.actor,0x91a);
+    DvrIndoorModelKey key={0};
+    if(!a||!indoor_model_key(r.key.actor,a,model,&key)||
+       (dvr_npc_u32(a,0x7a0)!=model&&dvr_npc_u32(a,0x7a4)!=model))return 0;
+    int current=optical&&dvr_indoor_packet_current(packet,packet.scope,g_plat_frames);
+    int room_ok=current&&a[0x2d6]&&!a[0x2d7]&&a[0x2d4]==packet.scope.generation&&
+        !a[0x860]&&!a[0x85e]&&(dvr_npc_u32(a,0x7a0)==model||!a[0x919])&&
+        func_00581C9C((int)packet.scope.map,(int)(int16_t)dvr_npc_u16(a,0x54));
+    return dvr_indoor_draw_policy(r,key,packet.scope,g_plat_frames,current,room_ok);
+}
+
 void albw_dvr_npc_trace(uint32_t actor,const char *phase,int native_visible,int render_visible){
     if(!dvr_visual_trace_frame(g_plat_frames))return;
-    extern char data_00727C28[],data_00709DF8[];
+    extern char data_00727C28[];
     uint32_t profiles[3],mgr=0;memcpy(&profiles[0],data_00727C28+442*4,4);
     memcpy(&profiles[1],data_00727C28+443*4,4);memcpy(&profiles[2],data_00727C28+403*4,4);
     DvrNpcTrace t;if(!dvr_npc_trace_capture(dvr_npc_read,actor,profiles,&t))return;
@@ -71,6 +205,11 @@ int func_004BFD14(int actor)
     char *a=GPTR_TO(char,(uint32_t)actor);
     int result=func_00324A1C(actor);
     if(RF(a,0x860,uint8_t)||RF(a,0x85e,uint8_t)){
+        if(actor!=-0x410&&__atomic_load_n(&indoor_seen,__ATOMIC_RELAXED)){
+            uint32_t primary=RF(a,0x7a0,uint32_t),secondary=RF(a,0x7a4,uint32_t);
+            if(primary)indoor_slot((uint32_t)actor,(const uint8_t *)a,primary,(DvrIndoorScope){0},0,0,0,1);
+            if(secondary)indoor_slot((uint32_t)actor,(const uint8_t *)a,secondary,(DvrIndoorScope){0},0,0,0,1);
+        }
         if(actor!=-0x410)RF(a,0x471,uint8_t)=0;
         if(actor!=-0x410)dvr_shadow_gate_trace(a,result!=0,0,0,0);
         if(actor!=-0x410)albw_dvr_npc_trace((uint32_t)actor,"gate",result!=0,0);
@@ -86,6 +225,11 @@ int func_004BFD14(int actor)
      * teardown. Require a valid currently loaded overworld area. */
     int vr=(!off||strcmp(off,"0"))&&albw_neighbour_full_course_active()
         &&albw_neighbour_local_bounds(local);
+    DvrIndoorScope scope={0};
+    int indoor=(!vr&&(!off||strcmp(off,"0"))&&
+        __atomic_load_n(&indoor_seen,__ATOMIC_RELAXED)&&indoor_scope(&scope)&&
+        RF(a,0x2d6,uint8_t)&&!RF(a,0x2d7,uint8_t)&&RF(a,0x2d4,uint8_t)==scope.generation&&
+        func_00581C9C((int)scope.map,RF(a,0x54,int16_t))!=0);
     if(vr&&!native_visible&&RF(a,0x3ac,float)>=0.f&&data_0070C8E0){
         /* Do not relax the native room/stage check. If it passes, the
          * failure was only the old camera-plane range. Registered models
@@ -95,7 +239,12 @@ int func_004BFD14(int actor)
     }
 
     if(native_changed)RF(a,0x915,uint8_t)=!native_visible;
-    if(native_changed||(vr&&!native_visible)){
+    if(!vr&&__atomic_load_n(&indoor_seen,__ATOMIC_RELAXED)){
+        uint32_t primary=RF(a,0x7a0,uint32_t),secondary=RF(a,0x7a4,uint32_t);
+        int eligible=indoor&&(native_visible||RF(a,0x3ac,float)>=0.f);
+        if(primary)render_visible=indoor_slot((uint32_t)actor,(const uint8_t *)a,primary,scope,eligible,native_visible,native_changed,0);
+        if(secondary)indoor_slot((uint32_t)actor,(const uint8_t *)a,secondary,scope,eligible,native_visible,native_changed,RF(a,0x919,uint8_t)!=0);
+    }else if(native_changed||(vr&&!native_visible)){
         uint32_t primary=RF(a,0x7a0,uint32_t);
         uint32_t secondary=RF(a,0x7a4,uint32_t);
         /* While the native range flag is hidden, room eligibility can
