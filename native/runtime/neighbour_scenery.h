@@ -60,6 +60,9 @@ static float g_sc_origin[NT_SLOTS][3];
 static int g_sc_course_read=-1;
 static uint8_t g_sc_sign_events[DVR_SIGN_EVENT_BYTES];
 static int g_sc_sign_events_valid;
+static int g_sc_course_sign_seen;
+/* The validated course bank also supplies the exact FieldLight35 sign
+ * predicate; its lifetime is independent of the wall rendering toggle. */
 static uint8_t g_sc_wall_flags[DVR_COURSE_FLAG_BYTES];
 static int g_sc_wall_flags_valid,g_sc_wall_enabled;
 static uint32_t g_sc_wall_common;
@@ -191,7 +194,8 @@ static int sc_live_sign_kind(const char *m,int kind){
     return -1;
 }
 static int sc_sign_allowed(unsigned key){
-    return dvr_sign_allowed(key,g_sc_sign_events_valid?g_sc_sign_events:NULL);
+    return dvr_sign_allowed(key,g_sc_sign_events_valid?g_sc_sign_events:NULL,
+                            g_sc_wall_flags_valid?g_sc_wall_flags:NULL);
 }
 static void sc_sign_sample_events(void){
     extern char data_0070B728[];
@@ -208,7 +212,7 @@ static unsigned sc_wall_key(int kind){
 static void sc_wall_sample_flags(void){
     extern char data_0070C8E0[];
     g_sc_wall_flags_valid=0;
-    if(!g_sc_wall_enabled||g_full_course!=0)return;
+    if(g_full_course!=0)return;
     uint32_t sm=0,map=0;memcpy(&sm,data_00709DF8,4);memcpy(&map,data_0070C8E0,4);
     const uint8_t *s=nt_trace_guest(sm,SM_PENDING+1),*m=nt_trace_guest(map,0x44);
     if(!s||!m)return;
@@ -374,7 +378,10 @@ static void sc_begin(const void *packet,int count,int cap){
     g_sc_have_view=packet!=NULL;
     if(packet)memcpy(&g_sc_view,packet,sizeof g_sc_view);
     sc_sign_sample_events();
-    sc_wall_sample_flags();
+    /* Avoid course-bank reads in unrelated areas until this sign has
+     * actually been observed. Its first observation samples on demand. */
+    g_sc_wall_flags_valid=0;
+    if(g_sc_wall_enabled||g_sc_course_sign_seen)sc_wall_sample_flags();
 }
 /* Existing sweep-only diagnostics: correlate the observed native tree
  * with its render-only instance and original position across scene exit.
@@ -393,10 +400,12 @@ static void sc_trace_sign(const ScRecord *s,const char *event,int added){
     const DvrSignPlacement *p=dvr_sign_placement(s->sign_key);
     if(!p||(!getenv("ALBW_DVR_SWEEP_DRAW_AT")&&!dvr_visual_trace_frame(g_plat_frames)))return;
     int current=g_sc_current>=0&&g_sc_current<NT_SLOTS?field_areas[g_sc_current].scene:-1;
-    fprintf(stderr,"DVR_SIGN_SCENERY: f=%ld event=%s course=%d scene=%d unq=%d profile=%d model=%s source=%#x copy=%#x enabled=%u added=%d allowed=%d pos=%.4f,%.4f,%.4f current_scene=%d epoch=%u native_submitted=%u flags_valid=%d\n",
+    int course_bit=dvr_sign_course_negative(p)&&g_sc_wall_flags_valid?
+        (g_sc_wall_flags[171/8]>>(171%8))&1:-1;
+    fprintf(stderr,"DVR_SIGN_SCENERY: f=%ld event=%s course=%d scene=%d unq=%d profile=%d model=%s source=%#x copy=%#x enabled=%u added=%d allowed=%d pos=%.4f,%.4f,%.4f current_scene=%d epoch=%u native_submitted=%u flags_valid=%d course_flags_valid=%d course_bit171=%d\n",
         g_plat_frames,event,p->course,p->scene,p->unq,p->profile,sc_names[s->kind],s->source,s->copy,
         s->enabled,added,sc_sign_allowed(s->sign_key),s->world[3],s->world[7],s->world[11],current,g_sc_epoch,
-        (unsigned)(s->seen==g_sc_epoch&&s->submitted),g_sc_sign_events_valid);
+        (unsigned)(s->seen==g_sc_epoch&&s->submitted),g_sc_sign_events_valid,g_sc_wall_flags_valid,course_bit);
 }
 static void sc_trace_wall(const ScRecord *s,const char *event,int added,uint32_t model,int owned){
     const DvrBreakwall *w=dvr_breakwall(sc_wall_key(s->kind));
@@ -435,6 +444,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
     if(fabsf(w[0])+fabsf(w[1])+fabsf(w[2])<.001f)return;
     int area=sc_area(w[3],w[11]);
     unsigned sign_key=0;
+    int course_sign=0;
     if(sc_sign_profile(kind)){
         kind=sc_live_sign_kind(m,kind);
         if(kind<0)return;
@@ -454,6 +464,9 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         }
         area=-1;
         for(int a=0;a<NT_SLOTS;a++)if(field_areas[a].course==p->course&&field_areas[a].scene==p->scene){area=a;break;}
+        course_sign=dvr_sign_course_negative(p);
+        if(course_sign&&!g_sc_wall_enabled&&!g_sc_course_sign_seen&&!g_sc_wall_flags_valid)
+            sc_wall_sample_flags();
         if(!sc_sign_allowed(sign_key))return;
     }
     if(area<0)return;
@@ -479,6 +492,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         s->enabled=1;
     }
     ScRecord *s=g_sc_record+i;
+    if(course_sign)g_sc_course_sign_seen=1;
     int already_submitted=(tree_compat||sign_key)&&s->seen==g_sc_epoch&&s->submitted;
     if(sign_key&&already_submitted&&added<=0)return;
     int first_observation=!s->observed||s->source!=model;
@@ -1167,7 +1181,7 @@ static void sc_seed_records(const DvrByaml *b,DvrByValue list,int a,int system){
 }
 static void sc_seed_frame(void){
     if(!g_sc_authored)return;
-    sc_wall_sample_flags();
+    if(g_sc_wall_enabled)sc_wall_sample_flags();
     for(unsigned i=0;i<g_sc_count;i++)if(sc_wall_key(g_sc_record[i].kind))sc_wall_refresh(g_sc_record+i);
     sc_course_origins();
     int a=-1;
@@ -1299,6 +1313,7 @@ static void sc_clear(void){
     memset(g_sc_tree_area_offscreen,0,sizeof g_sc_tree_area_offscreen);
     g_sc_authored=g_sc_build_detached=0;g_sc_course_read=-1;
     g_sc_sign_events_valid=0;
+    g_sc_course_sign_seen=0;
     g_sc_wall_enabled=g_sc_wall_flags_valid=0;
     g_sc_wall_common=0;g_sc_wall_common_tried=g_sc_wall_common_valid=0;
     g_sc_authored_count=g_sc_authored_areas=g_sc_flagged=g_sc_unsupported_srt=0;

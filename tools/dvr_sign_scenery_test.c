@@ -35,7 +35,7 @@ int main(int argc,char **argv){
     assert(!dvr_sign_texture_profile("SignboardRentalX",sizeof "SignboardRentalX"));
     assert(!dvr_sign_texture_profile("SignboardX",sizeof "SignboardX"));
     assert(!dvr_sign_texture_profile(NULL,0));
-    unsigned count[2]={0},unknown=0,house=0;
+    unsigned count[2]={0},course=0,house=0;
     for(unsigned key=1;key<=DVR_SIGN_PLACEMENT_COUNT;key++){
         const DvrSignPlacement *p=dvr_sign_placement(key);assert(p);
         float w[12]={1,0,0,p->pos[0],0,1,0,p->pos[1],0,0,1,p->pos[2]};
@@ -46,23 +46,31 @@ int main(int argc,char **argv){
         count[p->profile-277]++;
         if(p->course==0&&p->scene==26){
             assert(p->unq==54&&p->profile==277&&p->positive_bit==-1&&p->negative_bit==-1);
-            assert(dvr_sign_allowed(key,NULL));house++;
+            assert(dvr_sign_allowed(key,NULL,NULL));house++;
         }
-        if(p->positive_bit< -1||p->negative_bit< -1){
-            uint8_t events[DVR_SIGN_EVENT_BYTES]={0};
-            assert(!dvr_sign_allowed(key,events)&&!dvr_sign_allowed(key,NULL));unknown++;continue;
+        if(dvr_sign_course_negative(p)){
+            uint8_t events[DVR_SIGN_EVENT_BYTES]={0},flags[32]={0};
+            assert(p->course==0&&p->scene==34&&p->unq==235&&p->profile==277);
+            assert(!dvr_sign_allowed(key,events,NULL)&&!dvr_sign_allowed(key,NULL,NULL));
+            assert(dvr_sign_allowed(key,NULL,flags));
+            set_bit(events,171,1);set_bit(flags,170,1);set_bit(flags,172,1);
+            assert(dvr_sign_allowed(key,events,flags));
+            set_bit(flags,171,1);assert(!dvr_sign_allowed(key,NULL,flags));
+            course++;continue;
         }
-        assert(dvr_sign_allowed(key,NULL)==(p->positive_bit<0&&p->negative_bit<0));
+        assert(p->positive_bit>=-1&&p->negative_bit>=-1&&p->negative_bit<DVR_SIGN_COURSE_BIT_BASE);
+        assert(dvr_sign_allowed(key,NULL,NULL)==(p->positive_bit<0&&p->negative_bit<0));
         for(int a=0;a<2;a++)for(int b=0;b<2;b++){
-            uint8_t events[DVR_SIGN_EVENT_BYTES]={0};
+            uint8_t events[DVR_SIGN_EVENT_BYTES]={0},flags[32];memset(flags,0xff,sizeof flags);
             set_bit(events,p->positive_bit,a);set_bit(events,p->negative_bit,b);
             int expected=(p->positive_bit<0||a)&&(p->negative_bit<0||!b);
-            assert(dvr_sign_allowed(key,events)==expected);
+            assert(dvr_sign_allowed(key,events,NULL)==expected);
+            assert(dvr_sign_allowed(key,events,flags)==expected);
         }
     }
-    assert(count[0]==30&&count[1]==7&&unknown==1&&house==1);
+    assert(count[0]==30&&count[1]==7&&course==1&&house==1);
     assert(!dvr_sign_placement(0)&&!dvr_sign_placement(DVR_SIGN_PLACEMENT_COUNT+1));
-    assert(!dvr_sign_allowed(0,NULL));
+    assert(!dvr_sign_allowed(0,NULL,NULL));
     puts("PASS: exact original BCH guard, 37 sign placements, both source profiles, all predicate branches, wrong/moved identity and Link House exclusivity");
     return 0;
 }

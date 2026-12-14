@@ -47,6 +47,14 @@ def native_proof(code):
         0x547b04: 0x0a000003, 0x547b08: 0xe5d02036, 0x547b0c: 0xe59f0008,
         0x547b10: 0xe5900000, 0x547b14: 0xea00e9d7, 0x547b1c: 0x70c8e0,
         0x582278: 0xe3510000, 0x58227c: 0x0a00001c,
+        # Category3 selects the current inline course owner and its 32-byte
+        # flag bank. This is the same original route used by breakable walls.
+        0x582298: 0x5822d4, 0x5822d4: 0xe5900040,
+        0x52a034: 0xe2800f47, 0x52a038: 0xe1a022a1, 0x52a03c: 0xe7902102,
+        0x52a040: 0xe201001f, 0x52a044: 0xe3a01001, 0x52a048: 0xe0120011,
+        0x4ac000: 0xe2860044, 0x4ac004: 0xe2829018, 0x4ac008: 0xe1d211d8,
+        0x4ac00c: 0xe1610381, 0x4ac010: 0xe0800101, 0x4ac014: 0xe5860040,
+        0x1bbf78: 0xe2860f47, 0x1bbf80: 0xe3a02020,
     }
     require(all(w(a) == v for a, v in words.items()), 'original sign constructor flag gate changed')
     require(all(struct.unpack_from('<H', code, 0x69bc52-0x100000+2*i)[0] == bit for i, bit in BITS.items()), 'sign flag mapping changed')
@@ -59,6 +67,8 @@ def native_proof(code):
         return a+8+((i & 0xffffff)-((i & 0x800000)<<1))*4
     require(any(target(a) == 0x1c3d30 for a in range(0x603de8, 0x603e10, 4)), 'common sign factory route changed')
     require(sum(target(a) == 0x1e6af8 for a in range(0x1c3d30, 0x1c4190, 4)) == 1, 'sign constructor gate route changed')
+    require(target(0x547520)==0x582278 and target(0x5822d8)==0x52a034,
+            'sign negative course flag dispatch changed')
 
 
 def fingerprint(raw):
@@ -95,6 +105,21 @@ def bit(category, ident):
     return -2  # other native domains are not independently proven
 
 
+def course_sign_bit(stage, o, xyz):
+    require(o['ID']==120 and o['TYP']==3 and o['UNQ']==235 and
+            o['FLG']==[0,3,0,171] and xyz==[58.,0.,70.], 'course-local sign differs')
+    # Same original bit selects the nearby breakable rubble and its
+    # explicitly linked camera-focus actor. This admits only the sign.
+    wall,=[r for r in stage['Objs'] if r['UNQ']==233]
+    focus,=[r for r in stage['Objs'] if r['UNQ']==234]
+    require(wall['ID']==239 and wall['ARG'][4:7]==[3,0,171] and
+            wall['SRT'][6:]==[-6.,0.,-27.] and wall['FLG']==[0]*4 and
+            focus['ID']==41 and focus['FLG']==[0,3,0,171] and
+            focus['ARG'][4:7]==[3,0,171] and focus['LNK']==[[233,0,0]],
+            'original linked course-local flag users differ')
+    return 128*8+171
+
+
 def generate():
     native_proof((ROOT/'albw-native/build/rom/eu_code.bin').read_bytes())
     files = dict(romfs_files(str(ROM)))
@@ -122,12 +147,17 @@ def generate():
                 profile = 277 if o['ID']==120 else 278
                 pc,nc,p,n = o['FLG']
                 xyz = [struct.unpack('<f',struct.pack('<f',a+b))[0] for a,b in zip(o['SRT'][6:],origins[name])]
-                rows.append((course,t['scene'],o['UNQ'],profile,bit(pc,p),bit(nc,n),xyz,name,o['FLG']))
+                neg=bit(nc,n)
+                if (course,t['scene'],o['UNQ'],profile)==(0,34,235,277):
+                    neg=course_sign_bit(stage,o,xyz)
+                rows.append((course,t['scene'],o['UNQ'],profile,bit(pc,p),neg,xyz,name,o['FLG']))
     counts = Counter(r[3] for r in rows)
     require(counts == {277:30,278:7}, f'original sign count differs: {counts}')
     require(len({r[:3] for r in rows}) == len(rows), 'duplicate stage sign identity')
     house, = [r for r in rows if r[7]=='FieldLight27']
     require(house[:6] == (0,26,54,277,-1,-1) and house[6] == [10.5,3.,52.], 'Link house sign differs')
+    course_sign, = [r for r in rows if r[5]>=128*8]
+    require(course_sign[:6]==(0,34,235,277,-1,1195), 'unexpected course-local sign')
     # A 0.12-unit position match must be unique within each profile/course.
     for i,r in enumerate(rows):
         for s in rows[i+1:]:

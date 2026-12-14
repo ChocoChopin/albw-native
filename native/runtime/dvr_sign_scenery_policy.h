@@ -9,7 +9,8 @@
 #include <stdint.h>
 #include <string.h>
 
-enum { DVR_SIGN_NORMAL=277, DVR_SIGN_RENTAL=278, DVR_SIGN_EVENT_BYTES=128 };
+enum { DVR_SIGN_NORMAL=277, DVR_SIGN_RENTAL=278, DVR_SIGN_EVENT_BYTES=128,
+       DVR_SIGN_COURSE_BIT_BASE=DVR_SIGN_EVENT_BYTES*8 };
 typedef struct {
     int course,scene,unq,profile,positive_bit,negative_bit;
     float pos[3];
@@ -55,12 +56,20 @@ static inline const DvrSignPlacement *dvr_sign_placement(unsigned key){
     return key&&key<=DVR_SIGN_PLACEMENT_COUNT?dvr_sign_placements+key-1:NULL;
 }
 
+/* Category3 is independently proven only for this exact original sign.
+ * The encoded bit cannot be mistaken for a category4 event bit. */
+static inline int dvr_sign_course_negative(const DvrSignPlacement *p){
+    return p&&p->course==0&&p->scene==34&&p->unq==235&&p->profile==DVR_SIGN_NORMAL&&
+           p->positive_bit==-1&&p->negative_bit==DVR_SIGN_COURSE_BIT_BASE+171;
+}
 /* EU 001e6af8 rejects the negative predicate before checking the positive
- * predicate (547510/547af8). Zero flag ID is absent; category4 reads the
- * translated original event bit. Other domains require separate proof. */
-static inline int dvr_sign_allowed(unsigned key,const uint8_t *events){
+ * predicate (547510/547af8). Category4 reads the translated event bit;
+ * the exact category3 negative predicate reads the validated course bank. */
+static inline int dvr_sign_allowed(unsigned key,const uint8_t *events,const uint8_t *course_flags){
     const DvrSignPlacement *p=dvr_sign_placement(key);
     if(!p)return 0;
+    if(dvr_sign_course_negative(p))
+        return course_flags&&!(course_flags[171/8]&(1u<<(171%8)));
     int a=p->positive_bit,b=p->negative_bit;
     if(a< -1||b< -1||a>=DVR_SIGN_EVENT_BYTES*8||b>=DVR_SIGN_EVENT_BYTES*8)return 0;
     if((a>=0||b>=0)&&!events)return 0;

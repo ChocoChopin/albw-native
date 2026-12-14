@@ -8,8 +8,8 @@ typedef struct {
     _Alignas(4) char model[0x190],holder[12],resource[0x88],material[0x2c],mesh[0x38];
     char mask[32],name[32],texture[32];
 } FakeSign;
-static struct {FakeSign signs[8];_Alignas(4) uint8_t events[0xc8];} fixture;
-char data_0070B728[4];
+static struct {FakeSign signs[8];_Alignas(4) uint8_t events[0xc8],scene[0x60],map[0x1b0];} fixture;
+char data_0070B728[4],data_00709DF8[4],data_0070C8E0[4];
 long g_plat_frames;
 static const char *rom_path;
 const char *albw_rom_path(void){return rom_path;}
@@ -67,7 +67,65 @@ static void archive_test(void){
     raw=sc_read_archive_kind("FieldLight27","Signboard_Upper",277,&n);
     assert(raw&&dvr_sign_asset_guard(277,raw,n));free(raw);
     assert(!sc_read_archive_kind("FieldLight27","Signboard_Upper",278,&n));
+    raw=sc_read_archive_kind("FieldLight35","Signboard_Upper",277,&n);
+    assert(raw&&dvr_sign_asset_guard(277,raw,n));free(raw);
     romfs_close();
+}
+static void course_bit(unsigned n,int value){
+    uint8_t *v=fixture.map+0x44+0x11c+n/8;
+    if(value)*v|=(uint8_t)(1u<<(n%8));else *v&=(uint8_t)~(1u<<(n%8));
+}
+static void sign_frame(int scene){
+    RF(fixture.scene,SM_SCENE,int32_t)=scene;
+    sc_begin(NULL,0,1024);
+    assert(g_sc_current==find_area(0,scene)&&!g_sc_wall_enabled);
+}
+static void course_sign_test(void){
+    const DvrSignPlacement *p=placement(34,235);
+    unsigned first=g_sc_count;
+    assert(first==3&&dvr_sign_course_negative(p));
+    uint32_t scene=GPTR_OF(fixture.scene),map=GPTR_OF(fixture.map);
+    memcpy(data_00709DF8,&scene,4);memcpy(data_0070C8E0,&map,4);
+    RF(fixture.scene,SM_COURSE,int8_t)=0;RF(fixture.scene,SM_PENDING,int8_t)=-1;
+    /* Separate native instance slots for the two halves; the previous
+     * sign records remain intact. Copy identities may be fake opaque keys. */
+    uint32_t upper=model(&fixture.signs[0],p,277,1),lower=model(&fixture.signs[1],p,277,0);
+    RSETP(fixture.map,0x40,fixture.map+0x44);sign_frame(32);
+    assert(!g_sc_wall_flags_valid&&!g_sc_course_sign_seen); /* unrelated area: no bank read */
+    RSETP(fixture.map,0x40,fixture.map+0x48);sign_frame(34);
+    assert(!g_sc_wall_flags_valid);sc_note(upper,1,0);sc_note(lower,1,0);assert(g_sc_count==first);
+    RSETP(fixture.map,0x40,fixture.map+0x44);
+    course_bit(171,1);sign_frame(34);assert(!g_sc_wall_flags_valid);
+    sc_note(upper,1,0);sc_note(lower,1,0);assert(g_sc_count==first&&g_sc_wall_flags_valid&&!g_sc_course_sign_seen);
+    course_bit(171,0);course_bit(170,1);course_bit(172,1);bit(171,1);
+    sign_frame(34);sc_note(upper,1,0);sc_note(lower,1,0);
+    assert(g_sc_count==first+2&&g_sc_record[first].sign_key==g_sc_record[first+1].sign_key&&g_sc_course_sign_seen);
+    assert(g_sc_record[first].kind==SC_SIGN_UPPER&&g_sc_record[first+1].kind==SC_SIGN_LOWER);
+    copy(first,2);copy(first+1,3);
+    uint32_t a=g_sc_record[first].copy,b=g_sc_record[first+1].copy;
+    assert(!sc_candidate(a,NULL)&&!sc_candidate(b,NULL));
+    sign_frame(32);sc_finish();assert(sc_candidate(a,NULL)==1&&sc_candidate(b,NULL)==1);
+    course_bit(171,1);sign_frame(32);sc_finish();assert(!sc_candidate(a,NULL)&&!sc_candidate(b,NULL));
+    course_bit(171,0);sign_frame(32);sc_finish();assert(!sc_candidate(a,NULL)&&!sc_candidate(b,NULL));
+    /* A fresh native observation restores each half independently. */
+    sign_frame(34);sc_note(upper,1,0);assert(!sc_candidate(a,NULL)&&!sc_candidate(b,NULL));
+    sign_frame(32);sc_finish();assert(sc_candidate(a,NULL)==1&&!sc_candidate(b,NULL));
+    sign_frame(34);sc_note(upper,1,0);sc_note(lower,1,0);
+    sign_frame(32);sc_finish();assert(sc_candidate(a,NULL)==1&&sc_candidate(b,NULL)==1);
+    RF(fixture.scene,SM_PENDING,int8_t)=1;sign_frame(32);sc_finish();
+    assert(!g_sc_wall_flags_valid&&!sc_candidate(a,NULL)&&!sc_candidate(b,NULL));
+    RF(fixture.scene,SM_PENDING,int8_t)=-1;sign_frame(32);sc_finish();
+    assert(g_sc_wall_flags_valid&&!sc_candidate(a,NULL)&&!sc_candidate(b,NULL));
+    sign_frame(34);sc_note(upper,1,0);sc_note(lower,1,0);
+    RF(fixture.scene,SM_COURSE,int8_t)=1;sign_frame(32);sc_finish();
+    assert(!g_sc_wall_flags_valid&&!sc_candidate(a,NULL)&&!sc_candidate(b,NULL));
+    RF(fixture.scene,SM_COURSE,int8_t)=0;sign_frame(34);sc_note(upper,1,0);sc_note(lower,1,0);
+    sign_frame(32);sc_finish();assert(sc_candidate(a,NULL)==1&&sc_candidate(b,NULL)==1);
+    RSETP(fixture.map,0x40,fixture.map+0x48);sign_frame(32);sc_finish();
+    assert(!g_sc_wall_flags_valid&&!sc_candidate(a,NULL)&&!sc_candidate(b,NULL));
+    RSETP(fixture.map,0x40,fixture.map+0x44);sign_frame(32);sc_finish();
+    assert(g_sc_wall_flags_valid&&!sc_candidate(a,NULL)&&!sc_candidate(b,NULL));
+    assert(g_sc_count==first+2&&g_sc_record[2].kind==SC_RENTAL_UPPER&&!g_sc_record[2].enabled);
 }
 int main(int argc,char **argv){
     assert(argc==2);rom_path=argv[1];archive_test();
@@ -112,6 +170,7 @@ int main(int argc,char **argv){
     assert(g_sc_count==3&&g_sc_record[2].enabled&&!sc_candidate(g_sc_record[2].copy,NULL));
     g_sc_current=find_area(0,10);++g_sc_epoch;assert(sc_candidate(g_sc_record[2].copy,NULL)==1);
     bit(221,0);sc_finish();assert(!sc_candidate(g_sc_record[2].copy,NULL));
-    puts("PASS: actual SARC selection, exact sign registry identity, native precedence, broken half and conditional retirement/reactivation");
+    course_sign_test();
+    puts("PASS: actual SARC selection, exact sign registry identity, native precedence, broken half and event/course conditional retirement/reactivation");
     return 0;
 }
