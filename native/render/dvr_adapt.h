@@ -1,12 +1,31 @@
 /* Pure render-only diorama adaptation math. Matrices are row-major 3x4. */
 #pragma once
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
+
+/* One atomic integer snapshot crosses the camera/model boundary. i386
+ * float returns use x87; translated calls can leave that stack full.
+ * A nonnegative ratio has a free sign bit for the exact-Zelda scope.
+ * Keep the unadapted state byte-for-byte neutral, including invalid input. */
+#define DVR_INCLINE_NEUTRAL UINT32_C(0x3f800000)
+#define DVR_INCLINE_ZELDA_ONLY UINT32_C(0x80000000)
+static inline uint32_t dvr_incline_state(float ratio,int zelda_only){
+    if(!isfinite(ratio)||ratio<0.f||ratio>2.f||fabsf(ratio-1.f)<1e-5f)
+        return DVR_INCLINE_NEUTRAL;
+    uint32_t bits;memcpy(&bits,&ratio,sizeof bits);
+    return (bits&~DVR_INCLINE_ZELDA_ONLY)|(zelda_only?DVR_INCLINE_ZELDA_ONLY:0);
+}
+static inline uint32_t dvr_incline_selected_bits(uint32_t state,int exact_zelda){
+    return (state&DVR_INCLINE_ZELDA_ONLY)&&!exact_zelda?DVR_INCLINE_NEUTRAL:
+           state&~DVR_INCLINE_ZELDA_ONLY;
+}
 
 /* Scale the authored model inclination with the cyclopean stage elevation.
  * This is relative to the game's own camera; headset gaze alone must not
  * deform the diorama. Preserve upright models and intentional extreme poses. */
 static inline float dvr_incline_ratio(const float *left,const float *right,float pitch,float strength){
+    if(pitch==0.f||strength==0.f)return 1.f;
     float y[3],z[3],n[3];
     for(int j=0;j<3;j++){
         y[j]=.5f*(left[4+j]+right[4+j]);

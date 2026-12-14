@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "../native/runtime/dvr_residency_budget.h"
+#include "../native/runtime/dvr_scenery_apply_profile.h"
+#include "../native/runtime/dvr_periodic_detail.h"
 
 enum { SC_LEGACY_COPIES=192, SC_NATIVE_RESERVE=128, N=48 };
 typedef struct { unsigned visible; } DvrVisibility;
@@ -25,15 +27,24 @@ static unsigned g_sc_authored_count,g_sc_authored_areas,g_sc_tree_area_offscreen
 static unsigned g_sc_tree_offscreen_records,g_sc_tree_boundary_reuses;
 static DvrVisibility g_sc_view;
 static unsigned order[N],attempts,seeds,applies;
+static unsigned candidate_calls;
+static int detail_enabled,profile_enabled;
 static int fail_index;
 static double clock_ms;
 
 static double now_ms(void){return clock_ms;}
+static int env_int(const char *name,int fallback){
+    return !strcmp(name,"ALBW_DVR_TRANSITION_PROFILE")?profile_enabled:fallback;
+}
+static int nt_periodic_detail(void){return detail_enabled&&g_plat_frames%600==0;}
 static void sc_seed_frame(void){seeds++;}
-static void sc_apply(ScRecord *s){assert(s->copy);s->applied++;applies++;}
+static void sc_apply(ScRecord *s,DvrScApplyProfile *profile){
+    assert(s->copy);s->applied++;applies++;
+    dvr_sc_apply_note(profile,1,0);
+}
 static int sc_intersects(const ScRecord *s,const DvrVisibility *v){return !v||s->visible;}
 static int sc_candidate(uint32_t copy,const DvrVisibility *v){
-    assert(copy>0&&copy<=N);return sc_intersects(&g_sc_record[copy-1],v);
+    assert(copy>0&&copy<=N);candidate_calls++;return sc_intersects(&g_sc_record[copy-1],v);
 }
 static int sc_create(ScRecord *s){
     unsigned i=(unsigned)(s-g_sc_record);
@@ -52,6 +63,7 @@ static void reset(unsigned n,int authored){
     g_sc_have_view=1;g_sc_epoch=10;g_sc_count=n;g_sc_copy_count=0;
     g_sc_registry_cap=512;g_sc_registry_count=0;
     g_plat_frames=101;fail_index=-1;seeds=applies=attempts=0;clock_ms=0;
+    candidate_calls=0;detail_enabled=profile_enabled=0;
     for(unsigned i=0;i<n;i++)g_sc_record[i]=(ScRecord){.area=1,.enabled=1,.authored=1,.visible=1};
 }
 static void frame(double spent,double limit){
@@ -112,6 +124,32 @@ int main(void){
     assert(attempts==4&&g_sc_copy_count==5);
     g_sc_enabled=0;g_plat_frames++;unsigned prior_seeds=seeds,prior_applies=applies;
     frame(0.0,4.0);assert(!attempts&&seeds==prior_seeds&&applies==prior_applies);
-    puts("production scenery scheduler: priorities, budget, retry, refresh, legacy cap and 40/40 completion PASS");
+    /* The optional diagnostic scan is the only additional action at the
+     * periodic boundary. Both paths refresh the same copies, construct
+     * the same missing record, and preserve the same scheduling order. */
+    for(int detail=0;detail<2;detail++){
+        reset(3,1);g_plat_frames=600;detail_enabled=detail;profile_enabled=detail;
+        g_sc_record[0].copy=1;g_sc_record[1].copy=2;g_sc_copy_count=2;
+        g_sc_record[1].visible=0;
+        frame(0.0,4.0);
+        assert(seeds==1&&applies==2&&attempts==1&&order[0]==2&&g_sc_copy_count==3);
+        assert(g_sc_record[0].applied==1&&g_sc_record[1].applied==1);
+        assert(candidate_calls==(detail?3u:0u));
+        g_plat_frames++;candidate_calls=0;frame(0.0,4.0);
+        assert(candidate_calls==0&&applies==5&&attempts==0);
+    }
+    DvrScApplyProfile p={0};
+    dvr_sc_apply_note(&p,0,0);dvr_sc_apply_note(&p,1,0);
+    dvr_sc_apply_note(&p,0,1);dvr_sc_apply_note(&p,1,1);
+    dvr_sc_apply_note(NULL,1,1);
+    assert(p.visited==4&&p.dirty_only==1&&p.light_only==1&&p.both==1&&p.light_calls==0);
+    assert(!dvr_detail_probe_frame(600,0,NULL));
+    assert(dvr_detail_probe_frame(600,1,NULL));
+    assert(dvr_detail_probe_frame(600,0,"3540,600,4199"));
+    assert(dvr_detail_probe_frame(4199,0,"3540,600,4199"));
+    assert(!dvr_detail_probe_frame(4200,0,"3540,600,4199"));
+    assert(!dvr_detail_probe_frame(600,0,"1,-1,600"));
+    assert(!dvr_detail_probe_frame(600,0,"1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,600"));
+    puts("production scenery scheduler: priorities, budget, retry, refresh, legacy cap, periodic detail and 40/40 completion PASS");
     return 0;
 }

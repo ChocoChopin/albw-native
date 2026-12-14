@@ -1341,7 +1341,7 @@ void h3d_blob_check(uintptr_t a) {
     g_stage_lo = slo; g_stage_hi = shi; g_stage_src = ssrc;
 }
 
-static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int nprefix, uint32_t mapper) {
+static void convert_blob_m_reuse(Dec **scratch, uint32_t addr, uint32_t words, const ROp *prefix, int nprefix, uint32_t mapper) {
     if (!addr || !words) return;
     {   /* A source holding native markers is not this model's GPU commands: the game's resource
          * cache handed back an already-loaded file whose temporary (staging) command buffer was
@@ -1364,8 +1364,21 @@ static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int
         }
     }
     bargs_put(addr, words, prefix, nprefix, mapper);
-    Dec *d = calloc(1, sizeof *d);
-    if (!d) abort();
+    /* The caller owns scratch for one synchronous file registration (or
+     * one standalone redecode). h3d_blob_set copies the completed ops
+     * before returning. Retain only capacity, never state or published
+     * storage, across blobs; an invalid preceding blob resets identically. */
+    Dec *d = *scratch;
+    if (!d) {
+        d = calloc(1, sizeof *d);
+        if (!d) abort();
+        *scratch = d;
+    } else {
+        OpList ops = d->ops;
+        memset(d, 0, sizeof *d);
+        d->ops.v = ops.v;
+        d->ops.cap = ops.cap;
+    }
     unsigned draw_tags=0;
     for (int i = 0; i < nprefix; i++){
         if(prefix[i].type==ROP_EXT && prefix[i].u.ext.kind==H3D_DVR_FOG_TAG)
@@ -1390,11 +1403,17 @@ static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int
         h3d_blob_set(GA(addr), words * 4, d->ops.v, d->ops.n);
         g_blobs++;
     }
-    free(d->ops.v);
-    free(d);
 }
-static void convert_blob(uint32_t addr, uint32_t words, const ROp *prefix, int nprefix) {
-    convert_blob_m(addr, words, prefix, nprefix, 0);
+static void convert_blob_scratch_free(Dec *d) {
+    if (d) { free(d->ops.v); free(d); }
+}
+static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int nprefix, uint32_t mapper) {
+    Dec *scratch = NULL;
+    convert_blob_m_reuse(&scratch, addr, words, prefix, nprefix, mapper);
+    convert_blob_scratch_free(scratch);
+}
+static void convert_blob(Dec **scratch, uint32_t addr, uint32_t words, const ROp *prefix, int nprefix) {
+    convert_blob_m_reuse(scratch, addr, words, prefix, nprefix, 0);
 }
 
 /* per-material prefix: the material's DefaultShader variant */
@@ -1547,6 +1566,7 @@ static void h3d_register_file_body(uint32_t resfile) {
         g_stage_src = stage;
     }
     int blobs0 = g_blobs;
+    Dec *scratch = NULL;
     uint32_t mtbl = G32(cont, 0), mcnt = G32(cont, 4);
     uint32_t msz = version >= 0x21 ? 0x2C : 0x58;
     for (uint32_t i = 0; i < mcnt && i < 4096; i++) {
@@ -1568,7 +1588,7 @@ static void h3d_register_file_body(uint32_t resfile) {
                 }
             }
             /* texture mapper: v0x21 pointer at +0x18, v0x20 inline at +0x18 */
-            convert_blob_m(G32(mat, 0x10), G32(mat, 0x14), NULL, 0, version >= 0x21 ? G32(mat, 0x18) : mat + 0x18);
+            convert_blob_m_reuse(&scratch, G32(mat, 0x10), G32(mat, 0x14), NULL, 0, version >= 0x21 ? G32(mat, 0x18) : mat + 0x18);
             { /* debug: ALBW_H3D_BLOBWORDS=1: each material texture blob's source words at decode */
                 static int bw = -1;
                 if (bw < 0) bw = getenv("ALBW_H3D_BLOBWORDS") != NULL;
@@ -1584,7 +1604,7 @@ static void h3d_register_file_body(uint32_t resfile) {
                 ROp pre[1];
                 int npre;
                 material_prefix(params, pre, &npre);
-                convert_blob(G32(params, 0xC8), G32(params, 0xCC), pre, npre);
+                convert_blob(&scratch, G32(params, 0xC8), G32(params, 0xCC), pre, npre);
                 material_luts(params);
             }
         }
@@ -1639,8 +1659,8 @@ static void h3d_register_file_body(uint32_t resfile) {
             ROp tree_prefix=op_new(ROP_EXT);
             tree_prefix.u.ext.kind=H3D_DVR_FOG_TAG;
             tree_prefix.u.ext.a=tree_tag;
-            convert_blob(G32(me, 0x08), G32(me, 0x0C), tree_tag?&tree_prefix:NULL,tree_tag?1:0);
-            convert_blob(G32(me, 0x18), G32(me, 0x1C), NULL, 0);
+            convert_blob(&scratch, G32(me, 0x08), G32(me, 0x0C), tree_tag?&tree_prefix:NULL,tree_tag?1:0);
+            convert_blob(&scratch, G32(me, 0x18), G32(me, 0x1C), NULL, 0);
             /* ActorCommon 7ccbad96: one unskinned unit quad with a
              * textureless multiplicative stencil-clear material. Verify
              * the native command signature, not just the generic name
@@ -1662,7 +1682,7 @@ static void h3d_register_file_body(uint32_t resfile) {
             }
             fog_tag.u.ext.a=draw_flags;
             for (uint32_t s = 0; s < nsub && s < 4096; s++)
-                convert_blob(G32(subs + s * 0x34, 0x2C), G32(subs + s * 0x34, 0x30), draw_flags?&fog_tag:NULL, draw_flags?1:0);
+                convert_blob(&scratch, G32(subs + s * 0x34, 0x2C), G32(subs + s * 0x34, 0x30), draw_flags?&fog_tag:NULL, draw_flags?1:0);
         }
     }
     uint32_t stbl = G32(cont, 2 * 12), scnt = G32(cont, 2 * 12 + 4);
@@ -1678,8 +1698,9 @@ static void h3d_register_file_body(uint32_t resfile) {
             fprintf(stderr, "h3d-map: file %#x texture %u addr %#x %.48s\n", (unsigned)hdr, (unsigned)i,
                     blob_reg(G32(t, 0), G32(t, 4), 0x85) << 3, nm);
         }
-        for (int u = 0; u < 3; u++) convert_blob(G32(t, 8 * u), G32(t, 8 * u + 4), NULL, 0);
+        for (int u = 0; u < 3; u++) convert_blob(&scratch, G32(t, 8 * u), G32(t, 8 * u + 4), NULL, 0);
     }
+    convert_blob_scratch_free(scratch);
     int nluts = register_luts(cont);
     g_stage_src = 0;
     if (render_env(RENV_H3D_MODELS))
@@ -1861,16 +1882,37 @@ static void mtx34_mul(const float *a, const float *b, float *o) {
 /* Compute once per drawn model instance. The original game matrices,
  * including collision, animation, actor position and skeleton state,
  * remain untouched. Only copied GPU uniform palettes are corrected. */
-extern float albw_dvr_incline_factor(void);
+extern uint32_t albw_dvr_incline_state(void);
+extern void albw_x87_guard(const char *,void *);
+static int dvr_zelda_layout(uint32_t res,int ordinary_only){
+    if(!res||G32(res,0)!=0x102||G32(res,0x74)!=28||G32(res,0x44)!=4)return 0;
+    uint32_t np=G32(res,0x84),bones=G32(res,0x70);
+    if(!np||!bones)return 0;
+    const char *name=(const char*)GA(np);
+    if(strcmp(name,"Zelda")&&(ordinary_only||strcmp(name,"ZeldaDemo")))return 0;
+    uint32_t root_name=G32(bones,0x5c),spine_name=G32(bones+0x64,0x5c);
+    return G16(bones,4)==0xffff&&G16(bones+0x64,4)==0&&root_name&&spine_name&&
+        !strcmp((const char*)GA(root_name),"skl_root")&&!strcmp((const char*)GA(spine_name),"Spine");
+}
+static uint32_t dvr_model_incline_bits(uint32_t res){
+    uint32_t state=albw_dvr_incline_state();
+    return dvr_incline_selected_bits(state,(state&DVR_INCLINE_ZELDA_ONLY)&&dvr_zelda_layout(res,1));
+}
 static int dvr_model_incline(uint32_t res,const float m[12],float delta[12]){
-    float ratio=albw_dvr_incline_factor(),a=0,b=0;
-    if(fabsf(ratio-1.f)<1e-5f)return 0;
+    uint32_t bits=dvr_model_incline_bits(res);
+    if(bits==DVR_INCLINE_NEUTRAL||bits>UINT32_C(0x40000000))return 0;
+    /* No floating-point operations before the x87 boundary, even for an
+     * upright model. Both signed zeros describe the exact same up axis. */
+    uint32_t up_x,up_z;memcpy(&up_x,m+1,4);memcpy(&up_z,m+9,4);
+    if(!((up_x|up_z)&UINT32_C(0x7fffffff)))return 0;
     const uint32_t np=res?G32(res,0x84):0;
     const char *name=np?(const char*)GA(np):"";
     /* Screen overlays have their own screen-space adaptation. Do not
      * change their authored transform based on world elevation. */
     if(!strncmp(name,"PE",2)||!strncmp(name,"StoryIllust",11)||
        !strcmp(name,"BlackFilter")||!strcmp(name,"GlassFilter"))return 0;
+    albw_x87_guard("diorama model inclination",__builtin_return_address(0));
+    float ratio,a=0,b=0;memcpy(&ratio,&bits,sizeof ratio);
     int corrected=dvr_incline_delta(m,ratio,delta,&a,&b);
     if(corrected&&render_env(RENV_DVR_ACTOR_PROBE)){
         static uint32_t seen[128];static unsigned n;
@@ -1892,14 +1934,9 @@ static int dvr_model_incline(uint32_t res,const float m[12],float delta[12]){
 typedef struct { float native[3][12],uploaded[3][12]; } DvrZeldaPose;
 static int dvr_zelda_pose_sample(uint32_t res,uint32_t skel,const float m[12],
                                  const float *delta,DvrZeldaPose *out){
-    if(!res||!skel||G32(res,0)!=0x102||G32(res,0x74)!=28||G32(res,0x44)!=4)return 0;
-    uint32_t np=G32(res,0x84),bones=G32(res,0x70),world=G32(skel,0x14);
-    if(!np||!bones||!world)return 0;
-    const char *name=(const char*)GA(np);
-    if(strcmp(name,"Zelda")&&strcmp(name,"ZeldaDemo"))return 0;
-    uint32_t root_name=G32(bones,0x5c),spine_name=G32(bones+0x64,0x5c);
-    if(G16(bones,4)!=0xffff||G16(bones+0x64,4)!=0||!root_name||!spine_name||
-       strcmp((const char*)GA(root_name),"skl_root")||strcmp((const char*)GA(spine_name),"Spine"))return 0;
+    if(!skel||!dvr_zelda_layout(res,0))return 0;
+    uint32_t world=G32(skel,0x14);
+    if(!world)return 0;
     DvrZeldaPose sample;
     memcpy(sample.native[0],m,12*sizeof(float));
     read_mtx(world,sample.native[1],12);read_mtx(world+0x30,sample.native[2],12);
@@ -1917,6 +1954,7 @@ static void dvr_zelda_pose_receipt(uint32_t res,uint32_t mesh,uint32_t instance,
     if(!dvr_zelda_pose_sample(res,skel,m,delta,&pose))return;
     const char *name=(const char*)GA(G32(res,0x84));
     unsigned idx=(mesh-G32(res,0x40))/0x38;
+    uint32_t bits=dvr_model_incline_bits(res);float ratio;memcpy(&ratio,&bits,sizeof ratio);
     static const char *part[3]={"instance","root","spine"};
     /* List/raw/alternate identify the actual selected producer. Root/spine
      * are before inverse bind; the palette fixture checks the subsequent
@@ -1924,7 +1962,7 @@ static void dvr_zelda_pose_receipt(uint32_t res,uint32_t mesh,uint32_t instance,
     for(unsigned k=0;k<3;k++){
         const float *a=pose.native[k],*b=pose.uploaded[k];
         fprintf(stderr,"DVR_ZELDA_POSE: f=%ld name=%s instance=%08x skel=%08x mesh=%u route=%u part=%s ratio=%.7f corrected=%d native_up=%.7f,%.7f,%.7f native_pos=%.7f,%.7f,%.7f gpu_up=%.7f,%.7f,%.7f gpu_pos=%.7f,%.7f,%.7f\n",
-            g_plat_frames,name,instance,skel,idx,route,part[k],albw_dvr_incline_factor(),delta!=NULL,
+            g_plat_frames,name,instance,skel,idx,route,part[k],ratio,delta!=NULL,
             a[1],a[5],a[9],a[3],a[7],a[11],b[1],b[5],b[9],b[3],b[7],b[11]);
     }
 }
@@ -2013,13 +2051,16 @@ static const DvrGatewaySpec *dvr_gateway_local(uint32_t model,uint32_t res,uint3
     uint32_t first=G32(res,0x40),nm=G32(res,0x44),nmat=G32(res,0x38);
     if(!first||mesh<first||(mesh-first)%0x38)return NULL;
     unsigned idx=(mesh-first)/0x38;
-    /* Fast shape rejection before names or materials. */
-    if(!((idx==0&&mat==20&&nm==34&&nmat==32)||
-         (idx==1&&mat==12&&nm==15&&nmat==15)||
-         (idx==1&&mat==10&&nm==11&&nmat==11))||G32(res,0x74)||G32(mesh,0x14)||G32(mesh,0x2C)!=res)return NULL;
-    const float centre[3]={GF(mesh,0x20),GF(mesh,0x24),GF(mesh,0x28)};
-    const DvrGatewaySpec *spec=dvr_gateway_shape(idx,mat,nm,nmat,centre);
-    if(!spec||!albw_neighbour_full_course_active||!albw_neighbour_full_course_active())return NULL;
+    /* Integer layout and exact names precede the floating-point boundary.
+     * All three candidate shapes have distinct mesh/material counts. */
+    unsigned id;
+    if(idx==0&&mat==20&&nm==34&&nmat==32)id=DVR_GATEWAY_PRIMARY;
+    else if(idx==1&&mat==12&&nm==15&&nmat==15)id=DVR_GATEWAY_PAIR_HIGH;
+    else if(idx==1&&mat==10&&nm==11&&nmat==11)id=DVR_GATEWAY_PAIR_LOW;
+    else return NULL;
+    if(G32(res,0x74)||G32(mesh,0x14)||G32(mesh,0x2C)!=res)return NULL;
+    const DvrGatewaySpec *spec=&dvr_gateway_specs[id];
+    if(!albw_neighbour_full_course_active||!albw_neighbour_full_course_active())return NULL;
     uint32_t np=G32(res,0x84);
     if(!np||strcmp((const char*)GA(np),spec->name))return NULL;
     uint32_t mats=G32(res,0x34);
@@ -2027,21 +2068,38 @@ static const DvrGatewaySpec *dvr_gateway_local(uint32_t model,uint32_t res,uint3
     uint32_t mn=G32(mats+mat*0x2c,0x28);
     if(!mn||strcmp((const char*)GA(mn),"m_sp_arch"))return NULL;
     const char *mode=render_env(RENV_DVR_GATEWAY_MODE);
-    float ratio=albw_dvr_incline_factor();
-    if(spec!=&dvr_gateway_specs[DVR_GATEWAY_PRIMARY]){
+    uint32_t state=albw_dvr_incline_state();
+    uint32_t bits=dvr_incline_selected_bits(state,0);
+    if(id!=DVR_GATEWAY_PRIMARY){
         /* The matched high/low source geometry is proven, but actual
          * live placement and raster continuity are still unverified.
          * Isolate its A/B from the existing primary experiment. */
-        static const float identity[12]={1,0,0,0,0,1,0,0,0,0,1,0};
-        float resource[12],world[12];read_mtx(res+4,resource,12);read_mtx(model+0x104,world,12);
-        if(G32(res,0)!=4||memcmp(resource,identity,sizeof resource)||!mode||!dvr_gateway_world_match(spec,world))return NULL;
-        if(!strcmp(mode,"paired-upright"))ratio=0.f;
-        else if(strcmp(mode,"paired-dynamic"))return NULL;
+        if(!mode)return NULL;
+        if(!strcmp(mode,"paired-upright"))bits=0;
+        else if(!strcmp(mode,"paired-dynamic")){
+            /* Explicitly selected exact pair may consume the stage ratio
+             * without globally enabling every actor. No implicit expansion
+             * to the primary gateway or any other resource. */
+            bits=dvr_incline_selected_bits(state,1);
+        }else return NULL;
     }else if(mode&&*mode){
         if(!strcmp(mode,"authored"))return NULL;
-        if(!strcmp(mode,"upright"))ratio=0.f;
+        if(!strcmp(mode,"upright"))bits=0;
         else if(strcmp(mode,"dynamic"))return NULL;
     }
+    if(bits==DVR_INCLINE_NEUTRAL||bits>UINT32_C(0x40000000))return NULL;
+    /* i386 float operations/returns are unsafe on a leaked full x87
+     * stack. Only an explicitly active, exact named candidate pays for
+     * the existing ABI guard; all neutral and unrelated paths return. */
+    albw_x87_guard("diorama gateway inclination",__builtin_return_address(0));
+    const float centre[3]={GF(mesh,0x20),GF(mesh,0x24),GF(mesh,0x28)};
+    if(dvr_gateway_shape(idx,mat,nm,nmat,centre)!=spec)return NULL;
+    if(id!=DVR_GATEWAY_PRIMARY){
+        static const float identity[12]={1,0,0,0,0,1,0,0,0,0,1,0};
+        float resource[12],world[12];read_mtx(res+4,resource,12);read_mtx(model+0x104,world,12);
+        if(G32(res,0)!=4||memcmp(resource,identity,sizeof resource)||!dvr_gateway_world_match(spec,world))return NULL;
+    }
+    float ratio;memcpy(&ratio,&bits,sizeof ratio);
     if(!dvr_gateway_delta_for(spec,ratio,local))return NULL;
     *used_ratio=ratio;
     return spec;

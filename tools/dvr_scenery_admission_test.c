@@ -25,7 +25,7 @@ static void test_seed(void){
         g_sc_record[g_sc_count++]=(ScRecord){.area=g_sc_current,.kind=9,.enabled=1,.authored=1};
     }
 }
-static void test_apply(ScRecord *s){assert(s->copy);++applies;}
+static void test_apply(ScRecord *s,DvrScApplyProfile *profile){assert(s->copy);assert(!profile);++applies;}
 static int test_intersects(const ScRecord *s,const DvrVisibility *v){
     ++intersects;return !v||visibility[s-g_sc_record];
 }
@@ -45,7 +45,7 @@ static void reference_frame(double start,double limit){
     int deferred=0,budgeted=limit>0.0&&g_sc_authored;
     unsigned budget=g_sc_authored?12:4;
     const DvrVisibility *v=g_sc_have_view?&g_sc_view:NULL;
-    for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy)test_apply(g_sc_record+i);
+    for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy)test_apply(g_sc_record+i,NULL);
     for(int pass=0;pass<(budgeted?4:3)&&attempted<budget&&!deferred;pass++)
         for(unsigned i=0;i<g_sc_count&&attempted<budget;i++){
             ScRecord *s=g_sc_record+i;

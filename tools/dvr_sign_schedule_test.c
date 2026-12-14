@@ -11,7 +11,7 @@ static double test_clock;
 static unsigned test_attempts,test_order[8],test_applies,test_seeds;
 static double test_now(void){return test_clock;}
 static void test_seed(void){test_seeds++;}
-static void test_apply(ScRecord *s){assert(s->copy);test_applies++;}
+static void test_apply(ScRecord *s,DvrScApplyProfile *profile){assert(s->copy);assert(!profile);test_applies++;}
 static int test_create(ScRecord *s){
     unsigned index=(unsigned)(s-g_sc_record);
     assert(test_attempts<8&&index<g_sc_count&&!s->copy&&s->enabled);
