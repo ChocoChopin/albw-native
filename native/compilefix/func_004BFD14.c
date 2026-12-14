@@ -423,8 +423,17 @@ int func_004BFD14(int actor)
             char *volume=RP(GPTR_TO(char,shadow),0x1c);
             int listed=volume&&RF(volume,0xa1,uint8_t)!=0;
             if(native_changed&&native_visible)func_00151148(shadow,1);
-            else if(!native_visible&&!render_visible&&listed)
-                func_00151148(shadow,0);
+            else if(!native_visible&&!render_visible){
+                /* An unchanged native cull flag grants no new unlink.
+                 * The authored setter may already have reclaimed the
+                 * listed volume while the actor was out of range. */
+                if(native_changed)func_00151148(shadow,0);
+                else if(shadow_hold_consume((uint32_t)actor,(const uint8_t *)a,shadow)){
+                    func_00151148(shadow,0);
+                    fprintf(stderr,"DVR_SHADOW_RANGE_RELEASE: f=%ld actor=%08x shadow=%08x room=%d\n",
+                            g_plat_frames,(unsigned)actor,shadow,(int)RF(a,0x54,int16_t));
+                }
+            }
             held=!native_visible&&render_visible&&listed;
             if(native_changed&&held&&!shadow_hold_record((uint32_t)actor,(const uint8_t *)a,shadow)){
                 /* No exact ownership, no skipped native unlink. */

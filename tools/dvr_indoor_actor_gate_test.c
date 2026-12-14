@@ -151,6 +151,10 @@ int main(void){
     full=1;native_visible=1;gate();native_visible=0;gate();
     assert(RF(volume,0xa1,uint8_t)==1);
     func_00151148(GPTR_OF(shadow),1); /* authored idempotent enable */
+    /* Native hidden state is unchanged while room eligibility falls.
+     * The authored setter already reclaimed the listed volume. */
+    room_ok=0;gate();assert(RF(volume,0xa1,uint8_t)==1);
+    assert(!albw_dvr_shadow_hold_count);room_ok=1;
     full=0;gate();assert(RF(volume,0xa1,uint8_t)==1);
     func_00151148(GPTR_OF(shadow),0);
     full=1;native_visible=1;gate();native_visible=0;gate();
@@ -172,6 +176,11 @@ int main(void){
     native_visible=1;gate();full=0;gate();
     assert(RF(volume,0xa1,uint8_t)==1&&!albw_dvr_shadow_hold_count);
     full=1;native_visible=0;gate();room_ok=0;gate();
+    assert(!RF(volume,0xa1,uint8_t)&&!albw_dvr_shadow_hold_count);room_ok=1;
+    /* The native gate still owns its ordinary changed-state disable,
+     * even if an authored setter enabled a volume while out of range. */
+    native_visible=1;gate();func_00151148(GPTR_OF(shadow),1);
+    room_ok=0;native_visible=0;gate();
     assert(!RF(volume,0xa1,uint8_t)&&!albw_dvr_shadow_hold_count);room_ok=1;
     native_visible=1;gate();native_visible=0;gate();
     shadow_legacy=1;gate();
