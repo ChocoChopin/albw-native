@@ -1,6 +1,7 @@
 #include "dvr_scene_executor.h"
 #include "dvr_projection.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,7 +14,25 @@ struct DvrSceneExecutor {
     uint32_t *versions;
     size_t version_capacity;
     uint64_t validated_epoch,validated_sequence;
+    uint32_t rejected[512];
 };
+
+/* Each rejection site is independently rate-limited. Startup and a held
+ * world can legitimately repeat an unavailable capture for many slots;
+ * report the initial failures and exponentially spaced counts, not 90
+ * lines/second. Keep diagnostics on this consumer's own thread. */
+static int reject(DvrSceneExecutor *e,const DvrScenePacketInfo *m,uint32_t node,
+        const char *reason,unsigned line,int64_t a,int64_t b){
+    uint32_t *count=&e->rejected[line%512u];
+    if(*count<UINT32_MAX)++*count;
+    if(*count<=4||!(*count&(*count-1)))
+        fprintf(stderr,"DVR_SCENE_REJECT reason=%s site=%u count=%u epoch=%llu scene=%llu tick=%llu node=%lld a=%lld b=%lld\n",
+            reason,line,*count,(unsigned long long)(m?m->world_epoch:0),
+            (unsigned long long)(m?m->scene_sequence:0),(unsigned long long)(m?m->tick:0),
+            (long long)(node==UINT32_MAX?-1:(int64_t)node),(long long)a,(long long)b);
+    return 0;
+}
+#define REJECT(e,m,node,reason,a,b) reject((e),(m),(node),(reason),__LINE__,(a),(b))
 
 /* The runtime projection maps seated metres to an upright [0,1] clip.
  * The captured stage maps native world to seated metres. The raw PICA
@@ -81,57 +100,69 @@ static int draw_geometry(const DvrScenePacketView *v,const InterpDraw *d){
         d->instance_offset>v->vertex_bytes||d->instance_count>(v->vertex_bytes-d->instance_offset)/(3*sizeof(float))))return 0;
     return 1;
 }
-static int draw_decode(const DvrScenePacket *p,const DvrScenePacketView *v,uint32_t i,
+static int draw_decode(DvrSceneExecutor *e,const DvrScenePacket *p,const DvrScenePacketInfo *m,const DvrScenePacketView *v,uint32_t i,
         InterpDraw *d,DvrSceneState *st,DvrSceneVsf *vs,DvrSceneDrawResources *rs,int check_geometry){
     const DvrSceneNode *n=&v->nodes[i];
-    if(!range(v->arena_bytes,n->rec,sizeof *d))return 0;
+    if(!range(v->arena_bytes,n->rec,sizeof *d))return REJECT(e,m,i,"draw_record_range",n->rec,v->arena_bytes);
     memcpy(d,v->arena+n->rec,sizeof *d);
-    if(!range(v->arena_bytes,d->blk[INTERP_BLK_STATE],sizeof *st)||!range(v->arena_bytes,d->blk[INTERP_BLK_VSF],sizeof *vs)||
-       !dvr_scene_draw_resources(p,i,rs)||!resource_ok(v,rs->program,DVR_SCENE_RESOURCE_PROGRAM))return 0;
+    if(!range(v->arena_bytes,d->blk[INTERP_BLK_STATE],sizeof *st)||!range(v->arena_bytes,d->blk[INTERP_BLK_VSF],sizeof *vs))
+        return REJECT(e,m,i,"draw_state_range",d->blk[INTERP_BLK_STATE],d->blk[INTERP_BLK_VSF]);
+    if(!dvr_scene_draw_resources(p,i,rs))return REJECT(e,m,i,"draw_resources",0,0);
+    if(!resource_ok(v,rs->program,DVR_SCENE_RESOURCE_PROGRAM))return REJECT(e,m,i,"program_resource",rs->program,v->resource_count);
     memcpy(st,v->arena+d->blk[INTERP_BLK_STATE],sizeof *st);memcpy(vs,v->arena+d->blk[INTERP_BLK_VSF],sizeof *vs);
-    if(st->prog_id!=v->resources[rs->program].program.base_id||
-       (rs->flags&~(DVR_SCENE_DRAW_OPTICAL|DVR_SCENE_DRAW_LAYOUT|DVR_SCENE_DRAW_FOG))||
+    /* Logical H3D program identity and resolved extension variant occupy
+       different namespaces. spec_base_id() captures COUNT + variant;
+       cur_program() normalizes an out-of-range variant to zero. */
+    int base=v->resources[rs->program].program.base_id;
+    int variant=st->prog_variant>=0&&st->prog_variant<RENDER_PROG_VARIANTS?st->prog_variant:0;
+    int program_match=st->prog_id>=0&&st->prog_id<RPROG_COUNT&&
+        (base==st->prog_id||(st->prog_id==RPROG_H3D_DEFAULT&&base==RPROG_COUNT+variant));
+    if(!program_match)return REJECT(e,m,i,"program_identity",base,st->prog_id==RPROG_H3D_DEFAULT?RPROG_COUNT+variant:st->prog_id);
+    if((rs->flags&~(DVR_SCENE_DRAW_OPTICAL|DVR_SCENE_DRAW_LAYOUT|DVR_SCENE_DRAW_FOG))||
        ((rs->flags&DVR_SCENE_DRAW_OPTICAL)&&
-        ((rs->optical_eye!=1&&rs->optical_eye!=2)||!(n->eye_mask&rs->optical_eye)))||
-       ((rs->flags&DVR_SCENE_DRAW_FOG)&&!range(v->arena_bytes,rs->fog_offset,128*2*sizeof(float))))return 0;
+        ((rs->optical_eye!=1&&rs->optical_eye!=2)||!(n->eye_mask&rs->optical_eye))))
+        return REJECT(e,m,i,"draw_flags",rs->flags,rs->optical_eye);
+    if((rs->flags&DVR_SCENE_DRAW_FOG)&&!range(v->arena_bytes,rs->fog_offset,128*2*sizeof(float)))
+        return REJECT(e,m,i,"fog_range",rs->fog_offset,v->arena_bytes);
     if((d->surf_c>=0&&(!surface_ok(v,d->surf_c)||(!node_write(n,d->surf_c)&&!node_read(n,d->surf_c))))||
        ((d->rw&(INTERP_RW_D_READ|INTERP_RW_D_WRITE))&&(!surface_ok(v,d->surf_d)||(!node_write(n,d->surf_d)&&!node_read(n,d->surf_d))))||
-       (d->surf_c<0&&!(d->rw&(INTERP_RW_D_READ|INTERP_RW_D_WRITE))))return 0;
+       (d->surf_c<0&&!(d->rw&(INTERP_RW_D_READ|INTERP_RW_D_WRITE))))return REJECT(e,m,i,"draw_attachments",d->surf_c,d->surf_d);
     for(unsigned k=0;k<3;k++){
         const InterpUnit *u=&d->unit[k];
         switch(u->mode){
         case INTERP_UNIT_NONE:break;
-        case INTERP_UNIT_RTT:if(!surface_ok(v,u->surf)||!node_read(n,u->surf)||u->surf==d->surf_c||u->surf==d->surf_d)return 0;break;
+        case INTERP_UNIT_RTT:if(!surface_ok(v,u->surf)||!node_read(n,u->surf)||u->surf==d->surf_c||u->surf==d->surf_d)return REJECT(e,m,i,"draw_rtt",k,u->surf);break;
         case INTERP_UNIT_TEX2D:case INTERP_UNIT_CUBE:
-            if(!resource_ok(v,rs->texture[k],DVR_SCENE_RESOURCE_TEXTURE)||u->eff<1)return 0;
+            if(!resource_ok(v,rs->texture[k],DVR_SCENE_RESOURCE_TEXTURE)||u->eff<1)return REJECT(e,m,i,"draw_texture",k,rs->texture[k]);
             if(u->mode==INTERP_UNIT_CUBE){
-                if(u->pair==INTERP_PAIR_TEX){if(!resource_ok(v,rs->paired_texture[k],DVR_SCENE_RESOURCE_TEXTURE))return 0;}
-                else if(u->pair==INTERP_PAIR_RTT){if(!surface_ok(v,u->pair_surf)||!node_read(n,u->pair_surf)||u->pair_surf==d->surf_c||u->pair_surf==d->surf_d)return 0;}
-                else if(u->pair!=INTERP_PAIR_ZERO)return 0;
+                if(u->pair==INTERP_PAIR_TEX){if(!resource_ok(v,rs->paired_texture[k],DVR_SCENE_RESOURCE_TEXTURE))return REJECT(e,m,i,"draw_pair_texture",k,rs->paired_texture[k]);}
+                else if(u->pair==INTERP_PAIR_RTT){if(!surface_ok(v,u->pair_surf)||!node_read(n,u->pair_surf)||u->pair_surf==d->surf_c||u->pair_surf==d->surf_d)return REJECT(e,m,i,"draw_pair_rtt",k,u->pair_surf);}
+                else if(u->pair!=INTERP_PAIR_ZERO)return REJECT(e,m,i,"draw_pair_mode",k,u->pair);
             }
             break;
-        default:return 0;
+        default:return REJECT(e,m,i,"draw_texture_mode",k,u->mode);
         }
     }
     /* Ignore legacy Program pointer and texture names: the backend only
      * receives typed immutable resource indices. */
     d->prog=0;d->prog_name=0;for(unsigned k=0;k<3;k++)d->unit[k].tex=d->unit[k].pair_tex=0;
-    return !check_geometry||draw_geometry(v,d);
+    return !check_geometry||draw_geometry(v,d)||REJECT(e,m,i,"draw_geometry",d->kind,d->count);
 }
 
 static int validate_graph(DvrSceneExecutor *e,const DvrScenePacket *p,const DvrScenePacketInfo *m,const DvrScenePacketView *v){
     if(!m||!v->arena||!v->nodes||!v->surfaces||!v->node_count||!v->surface_count||
        (v->resource_count&&!v->resources)||v->surface_count>65536||v->node_count>1000000||
        v->node_count!=m->node_count||v->surface_count!=m->surface_count||
-       !surface_ok(v,m->left_output)||!surface_ok(v,m->right_output)||m->left_output==m->right_output)return 0;
+       !surface_ok(v,m->left_output)||!surface_ok(v,m->right_output)||m->left_output==m->right_output)
+        return REJECT(e,m,UINT32_MAX,"graph_header",v->node_count,v->surface_count);
     if(m->flags&DVR_SCENE_BOTTOM_VALID){
         if(m->bottom_output>=0){
-            if(!surface_ok(v,m->bottom_output)||m->bottom_output==m->left_output||m->bottom_output==m->right_output)return 0;
-        }else if(!resource_ok(v,m->bottom_resource,DVR_SCENE_RESOURCE_TEXTURE))return 0;
+            if(!surface_ok(v,m->bottom_output)||m->bottom_output==m->left_output||m->bottom_output==m->right_output)return REJECT(e,m,UINT32_MAX,"graph_bottom_output",m->bottom_output,0);
+        }else if(!resource_ok(v,m->bottom_resource,DVR_SCENE_RESOURCE_TEXTURE))return REJECT(e,m,UINT32_MAX,"graph_bottom_resource",m->bottom_resource,v->resource_count);
     }
-    if(m->panel_enabled&&m->panel_bottom&&!(m->flags&DVR_SCENE_BOTTOM_VALID))return 0;
+    if(m->panel_enabled&&m->panel_bottom&&!(m->flags&DVR_SCENE_BOTTOM_VALID))return REJECT(e,m,UINT32_MAX,"graph_panel_bottom_missing",m->flags,0);
     if(e->version_capacity<v->surface_count){
-        uint32_t *n=realloc(e->versions,(size_t)v->surface_count*sizeof *n);if(!n)return 0;
+        uint32_t *n=realloc(e->versions,(size_t)v->surface_count*sizeof *n);if(!n)return REJECT(e,m,UINT32_MAX,"graph_allocation",v->surface_count,0);
         e->versions=n;e->version_capacity=v->surface_count;
     }
     uint32_t *ver=e->versions;
@@ -139,53 +170,63 @@ static int validate_graph(DvrSceneExecutor *e,const DvrScenePacket *p,const DvrS
         const DvrSceneSurface *s=&v->surfaces[i];ver[i]=UINT32_MAX;
         if(!s->used)continue;
         if(s->d.w<=0||s->d.h<=0||s->d.ph<=0||s->d.scale<=0||(int64_t)s->d.w*s->d.scale>16384||
-           (int64_t)s->d.ph*s->d.scale>16384)return 0;
-        if(s->seed_resource!=DVR_SCENE_NO_RESOURCE){if(!resource_ok(v,s->seed_resource,DVR_SCENE_RESOURCE_SEED))return 0;ver[i]=s->seed_version;}
+           (int64_t)s->d.ph*s->d.scale>16384)return REJECT(e,m,UINT32_MAX,"surface_dimensions",i,s->d.scale);
+        if(s->seed_resource!=DVR_SCENE_NO_RESOURCE){if(!resource_ok(v,s->seed_resource,DVR_SCENE_RESOURCE_SEED))return REJECT(e,m,UINT32_MAX,"surface_seed",i,s->seed_resource);ver[i]=s->seed_version;}
     }
     unsigned optical=0;
     for(uint32_t i=0;i<v->node_count;i++){
         const DvrSceneNode *n=&v->nodes[i];if(!n->keep)continue;
-        if(n->nr>6||!n->nw||n->nw>2||!n->eye_mask||(n->eye_mask&~7u))return 0;
-        for(unsigned k=0;k<n->nr;k++)if(!surface_ok(v,n->r[k].surf)||ver[n->r[k].surf]!=n->r[k].ver)return 0;
+        if(n->nr>6||!n->nw||n->nw>2||!n->eye_mask||(n->eye_mask&~7u))return REJECT(e,m,i,"graph_node_header",n->type,n->eye_mask);
+        for(unsigned k=0;k<n->nr;k++){
+            int32_t s=n->r[k].surf;
+            if(!surface_ok(v,s))return REJECT(e,m,i,"graph_read_surface",s,k);
+            if(ver[s]!=n->r[k].ver)return REJECT(e,m,i,"graph_read_version",n->r[k].ver,ver[s]);
+        }
         for(unsigned k=0;k<n->nw;k++){
             int32_t s=n->w[k].surf;uint32_t w=n->w[k].ver;
-            if(!surface_ok(v,s)||!w||w==UINT32_MAX||(ver[s]!=UINT32_MAX&&w<=ver[s])||
-               (n->w[k].load&&(ver[s]==UINT32_MAX||ver[s]!=w-1)))return 0;
+            if(!surface_ok(v,s))return REJECT(e,m,i,"graph_write_surface",s,k);
+            if(!w||w==UINT32_MAX||(ver[s]!=UINT32_MAX&&w<=ver[s])||
+               (n->w[k].load&&(ver[s]==UINT32_MAX||ver[s]!=w-1)))return REJECT(e,m,i,"graph_write_version",w,ver[s]);
         }
         switch(n->type){
         case DVR_SCENE_REC_DRAW:{InterpDraw d;DvrSceneState st;DvrSceneVsf vs;DvrSceneDrawResources rs;
-            if(!draw_decode(p,v,i,&d,&st,&vs,&rs,1))return 0;
+            if(!draw_decode(e,p,m,v,i,&d,&st,&vs,&rs,1))return 0;
             if(rs.flags&DVR_SCENE_DRAW_OPTICAL)optical|=rs.optical_eye;
             break;}
-        case DVR_SCENE_REC_FILL:{InterpFill f;if(!range(v->arena_bytes,n->rec,sizeof f))return 0;memcpy(&f,v->arena+n->rec,sizeof f);if(n->nw!=1||!node_write(n,f.surf))return 0;break;}
-        case DVR_SCENE_REC_CLEAR:{InterpClear c;if(!range(v->arena_bytes,n->rec,sizeof c))return 0;memcpy(&c,v->arena+n->rec,sizeof c);if(n->nw!=1||!node_write(n,c.surf))return 0;break;}
-        case DVR_SCENE_REC_BLIT:{InterpBlit b;if(!range(v->arena_bytes,n->rec,sizeof b))return 0;memcpy(&b,v->arena+n->rec,sizeof b);if(n->nw!=1||!node_write(n,b.dst)||!node_read(n,b.src)||b.src==b.dst)return 0;break;}
-        default:return 0;
+        case DVR_SCENE_REC_FILL:{InterpFill f;if(!range(v->arena_bytes,n->rec,sizeof f))return REJECT(e,m,i,"fill_range",n->rec,v->arena_bytes);memcpy(&f,v->arena+n->rec,sizeof f);if(n->nw!=1||!node_write(n,f.surf))return REJECT(e,m,i,"fill_attachment",f.surf,n->nw);break;}
+        case DVR_SCENE_REC_CLEAR:{InterpClear c;if(!range(v->arena_bytes,n->rec,sizeof c))return REJECT(e,m,i,"clear_range",n->rec,v->arena_bytes);memcpy(&c,v->arena+n->rec,sizeof c);if(n->nw!=1||!node_write(n,c.surf))return REJECT(e,m,i,"clear_attachment",c.surf,n->nw);break;}
+        case DVR_SCENE_REC_BLIT:{InterpBlit b;if(!range(v->arena_bytes,n->rec,sizeof b))return REJECT(e,m,i,"blit_range",n->rec,v->arena_bytes);memcpy(&b,v->arena+n->rec,sizeof b);if(n->nw!=1||!node_write(n,b.dst)||!node_read(n,b.src)||b.src==b.dst)return REJECT(e,m,i,"blit_attachments",b.src,b.dst);break;}
+        default:return REJECT(e,m,i,"graph_node_type",n->type,0);
         }
         for(unsigned k=0;k<n->nw;k++)ver[n->w[k].surf]=n->w[k].ver;
     }
     int32_t outputs[3]={m->left_output,m->right_output,m->bottom_output};
     unsigned count=(m->flags&DVR_SCENE_BOTTOM_VALID)&&m->bottom_output>=0?3:2;
     for(unsigned i=0;i<count;i++){
-        int32_t s=outputs[i];if(v->surfaces[s].d.depth||ver[s]==UINT32_MAX||ver[s]!=v->surfaces[s].final_version)return 0;
+        int32_t s=outputs[i];if(v->surfaces[s].d.depth||ver[s]==UINT32_MAX||ver[s]!=v->surfaces[s].final_version)return REJECT(e,m,UINT32_MAX,"graph_final_version",s,ver[s]);
     }
-    return optical==3; /* actual geometry in both eyes; no raster-only success */
+    return optical==3||REJECT(e,m,UINT32_MAX,"graph_optical_eyes",optical,3); /* actual geometry in both eyes */
 }
 
-static int sample_valid(const DvrSceneLease *l,const DvrSceneSample *s,uint64_t hz){
+static int sample_valid(DvrSceneExecutor *e,const DvrSceneLease *l,const DvrSceneSample *s,uint64_t hz){
     if(!l->current||!s->current||(s->current!=l->current&&s->current!=l->previous)||
        (s->previous&&s->previous!=l->previous&&s->previous!=l->current)||
-       !s->epoch||!s->sample_qpc||!s->current_tick||!isfinite(s->alpha)||s->alpha<0||s->alpha>1)return 0;
+       !s->epoch||!s->sample_qpc||!s->current_tick||!isfinite(s->alpha)||s->alpha<0||s->alpha>1)
+        return REJECT(e,NULL,UINT32_MAX,"sample_lease",s->mode,s->current_tick);
     const DvrScenePacketInfo *m=dvr_scene_packet_info(s->current);
     if(!m||m->world_epoch!=s->epoch||m->tick!=s->current_tick||m->qpc_hz!=hz||
-       (m->flags&(DVR_SCENE_COMPLETE|DVR_SCENE_ELIGIBLE|DVR_SCENE_CAMERA_VALID))!=(DVR_SCENE_COMPLETE|DVR_SCENE_ELIGIBLE|DVR_SCENE_CAMERA_VALID)||
-       !dvr_scene_packet_admissible(s->current)||!dvr_scene_packet_ready(s->current))return 0;
+       (m->flags&(DVR_SCENE_COMPLETE|DVR_SCENE_ELIGIBLE|DVR_SCENE_CAMERA_VALID))!=(DVR_SCENE_COMPLETE|DVR_SCENE_ELIGIBLE|DVR_SCENE_CAMERA_VALID))
+        return REJECT(e,m,UINT32_MAX,"sample_metadata",m?m->flags:0,m?m->rejection:0);
+    if(!dvr_scene_packet_admissible(s->current))return REJECT(e,m,UINT32_MAX,"sample_epoch",m->cfg_gen,m->inval_gen);
+    if(!dvr_scene_packet_ready(s->current))return REJECT(e,m,UINT32_MAX,"sample_producer_fence",0,0);
     if(s->mode==DVR_SCENE_INTERPOLATED){
         const DvrScenePacketInfo *a=s->previous?dvr_scene_packet_info(s->previous):NULL;
         if(!a||a->world_epoch!=s->epoch||a->tick!=s->previous_tick||s->current_tick-s->previous_tick!=1||
-           s->alpha<=0||s->alpha>=1||!dvr_scene_packet_admissible(s->previous)||!dvr_scene_packet_ready(s->previous))return 0;
+           s->alpha<=0||s->alpha>=1)return REJECT(e,m,UINT32_MAX,"sample_bracket",s->previous_tick,s->current_tick);
+        if(!dvr_scene_packet_admissible(s->previous))return REJECT(e,a,UINT32_MAX,"sample_previous_epoch",a->cfg_gen,a->inval_gen);
+        if(!dvr_scene_packet_ready(s->previous))return REJECT(e,a,UINT32_MAX,"sample_previous_fence",0,0);
     }else if((s->mode!=DVR_SCENE_ENDPOINT&&s->mode!=DVR_SCENE_HELD_WORLD)||
-             s->previous_tick!=s->current_tick||s->alpha!=1.f)return 0;
+             s->previous_tick!=s->current_tick||s->alpha!=1.f)return REJECT(e,m,UINT32_MAX,"sample_endpoint",s->mode,s->previous_tick);
     return 1;
 }
 
@@ -196,39 +237,49 @@ DvrSceneExecutor *dvr_scene_executor_create(const DvrSceneRenderOps *o,void *b){
 
 int dvr_scene_executor_render(DvrSceneExecutor *e,const DvrSceneRenderRequest *q,DvrSceneRenderResult *out){
     if(out)memset(out,0,sizeof *out);
-    if(!e||!q||!out||e->busy||!q->target_world_qpc||!q->qpc_hz||!q->texture[0]||!q->texture[1]||q->texture[0]==q->texture[1])return 0;
+    if(!e||!q||!out)return 0;
+    if(e->busy||!q->target_world_qpc||!q->qpc_hz||!q->texture[0]||!q->texture[1]||q->texture[0]==q->texture[1])
+        return REJECT(e,NULL,UINT32_MAX,"request_invalid",e->busy,q->qpc_hz);
     DvrSceneSample sample={0};int fresh=0;
     if(dvr_scene_try_acquire(&e->pending)){
-        if(dvr_scene_sample(&e->pending,q->target_world_qpc,&sample)&&sample_valid(&e->pending,&sample,q->qpc_hz)&&
+        if(dvr_scene_sample(&e->pending,q->target_world_qpc,&sample)&&sample_valid(e,&e->pending,&sample,q->qpc_hz)&&
            (!e->held.current||sample.epoch>e->held_sample.epoch||(sample.epoch==e->held_sample.epoch&&sample.sample_qpc>e->held_sample.sample_qpc)))fresh=1;
         if(!fresh)dvr_scene_release(&e->pending);
     }
     const DvrScenePacketInfo *m=NULL;DvrScenePacketView v={0};float clip[2][16];
     for(;;){
-        if(!fresh){if(!sample_valid(&e->held,&e->held_sample,q->qpc_hz))return 0;sample=e->held_sample;}
+        if(!fresh){if(!sample_valid(e,&e->held,&e->held_sample,q->qpc_hz))return 0;sample=e->held_sample;}
         m=dvr_scene_packet_info(sample.current);
         int valid=m&&dvr_scene_packet_view(sample.current,&v);
+        if(!valid)REJECT(e,m,UINT32_MAX,"packet_view",0,0);
         if(valid&&(e->validated_epoch!=m->world_epoch||e->validated_sequence!=m->scene_sequence)){
             valid=validate_graph(e,sample.current,m,&v);
             if(valid){e->validated_epoch=m->world_epoch;e->validated_sequence=m->scene_sequence;}
         }
-        if(valid&&dvr_scene_optical_clip(&m->camera,q,0,clip[0])&&dvr_scene_optical_clip(&m->camera,q,1,clip[1]))break;
+        if(valid){
+            if(dvr_scene_optical_clip(&m->camera,q,0,clip[0])&&dvr_scene_optical_clip(&m->camera,q,1,clip[1]))break;
+            REJECT(e,m,UINT32_MAX,"optical_clip",m->camera.valid,0);
+        }
         if(!fresh)return 0;
         dvr_scene_release(&e->pending);fresh=0;
     }
     e->busy=1;e->pending_new=fresh;e->pending_sample=sample;e->pending_success=0;
     const DvrSceneRenderOps *o=&e->ops;void *b=e->backend;
     int ok=o->begin(b,m,&v);uint32_t flags=0,draws=0,optical=0;
+    if(!ok)REJECT(e,m,UINT32_MAX,"backend_begin",0,0);
     for(uint32_t i=0;i<v.surface_count&&ok;i++)if(v.surfaces[i].used){
         const DvrSceneSurface *s=&v.surfaces[i];ok=o->surface(b,i,s,s->seed_resource==DVR_SCENE_NO_RESOURCE?NULL:&v.resources[s->seed_resource]);
+        if(!ok)REJECT(e,m,UINT32_MAX,"backend_surface",i,s->seed_resource);
     }
     for(uint32_t i=0;i<v.node_count&&ok;i++){
         const DvrSceneNode *n=&v.nodes[i];if(!n->keep)continue;
         switch(n->type){
         case DVR_SCENE_REC_DRAW:{InterpDraw d;DvrSceneState st;DvrSceneVsf vs;DvrSceneDrawResources rs;
             float affine[12];uint32_t af=0;
-            ok=draw_decode(sample.current,&v,i,&d,&st,&vs,&rs,0)&&dvr_scene_sample_draw(&sample,i,affine,&af)&&
-                !(af&DVR_SCENE_DRAW_UNSUPPORTED)&&((af&DVR_SCENE_DRAW_AFFINE)==0||dvr_finite_floats(affine,12));
+            ok=draw_decode(e,sample.current,m,&v,i,&d,&st,&vs,&rs,0);
+            if(ok&&(!dvr_scene_sample_draw(&sample,i,affine,&af)||(af&DVR_SCENE_DRAW_UNSUPPORTED)||
+                ((af&DVR_SCENE_DRAW_AFFINE)&&!dvr_finite_floats(affine,12))))
+                ok=REJECT(e,m,i,"sample_draw",af,sample.mode);
             if(ok){const float *target=(rs.flags&DVR_SCENE_DRAW_OPTICAL)?clip[rs.optical_eye==2]:NULL;
                 unsigned eye=rs.optical_eye?rs.optical_eye:n->eye_mask;
                 ok=o->draw(b,&d,&st,&vs,&rs,eye,(af&DVR_SCENE_DRAW_AFFINE)?affine:NULL,target);draws++;optical+=target!=NULL;}
@@ -238,10 +289,13 @@ int dvr_scene_executor_render(DvrSceneExecutor *e,const DvrSceneRenderRequest *q
         case DVR_SCENE_REC_CLEAR:{InterpClear x;memcpy(&x,v.arena+n->rec,sizeof x);ok=o->clear(b,&x);break;}
         default:ok=0;break;
         }
+        if(!ok)REJECT(e,m,i,"backend_node",n->type,n->eye_mask);
     }
-    if(ok)ok=o->output(b,m,q,&flags)&&(flags&DVR_SCENE_RENDER_PAIR);
-    if(!o->end(b,ok))ok=0;
-    if(ok)ok=dvr_scene_packet_admissible(sample.current)&&(!sample.previous||dvr_scene_packet_admissible(sample.previous));
+    if(ok&&(!o->output(b,m,q,&flags)||!(flags&DVR_SCENE_RENDER_PAIR)))
+        ok=REJECT(e,m,UINT32_MAX,"backend_output",flags,0);
+    if(!o->end(b,ok))ok=REJECT(e,m,UINT32_MAX,"backend_end",draws,optical);
+    if(ok&&(!dvr_scene_packet_admissible(sample.current)||(sample.previous&&!dvr_scene_packet_admissible(sample.previous))))
+        ok=REJECT(e,m,UINT32_MAX,"render_epoch_cut",0,0);
     if(!ok)return 0;
     e->pending_success=1;
     *out=(DvrSceneRenderResult){sample.epoch,m->scene_sequence,sample.sample_qpc,sample.previous_tick,sample.current_tick,
@@ -255,6 +309,8 @@ int dvr_scene_executor_pending_admissible(const DvrSceneExecutor *e){
 }
 void dvr_scene_executor_retire(DvrSceneExecutor *e,int gpu_success){
     if(!e||!e->busy)return;
+    if(e->pending_success&&(!gpu_success||!dvr_scene_executor_pending_admissible(e)))
+        REJECT(e,dvr_scene_packet_info(e->pending_sample.current),UINT32_MAX,"retire_rejected",gpu_success,0);
     if(e->pending_new){
         if(gpu_success&&dvr_scene_executor_pending_admissible(e)){
             if(e->held.current)dvr_scene_release(&e->held);

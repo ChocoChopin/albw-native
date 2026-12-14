@@ -13,3 +13,4 @@ ${CC:-cc} -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-
     -I"$out" tools/dvr_scene_executor_egl_test.c native/render/dvr_scene_executor.c native/render/dvr_scene_gl.c \
     native/render/fraglight.c -Wl,--gc-sections -lEGL -lm -pthread -o "$out/test"
 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=1 EGL_PLATFORM=surfaceless "$out/test"
+DVR_TEST_H3D_VARIANT=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=1 EGL_PLATFORM=surfaceless "$out/test"

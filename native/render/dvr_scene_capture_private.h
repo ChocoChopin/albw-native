@@ -12,6 +12,7 @@ uint32_t dvr_scene_resource_find(uint32_t type,uint32_t source,uint32_t variant)
 uint32_t dvr_scene_resource_store(uint32_t type,uint32_t source,uint32_t variant,
                                   DvrSceneResource *res,size_t bytes);
 int dvr_scene_resource_budget(size_t bytes);
+int dvr_scene_seed_budget(size_t width,size_t height);
 void dvr_scene_resource_texture_changed(uint32_t source);
 int render_scene_capture_resources(const InterpDraw *draw,DvrSceneDrawResources *out);
 int render_scene_seed_desc(uintptr_t seed,DvrSceneTextureDesc *out);

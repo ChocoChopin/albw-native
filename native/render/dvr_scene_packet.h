@@ -142,6 +142,8 @@ int dvr_scene_sample_draw(const DvrSceneSample *sample,uint32_t current_node_ind
 int dvr_scene_producer_enabled(void);
 int dvr_scene_capture_begin(uint32_t submission_id,long platform_frame,int32_t area);
 int dvr_scene_capture_seal(uintptr_t left,uintptr_t right,uintptr_t bottom,const DvrScenePacketInfo *info);
+/* Canonical producer thread only, immediately following a successful seal. */
+uint64_t dvr_scene_last_published_sequence(void);
 void dvr_scene_capture_discontinuity(void);
 int dvr_scene_capturing(void);
 int dvr_scene_temporal_recording(void);

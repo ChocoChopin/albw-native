@@ -69,6 +69,7 @@ static uint32_t put(DvrScenePacket *p,const void *data,size_t n){
     size_t at=(p->used+7)&~(size_t)7;CHECK(at&&at+n<=sizeof p->arena);
     memcpy(p->arena+at,data,n);p->used=at+n;return (uint32_t)at;
 }
+static int variant_fixture;
 static void publish(unsigned tick,GLuint shared,int bad){
     int slot=dvr_capture_reserve(&slots);CHECK(slot>=0);DvrScenePacket *p=&packet[slot];memset(p,0,sizeof *p);p->used=8;
     p->m=(DvrScenePacketInfo){.world_epoch=epoch,.scene_sequence=tick,.tick=tick,.tick_input_qpc=tick*100-10,
@@ -82,11 +83,11 @@ static void publish(unsigned tick,GLuint shared,int bad){
           .seed_resource=DVR_SCENE_NO_RESOURCE,.final_version=i<2?2:1,.used=1,.eye_mask=(uint8_t)(1u<<(i&1))};
     }
     p->resources[0]=(DvrSceneResource){.type=DVR_SCENE_RESOURCE_PROGRAM,.producer_id=1,.lifetime=1,.version=1,
-        .program={vs,fs,sizeof vs-1,sizeof fs-1,RPROG_H3D_DEFAULT,0}};
+        .program={vs,fs,sizeof vs-1,sizeof fs-1,variant_fixture?RPROG_COUNT+7:RPROG_H3D_DEFAULT,0}};
     p->resources[1]=(DvrSceneResource){.type=DVR_SCENE_RESOURCE_TEXTURE,.producer_id=2,.lifetime=1,.version=1,
         .texture={.target=GL_TEXTURE_2D,.internal_format=GL_RGBA8,.width=1,.height=1,.levels=1,.gl_name=shared}};
     const float vertices[9]={-.3f,-.3f,.5f,.05f,-.3f,.5f,-.3f,.05f,.5f};memcpy(p->vertices,vertices,sizeof vertices);
-    DvrSceneState st={.vp={0,0,RW,RH},.tex_enable=1,.prog_id=RPROG_H3D_DEFAULT,.frag={.color_mask=15,.depth_far=1}};
+    DvrSceneState st={.vp={0,0,RW,RH},.tex_enable=1,.prog_id=RPROG_H3D_DEFAULT,.prog_variant=variant_fixture?7:0,.frag={.color_mask=15,.depth_far=1}};
     DvrSceneVsf v={0};v.vsf[25*4]=v.vsf[26*4+1]=v.vsf[27*4+2]=1;v.vsf[25*4+3]=tick==1?.2f:.4f;
     v.vsf[86*4]=v.vsf[87*4+1]=v.vsf[88*4+2]=v.vsf[89*4+3]=1;
     v.vsf[90*4]=v.vsf[91*4+1]=v.vsf[92*4+2]=1;
@@ -104,7 +105,8 @@ static void publish(unsigned tick,GLuint shared,int bad){
         InterpBlit b={.src=(int32_t)i,.dst=(int32_t)i+2,.kind=INTERP_BLIT_TRANSFER,.full_dst=1,.s={0,0,RW,RH},.d={0,0,RW,RH}};
         p->nodes[k+2]=(DvrSceneNode){.type=DVR_SCENE_REC_BLIT,.nw=1,.nr=1,.keep=1,.eye_mask=eye,.rec=put(p,&b,sizeof b),.w={{i+2,1,0}},.r={{i,2}}};
     }
-    if(bad)p->nodes[2].r[0].ver=77;
+    if(bad==1)p->nodes[2].r[0].ver=77;
+    if(bad==2)p->resources[0].program.base_id=RPROG_COUNT+8;
     p->v=(DvrScenePacketView){p->arena,(const uint8_t *)p->vertices,NULL,p->used,sizeof p->vertices,0,p->nodes,p->surfaces,p->resources,NODES,SURF,2};
     CHECK(dvr_capture_publish(&slots,slot,tick==2));
 }
@@ -196,6 +198,7 @@ static void *worker(void *arg){
     return NULL;
 }
 int main(void){
+    variant_fixture=getenv("DVR_TEST_H3D_VARIANT")!=NULL;
     EGLDisplay d=eglGetDisplay(EGL_DEFAULT_DISPLAY);EGLint ma,mi;CHECK(d!=EGL_NO_DISPLAY&&eglInitialize(d,&ma,&mi)&&eglBindAPI(EGL_OPENGL_API));
     EGLConfig cfg;EGLint n=0,attrs[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_NONE};
     CHECK(eglChooseConfig(d,attrs,&cfg,1,&n)&&n);
@@ -220,11 +223,11 @@ int main(void){
     T(GetIntegerv)(0x8069,&current);CHECK((GLuint)current==shared);
     gl.get_tex_param(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,&wrap_s);CHECK(wrap_s==GL_CLAMP_TO_EDGE);
     float actual[4];gl.get_uniform(canonical,u,actual);CHECK(!memcmp(actual,value,sizeof value));
-    publish(3,shared,1);__atomic_store_n(&allow_acquire,1,__ATOMIC_RELEASE);__atomic_store_n(&proceed,1,__ATOMIC_RELEASE);
+    publish(3,shared,variant_fixture?2:1);__atomic_store_n(&allow_acquire,1,__ATOMIC_RELEASE);__atomic_store_n(&proceed,1,__ATOMIC_RELEASE);
     CHECK(!pthread_join(t,NULL));CHECK(slots.leases==0);for(unsigned i=0;i<DVR_CAPTURE_SLOT_COUNT;i++)CHECK(slots.slots[i].readers==0);
     CHECK(read_count==8);T(DeleteTextures)(1,&shared);gl.delete_program(canonical);
     CHECK(!T(GetError)());eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
     eglDestroyContext(d,y);eglDestroyContext(d,x);eglDestroySurface(d,b);eglDestroySurface(d,a);eglTerminate(d);
-    printf("DVR scene executor: software GL, 8 eye rasters, fresh optical movement over held fractional world, canonical GL isolation, malformed closure/cut rejection, lease retirement PASS\n");
+    printf("DVR scene executor (%s): software GL, 8 eye rasters, fresh optical movement over held fractional world, canonical GL isolation, malformed closure/cut rejection, lease retirement PASS\n",variant_fixture?"H3D variant and wrong-variant rejection":"base program and graph rejection");
     return 0;
 }

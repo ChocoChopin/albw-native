@@ -6920,6 +6920,9 @@ static int rcap_touch(Surface *s, int display, int how) {
     if (s && (!s->fbo || !s->tex)) interp_cap_fail(INTERP_FB_MISSING_RESOURCE);
     int id = rcap_surf(s, display);
     if (id >= 0 && interp_cap_first_touch(id, how)) {
+        if(!dvr_scene_seed_budget((size_t)s->w*R.scale,(size_t)sph(s)*R.scale)){
+            interp_cap_seed(id,0);interp_cap_fail(INTERP_FB_MISSING_RESOURCE);return id;
+        }
         RGLPhys ph;
         RShadowSave sv;
         RStats st = R.st;

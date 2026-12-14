@@ -162,6 +162,14 @@ static void perf_env_notice(const char *name, const char *v, const char *want) {
 static FILE *dvr_trace;
 static size_t dvr_trace_bytes;
 static char dvr_trace_buf[64 * 1024];
+/* Main-thread only: gfx's shown-buffer snapshot, never the XR worker's
+ * mutable current camera. A receipt is committed only for a real swap. */
+static struct {
+    unsigned long long top, bottom, scene;
+    unsigned mode, epoch, serial;
+    int pending;
+} dvr_desktop;
+static uint64_t dvr_desktop_frequency;
 static struct {
     GLuint q[2];
     long frame;
@@ -184,6 +192,8 @@ static void dvr_trace_open(void) {
         "# P prior_present_frame publish_time epoch serial predicted_display_time scene flags cameras finish_ok\n"
         "# S tick area tick_input_qpc tick_complete_qpc qpc_hz\n"
         "# T epoch serial prev_tick curr_tick alpha_q16 mode area pose_epoch pose_serial pose_time_ns\n"
+        "# D frame time_ns top_serial bottom_serial mode pose_epoch pose_serial scene_sequence\n"
+        "# V frame swap_counter counter_hz\n"
         "# G frame gpu_timestamp_span_ns (includes idle gaps, not GPU busy time)\n"
         "# M frame missing_gpu_reason (1=pool_busy, 2=unavailable/no_start)\n";
     dvr_trace = fopen(DVR_TRACE_PATH, "wb");
@@ -219,6 +229,7 @@ static void dvr_trace_init(void) {
     if (!e || strcmp(e, "1")) return;
     dvr_trace_open();
     if (!dvr_trace) return;
+    dvr_desktop_frequency = SDL_GetPerformanceFrequency();
     g_perf.on = 1;
     if (g_gl_es) { perf_note("DVR_TRACE: GL timestamp queries unavailable on GLES"); return; }
     void (GLPCS *gen)(GLsizei, GLuint *) = (void *)SDL_GL_GetProcAddress("glGenQueries");
@@ -290,6 +301,27 @@ void albw_perf_dvr_sample(unsigned epoch,unsigned serial,unsigned prev_tick,unsi
     if(!dvr_trace||!PERF_MAIN())return;
     dvr_trace_write("T\t%u\t%u\t%u\t%u\t%u\t%c\t%d\t%u\t%u\t%llu\n",
         epoch,serial,prev_tick,curr_tick,alpha_q16,mode,area,epoch,serial,((unsigned long long)hi<<32)|lo);
+}
+void albw_perf_dvr_desktop(unsigned long long top_serial,unsigned long long bottom_serial,
+                           unsigned mode,unsigned pose_epoch,unsigned pose_serial,
+                           unsigned long long scene_sequence) {
+    if (!dvr_trace || !PERF_MAIN()) return;
+    dvr_desktop.top=top_serial; dvr_desktop.bottom=bottom_serial;
+    dvr_desktop.scene=scene_sequence; dvr_desktop.mode=mode;
+    dvr_desktop.epoch=pose_epoch; dvr_desktop.serial=pose_serial;
+    dvr_desktop.pending=1;
+}
+static void dvr_trace_desktop(const PsFrame *f,uint64_t swap_counter) {
+    if (!dvr_trace) return;
+    if (swap_counter && dvr_desktop_frequency)
+        dvr_trace_write("V\t%ld\t%llu\t%llu\n", f->frame,
+            (unsigned long long)swap_counter,(unsigned long long)dvr_desktop_frequency);
+    if (dvr_desktop.pending) {
+        dvr_trace_write("D\t%ld\t%llu\t%llu\t%llu\t%u\t%u\t%u\t%llu\n",
+            f->frame,(unsigned long long)f->t_pres,dvr_desktop.top,dvr_desktop.bottom,
+            dvr_desktop.mode,dvr_desktop.epoch,dvr_desktop.serial,dvr_desktop.scene);
+        dvr_desktop.pending=0;
+    }
 }
 static void dvr_trace_frame(const PsFrame *f) {
     if (!dvr_trace) return;
@@ -369,6 +401,9 @@ static void perf_present_begin(void) {
  * n+1's wait part, ahead of the pacer's sleep */
 static void perf_present_end(uint64_t t) {
     if (!g_perf.on) return;
+    /* SDL uses QPC on Windows. Record the actual counter/frequency so the
+       verifier can reject missing or inconsistent shared-clock evidence. */
+    uint64_t swap_counter=dvr_trace?SDL_GetPerformanceCounter():0;
     PsIn in;
     memset(&in, 0, sizeof in);
     in.frame = g_plat_frames;
@@ -381,6 +416,7 @@ static void perf_present_end(uint64_t t) {
     ps_frame_present(&g_pf, g_perf.t_pres, &in, &fr);
     ps_frame_swapped(&g_pf, t);
     dvr_trace_frame(&fr);
+    dvr_trace_desktop(&fr,swap_counter);
     char line[PS_LINE_MAX];
     if (fr.flags & PF_A) {   /* every area change, whatever the frame time: a suite windows the frames after it */
         ps_format_area_marker(PERF_FMT(line), &fr);
