@@ -3709,6 +3709,7 @@ static __attribute__((noinline)) void frame_pace(uint64_t now, uint64_t swap_ret
 #include "perf.c"      /* perf metrics: the summary line, ALBW_FRAME_MS, the total line */
 #ifndef ALBW_ANDROID
 #include "dvr_desktop_composite.c" /* independent LCD composition; no native call sites */
+#include "dvr_desktop_endpoint.c" /* consumer-owned exact endpoint bridge; no native call sites */
 #endif
 #ifdef ALBW_ANDROID
 #include "vpad.c"   /* on-screen controls */

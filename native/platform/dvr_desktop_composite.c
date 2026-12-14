@@ -7,6 +7,8 @@
 /* The native loader's globals are deliberately not used by this presenter. */
 #define COMPOSITE_GL(X) \
  X(void, BindFramebuffer, (GLenum,GLuint)) \
+ X(GLboolean, IsFramebuffer, (GLuint)) \
+ X(GLenum, CheckFramebufferStatus, (GLenum)) \
  X(void, Viewport, (GLint,GLint,GLsizei,GLsizei)) \
  X(void, Disable, (GLenum)) \
  X(void, ColorMask, (GLboolean,GLboolean,GLboolean,GLboolean)) \
@@ -119,7 +121,11 @@ int dvr_desktop_composite_draw(DvrDesktopComposite *c, unsigned fbo,
             !isfinite(r->w) || !isfinite(r->h) || r->w <= 0 || r->h <= 0) return 0;
     }
     /* Context-owned state only. Avoid inherited state from other render passes. */
+    /* Reject before Clear/Draw: an invalid name can leave the previously
+     * bound framebuffer current. Never clear that fallback by accident. */
+    if (c->GetError() || (fbo && !c->IsFramebuffer(fbo))) return 0;
     c->BindFramebuffer(GL_FRAMEBUFFER,fbo);
+    if (c->GetError() || c->CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) return 0;
     c->Viewport(0,0,l->ww,l->wh);
     c->Disable(GL_DEPTH_TEST);
     c->Disable(GL_BLEND);
