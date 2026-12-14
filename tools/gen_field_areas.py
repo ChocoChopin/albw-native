@@ -142,6 +142,15 @@ def main():
         for c, s, x, z, hx, hz, mdl, nme in rows:
             f.write('    {%d, %d, %.1ff, %.1ff, %d, %d, "%s", "%s"},\n' % (c, s, x, z, hx, hz, mdl, nme))
         f.write("};\n")
+        f.write("\n/* Immutable model-code lookup; entries are original row index + 1. */\n"
+                "static const unsigned short field_area_by_code[2][256] = {\n")
+        for course in (0, 1):
+            f.write("    [%d] = {\n" % course)
+            for i, (c, s, x, z, hx, hz, mdl, nme) in enumerate(rows):
+                if c == course:
+                    f.write("        [0x%s] = %d,\n" % (mdl[-2:], i + 1))
+            f.write("    },\n")
+        f.write("};\n")
     print("%s: %d areas" % (os.path.relpath(out, ROOT), len(rows)))
 
 
