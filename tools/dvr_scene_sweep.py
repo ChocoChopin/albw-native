@@ -544,7 +544,11 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                     except OSError:pass # the sampler atomically replaces its file
                     time.sleep(.35)
                 rc=proc.returncode
-            else:rc=proc.wait(timeout=140 if CROSSING_CASE and CROSSING_CASES[CROSSING_CASE].get("profile") else 82 if benchmark_repeat else 75)
+            # Consecutive binocular readback and diagnostic tracing add
+            # real work. The observed Sanctuary visual run reached all
+            # native edges but hit 75s at f4759 before its final capture.
+            # Keep this one bounded worker under the outer 180s limit.
+            else:rc=proc.wait(timeout=140 if CROSSING_VISUAL or (CROSSING_CASE and CROSSING_CASES[CROSSING_CASE].get("profile")) else 82 if benchmark_repeat else 75)
         except subprocess.TimeoutExpired:
             subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=out,stderr=subprocess.STDOUT,check=False)
             rc=124

@@ -4,8 +4,23 @@
 #include "roomvis_sphere.h"
 #include <stdio.h>
 
+extern int albw_dvr_scenery_detached_build(void);
+
 uint32_t func_0023328C(int manager,uint32_t model)
 {
+    /* 004CE0BC is the sole caller. The detached scenery factory already
+     * omits TaskRender registration (001300D4), and its draw producer
+     * selects instances using sc_candidate, never native sphere submit.
+     * Keep the exact original bound copy normally made on admission
+     * success: sc_intersects consumes model+140..14f. Return the native
+     * no-slot result so the caller leaves +13c=-1 and sphere bit clear.
+     * No manager access, reservation, or retirement for this instance. */
+    if(albw_dvr_scenery_detached_build()) {
+        char *m=GPTR_TO(char,model),*r=RP(m,0x50);
+        memcpy(m+0x140,r+0xd0,16);
+        fprintf(stderr,"DVR_ROOMVIS_SPHERE_DETACHED: model=%08x resource=%08x\n",model,GPTR_OF(r));
+        return UINT32_MAX;
+    }
     char *mgr=GPTR_TO(char,manager),*buf[2]={rv_buffer(mgr,0),rv_buffer(mgr,1)};
     void *cs=mgr+RV_MANAGER_CS;
     uint32_t result=UINT32_MAX;
