@@ -89,7 +89,14 @@ static int draw_decode(const DvrScenePacket *p,const DvrScenePacketView *v,uint3
     if(!range(v->arena_bytes,d->blk[INTERP_BLK_STATE],sizeof *st)||!range(v->arena_bytes,d->blk[INTERP_BLK_VSF],sizeof *vs)||
        !dvr_scene_draw_resources(p,i,rs)||!resource_ok(v,rs->program,DVR_SCENE_RESOURCE_PROGRAM))return 0;
     memcpy(st,v->arena+d->blk[INTERP_BLK_STATE],sizeof *st);memcpy(vs,v->arena+d->blk[INTERP_BLK_VSF],sizeof *vs);
-    if(st->prog_id!=v->resources[rs->program].program.base_id||
+    /* Logical H3D program identity and resolved extension variant occupy
+       different namespaces. spec_base_id() captures COUNT + variant;
+       cur_program() normalizes an out-of-range variant to zero. */
+    int base=v->resources[rs->program].program.base_id;
+    int variant=st->prog_variant>=0&&st->prog_variant<RENDER_PROG_VARIANTS?st->prog_variant:0;
+    int program_match=st->prog_id>=0&&st->prog_id<RPROG_COUNT&&
+        (base==st->prog_id||(st->prog_id==RPROG_H3D_DEFAULT&&base==RPROG_COUNT+variant));
+    if(!program_match||
        (rs->flags&~(DVR_SCENE_DRAW_OPTICAL|DVR_SCENE_DRAW_LAYOUT|DVR_SCENE_DRAW_FOG))||
        ((rs->flags&DVR_SCENE_DRAW_OPTICAL)&&
         ((rs->optical_eye!=1&&rs->optical_eye!=2)||!(n->eye_mask&rs->optical_eye)))||
