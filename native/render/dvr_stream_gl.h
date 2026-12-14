@@ -52,11 +52,26 @@ typedef struct {
     /* Authored identity evidence is diagnostic; absent pass/camera authority
      * never authorizes correspondence or fractional output. */
     unsigned authored_calls_checked, authored_draws_checked, authored_palette_checked, authored_unscoped;
+    /* Nonzero only after the initial registry was exactly reconciled with
+     * a verified private predecessor. retained_tick denotes private known
+     * state, never an admitted/display-ready endpoint. */
+    uint64_t predecessor_tick,retained_tick;
 } DvrStreamCandidateReport;
 /* Diagnostic scratch context only. No texture/fence output, no applied
  * state, no promotion; even a successful result remains a candidate. */
 DvrStreamFrameResult dvr_stream_gl_inspect_candidate(DvrStreamGl *,const DvrCmdJournal *,
     const DvrCmdLease *,size_t,DvrStreamWalkStats *,DvrStreamCandidateReport *);
+/* Dedicated private diagnostic executor. A successful rooted observation
+ * may establish a predecessor; ONLY an exact in-band producer continuity
+ * receipt permits carrying its known state into the next candidate. No
+ * caller assertion, extra lease, output, waiting or applied endpoint tick.
+ * Journal must outlive this executor or be explicitly reset before reuse.
+ * A failed attempt invalidates the predecessor, including its private GL
+ * content. Missing receipt means an independent root, not continuity.
+ * Once used for lineage, this executor cannot produce normal endpoints. */
+DvrStreamFrameResult dvr_stream_gl_inspect_candidate_lineage(DvrStreamGl *,const DvrCmdJournal *,
+    const DvrCmdLease *,size_t,DvrStreamWalkStats *,DvrStreamCandidateReport *);
+void dvr_stream_gl_candidate_lineage_reset(DvrStreamGl *);
 /* Scratch executor only, with no applied endpoint state. The current frame
  * must declare independent completeness (base_tick=0); never reapply a
  * delta onto an already mutated state. Both endpoints remain leased during
