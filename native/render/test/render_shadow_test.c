@@ -796,7 +796,8 @@ static void test_eft_stencil_and_env_cache(void) {
  * exactly one lossless key, and resolve to the warmed specialization on the
  * next process. Repeated and alternating keys exercise both memo tiers. */
 static int run_spec_startup_only_child(const char *path, int warm) {
-    setenv("ALBW_DVR_SPEC_STARTUP_ONLY", "1", 1);
+    setenv("ALBW_DVR_VR", "1", 1);
+    unsetenv("ALBW_DVR_SPEC_STARTUP_ONLY");
     setenv("ALBW_PROGRAM_CACHE", path, 1);
     setenv("ALBW_NO_PROGRAM_BIN", "1", 1);
     unsetenv("ALBW_NO_PROGRAM_CACHE");
@@ -1862,6 +1863,8 @@ static void test_fraglight_ss_count_overflow(void) {
 }
 
 int main(void) {
+    /* Existing desktop/legacy assertions exercise the explicit control. */
+    setenv("ALBW_DVR_SPEC_STARTUP_ONLY", "0", 1);
     /* Run ALBW_NO_GLSHADOW=1 kill-switch suite in an isolated forked child BEFORE init */
     test_no_glshadow_kill_switch();
     test_no_w2opt_kill_switches();
@@ -1874,7 +1877,7 @@ int main(void) {
     setenv("ALBW_NO_PREWARM", "1", 1);
     unsetenv("ALBW_NO_SPEC");
     unsetenv("ALBW_NO_ASYNC_SPEC");
-    unsetenv("ALBW_DVR_SPEC_STARTUP_ONLY");
+    setenv("ALBW_DVR_SPEC_STARTUP_ONLY", "0", 1);
     unsetenv("ALBW_NO_GLSHADOW");
 
     init_mock_gl();
