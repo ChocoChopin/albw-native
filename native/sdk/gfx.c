@@ -2049,16 +2049,27 @@ static float g_dvr_vis_views[2][12],g_dvr_vis_tangents[2][4];
 static float g_dvr_vis_near,g_dvr_vis_far,g_dvr_vis_pad;
 
 static long g_dvr_vis_frame=-1;
+static int g_dvr_vis_capture_scope;
 static void dvr_publish_visibility(const float view[2][12],const float tan[2][4],float n,float f,float pad){
     extern long g_plat_frames;
     DvrVisibility b;
     if(!dvr_visibility_build(&b,view,tan,n,f,pad))return;
     pthread_mutex_lock(&g_dvr_vis_lock);
     g_dvr_vis_snapshot=b;g_dvr_vis_frame=g_plat_frames;
+    g_dvr_vis_capture_scope=0;
     memcpy(g_dvr_vis_views,view,sizeof g_dvr_vis_views);
     memcpy(g_dvr_vis_tangents,tan,sizeof g_dvr_vis_tangents);
     g_dvr_vis_near=n;g_dvr_vis_far=f;g_dvr_vis_pad=pad;
 
+    pthread_mutex_unlock(&g_dvr_vis_lock);
+}
+static void dvr_publish_capture_scope(const float *left,const float *right){
+    extern long g_plat_frames;
+    if(!dvr_vis_rigid(left)||!dvr_vis_rigid(right))return;
+    pthread_mutex_lock(&g_dvr_vis_lock);
+    g_dvr_vis_capture_scope=1;g_dvr_vis_frame=g_plat_frames;
+    memcpy(g_dvr_vis_views[0],left,12*sizeof(float));
+    memcpy(g_dvr_vis_views[1],right,12*sizeof(float));
     pthread_mutex_unlock(&g_dvr_vis_lock);
 }
 
@@ -2080,6 +2091,16 @@ void plat_dvr_controls_snapshot(uint32_t*,uint32_t*);
 extern int dvr_scene_worker_start(const char*,uint32_t,uint32_t) __attribute__((weak));
 extern void dvr_scene_worker_controls(uint32_t,uint32_t) __attribute__((weak));
 static SDL_SharedObject *g_dvr_module;
+static int dvr_trace_clock(uint64_t *q,uint64_t *hz){
+    if(g_dvr_qpc)return g_dvr_qpc(q,hz);
+    *q=SDL_GetPerformanceCounter();*hz=SDL_GetPerformanceFrequency();
+    return *q&&*hz;
+}
+static int dvr_game_trace_enabled(void){
+    static int enabled=-1;
+    if(enabled<0){const char *e=getenv("ALBW_DVR_FRAME_TRACE");enabled=e&&*e&&strcmp(e,"0");}
+    return enabled;
+}
 static void dvr_direct_attach(void) {
     if (g_dvr_attempted || !on_gl_thread()) return;
     g_dvr_attempted=1;
@@ -2141,7 +2162,7 @@ static void dvr_scene_fixture_game_stall(uint32_t tick) {
 void albw_gfx_dvr_tick_begin(void){
     if(!on_gl_thread())return;
     dvr_direct_attach();
-    if(!g_dvr_ring&&!(dvr_scene_producer_enabled()&&g_dvr_qpc))return;
+    if(!g_dvr_ring&&!(dvr_scene_producer_enabled()&&g_dvr_qpc)&&!dvr_game_trace_enabled())return;
     if(g_dvr_tick_depth++==0){
         if(g_dvr_tick!=UINT32_MAX)g_dvr_tick++;
         g_dvr_tick_finished=0;g_dvr_tick_input=0;g_dvr_tick_complete=0;g_dvr_tick_hz=0;g_dvr_tick_area=-1;
@@ -2158,18 +2179,17 @@ void albw_gfx_dvr_tick_end(void){
     if(on_gl_thread()&&g_dvr_tick_depth)g_dvr_tick_depth--;
 }
 void albw_gfx_dvr_input_sample(void){
-    if(!on_gl_thread()||!g_dvr_tick_depth||!g_dvr_qpc||
-       (!g_dvr_ring&&!dvr_scene_producer_enabled()))return;
+    if(!on_gl_thread()||!g_dvr_tick_depth)return;
     uint64_t q=0,hz=0;
-    if(g_dvr_qpc(&q,&hz)>0&&(!g_dvr_tick_hz||g_dvr_tick_hz==hz)){
+    if(dvr_trace_clock(&q,&hz)>0&&(!g_dvr_tick_hz||g_dvr_tick_hz==hz)){
         g_dvr_tick_input=q;g_dvr_tick_hz=hz;
     }
 }
 static void dvr_tick_resolved(void){
-    if(g_dvr_tick_depth!=1||!g_dvr_tick||g_dvr_tick==UINT32_MAX||g_dvr_tick_finished==g_dvr_tick||!g_dvr_qpc)return;
+    if(!on_gl_thread()||g_dvr_tick_depth!=1||!g_dvr_tick||g_dvr_tick==UINT32_MAX||g_dvr_tick_finished==g_dvr_tick)return;
     uint64_t q=0,hz=0;
     extern int32_t albw_perf_area_key(void) __attribute__((weak));
-    if(g_dvr_qpc(&q,&hz)<=0||!hz||(g_dvr_tick_hz&&g_dvr_tick_hz!=hz)||q<g_dvr_tick_input)return;
+    if(dvr_trace_clock(&q,&hz)<=0||!hz||(g_dvr_tick_hz&&g_dvr_tick_hz!=hz)||q<g_dvr_tick_input)return;
     g_dvr_tick_finished=g_dvr_tick;g_dvr_tick_complete=q;g_dvr_tick_hz=hz;
     g_dvr_tick_area=albw_perf_area_key?albw_perf_area_key():-1;
     albw_perf_dvr_simulation(g_dvr_tick,g_dvr_tick_area,g_dvr_tick_input,g_dvr_tick_complete,hz);
@@ -2338,6 +2358,7 @@ void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float converge
         g_dvr_scene_camera.metres_per_unit=scale;g_dvr_scene_camera.convergence=convergence;
         g_dvr_scene_camera.near_native=.025f/scale;g_dvr_scene_camera.far_native=50.f/scale;
         g_dvr_scene_camera.valid=1;
+        dvr_publish_capture_scope(vl,vr);
         return;
     }
     if (!g_dvr_ring || g_dvr_ring_fault){
@@ -2444,10 +2465,12 @@ int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,v
     DvrVisibility b={0};
     float views[2][12],tan[2][4],n=0,f=0,pad=0;
     long age=-1;
+    int capture_scope=0;
     pthread_mutex_lock(&g_dvr_vis_lock);
     age=g_plat_frames-g_dvr_vis_frame;
     int valid=g_dvr_vis_frame>=0&&age>=0&&age<=2;
     if(valid){
+        capture_scope=g_dvr_vis_capture_scope;
         b=g_dvr_vis_snapshot;
         memcpy(views,g_dvr_vis_views,sizeof views);
         memcpy(tan,g_dvr_vis_tangents,sizeof tan);
@@ -2456,6 +2479,20 @@ int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,v
     pthread_mutex_unlock(&g_dvr_vis_lock);
     float local[6];
     int protect=albw_neighbour_local_bounds&&albw_neighbour_local_bounds(local);
+    if(dvr_scene_producer_enabled()){
+        int admitted=valid&&capture_scope&&dvr_visibility_capture_scope(&b,views,left,right);
+        if(optical)*((DvrVisibility *)optical)=admitted?b:(DvrVisibility){0};
+        /* Preserve authored room registration; only the already eligible
+           render submission receives the head-independent draw scope. */
+        if(protect){
+            DvrVisibility local_packet;memcpy(&local_packet,packet,sizeof local_packet);
+            if(local_packet.plane_count<=6){dvr_visibility_include_box(&local_packet,local);memcpy(packet,&local_packet,0x7a);}
+        }
+        static unsigned scope_reports;
+        if(scope_reports++%120==0)fprintf(stderr,"DVR_CAPTURE_VISIBILITY: f=%ld matched=%d age=%ld local=%d\n",
+            g_plat_frames,admitted,age,protect);
+        return admitted;
+    }
     float difference=0;
     int matched=0;
     if(valid&&left&&right&&dvr_vis_rigid(left)&&dvr_vis_rigid(right)){
@@ -2591,6 +2628,7 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
     if (!on_gl_thread() || (!native_stereo && !interp_enabled())) {
         func_00601390();
         func_00601600();
+        dvr_tick_resolved();
         return;
     }
     if (native_stereo) {
@@ -2757,6 +2795,7 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
     interp_submission_begin(++next_submission);
     func_00601390();
     func_00601600();
+    dvr_tick_resolved();
     uintptr_t output = 0;
     lock();
     const DisplayBuffer *b = dbuf_find(top_dbuf_id);

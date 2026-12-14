@@ -26,6 +26,24 @@ static inline int dvr_vis_rigid(const float v[12]){
         if(fabsf(dvr_vis_dot(v+4*i,v+4*j)-(i==j?1.f:0.f))>.015f)return 0;
     return 1;
 }
+/* The independent producer cannot cull against one headset request. Keep
+ * native room registration and lifecycle gates, but admit the entire
+ * already eligible draw scope. Match the actual authored camera objects
+ * (including swapped eye order), not an unrelated ancillary camera. */
+static inline int dvr_visibility_capture_scope(DvrVisibility *out,
+        const float authored[2][12],const float *left,const float *right){
+    if(!out||!authored||!left||!right||!dvr_vis_rigid(left)||!dvr_vis_rigid(right)||
+       !dvr_vis_rigid(authored[0])||!dvr_vis_rigid(authored[1]))return 0;
+    float direct=0,swap=0;
+    for(int j=0;j<12;j++){
+        float w=j%4==3?.1f:1.f;
+        direct=fmaxf(direct,w*fmaxf(fabsf(left[j]-authored[0][j]),fabsf(right[j]-authored[1][j])));
+        swap=fmaxf(swap,w*fmaxf(fabsf(right[j]-authored[0][j]),fabsf(left[j]-authored[1][j])));
+    }
+    if(fminf(direct,swap)>=.02f)return 0;
+    *out=(DvrVisibility){0}; /* no spatial rejection within native scope */
+    return 1;
+}
 /* Conservative support test against the native world-space box/planes.
  * A box touching an optical boundary is visible. Invalid bounds fail open. */
 static inline int dvr_visibility_intersects(const DvrVisibility *v,const float box[6]){
