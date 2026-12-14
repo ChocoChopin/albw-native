@@ -560,8 +560,10 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
     res=parse_log(log,scene,view,rc)
     res["roomvis_admission"]=[l for l in log.splitlines() if l.startswith("DVR_ROOMVIS_ADMISSION:")]
+    res["roomvis_sphere_admission"]=[l for l in log.splitlines() if l.startswith("DVR_ROOMVIS_SPHERE_ADMISSION:")]
     res["roomvis_read_reject"]=[l for l in log.splitlines() if l.startswith("DVR_ROOMVIS_READ_REJECT:")]
     if res["roomvis_admission"]:res["failures"].append("roomvis_admission_rejected")
+    if res["roomvis_sphere_admission"]:res["failures"].append("roomvis_sphere_admission_rejected")
     if res["roomvis_read_reject"]:res["failures"].append("roomvis_read_rejected")
     if ROOMVIS_CAPACITY:
         res["roomvis_capacity"]=capacity_receipt(log,int(ROOMVIS_CAPACITY))

@@ -56,9 +56,11 @@ def recognize(log, name, stereo, exit_code):
     if exit_code!=0 or not re.search(r"(?m)^route: quit at f=\d+$",log):errors.append("crossing_clean_exit_missing")
     if not stereo or stereo[0]!=stereo[1] or stereo[2]!=0 or stereo[0]<case.get("capture",4200):errors.append("crossing_stereo_incomplete")
     admission=re.findall(r"(?m)^DVR_ROOMVIS_ADMISSION:.*$",log)
+    sphere=re.findall(r"(?m)^DVR_ROOMVIS_SPHERE_ADMISSION:.*$",log)
     rejects=re.findall(r"(?m)^DVR_ROOMVIS_READ_REJECT:.*$",log)
     if admission:errors.append("roomvis_admission_rejected")
+    if sphere:errors.append("roomvis_sphere_admission_rejected")
     if rejects:errors.append("roomvis_read_rejected")
     return {"expected_areas":case["areas"],"observed_areas":actual,"route_receipts":rows,
             "native_edges":edges,"initial_warp":requested,"roomvis_admission":admission,
-            "roomvis_read_reject":rejects,"failures":sorted(set(errors))}
+            "roomvis_sphere_admission":sphere,"roomvis_read_reject":rejects,"failures":sorted(set(errors))}
