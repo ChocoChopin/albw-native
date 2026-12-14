@@ -134,6 +134,34 @@ enum {
 };
 #define SAME_CENTRE 0.5f  /* a game terrain model "is" at an area centre within this */
 
+/* Fast exact identity from the same generated authored table. The checked
+ * hit has no mutable cache or save-state dependency. Fall back to the old
+ * exact search for a malformed/unknown name or an inconsistent index. */
+static int nt_hex_digit(unsigned char c){
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='A'&&c<='F')return c-'A'+10;
+    return -1;
+}
+static int nt_area_lookup(int course,const char *name,size_t len){
+    if(!name)return -1;
+    if(course>=0&&course<2&&len==8&&!strncmp(name,course?"fld_u_":"fld_o_",6)){
+        int hi=nt_hex_digit((unsigned char)name[6]),lo=nt_hex_digit((unsigned char)name[7]);
+        if(hi>=0&&lo>=0){
+            unsigned row=field_area_by_code[course][hi*16+lo];
+            if(row&&row<=NT_SLOTS){
+                const FieldArea *a=field_areas+row-1;
+                if(a->course==course&&strlen(a->model)==len&&!strncmp(name,a->model,len))
+                    return (int)row-1;
+            }
+        }
+    }
+    for(int a=0;a<NT_SLOTS;a++){
+        const FieldArea *fa=field_areas+a;
+        if(fa->course==course&&strlen(fa->model)==len&&!strncmp(name,fa->model,len))return a;
+    }
+    return -1;
+}
+
 /* ------------------------------------------------------------------ saved state (statics) */
 typedef struct {
     int area;          /* index into field_areas[], -1 = free */
@@ -896,11 +924,9 @@ static void nt_refresh_ownership(void){
         if(!name||strncmp(name,"fld_",4))continue;
         size_t len=strlen(name);
         int low=len>4&&!strcmp(name+len-4,"_low");
-        for(int a=0;a<NT_SLOTS;a++){
+        for(int a=nt_area_lookup(g_full_course,name,len-(low?4:0));a>=0;a=-1){
             const FieldArea *fa=field_areas+a;
-            if(fa->course!=g_full_course)continue;
-            int same=low?(strlen(fa->model)==len-4&&!strncmp(name,fa->model,len-4)):!strcmp(name,fa->model);
-            if(!same||!nt_same_centre(m,fa))continue;
+            if(!nt_same_centre(m,fa))continue;
             int si=g_area_slot[a];
             if(si>=0&&g_slot[si].model==GPTR_OF(m))break;
             if(dvr_visual_trace_frame(g_plat_frames))nt_visual_model("native_before_sync",fa->archive,m,-1,0,g_native_covered[a]);
@@ -994,11 +1020,10 @@ int albw_neighbour_skip_low(uint32_t model){
     if(!name||strncmp(name,"fld_",4))return 0;
     size_t n=strlen(name);
     if(n<=4||strcmp(name+n-4,"_low"))return 0;
-    for(int a=0;a<NT_SLOTS;a++){
+    for(int a=nt_area_lookup(g_full_course,name,n-4);a>=0;a=-1){
         int si=g_area_slot[a];
         const FieldArea *fa=field_areas+a;
-        if(si<0||fa->course!=g_full_course||strlen(fa->model)!=n-4||
-           strncmp(name,fa->model,n-4)||!nt_same_centre(m,fa))continue;
+        if(si<0||!nt_same_centre(m,fa))continue;
         return !g_slot[si].hidden&&
                g_resident_complete[a]==g_slot[si].model&&g_slot[si].model!=0;
     }
@@ -1080,9 +1105,8 @@ void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int 
     int complete=dvr_terrain_coverage_complete(added,n0,n1);
     const char *name=nt_model_name(m);
     if(!name||strncmp(name,"fld_",4))return;
-    for(int a=0;a<NT_SLOTS;a++){
+    for(int a=nt_area_lookup(g_full_course,name,strlen(name));a>=0;a=-1){
         const FieldArea *fa=field_areas+a;
-        if(fa->course!=g_full_course||strcmp(name,fa->model))continue;
         int centre=nt_same_centre(m,fa);
         /* Native transition code can rebind all resident materials AFTER
          * the frame hook. At f3660 (Light11->10) all 37 became env12 even
@@ -1415,6 +1439,19 @@ static int cand_cmp(const void *x, const void *y) {
     return a < b ? -1 : a > b;
 }
 
+/* Snapshot actual slots after retirement, before the single load attempt.
+ * No slot changes during the candidate scan; the attempt still ends it. */
+static int nt_load_snapshot(unsigned char loaded[NT_SLOTS]){
+    int first_free=-1;
+    memset(loaded,0,NT_SLOTS);
+    for(int i=0;i<NT_SLOTS;i++){
+        int a=g_slot[i].area;
+        if(a<0){if(first_free<0)first_free=i;}
+        else if(a<NT_SLOTS)loaded[a]=1;
+    }
+    return first_free;
+}
+
 void albw_neighbour_terrain_frame(void) {
     char *sm = GPTR_TO(char, *(uint32_t *)data_00709DF8);
     float zoom = albw_view_zoom();
@@ -1510,15 +1547,12 @@ void albw_neighbour_terrain_frame(void) {
     nt_light_batch_emit(&light,"frame");
 
     /* load the nearest wanted area that is neither loaded nor drawn by the game (one per frame) */
+    unsigned char loaded[NT_SLOTS];
+    int free_i=nt_load_snapshot(loaded);
     for (int k = 0; k < nw; k++) {
-        int loaded = 0, free_i = -1;
-        for (int i = 0; i < NT_SLOTS; i++) {
-            if (g_slot[i].area == want[k]) loaded = 1;
-            if (g_slot[i].area < 0 && free_i < 0) free_i = i;
-        }
         long wait = g_retry_at[want[k]] - g_plat_frames;   /* restored from a state, the frame */
         if (wait > 600) g_retry_at[want[k]] = 0, wait = 0;  /* counter is not: never > 10 s */
-        if (loaded || free_i < 0 || wait > 0 || (!full&&!depth_push && game_has_terrain_at(&field_areas[want[k]])))
+        if (loaded[want[k]] || free_i < 0 || wait > 0 || (!full&&!depth_push && game_has_terrain_at(&field_areas[want[k]])))
             continue;
         if (slot_load(&g_slot[free_i], want[k]) != 0)
             g_retry_at[want[k]] = g_plat_frames + 600;   /* failed: not again for 10 s */

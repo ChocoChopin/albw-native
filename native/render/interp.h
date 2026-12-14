@@ -417,6 +417,9 @@ void interp_cap_chunk(uintptr_t addr, uint32_t size);           /* render_exec_c
 void interp_cap_op(const ROp *op, size_t len);                  /* leaf op, len = op_len(op) */
 void interp_cap_entry(const void *state, size_t n, int32_t surf_c, int32_t surf_d);
 uint32_t interp_cap_block(int kind, const void *p, size_t n);   /* deduplicated vs the previous block */
+/* Same block bytes/offset/dedup as a contiguous prefix followed by a native
+ * uint32_t. Prefix is borrowed only during the call, outside the frame arena. */
+uint32_t interp_cap_block_tail32(int kind, const void *p, size_t n, uint32_t tail);
 /* immutable bytes deduplicated per frame by a content key (key != 0: e.g. a LUT row version); returns
  * the arena offset (0: not capturing / overflow) */
 uint32_t interp_cap_keyed(uint64_t key, const void *p, size_t n);

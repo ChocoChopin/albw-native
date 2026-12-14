@@ -31,6 +31,7 @@ extern int func_0010FBAC(uint *param_1,uint *param_2);
 extern int func_003CD3DC(undefined4 *param_1);
 extern int func_003FC354();
 extern int func_00564ABC(short *param_1,uint *param_2,uint param_3);
+extern uint32_t albw_dvr_wall_texture_file(uint32_t model,uint32_t file);
 
 // USA 003FC460 <- EU 003FC440 (Ghidra, non-matching)
 
@@ -62,6 +63,11 @@ uint func_003FC460(int param_1,int param_2,undefined4 param_3,undefined4 param_4
   #define local_2c (*(undefined4 *)(albw_frame + 0xf4))
   #define uStack_28 (*(undefined4 *)(albw_frame + 0xf8))
   local_50 = 0;
+  /* Private exact cliff resources resolve texture names against their own
+     course common on the first pass. All shader/LUT searches still use
+     param_2, and the original native sampler-command writer runs below. */
+  uint32_t owned_texture_file=albw_dvr_wall_texture_file((uint32_t)param_1,(uint32_t)param_2);
+  int texture_file=owned_texture_file?(int)owned_texture_file:param_2;
   piVar9 = *(int **)(param_1 + 0x34);
   local_60 = piVar9 + (uint)*(ushort *)(param_1 + 0x38) * 0xb;
   if (piVar9 != local_60) {
@@ -133,7 +139,7 @@ LAB_003fc5b0:
       do {
         piVar8 = local_114[uVar2];
         if ((*piVar8 == 0) && (puVar6 = (uint *)piVar9[uVar2 + 7], puVar6 != (uint *)0x0)) {
-          iVar1 = *(int *)(param_2 + 0x30);
+          iVar1 = *(int *)(texture_file + 0x30);
           uVar3 = func_00103CBC((char *)puVar6);
           uVar3 = func_00564ABC((short *)(iVar1 + 0x28),puVar6,uVar3);
           if (uVar3 == 0xffff) {
@@ -141,8 +147,8 @@ LAB_003fc5b0:
           }
           else {
             iVar11 = iVar11 + 1;
-            *piVar8 = *(int *)(*(int *)(*(int *)(param_2 + 0x30) + 0x24) + uVar3 * 4);
-            tree_bind_trace(param_1,param_2,(unsigned)(piVar9-*(int **)(param_1+0x34))/0xb,
+            *piVar8 = *(int *)(*(int *)(*(int *)(texture_file + 0x30) + 0x24) + uVar3 * 4);
+            tree_bind_trace(param_1,texture_file,(unsigned)(piVar9-*(int **)(param_1+0x34))/0xb,
                             uVar2,(const char *)puVar6,(uint32_t)*piVar8);
           }
         }

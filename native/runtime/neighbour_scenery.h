@@ -63,6 +63,9 @@ static int g_sc_sign_events_valid;
 static uint8_t g_sc_wall_flags[DVR_COURSE_FLAG_BYTES];
 static int g_sc_wall_flags_valid,g_sc_wall_enabled;
 static uint32_t g_sc_wall_common;
+/* Exact private resource under synchronous native setup. Publish only the
+ * resource identity; an unrelated native model/file pair cannot match. */
+static uint32_t g_sc_wall_bind_res;
 static int g_sc_wall_common_tried,g_sc_wall_common_valid;
 static unsigned g_sc_authored_count,g_sc_authored_areas,g_sc_flagged,g_sc_unsupported_srt;
 int albw_dvr_scenery_detached_build(void){return g_sc_build_detached;}
@@ -642,6 +645,53 @@ static int sc_wall_texture_bound(const uint8_t *table,unsigned count,uint32_t te
     }
     return 0;
 }
+/* Original 0023387C tries the local and global ResFiles before its explicit
+ * common fallback; 003FC460 only binds empty slots. Resolve the nine exact
+ * cliff texture slots from our own common file on the FIRST native binding
+ * pass. Leave the native shader/LUT lookup order and sampler writer intact. */
+uint32_t albw_dvr_wall_texture_file(uint32_t model,uint32_t file){
+    static const char *const names[4][3]={
+        {"o_cliffA","o_cliffA_nrm",NULL},
+        {"o_cliffAcave","o_cliffAcave_nrm",NULL},
+        {"o_grassA","o_grassA_nrm",NULL},
+        {"o_grassA_nrm","o_grassA","grassmask"}
+    };
+    uint32_t res=__atomic_load_n(&g_sc_wall_bind_res,__ATOMIC_ACQUIRE);
+    if(!res)return 0;
+    const uint8_t *r=sc_owned_span(res,0xc8);
+    if(!r||RF(r,0xc4,uint32_t)!=file)return 0;
+    const uint8_t *f=sc_owned_span(file,0x34);
+    const uint8_t *c=f?sc_owned_span(RF(f,0x30,uint32_t),8):NULL;
+    const uint8_t *models=c&&RF(c,4,uint16_t)==1?sc_owned_span(RF(c,0,uint32_t),4):NULL;
+    const uint8_t *m=sc_owned_span(model,0x98);
+    if(!models||RF(models,0,uint32_t)!=model||!m)return 0;
+    unsigned key=dvr_breakwall_name(sc_owned_string(RF(m,0x84,uint32_t)));
+    const DvrBreakwall *w=dvr_breakwall(key);
+    if(!w||w->nodes!=2||RF(r,R_SIZE,uint32_t)!=w->bytes||RF(m,0x38,uint32_t)!=4||
+       RF(m,0x44,uint32_t)!=7||RF(m,0x74,uint32_t)||RF(m,0x80,uint32_t)!=2)return 0;
+    const uint8_t *mat=sc_owned_span(RF(m,0x34,uint32_t),4*0x2c);
+    const uint8_t *table=g_sc_wall_common_valid?sc_wall_texture_table(g_sc_wall_common,40):NULL;
+    const uint8_t *common=sc_owned_span(g_sc_wall_common,0xc8);
+    if(!mat||!table||!common)return 0;
+    for(unsigned i=0;i<4;i++)for(unsigned j=0;j<3;j++){
+        const uint8_t *a=mat+i*0x2c;
+        uint32_t ptr=RF(a,0x1c+4*j,uint32_t);
+        const char *name=ptr?sc_owned_string(ptr):NULL,*want=names[i][j];
+        /* The first pass must see the original zero texture bindings. */
+        if(RF(a,4+4*j,uint32_t)||(!want&&ptr)||
+           (want&&(!name||strcmp(name,want))))return 0;
+        if(want){
+            unsigned matches=0;
+            for(unsigned k=0;k<40;k++)
+                matches+=sc_wall_texture_bound(table,40,RF(table,4*k,uint32_t),want);
+            if(matches!=1)return 0;
+        }
+    }
+    uint32_t result=RF(common,0xc4,uint32_t);
+    fprintf(stderr,"DVR_BREAKWALL_BIND_FILE: f=%ld unq=%d model=%#x local=%#x common=%#x refs=9\n",
+            g_plat_frames,w->unq,model,file,result);
+    return result;
+}
 static uint32_t sc_wall_load_common(void){
     if(g_sc_wall_common_tried)return g_sc_wall_common_valid?g_sc_wall_common:0;
     g_sc_wall_common_tried=1;
@@ -732,8 +782,12 @@ static uint32_t sc_resource(ScRecord *s){
     RF(res,R_BUFSIZE,uint32_t)=(uint32_t)n;
     RF(res,R_FLAGS,uint32_t)&=~1u;
     RVFN(vfn_do_create,res,0x18)(res,data,(uint32_t)n,heap);
-    if(wall_common)RF(res,0xe0,uint32_t)=wall_common;
+    if(wall_common){
+        RF(res,0xe0,uint32_t)=wall_common;
+        __atomic_store_n(&g_sc_wall_bind_res,GPTR_OF(res),__ATOMIC_RELEASE);
+    }
     func_0023387C(res,heap);
+    if(wall_common)__atomic_store_n(&g_sc_wall_bind_res,0,__ATOMIC_RELEASE);
     route_safestr key=route_safestr_make(name);
     uint32_t mr=func_00533400(res,&key);
     if(wall_key){

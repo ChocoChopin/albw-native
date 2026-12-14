@@ -12,6 +12,9 @@ import struct
 
 import dvr_tree_authored_audit as geo
 import dvr_tree_component_scan as scan
+import dvr_tree_payload_audit as payload
+import dvr_map_texture_dependency_audit as textures
+import dvr_course_texture_audit as course
 from dvr_gateway_audit import ground_height, points
 from event_catalog import byaml
 
@@ -24,6 +27,35 @@ ASSETS = (
 )
 LEAN = math.atan2(1.64765, 4.59021)
 PIVOT = 11.84
+ARCH_TEXTURES = {
+    'sp_arch': (13, 64, 128, 4, 10880, '4ae20a8b9b27641e2b11f6041190dd9c83447391cfe2db132fa9eae6dee70b86'),
+    'sp_arch_nrm': (12, 64, 128, 3, 5376, 'fc798b088bebdfdcadcccb667ffee183303c0d66b590cd2cd38ead2058a8f033'),
+}
+
+
+def material_proof(files, code, assets):
+    """Require exact local material and texture payload parity, not live binding."""
+    course.original_proof(code)
+    states = []
+    for spec, raw in zip(ASSETS, assets):
+        area, _, name, mat_id = spec[:4]
+        state = payload.material_state(raw, name, 1, 'm_sp_arch')
+        states.append(state)
+        src = textures.inspect(raw)
+        mat = next(m for m in src['models'] if m['name'] == name)['materials'][mat_id]
+        assert mat['name'] == 'm_sp_arch'
+        assert mat['refs'] == [dict(unit=i, name=n, source_unit_enabled=True)
+                               for i, n in enumerate(ARCH_TEXTURES)]
+        for n, expected in ARCH_TEXTURES.items():
+            row, = [t for t in src['textures'] if t['name'] == n]
+            assert tuple(row[k] for k in ('format', 'width', 'height', 'levels', 'bytes', 'identity')) == expected
+            print(area, n, 'embedded', row['identity'], 'bytes', row['bytes'])
+        selected = course.select(code, 0, int(area.removeprefix('FieldLight'))-1)
+        assert selected['path'] == 'World/Course/fld_o_Common.bch'
+        common = textures.inspect(files[selected['path']]())
+        assert not set(ARCH_TEXTURES) & {t['name'] for t in common['textures']}
+    assert states[0] == states[1], 'High/low arch material payload differs'
+    print('PASS: identical original arch material state and both embedded texture payloads; live binding remains unobserved.')
 
 
 def measure(raw, spec):
@@ -102,6 +134,7 @@ def measure(raw, spec):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--rom', type=geo.Path, default=geo.ROM)
+    ap.add_argument('--code', type=geo.Path, default=geo.ROOT/'albw-native/build/rom/eu_code.bin')
     args = ap.parse_args()
     files = dict(geo.romfs_files(str(args.rom)))
     # Verify both authored stage placements, including the low LOD's
@@ -118,7 +151,9 @@ def main():
         s=x['SRT'];world=(float(origin[1])+s[6],s[7],float(origin[2])+s[8])
         assert math.dist(world,(-80.,0.,-48.))<1e-5
         print('placement',area,name,'UNQ',unq,'local',s[6:],'world',world)
-    observed = [measure(geo.sarc_asset(files['Archive/' + a[0] + '.szs'](), a[1]), a) for a in ASSETS]
+    assets = [geo.sarc_asset(files['Archive/' + a[0] + '.szs'](), a[1]) for a in ASSETS]
+    observed = [measure(raw, spec) for raw, spec in zip(assets, ASSETS)]
+    material_proof(files, args.code.read_bytes(), assets)
     # The measured pillar edges must actually match in the original local
     # geometry, not just have a similar slope.
     assert all(math.dist(u, w) < 1e-4 for a, b in zip(observed[0][0], observed[1][0]) for u, w in zip(a, b))

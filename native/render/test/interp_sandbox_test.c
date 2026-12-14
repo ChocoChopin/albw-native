@@ -1730,6 +1730,205 @@ static void test_pool_hot_lookup(void) {
 }
 #undef POOL_FIXTURE_LEN
 
+typedef struct { float vsf[RENDER_VS_FLOATS * 4]; uint32_t vsb; } FixtureVsf;
+static void test_capture_tail32(void) {
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (pid == 0) {
+        FixtureVsf v;
+        _Static_assert(sizeof(FixtureVsf) == sizeof v.vsf + 4, "legacy VSF record layout");
+        uint8_t *expected = NULL;
+        size_t expected_len = 0, expected_base = 0;
+        uint32_t expected_off[160] = {0};
+        /* Compare the complete arena record stream, including headers,
+         * padding and offsets, through multiple reallocations. */
+        for (unsigned mode = 0; mode < 2; mode++) {
+            memset(&v, 0, sizeof v);
+            for (unsigned i = 0; i < RENDER_VS_FLOATS * 4; i++) {
+                uint32_t bits = 0x3f800000u + i * 137u;
+                memcpy(&v.vsf[i], &bits, 4);
+            }
+            interp_submission_begin(900 + mode);
+            size_t base = 0, end = 0;
+            CHECK(interp_cap_arena_stamp(&base) != 0);
+            uint32_t prev = 0;
+            for (unsigned i = 0; i < 160; i++) {
+                unsigned phase = i & 3u;
+                if (phase == 1) v.vsb = i ^ 0x8000u; /* tail only */
+                if (phase == 2) {
+                    /* Include bitwise float distinctions, not float equality. */
+                    uint32_t bits = (i & 4) ? 0x80000000u : 0x7fc00000u + i;
+                    memcpy(&v.vsf[RENDER_VS_FLOATS * 4 - 1], &bits, 4);
+                }
+                uint32_t off = mode ? interp_cap_block_tail32(INTERP_BLK_VSF, v.vsf, sizeof v.vsf, v.vsb) :
+                                      interp_cap_block(INTERP_BLK_VSF, &v, sizeof v);
+                CHECK(off && !(off & 7));
+                if (!off) _exit(1);
+                CHECK(!memcmp(interp_cap_arena() + off, &v, sizeof v));
+                CHECK(!memcmp(interp_cap_arena() + off + sizeof v, "\0\0\0\0", 4));
+                if (i && (phase == 0 || phase == 3)) CHECK(off == prev);
+                if (i && (phase == 1 || phase == 2)) CHECK(off != prev);
+                if (!mode) expected_off[i] = off;
+                else CHECK(expected_off[i] == off);
+                prev = off;
+            }
+            /* Opposite APIs must find the same previous block. A different
+             * block kind and odd prefix alignment use independent records. */
+            CHECK(interp_cap_block(INTERP_BLK_VSF, &v, sizeof v) == prev);
+            CHECK(interp_cap_block_tail32(INTERP_BLK_VSF, v.vsf, sizeof v.vsf, v.vsb) == prev);
+            uint8_t odd[11] = {1,2,3,4,5,6,7}; uint32_t tail = 0x89abcdefu;
+            memcpy(odd + 7, &tail, 4);
+            uint32_t o = mode ? interp_cap_block_tail32(INTERP_BLK_STATE, odd, 7, tail) :
+                                interp_cap_block(INTERP_BLK_STATE, odd, sizeof odd);
+            CHECK(o && !(o & 7) && !memcmp(interp_cap_arena() + o, odd, sizeof odd));
+            CHECK(o != prev && interp_cap_block(INTERP_BLK_STATE, odd, sizeof odd) == o);
+            CHECK(interp_cap_arena_stamp(&end) != 0 && end > base && end - base > 65536);
+            if (!mode) {
+                expected_base = base; expected_len = end - base;
+                expected = malloc(expected_len); if (!expected) abort();
+                memcpy(expected, interp_cap_arena() + base, expected_len);
+            } else CHECK(base == expected_base && end - base == expected_len &&
+                         !memcmp(expected, interp_cap_arena() + base, expected_len));
+            interp_submission_abort();
+        }
+        free(expected);
+        /* An exact production draw must publish the same legacy block, not
+         * merely a unit-test helper. The canonical register state changes
+         * on both sides of the split and all three draws are replayed. */
+        render_display_register(g_disp_top, sizeof g_disp_top, TOP_W, TOP_H, RFMT_RGBA8);
+        interp_submission_begin(902);
+        render_fill(g_main, sizeof g_main, 0x101020FFu, 32);
+        render_set_target((uintptr_t)g_main, RFMT_RGBA8, 0, 0, TOP_W, TOP_H);
+        render_set_viewport(0, 0, TOP_W, TOP_H);
+        render_set_program(RPROG_GR_DEFAULT); render_set_texconfig(0, 0);
+        render_frag_state()->color_mask = 15; render_frag_dirty();
+        render_disable_attribs();
+        render_set_attrib(0, g_pos, RATTR_FLOAT, 3, 12);
+        render_set_attrib(1, g_col, RATTR_FLOAT, 4, 16);
+        for (unsigned i = 0; i < RENDER_VS_FLOATS * 4; i++) v.vsf[i] = (float)i / 128.f;
+        v.vsb = 0x8001u;
+        uint32_t first = 0, last = 0;
+        FixtureVsf first_bytes = v;
+        for (unsigned i = 0; i < 3; i++) {
+            if (i == 1) v.vsb ^= 0x80u;
+            if (i == 2) v.vsf[RENDER_VS_FLOATS * 4 - 1] += 1.f;
+            render_set_vs_float(0, v.vsf, RENDER_VS_FLOATS);
+            render_set_vs_bool((uint16_t)v.vsb);
+            render_draw(RPRIM_STRIP, 0, 4);
+            size_t before = 0, after = 0;
+            CHECK(interp_cap_arena_stamp(&before) != 0);
+            uint32_t o = interp_cap_block(INTERP_BLK_VSF, &v, sizeof v);
+            CHECK(o && interp_cap_arena_stamp(&after) != 0 && before == after);
+            if (!i) first = o;
+            else CHECK(o != last);
+            last = o;
+        }
+        CHECK(first && !memcmp(interp_cap_arena() + first, &first_bytes, sizeof first_bytes));
+        render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, g_disp_top, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+        CHECK(interp_submission_seal((uintptr_t)g_disp_top) == 1);
+        InterpFrameInfo info;
+        CHECK(interp_debug_frame_info(0, &info) && info.kept_draws == 3);
+        InterpFallback why;
+        CHECK(interp_replay_frame(1.f, TOP_W, TOP_H, &why) == INTERP_REPLAYED && why == INTERP_FB_NONE);
+        /* The output texture has an additional scan-out transform. Compare
+         * the replay-owned display attachment to its canonical counterpart. */
+        CHECK(render_replay_disp_tex(0) != 0 &&
+              tex_content(render_replay_disp_tex(0)) == tex_content(render_debug_display_tex((uintptr_t)g_disp_top, NULL)));
+        /* Capacity checks reject before reading the supplied source. Test
+         * both an oversized prefix and a size whose record exceeds the
+         * actual remaining arena budget, not just arithmetic overflow. */
+        const char *e = getenv("ALBW_INTERP_ARENA_MB");
+        long mb = e ? atol(e) : 0; if (mb < 4 || mb > 1024) mb = 64;
+        const size_t bad[2] = {SIZE_MAX, ((size_t)mb << 20) - 4};
+        for (unsigned i = 0; i < 2; i++) {
+            interp_submission_begin(903 + i);
+            CHECK(interp_cap_block_tail32(INTERP_BLK_VSF, &v, bad[i], 0) == 0);
+            CHECK(!interp_capturing());
+            CHECK(interp_cap_block_tail32(INTERP_BLK_VSF, v.vsf, sizeof v.vsf, 0) == 0);
+            CHECK(interp_submission_seal((uintptr_t)g_disp_top) == 0);
+            CHECK(interp_debug_frame_info(0, &info) && info.why == INTERP_FB_OVERFLOW);
+        }
+        if (!g_failures) fprintf(stderr, "Capture tail32: identical arena bytes and offsets, 160 packets, growth, dedup, actual draw/replay and capacity gates PASS\n");
+        _exit(g_failures ? 1 : 0);
+    }
+    if (pid < 0) return;
+    int status = 0; CHECK(waitpid(pid, &status, 0) == pid); CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* A complete record must have the exact former packet=*d; packet.temporal=...
+ * bytes, independent of later changes to the caller and arena reallocations.
+ * The ordinary and temporal replay tests below exercise the same production
+ * capture hook with real renderer-produced packets. */
+static void test_capture_draw_packet(void) {
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (pid == 0) {
+        enum { N = 240 };
+        InterpDraw *expected = calloc(N, sizeof *expected);
+        size_t *offs = calloc(N, sizeof *offs);
+        if (!expected || !offs) abort();
+        DvrTemporalTag tag;
+        memset(&tag, 0, sizeof tag);
+        tag.owner=123; tag.mesh=456; tag.material=789; tag.kind=1; tag.frame=999;
+        tag.xyz[0]=1.25f; tag.xyz[1]=-0.f; tag.xyz[2]=-2.5f;
+        tag.lifetime=UINT64_C(0x123456789abcdef); tag.proof=13; tag.command_proven=1;
+        const uintptr_t marker = 0x11223340u;
+        const uint32_t token = 0x13579bdfu;
+        interp_temporal_set_probe(1000);
+        interp_temporal_record_begin(&tag);
+        interp_temporal_record_marker(marker, token);
+        interp_temporal_record_end();
+        for (unsigned mode = 0; mode < 2; ++mode) {
+            interp_submission_begin(910 + mode);
+            if (mode) interp_temporal_capture_begin(tag.frame, 25);
+            InterpSurfDesc c = {.key=1,.addr=100,.w=20,.h=20,.ph=20,.scale=1};
+            InterpSurfDesc d = {.key=2,.addr=200,.w=20,.h=20,.ph=20,.scale=1,.depth=1};
+            int sc = interp_cap_surface(&c), sd = interp_cap_surface(&d);
+            CHECK(sc >= 0 && sd >= 0 && sc != sd);
+            size_t base=0, end=0;
+            CHECK(interp_cap_arena_stamp(&base) != 0);
+            for (unsigned i = 0; i < N; ++i) {
+                InterpDraw packet;
+                memset(&packet, 0, sizeof packet);
+                packet.kind=INTERP_DRAW_EXT; packet.surf_c=sc; packet.surf_d=sd;
+                packet.rw=INTERP_RW_C_WRITE|INTERP_RW_D_WRITE|INTERP_RW_D_READ;
+                packet.count=3+i; packet.index_generation=UINT64_C(0xdeadbeef0000)+i;
+                packet.attr[0].count=3; packet.attr[0].k[0]=(float)i;
+                packet.unit[0].mode=INTERP_UNIT_TEX2D; packet.unit[0].tex=42;
+                packet.temporal.owner=0xffffffffu; /* must be overwritten */
+                InterpDraw before=packet;
+                bool tagged = mode && (i % 3 == 0);
+                DvrTemporalTag saved = {0};
+                if (mode) saved=interp_temporal_marker_enter(marker,tagged?token:token+1);
+                expected[i]=packet;
+                expected[i].temporal=tagged?tag:(DvrTemporalTag){0};
+                size_t at=0;
+                CHECK(interp_cap_arena_stamp(&at) != 0);
+                offs[i]=((at+7)&~(size_t)7)+8;
+                interp_cap_draw(&packet);
+                CHECK(!memcmp(&packet,&before,sizeof packet));
+                if (mode) interp_temporal_marker_leave(saved);
+                memset(&packet,0xa5,sizeof packet);
+                CHECK(interp_cap_arena_stamp(&end) != 0);
+                CHECK(end==offs[i]+((sizeof packet+7)&~(size_t)7));
+                if (!interp_cap_arena() || end < offs[i]+sizeof packet) _exit(1);
+                CHECK(!memcmp(interp_cap_arena()+offs[i],&expected[i],sizeof packet));
+            }
+            CHECK(end-base>65536);
+            for (unsigned i = 0; i < N; ++i) {
+                const uint8_t *p=interp_cap_arena()+offs[i];
+                CHECK(!memcmp(p,&expected[i],sizeof expected[i]));
+                for (size_t k=sizeof expected[i]; k<((sizeof expected[i]+7)&~(size_t)7); ++k) CHECK(!p[k]);
+            }
+            interp_submission_abort();
+        }
+        interp_temporal_set_probe(0);
+        free(expected);free(offs);
+        if (!g_failures) fprintf(stderr,"Capture draw packet: 480 exact legacy packets, tag/miss/untagged, immutable caller and arena growth PASS\n");
+        _exit(g_failures?1:0);
+    }
+    if (pid<0) return;
+    int status=0; CHECK(waitpid(pid,&status,0)==pid); CHECK(WIFEXITED(status)&&WEXITSTATUS(status)==0);
+}
+
 static RTexUnit tex_unit(const void *addr, int w, int h) {
     RTexUnit u;
     memset(&u, 0, sizeof u);
@@ -4545,6 +4744,8 @@ static int run_suite(void) {
     test_h3d_constant_shadow();
     test_h3d_pair_shadow();
     test_pool_hot_lookup();
+    test_capture_tail32();
+    test_capture_draw_packet();
 
     /* load time (before any capture): LUTs, displays, texture bytes */
     for (int i = 0; i < 128; i++) { g_fog_lut[i][0] = (float)i / 128.0f; g_fog_lut[i][1] = 0.001f; }

@@ -586,8 +586,9 @@ __attribute__((noinline)) void interp_cap_fail(InterpFallback why) {
 static size_t ip_align8(size_t n) { return (n + 7) & ~(size_t)7; }
 int interp_cap_raw_enabled(void){ip_cfg_load();return g_raw_on;}
 
-/* append a record; returns its payload offset (0: overflow, the frame is failed) */
-static __attribute__((noinline)) uint32_t ip_arena_put(Frame *f, uint16_t type, uint16_t kind, const void *p, size_t n) {
+/* Reserve the exact existing record layout. Both callers synchronously fill
+ * the returned payload before publishing its offset to any capture consumer. */
+static inline uint32_t ip_arena_reserve(Frame *f, uint16_t type, uint16_t kind, size_t n) {
     size_t at = ip_align8(f->alen), need = at + sizeof(RecHdr) + ip_align8(n);
     if (need > g_arena_max || need > 0xFFFFFFF0u) { interp_cap_fail(INTERP_FB_OVERFLOW); return 0; }
     if (need > f->acap) {
@@ -598,10 +599,15 @@ static __attribute__((noinline)) uint32_t ip_arena_put(Frame *f, uint16_t type, 
     }
     RecHdr h = {type, kind, (uint32_t)n};
     memcpy(f->arena + at, &h, sizeof h);
-    if (n) memcpy(f->arena + at + sizeof h, p, n);
     if (ip_align8(n) > n) memset(f->arena + at + sizeof h + n, 0, ip_align8(n) - n);
     f->alen = need;
     return (uint32_t)(at + sizeof h);
+}
+/* append a record; returns its payload offset (0: overflow, the frame is failed) */
+static __attribute__((noinline)) uint32_t ip_arena_put(Frame *f, uint16_t type, uint16_t kind, const void *p, size_t n) {
+    uint32_t off = ip_arena_reserve(f, type, kind, n);
+    if (off && n) memcpy(f->arena + off, p, n);
+    return off;
 }
 static const RecHdr *ip_rec_hdr(const Frame *f, uint32_t off) { return (const RecHdr *)(const void *)(f->arena + off - sizeof(RecHdr)); }
 
@@ -640,6 +646,31 @@ __attribute__((noinline)) uint32_t interp_cap_block(int kind, const void *p, siz
     if (last && ip_rec_hdr(f, last)->len == n && !memcmp(f->arena + last, p, n)) return last;
     uint32_t off = ip_arena_put(f, REC_BLOCK, (uint16_t)kind, p, n);
     if (off) f->last_blk[kind] = off;
+    return off;
+}
+
+/* Capture the same contiguous bytes as {prefix, uint32_t tail}, without
+ * constructing a scratch copy of the prefix. Source is caller-owned and
+ * outside the arena (whose allocation may move); no borrowed pointer is
+ * retained. Compare the small tail first, then the exact prefix bytes. */
+__attribute__((noinline)) uint32_t interp_cap_block_tail32(int kind, const void *p, size_t n, uint32_t tail) {
+    Frame *f = ip_building();
+    if (!f || f->failed || kind < 0 || kind >= INTERP_BLK_COUNT) return 0;
+    if (n > g_arena_max || sizeof tail > g_arena_max - n) {
+        interp_cap_fail(INTERP_FB_OVERFLOW);
+        return 0;
+    }
+    if (n && !p) { interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW); return 0; }
+    size_t total = n + sizeof tail;
+    uint32_t last = f->last_blk[kind];
+    if (last && ip_rec_hdr(f, last)->len == total &&
+        !memcmp(f->arena + last + n, &tail, sizeof tail) &&
+        (!n || !memcmp(f->arena + last, p, n))) return last;
+    uint32_t off = ip_arena_reserve(f, REC_BLOCK, (uint16_t)kind, total);
+    if (!off) return 0;
+    if (n) memcpy(f->arena + off, p, n);
+    memcpy(f->arena + off + n, &tail, sizeof tail);
+    f->last_blk[kind] = off;
     return off;
 }
 
@@ -831,10 +862,13 @@ __attribute__((noinline)) void interp_cap_draw(const InterpDraw *d) {
         if (s < 0) continue;
         if (s == d->surf_c || s == d->surf_d) { interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW); return; }
     }
-    InterpDraw packet=*d;
-    packet.temporal=(f->temporal_frame>=0)?g_temporal_exec:(DvrTemporalTag){0};
-    uint32_t off = ip_arena_put(f, REC_DRAW, (uint16_t)d->kind, &packet, sizeof packet);
+    /* d belongs to the caller (the renderer's pending draw), outside the
+       building arena. Copy the packet once, then attach provenance in its
+       aligned, private record before publishing the graph node. */
+    uint32_t off = ip_arena_put(f, REC_DRAW, (uint16_t)d->kind, d, sizeof *d);
     if (!off) return;
+    InterpDraw *packet = (InterpDraw *)(void *)(f->arena + off);
+    packet->temporal = (f->temporal_frame >= 0) ? g_temporal_exec : (DvrTemporalTag){0};
     Node *n = ip_node_new(f, REC_DRAW, off);
     for (int i = 0; i < 3; i++) {
         const InterpUnit *u = &d->unit[i];

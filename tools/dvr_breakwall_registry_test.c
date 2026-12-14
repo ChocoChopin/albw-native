@@ -110,6 +110,87 @@ static void binding(void){
         RF(mat,4,uint32_t)=saved;assert(sc_wall_bound_asset(key,GPTR_OF(r),GPTR_OF(holder)));
     }
 }
+#ifdef DVR_TEST_NATIVE_BINDER
+/* Exercise the actual 003FC460 and original translated 00564ABC dictionary
+ * lookup on relocated copies of the exact ROM data. The shader/LUT branch
+ * is isolated here, and the sampler writer records its call rather than
+ * sending GPU commands. This is not a real native loader or raster test. */
+extern uint32_t func_003FC460(int,int,uint32_t,uint32_t);
+uint32_t DAT_00564b60=0xffff;
+int DAT_00564b64=0x2aaaaaab;
+int func_00103CBC(char *s){return (int)strlen(s);}
+int func_0010FBAC(uint32_t *a,uint32_t *b){return strcmp((char *)a,(char *)b);}
+int func_003CD3DC(uint32_t *s){memset(s,0,0x84);return 0;}
+static unsigned sampler_writes;
+int func_003FC354(int model,uint32_t *cmd,uint32_t *state,uint32_t a3,uint32_t s0,uint32_t s1,uint32_t base,uint32_t built_for){
+    (void)model;(void)cmd;(void)state;assert(s0==a3+0x10&&s1==a3+0x20&&!base&&!built_for);++sampler_writes;return 0;
+}
+int dvr_tree_texture_payload(uintptr_t a,uint32_t n,unsigned u,uint32_t out[3],int *kind){(void)a;(void)n;(void)u;(void)out;(void)kind;assert(0);return 0;}
+
+static uint8_t *rom_graph(const uint8_t *raw,size_t n){
+    BchFile b;assert(!bch_load(&b,raw,n)&&b.version==0x21);
+    uint8_t *data=alloc(n);memcpy(data,b.data,n);
+    uint32_t cont=RF(data,8,uint32_t),rel=RF(data,28,uint32_t),len=RF(data,52,uint32_t);
+    assert(rel<=n&&len<=n-rel&&!(len&3));
+    /* The host parser has already relocated offsets. Rebase content
+     * pointers to the controlled i386 PMEM block, not GPU address words. */
+    for(unsigned o=0;o<len;o+=4){
+        uint32_t v=RF(raw,rel+o,uint32_t),src=v>>29,tgt=(v>>25)&15;
+        if(src!=0||tgt>2)continue;
+        uint32_t off=cont+((v&0x1ffffff)*(tgt==1?1:4));
+        assert(off<=n-4);uint32_t p=RF(data,off,uint32_t);assert(p<n);
+        RF(data,off,uint32_t)=GPTR_OF(data+p);
+    }
+    uint8_t *r=alloc(0x120),*f=alloc(0x34);
+    RSETP(r,0xc4,f);RSETP(f,0x30,data+cont);RF(r,R_SIZE,uint32_t)=n;
+    bch_free(&b);return r;
+}
+static void clear_textures(uint8_t *m){
+    uint8_t *mat=RP(m,0x34);
+    for(unsigned i=0;i<4;i++)for(unsigned j=0;j<3;j++)RF(mat+i*0x2c,4+4*j,uint32_t)=0;
+}
+static void binding_first_pass(void){
+    size_t n=0;uint8_t *raw=romfs_read("World/Course/fld_o_Common.bch",&n);
+    assert(dvr_breakwall_common_asset(raw,n));
+    uint8_t *common=rom_graph(raw,n),*foreign=rom_graph(raw,n);free(raw);
+    g_sc_wall_common=GPTR_OF(common);g_sc_wall_common_valid=1;
+    uint32_t cf=RF(common,0xc4,uint32_t),ff=RF(foreign,0xc4,uint32_t);
+    for(unsigned key=1;key<=2;key++){
+        const DvrBreakwall *w=dvr_breakwall(key);
+        raw=sc_read_archive_checked("FieldLight33",w->name,0,key,&n);assert(dvr_breakwall_asset(key,raw,n));
+        uint8_t *r=rom_graph(raw,n);free(raw);
+        uint32_t file=RF(r,0xc4,uint32_t);
+        uint8_t *c=RP(GPTR_TO(char,file),0x30),*m=RP(RP(c,0),0),*mat=RP(m,0x34),*holder=alloc(12);
+        RSETP(holder,8,m);
+        for(unsigned i=0;i<4;i++)RF(mat+i*0x2c,0,uint32_t)=0; /* isolate texture branch */
+        assert(!albw_dvr_wall_texture_file(GPTR_OF(m),file));
+        /* Existing fallback with identical names but a different owned
+         * file can fill all slots, yet must fail exact common ownership. */
+        assert((int32_t)func_003FC460(GPTR_OF(m),file,0,0)<0);
+        assert(!func_003FC460(GPTR_OF(m),ff,0,0));
+        assert(!sc_wall_bound_asset(key,GPTR_OF(r),GPTR_OF(holder)));clear_textures(m);
+        __atomic_store_n(&g_sc_wall_bind_res,GPTR_OF(r),__ATOMIC_RELEASE);
+        assert(!albw_dvr_wall_texture_file(GPTR_OF(m),ff));
+        assert(!albw_dvr_wall_texture_file(GPTR_OF(native.res),file));
+        uint32_t saved=RF(mat,0x1c,uint32_t);RSETP(mat,0x1c,str("grassmask"));
+        assert(!albw_dvr_wall_texture_file(GPTR_OF(m),file));RF(mat,0x1c,uint32_t)=saved;
+        RF(mat,4,uint32_t)=1;assert(!albw_dvr_wall_texture_file(GPTR_OF(m),file));RF(mat,4,uint32_t)=0;
+        const uint8_t *table=sc_wall_texture_table(GPTR_OF(common),40);assert(table);
+        uint32_t last=RF(table,39*4,uint32_t);unsigned first=0;
+        for(unsigned i=0;i<40;i++)if(sc_wall_texture_bound(table,40,RF(table,4*i,uint32_t),"o_cliffA"))first=i;
+        assert(first!=39);RF(table,39*4,uint32_t)=RF(table,4*first,uint32_t);
+        assert(!albw_dvr_wall_texture_file(GPTR_OF(m),file));RF(table,39*4,uint32_t)=last;
+        assert(albw_dvr_wall_texture_file(GPTR_OF(m),file)==cf);
+        sampler_writes=0;assert(!func_003FC460(GPTR_OF(m),file,0,0)&&sampler_writes==4);
+        assert(sc_wall_bound_asset(key,GPTR_OF(r),GPTR_OF(holder)));
+        assert(!func_003FC460(GPTR_OF(m),ff,0,0)&&sampler_writes==4);
+        assert(sc_wall_bound_asset(key,GPTR_OF(r),GPTR_OF(holder)));
+        __atomic_store_n(&g_sc_wall_bind_res,0,__ATOMIC_RELEASE);
+        assert(!albw_dvr_wall_texture_file(GPTR_OF(m),file));
+    }
+    puts("PASS: production native binder, original common dictionary, exact first-pass ownership and four sampler calls per cliff");
+}
+#endif
 static uint8_t *make_copy(unsigned key){
     ScRecord *s=record(key);const DvrBreakwall *w=dvr_breakwall(key);
     uint8_t *m=alloc(0x190),*mask=alloc(1),*holder=alloc(4),*mat=alloc(w->materials*0x154),*list=alloc(w->nodes*4);
@@ -131,6 +212,9 @@ int main(int argc,char **argv){
     RSETP(data_00709DF8,0,native.scene);RSETP(data_0070C8E0,0,native.map);
     RF(native.scene,SM_PENDING,int8_t)=-1;RSETP(native.map,0x40,native.map+0x44);
     sample();assert(g_sc_wall_flags_valid);original_records();original_assets();binding();
+#ifdef DVR_TEST_NATIVE_BINDER
+    binding_first_pass();
+#endif
     uint8_t *a=make_copy(1),*b=make_copy(2);make_copy(3);
     assert(mask(1)==2&&mask(2)==2&&mask(3)==1&&draw(1)&&draw(2)&&draw(3));
     bit(146,1);assert(mask(1)==1&&mask(2)==2&&draw(1)&&draw(3));

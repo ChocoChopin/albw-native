@@ -6910,11 +6910,11 @@ static void rcap_draw_state(Program *p, uint32_t kind) {
     RRState st;
     rcap_state(&st);
     g_cap_d.blk[INTERP_BLK_STATE] = interp_cap_block(INTERP_BLK_STATE, &st, sizeof st);
-    static RRVsf vs;
-    memset(&vs, 0, sizeof vs);
-    memcpy(vs.vsf, R.vsf, sizeof vs.vsf);
-    vs.vsb = R.vsb;
-    g_cap_d.blk[INTERP_BLK_VSF] = interp_cap_block(INTERP_BLK_VSF, &vs, sizeof vs);
+    /* The replay and temporal matcher still consume the exact old RRVsf
+     * bytes: all 96 vec4 registers, then the zero-extended bool mask. */
+    _Static_assert(offsetof(RRVsf, vsb) == sizeof R.vsf, "VSF block prefix layout");
+    _Static_assert(sizeof(RRVsf) == sizeof R.vsf + sizeof(uint32_t), "VSF block tail layout");
+    g_cap_d.blk[INTERP_BLK_VSF] = interp_cap_block_tail32(INTERP_BLK_VSF, R.vsf, sizeof R.vsf, (uint32_t)R.vsb);
     if (p->fl) rcap_fl_block(&g_cap_d);
     g_cap_d.prog = (uintptr_t)p;
     g_cap_d.prog_name = p->prog;
