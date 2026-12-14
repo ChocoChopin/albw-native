@@ -43,6 +43,17 @@ DvrStreamFrameResult dvr_stream_gl_endpoint(DvrStreamGl *,const DvrCmdJournal *,
     const DvrCmdFrame *,DvrStreamGlOutput *,size_t op_budget,DvrStreamWalkStats *);
 DvrStreamFrameResult dvr_stream_gl_endpoint_collect(DvrStreamGl *,const DvrCmdJournal *,
     const DvrCmdFrame *,DvrStreamGlOutput *,size_t op_budget,DvrStreamWalkStats *,DvrStreamSemanticSet *);
+typedef struct {
+    DvrStreamReadCursor cursor;
+    const char *reason; /* static diagnostic string */
+    uint64_t dependency;
+    unsigned detail; /* register, unit, stage or state-bit index */
+    unsigned draws_checked, presents_checked;
+} DvrStreamCandidateReport;
+/* Diagnostic scratch context only. No texture/fence output, no applied
+ * state, no promotion; even a successful result remains a candidate. */
+DvrStreamFrameResult dvr_stream_gl_inspect_candidate(DvrStreamGl *,const DvrCmdJournal *,
+    const DvrCmdLease *,size_t,DvrStreamWalkStats *,DvrStreamCandidateReport *);
 /* Scratch executor only, with no applied endpoint state. The current frame
  * must declare independent completeness (base_tick=0); never reapply a
  * delta onto an already mutated state. Both endpoints remain leased during

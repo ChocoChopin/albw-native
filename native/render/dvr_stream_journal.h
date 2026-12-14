@@ -22,6 +22,15 @@ typedef enum {
     DVR_STREAM_FRAME_WALK, DVR_STREAM_FRAME_BACKEND
 } DvrStreamFrameResult;
 
+/* Diagnostic only. Cursor names the command that attempted the read, not
+ * a guessed address or the next unrelated journal event. */
+typedef struct {
+    DvrCmdLocation location;
+    uint32_t next_event;
+    DvrStreamWalkResult walk;
+    uint64_t key;
+} DvrStreamReadCursor;
+
 DvrStreamInterpreter *dvr_stream_interpreter_create(size_t token_capacity);
 void dvr_stream_interpreter_destroy(DvrStreamInterpreter *);
 void dvr_stream_interpreter_invalidate(DvrStreamInterpreter *);
@@ -31,4 +40,9 @@ const DvrCmdTick *dvr_stream_interpreter_applied(const DvrStreamInterpreter *);
 DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *,
     const DvrCmdJournal *, const DvrCmdFrame *, const DvrStreamInterpreterOps *,
     void *context, size_t op_budget, DvrStreamWalkStats *);
+/* Separate candidate inspection: only a candidate-only lease on a fresh
+ * scratch interpreter, never records an applied tick, even on success. */
+DvrStreamFrameResult dvr_stream_interpreter_inspect_candidate(DvrStreamInterpreter *,
+    const DvrCmdJournal *,const DvrCmdLease *,const DvrStreamInterpreterOps *,
+    void *,size_t,DvrStreamWalkStats *,DvrStreamReadCursor *);
 #endif

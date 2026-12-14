@@ -23,6 +23,9 @@ typedef struct {
     DvrStreamSourceView layout,index,vertex[H3D_MAX_VBUF];
     unsigned used_vertices;
 } DvrStreamGeometryView;
+/* Exact shader palette read set for retained geometry. Non-matrix-aligned
+ * indices are deliberately not proved by this helper. */
+int dvr_stream_palette_mask(const DvrStreamState *,const DvrStreamGeometryView *,unsigned *);
 typedef struct {
     uint64_t generation,source,bytes;
     uint32_t flags,w,h,encoding;

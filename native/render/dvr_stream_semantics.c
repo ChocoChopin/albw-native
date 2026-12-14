@@ -79,7 +79,7 @@ static int add_bone(float x,unsigned *mask){
     if(!isfinite(scaled)||scaled<0||scaled>57||truncf(scaled)!=scaled)return 0;
     unsigned row=(unsigned)scaled;if(row%3)return 0;*mask|=1u<<(row/3);return 1;
 }
-static int palette_mask(const DvrStreamState *s,const DvrStreamGeometryView *g,unsigned *out){
+int dvr_stream_palette_mask(const DvrStreamState *s,const DvrStreamGeometryView *g,unsigned *out){
     unsigned skin=(unsigned)s->variant&7u;
     int smooth=skin==H3D_SKIN_SS||skin==H3D_SKIN_S2||((skin==H3D_SKIN_ANY||skin==H3D_SKIN_U2)&&(s->bools&2));
     if(!smooth&&!(s->bools&4)){*out=1;return 1;}
@@ -130,7 +130,7 @@ void dvr_stream_semantic_draw(DvrStreamSemanticSet *set,const DvrCmdLocation *lo
     r->geometry_valid=1;
     /* Unknown palette mapping blocks skeletal interpolation, not a proven
      * direct UV animation. Rigid nonindexed slot zero needs no mapping ID. */
-    if(!palette_mask(s,g,&r->ep.palette_mask))r->ep.palette_layout=0;
+    if(!dvr_stream_palette_mask(s,g,&r->ep.palette_mask))r->ep.palette_layout=0;
     r->ep.eligible=1;memcpy(r->vsf,s->vsf,sizeof r->vsf);r->ep.vsf=r->vsf;
     memcpy(r->ep.known_rows,s->known_rows,sizeof r->ep.known_rows);
     if(uv)memcpy(r->uv,uv,sizeof r->uv);

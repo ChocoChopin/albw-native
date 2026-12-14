@@ -18,6 +18,46 @@ static DvrStreamTransformEndpoint endpoint(const float *v, unsigned owner) {
 
 static float near(float a,float b) { return fabsf(a-b)<1e-5f; }
 
+static void camera_test(void) {
+    float a[384]={0},b[384]={0},view[12];
+    const float projection[16]={2,0,0,0,0,3,0,0,0,0,-1,-1,0,0,-1,0};
+    const float av[12]={1,0,0,0,0,1,0,0,0,0,1,0};
+    const float bv[12]={0,1,0,-4,-1,0,0,2,0,0,1,0};
+    memcpy(a+86*4,projection,sizeof projection); memcpy(b+86*4,projection,sizeof projection);
+    memcpy(a+90*4,av,sizeof av); memcpy(b+90*4,bv,sizeof bv);
+    DvrStreamCameraEndpoint p={.world=1,.camera=2,.pass=3,.projection_space=4,
+        .complete_pass=1,.known_rows={0,0,UINT32_MAX},.vsf=a},c=p; c.vsf=b;
+    DvrStreamCameraPair pair;
+    assert(dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair));
+    assert(!memcmp(pair.projection,projection,sizeof projection));
+    assert(dvr_stream_eval_camera(&pair,.5f,view));
+    float q=sqrtf(.5f);
+    /* Eye center moves (0,0,0)->(2,4,0). At half motion the actual
+     * view must map (1,2,0) to zero, not lerp the view translation. */
+    assert(near(view[0],q)&&near(view[1],q)&&near(view[4],-q)&&near(view[5],q));
+    assert(near(view[0]+2*view[1]+view[3],0.f));
+    assert(near(view[4]+2*view[5]+view[7],0.f));
+    assert(near(view[3],-3*q)&&near(view[7],-q));
+    assert(dvr_stream_eval_camera(&pair,0.f,view)&&!memcmp(view,av,sizeof av));
+    assert(dvr_stream_eval_camera(&pair,1.f,view)&&!memcmp(view,bv,sizeof bv));
+    assert(!dvr_stream_eval_camera(&pair,NAN,view)&&!memcmp(view,bv,sizeof bv));
+    assert(!dvr_stream_prepare_camera(&p,&c,0,2.f,5.f,&pair));
+    assert(!dvr_stream_eval_camera(&pair,.5f,view)&&!memcmp(view,bv,sizeof bv));
+    assert(!dvr_stream_prepare_camera(&p,&c,1,.5f,5.f,&pair));
+    assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,4.f,&pair));
+    c.camera=0; assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair)); c.camera=p.camera;
+    c.pass++; assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair)); c.pass=p.pass;
+    c.projection_space++; assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair)); c.projection_space=p.projection_space;
+    c.complete_pass=0; assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair)); c.complete_pass=1;
+    c.known_rows[2]&=~(1u<<(92-64)); assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair)); c.known_rows[2]=UINT32_MAX;
+    b[86*4]=2.1f; assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair)); b[86*4]=2.f;
+    b[90*4+1]=2.f; assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair)); b[90*4+1]=1.f;
+    b[92*4+2]=-1.f; assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair)); b[92*4+2]=1.f;
+    b[90*4]=.5f; assert(!dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair)); b[90*4]=0.f;
+    assert(dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair));
+    assert(!memcmp(a+90*4,av,sizeof av)&&!memcmp(b+90*4,bv,sizeof bv));
+}
+
 int main(void) {
     static DvrRigidMatchScratch scratch;
     float previous[384]={0},current[384]={0},sample[384];
@@ -89,6 +129,8 @@ int main(void) {
     assert(dvr_stream_match(ps,4,cs,5,&scratch,map,&report));
     assert(map[0]==3 && map[1]==0 && map[2]==UINT32_MAX && map[3]==UINT32_MAX && map[4]==UINT32_MAX);
     assert(report.matched==2 && report.ambiguous==1 && report.missing==1 && report.invalid==1);
+    camera_test();
     puts("consumer semantic matching and H3D rigid, bone, texture substitutions PASS");
+    puts("authored camera rigid inverse, center-space interpolation and strict admission PASS");
     return 0;
 }

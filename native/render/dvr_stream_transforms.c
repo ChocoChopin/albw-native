@@ -166,3 +166,70 @@ int dvr_stream_apply_transforms(const DvrStreamTransformPair *pair, float alpha,
         for (unsigned j = 0; j < 2; ++j) vsf[(first[i]+j)*4+3] = uv[i][j];
     return 1;
 }
+
+static int camera_rows(const DvrStreamCameraEndpoint *e) {
+    if (!e || !e->vsf || !e->complete_pass || !e->world || !e->camera ||
+        !e->pass || !e->projection_space) return 0;
+    for (unsigned i = 86; i <= 92; ++i)
+        if (!(e->known_rows[i/32] & (1u << (i%32)))) return 0;
+    return dvr_rt64_finite(e->vsf+86*4,28);
+}
+
+/* Rigid row-major 3x4 inverse: R^T and -R^T t. Do not transpose a
+ * scaled, reflected, or sheared basis and pretend it is a camera pose. */
+static int rigid_inverse(const float m[12], float out[12]) {
+    if (!dvr_rt64_finite(m,12)) return 0;
+    for (unsigned i=0;i<3;++i)
+        for (unsigned j=i;j<3;++j) {
+            float dot=dvr_rt64_dot(m+4*i,m+4*j,3);
+            if (!isfinite(dot) || fabsf(dot-(i==j?1.f:0.f))>3e-5f) return 0;
+        }
+    float det=m[0]*(m[5]*m[10]-m[6]*m[9])-
+        m[1]*(m[4]*m[10]-m[6]*m[8])+m[2]*(m[4]*m[9]-m[5]*m[8]);
+    if (!isfinite(det) || fabsf(det-1.f)>5e-5f) return 0;
+    float inv[12];
+    for (unsigned i=0;i<3;++i) {
+        for (unsigned j=0;j<3;++j) inv[4*i+j]=m[4*j+i];
+        inv[4*i+3]=-(inv[4*i]*m[3]+inv[4*i+1]*m[7]+inv[4*i+2]*m[11]);
+    }
+    if (!dvr_rt64_finite(inv,12)) return 0;
+    memcpy(out,inv,sizeof inv); return 1;
+}
+
+int dvr_stream_prepare_camera(const DvrStreamCameraEndpoint *p,
+        const DvrStreamCameraEndpoint *c, int continuous, float turn,
+        float translation, DvrStreamCameraPair *out) {
+    if (!out) return 0;
+    memset(out,0,sizeof *out);
+    if (!continuous || !camera_rows(p) || !camera_rows(c) ||
+        p->world!=c->world || p->camera!=c->camera || p->pass!=c->pass ||
+        p->projection_space!=c->projection_space ||
+        memcmp(p->vsf+86*4,c->vsf+86*4,16*sizeof(float)) ||
+        !isfinite(translation) || translation<0.f ||
+        !isfinite(translation*translation)) return 0;
+    float a[12],b[12];
+    if (!rigid_inverse(p->vsf+90*4,a) || !rigid_inverse(c->vsf+90*4,b)) return 0;
+    DvrStreamCameraPair pair={0};
+    if (!matrix_pair(a,b,turn,translation,&pair.pose)) return 0;
+    memcpy(pair.previous_view,p->vsf+90*4,sizeof pair.previous_view);
+    memcpy(pair.current_view,c->vsf+90*4,sizeof pair.current_view);
+    memcpy(pair.projection,c->vsf+86*4,sizeof pair.projection);
+    /* Admitted bases are rigid within floating-point tolerance. Keep the
+     * intermediate orientation strictly rigid rather than lerping roundoff
+     * in scale/skew; exact endpoint matrices are retained separately. */
+    for (unsigned i=0;i<3;++i) {
+        pair.pose.prev_decomp.scale[i]=pair.pose.cur_decomp.scale[i]=1.f;
+        pair.pose.prev_decomp.skew[i]=pair.pose.cur_decomp.skew[i]=0.f;
+    }
+    *out=pair; return 1;
+}
+
+int dvr_stream_eval_camera(const DvrStreamCameraPair *pair, float alpha, float view[12]) {
+    if (!pair || !pair->pose.valid || !view || !isfinite(alpha) || alpha<0.f || alpha>1.f) return 0;
+    if (alpha==0.f || alpha==1.f) {
+        memcpy(view,alpha==0.f?pair->previous_view:pair->current_view,12*sizeof(float));
+        return 1;
+    }
+    float pose[12];
+    return dvr_rigid_eval_rt64(&pair->pose,alpha,pose) && rigid_inverse(pose,view);
+}

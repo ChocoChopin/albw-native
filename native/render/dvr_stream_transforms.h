@@ -50,4 +50,32 @@ int dvr_stream_prepare_transforms(const DvrStreamTransformEndpoint *previous,
  * native uniforms may be the output buffer. */
 int dvr_stream_apply_transforms(const DvrStreamTransformPair *, float alpha,
     float private_vsf[RENDER_VS_FLOATS * 4]);
+
+/* Authored H3D camera math. Identities must be authoritative stable lifetime
+ * identities, not command locations, addresses, or the journal's scope tags
+ * alone. complete_pass means the caller proved all view-dependent consumers
+ * for the pass, including lights/normals and generated texture coordinates.
+ * No scheduling, live capture, or GL substitution authority is implied. */
+typedef struct {
+    uint64_t world, camera, pass, projection_space;
+    unsigned complete_pass;
+    uint32_t known_rows[3];
+    const float *vsf;
+} DvrStreamCameraEndpoint;
+
+typedef struct {
+    float previous_view[12], current_view[12], projection[16];
+    DvrRt64RigidPair pose;
+} DvrStreamCameraPair;
+
+/* c86..89 are authored projection, c90..92 world-to-view. Initially only
+ * bit-identical projection and proper rigid views are admitted. Bounds
+ * measure turn and world-space camera-center motion, not view translation. */
+int dvr_stream_prepare_camera(const DvrStreamCameraEndpoint *,
+    const DvrStreamCameraEndpoint *, int continuous, float max_turn_rad,
+    float max_translation, DvrStreamCameraPair *);
+/* Evaluate into a caller-owned view matrix, preserving exact endpoint bits.
+ * Failure leaves output unchanged. Caller must apply atomically across a
+ * proven pass; ordinary per-draw replay deliberately does not call this. */
+int dvr_stream_eval_camera(const DvrStreamCameraPair *, float alpha, float view[12]);
 #endif

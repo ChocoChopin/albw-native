@@ -62,6 +62,7 @@ typedef struct {
     const DvrStreamInterpreterOps *ops;
     void *context;
     uint32_t next;
+    DvrStreamReadCursor *diagnostic;
 } Apply;
 
 static const DvrCmdEvent *peek(const Apply *a) {
@@ -78,6 +79,7 @@ static int location(const Apply *a,const DvrStreamCommandLocation *at,DvrCmdLoca
     if (!site->version || site->version>a->frame->event_count || site->offset>UINT32_MAX) return 0;
     *out=a->frame->events[site->version-1].location;
     out->at.offset=(uint32_t)site->offset;
+    if(a->diagnostic){a->diagnostic->location=*out;a->diagnostic->next_event=a->next;a->diagnostic->key=0;}
     return 1;
 }
 
@@ -95,6 +97,7 @@ static const DvrCmdVersion *version(const Apply *a,const DvrCmdEvent *e,uint32_t
 }
 
 static int backend_event(Apply *a,const DvrCmdEvent *e) {
+    if(a->diagnostic){a->diagnostic->location=e->location;a->diagnostic->next_event=a->next;a->diagnostic->key=e->location.source;}
     const void *b=NULL;
     if (!bytes(a,e,&b)) return 0;
     const DvrCmdVersion *v=NULL;
@@ -170,7 +173,10 @@ static int bindings(Apply *a,const DvrCmdLocation *loc,int raw,uint32_t token,in
 
 static DvrStreamMarkerResult marker(void *ctx,const DvrStreamCommandLocation *at,uint32_t token,ROp *out) {
     Apply *a=ctx; DvrCmdLocation loc; int stale=0;
-    if (!location(a,at,&loc)||!bindings(a,&loc,1,token,&stale)) return DVR_STREAM_MARKER_MISSING;
+    if (!location(a,at,&loc)) return DVR_STREAM_MARKER_MISSING;
+    if(a->diagnostic)a->diagnostic->key=token;
+    if (!bindings(a,&loc,1,token,&stale)) return DVR_STREAM_MARKER_MISSING;
+    if(a->diagnostic){a->diagnostic->location=loc;a->diagnostic->next_event=a->next;a->diagnostic->key=token;}
     if (stale) return DVR_STREAM_MARKER_STALE;
     Token *t=find_token(a->i,token,0);
     if (!t||!t->live) return DVR_STREAM_MARKER_MISSING;
@@ -180,13 +186,16 @@ static DvrStreamMarkerResult marker(void *ctx,const DvrStreamCommandLocation *at
 static int operation(void *ctx,const DvrStreamCommandLocation *at,const ROp *op) {
     Apply *a=ctx; DvrCmdLocation loc; int stale=0;
     if (!location(a,at,&loc)||!bindings(a,&loc,0,0,&stale)) return 0;
+    if(a->diagnostic){a->diagnostic->location=loc;a->diagnostic->next_event=a->next;a->diagnostic->key=0;}
     return a->ops->op(a->context,&loc,op);
 }
 
 static int child(void *ctx,const DvrStreamCommandLocation *at,const ROp *op,DvrStreamCommandView *v) {
     Apply *a=ctx; DvrCmdLocation loc;
     const DvrCmdEvent *e=peek(a);
-    if (!location(a,at,&loc)||!e||e->location.parent!=loc.occurrence||
+    if (!location(a,at,&loc))return 0;
+    if(a->diagnostic)a->diagnostic->key=op->u.call.addr;
+    if (!e||e->location.parent!=loc.occurrence||
         e->location.occurrence==loc.occurrence||!equal_cursor(e->location.caller,loc.at)||
         e->location.source!=(uint64_t)op->u.call.addr||e->location.at.segment||
         (e->location.kind!=DVR_CMD_RANGE&&e->location.kind!=DVR_CMD_BLOB)) return 0;
@@ -216,24 +225,30 @@ static int continuation(void *ctx,const DvrStreamCommandLocation *at,DvrStreamCo
     return 1;
 }
 
-DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *i,const DvrCmdJournal *j,
-        const DvrCmdFrame *f,const DvrStreamInterpreterOps *ops,void *context,size_t budget,DvrStreamWalkStats *stats) {
+static DvrStreamFrameResult apply_frame(DvrStreamInterpreter *i,const DvrCmdJournal *j,
+        const DvrCmdFrame *f,const DvrStreamInterpreterOps *ops,void *context,size_t budget,DvrStreamWalkStats *stats,
+        DvrStreamReadCursor *diag,int candidate) {
     DvrStreamWalkStats total={0};
     if (stats) *stats=total;
     if (!i||!j||!f||!ops||!ops->begin||!ops->event||!ops->op||!ops->end||
-        (f->event_count&&!f->events)||!dvr_cmd_can_apply(f,dvr_stream_interpreter_applied(i))) return DVR_STREAM_FRAME_BASE;
+        (f->event_count&&!f->events))return DVR_STREAM_FRAME_BASE;
+    if(candidate){
+        if(f->flags!=DVR_CMD_FRAME_CANDIDATE||f->tick.base_tick||dvr_stream_interpreter_applied(i))return DVR_STREAM_FRAME_BASE;
+    }else if(!dvr_cmd_can_apply(f,dvr_stream_interpreter_applied(i)))return DVR_STREAM_FRAME_BASE;
     if (!f->tick.base_tick) dvr_stream_interpreter_invalidate(i);
-    Apply a={.i=i,.journal=j,.frame=f,.ops=ops,.context=context};
+    Apply a={.i=i,.journal=j,.frame=f,.ops=ops,.context=context,.diagnostic=diag};
     DvrStreamFrameResult result=DVR_STREAM_FRAME_OK;
     const DvrStreamCommandCallbacks callbacks={.marker=marker,.child=child,.op=operation,.continuation=continuation};
     if (!ops->begin(context,f)) result=DVR_STREAM_FRAME_BACKEND;
     while (result==DVR_STREAM_FRAME_OK&&a.next<f->event_count) {
         const DvrCmdEvent *e=peek(&a);
+        if(diag){diag->location=e->location;diag->next_event=a.next;diag->key=e->location.source;}
         if (e->location.kind==DVR_CMD_RANGE) {
             DvrStreamCommandView v;
             if (e->location.parent||e->location.at.segment||!view(&a,e,&v)) { result=DVR_STREAM_FRAME_EVENT; break; }
             DvrStreamWalkStats sub;
             DvrStreamWalkResult r=dvr_stream_walk_commands(&v,e->location.occurrence,&callbacks,&a,budget,&sub);
+            if(diag)diag->walk=r;
             total.ops+=sub.ops; total.stale_markers+=sub.stale_markers; total.calls+=sub.calls; total.continuations+=sub.continuations;
             budget-=sub.ops;
             if (r!=DVR_STREAM_WALK_OK) result=DVR_STREAM_FRAME_WALK;
@@ -246,8 +261,21 @@ DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *i,const 
     }
     int ok=ops->end(context,result==DVR_STREAM_FRAME_OK);
     if (!ok&&result==DVR_STREAM_FRAME_OK) result=DVR_STREAM_FRAME_BACKEND;
-    if (result==DVR_STREAM_FRAME_OK) i->applied=f->tick;
+    if (result==DVR_STREAM_FRAME_OK&&!candidate) i->applied=f->tick;
     else dvr_stream_interpreter_invalidate(i);
     if (stats) *stats=total;
     return result;
+}
+
+DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *i,const DvrCmdJournal *j,
+        const DvrCmdFrame *f,const DvrStreamInterpreterOps *ops,void *context,size_t budget,DvrStreamWalkStats *stats){
+    return apply_frame(i,j,f,ops,context,budget,stats,NULL,0);
+}
+DvrStreamFrameResult dvr_stream_interpreter_inspect_candidate(DvrStreamInterpreter *i,const DvrCmdJournal *j,
+        const DvrCmdLease *lease,const DvrStreamInterpreterOps *ops,void *context,size_t budget,
+        DvrStreamWalkStats *stats,DvrStreamReadCursor *diag){
+    if(diag)memset(diag,0,sizeof *diag);
+    if(!lease||!lease->current||!lease->current_slot||lease->previous||lease->held_after_loss||!diag)
+        return DVR_STREAM_FRAME_BASE;
+    return apply_frame(i,j,lease->current,ops,context,budget,stats,diag,1);
 }

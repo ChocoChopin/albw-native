@@ -164,6 +164,96 @@ static DvrStreamGlOutput output_collect(DvrStreamGl *c,DvrCmdJournal *j,DvrStrea
     return o;
 }
 static DvrStreamGlOutput output(DvrStreamGl *c,DvrCmdJournal *j){return output_collect(c,j,NULL);}
+enum { C_COMPLETE,C_PROGRAM,C_CLEAR,C_GEOMETRY,C_DISPLAY,C_TOKEN,C_SCISSOR,C_BONE,C_PRETARGET_FILL };
+/* All state needed by this small shader is explicitly established. Removing
+ * one source dependency must report its first read at the original cursor. */
+static unsigned candidate(DvrCmdJournal *j,unsigned tick,unsigned omit){
+    assert(dvr_cmd_begin(j,(DvrCmdTick){.tick=tick,.scene=1,.cut=1,.time_ns=tick*100}));
+    if(omit!=C_DISPLAY){DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_DISPLAY_REGISTER,.u.display={.addr=0x300000,.bytes=240*400*4,.w=240,.h=400,.fmt=RFMT_RGBA8}};
+        event(j,DVR_CMD_REQUEST,1,&q,sizeof q);}
+    DvrCmdGraphicsRequest fill={.kind=DVR_CMD_REQ_FILL,.u.fill={.start={0x100000},.size={240*400*4},.value={0x000000ff},.bits={32}}};
+    if(omit==C_PRETARGET_FILL)event(j,DVR_CMD_REQUEST,2,&fill,sizeof fill);
+    ROp target={.type=ROP_TARGET,.u.target={.color=0x100000,.w=240,.h=400,.cfmt=RFMT_RGBA8,.has_color=1}};
+    uint32_t initial[]={tick*32,RENDER_MARK};
+    assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=DVR_CMD_RANGE,.source=0x410000,.occurrence=6,.at={DVR_CMD_CURSOR_RAW,0,0}},initial,sizeof initial,DVR_CMD_NO_REF));
+    DvrCmdRef first=dvr_cmd_version_copy(j,DVR_CMD_V_TOKEN,initial[0],&target,dvr_cmd_token_size(&target));assert(first.generation);
+    assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=DVR_CMD_TOKEN,.source=initial[0],.occurrence=6,.at={DVR_CMD_CURSOR_RAW,0,0}},NULL,0,first));
+    assert(dvr_cmd_version_release(j,first));
+    if(omit!=C_CLEAR&&omit!=C_PRETARGET_FILL)event(j,DVR_CMD_REQUEST,2,&fill,sizeof fill);
+    ROp ops[24];unsigned n=0;
+    ops[n++]=(ROp){.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}};
+    if(omit!=C_SCISSOR)ops[n++]=(ROp){.type=ROP_SCISSOR};
+    ops[n++]=(ROp){.type=ROP_FRAG,.u.frag={.color_mask=15,.depth_far=1}};
+    ops[n++]=(ROp){.type=ROP_TEXCONFIG};
+    ROp tev={.type=ROP_TEV};for(unsigned k=0;k<6;k++)tev.u.tev.stage[k].src_rgb[0]=tev.u.tev.stage[k].src_a[0]=k?15:0;
+    ops[n++]=tev;
+    if(omit==C_BONE){
+        ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_PROGRAM,.a=H3D_VARIANT(H3D_SKIN_RS,H3D_LIGHT_NL,3)}};
+        ops[n++]=(ROp){.type=ROP_VS_BOOL};ops[n++]=(ROp){.type=ROP_FOG,.flags=RFOG_MODE};
+        ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_DVR_BATCH}};
+        float vs[96*4];h3d_regs(vs,0,1);
+        rows(&ops[n++],6,3,vs+6*4);rows(&ops[n++],21,1,vs+21*4);rows(&ops[n++],86,7,vs+86*4);
+        FLEnv env={0};ops[n]=(ROp){.type=ROP_FL,.u.fl.kind=FL_ENV};memcpy(ops[n++].u.fl.data,&env,sizeof env);
+        ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_VTX,.ptr=0x600000}};
+        ops[n++]=(ROp){.type=ROP_EXT,.flags=1,.u.ext={.kind=H3D_DRAW,.a=0x700000,.b=3,.c=RPRIM_TRIANGLES}};
+    }else{
+        if(omit!=C_PROGRAM)ops[n++]=(ROp){.type=ROP_PROGRAM,.u.program.id=RPROG_CLIP};
+        ops[n++]=(ROp){.type=ROP_ATTRIB,.unit=0,.u.attrib={.ptr=0x500000,.stride=12,.type=RATTR_FLOAT,.count=3}};
+        ops[n++]=(ROp){.type=ROP_ATTRIB,.unit=1,.u.attrib.konst={1,0,0,1}};
+        ops[n++]=(ROp){.type=ROP_ATTRIB,.unit=2,.u.attrib.konst={0,0,0,1}};
+        ops[n++]=(ROp){.type=ROP_DRAW,.u.draw={.count=3,.prim=RPRIM_TRIANGLES}};
+    }
+    uint32_t raw[48];for(unsigned i=0;i<n;i++){raw[2*i]=tick*32+i+1;raw[2*i+1]=RENDER_MARK;}
+    assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=DVR_CMD_RANGE,.source=0x400000,.occurrence=3,.at={DVR_CMD_CURSOR_RAW,0,0}},raw,n*8,DVR_CMD_NO_REF));
+    static const float xyz[]={-.5f,-.5f,-.5f,.5f,-.5f,-.5f,0,.5f,-.5f};
+    for(unsigned i=0;i<n;i++){
+        if(omit==C_TOKEN&&i==n-1)continue;
+        DvrCmdRef ref=dvr_cmd_version_copy(j,DVR_CMD_V_TOKEN,raw[2*i],&ops[i],dvr_cmd_token_size(&ops[i]));assert(ref.generation);
+        assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=DVR_CMD_TOKEN,.source=raw[2*i],.occurrence=3,.at={DVR_CMD_CURSOR_RAW,0,i*8}},NULL,0,ref));
+        assert(dvr_cmd_version_release(j,ref));
+        if(omit==C_BONE&&ops[i].type==ROP_EXT&&ops[i].u.ext.kind==H3D_VTX){
+            DvrCmdH3dLayout layout={.addr=0x500000,.stride=12,.nattr=1,.nbuffers=1,.attr={{.reg=0,.type=RATTR_FLOAT,.comps=3}}};
+            resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_H3D_LAYOUT,.source=0x600000},&layout,sizeof layout);}
+        if(i==n-1&&omit!=C_GEOMETRY){
+            if(omit==C_BONE){static const unsigned char ix[]={0,1,2};
+                resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_VERTEX,.source=0x500000,.u.buffer={.layout=0x600000,.element_count=3,.stride=12}},xyz,sizeof xyz);
+                resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_INDEX,.source=0x700000,.u.buffer={.layout=0x600000,.element_count=3,.stride=1}},ix,sizeof ix);
+            }else resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_STREAM,.source=0x500000},xyz,sizeof xyz);
+        }
+    }
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_TRANSFER,.u.transfer={.src=0x100000,.dst=0x300000,.sw=240,.sh=400,.dw=240,.dh=400,.sfmt=RFMT_RGBA8,.dfmt=RFMT_RGBA8}};
+    event(j,DVR_CMD_REQUEST,4,&q,sizeof q);
+    DvrCmdPresent p={.display={0x300000,0},.valid_mask=1,.clear={{0,0,0,1},{0,0,1,1}}};
+    event(j,DVR_CMD_PRESENT,5,&p,sizeof p);assert(dvr_cmd_commit_candidate(j,tick*100+1));
+    return (n-1)*8;
+}
+static void candidate_test(void){
+    DvrCmdJournal *j=dvr_cmd_create((DvrCmdLimits){128,65536,256,1<<20});assert(j);
+    DvrStreamGl *c=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=128,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);
+    const char *why[]={NULL,"unknown vertex program","unknown color attachment contents","missing generic vertex span","unknown transfer destination classification","unproved command walk","unknown viewport/scissor","unknown vertex uniform row","unknown color attachment contents"};
+    for(unsigned k=0;k<=C_PRETARGET_FILL;k++){
+        unsigned off=candidate(j,k+1,k);DvrCmdLease l=DVR_CMD_LEASE_INIT;
+        assert(!dvr_cmd_acquire(j,&l)&&dvr_cmd_acquire_candidate(j,&l));
+        DvrStreamCandidateReport r={0};DvrStreamWalkStats st={0};DvrStreamGlOutput o={0};
+        assert(dvr_stream_gl_endpoint(c,j,l.current,&o,100,&st)==DVR_STREAM_FRAME_BASE&&!o.fence&&!o.texture[0]);
+        DvrStreamFrameResult result=dvr_stream_gl_inspect_candidate(c,j,&l,100,&st,&r);
+        if(k==C_COMPLETE){assert(result==DVR_STREAM_FRAME_OK&&!r.reason&&r.draws_checked==1&&r.presents_checked==1);}
+        else{
+            if(result==DVR_STREAM_FRAME_OK||!r.reason||strcmp(r.reason,why[k]))fprintf(stderr,"candidate %u: result=%d reason=%s dep=%llx detail=%u occurrence=%llu offset=%u\n",k,result,r.reason?r.reason:"none",(unsigned long long)r.dependency,r.detail,(unsigned long long)r.cursor.location.occurrence,r.cursor.location.at.offset);
+            assert(result!=DVR_STREAM_FRAME_OK&&r.reason&&!strcmp(r.reason,why[k]));
+            if(k==C_DISPLAY){assert(r.cursor.location.occurrence==4&&r.dependency==0x300000&&r.draws_checked==1);}
+            else{assert(r.cursor.location.occurrence==3&&r.cursor.location.at.kind==DVR_CMD_CURSOR_RAW&&r.cursor.location.at.offset==off&&r.draws_checked==0);}
+            if(k==C_CLEAR||k==C_PRETARGET_FILL)assert(r.dependency==0x100000);
+            if(k==C_GEOMETRY)assert(r.dependency==0x500000);
+            if(k==C_BONE)assert(r.detail==25);
+            if(k==C_TOKEN)assert(r.cursor.walk==DVR_STREAM_WALK_MISSING_MARKER&&r.dependency==(k+1)*32+off/8+1);
+        }
+        assert(dvr_stream_gl_endpoint(c,j,l.current,&o,100,&st)==DVR_STREAM_FRAME_BASE&&!o.fence&&!o.texture[0]);
+        dvr_cmd_release(j,&l);
+    }
+    dvr_stream_gl_destroy(c);assert(dvr_cmd_destroy(j));
+    puts("candidate-only diagnostic: explicit complete fixture and eight first-read failures PASS");
+}
 int main(void){
     EGLDisplay d=eglGetDisplay(EGL_DEFAULT_DISPLAY);assert(d!=EGL_NO_DISPLAY&&eglInitialize(d,NULL,NULL)&&eglBindAPI(EGL_OPENGL_API));
     EGLint ca[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_BIT,EGL_NONE};EGLConfig cfg;EGLint n;
@@ -176,6 +266,7 @@ int main(void){
     LOAD(status,CheckFramebufferStatus);LOAD(readpixel,ReadPixels);LOAD(gen,GenTextures);LOAD(bind,BindTexture);LOAD(image,TexImage2D);LOAD(deltex,DeleteTextures);LOAD(delfbo,DeleteFramebuffers);
 #undef LOAD
     genfbo(1,&fbo);
+    candidate_test();
     DvrCmdJournal *j=dvr_cmd_create((DvrCmdLimits){128,65536,256,1<<20});assert(j);
     DvrStreamGl *c=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=128,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);
     frame(j,1,0,1,0,0);DvrStreamGlOutput first=output(c,j);
