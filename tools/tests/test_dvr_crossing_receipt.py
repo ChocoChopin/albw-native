@@ -58,6 +58,7 @@ class CrossingReceipt(unittest.TestCase):
                 self.assertIn('crossing_stereo_incomplete',recognize(log,name,[4200,4199,1],0)['failures'])
                 self.assertIn('crossing_initial_warp_mismatch',recognize(log+'\n'+log.splitlines()[0],name,[4200,4200,0],0)['failures'])
                 self.assertIn('roomvis_admission_rejected',recognize(log+'\nDVR_ROOMVIS_ADMISSION: model=4685f454 count=48/48 cap=48/48 unavailable',name,[capture,capture,0],0)['failures'])
+                self.assertIn('roomvis_sphere_admission_rejected',recognize(log+'\nDVR_ROOMVIS_SPHERE_ADMISSION: model=4685f454',name,[capture,capture,0],0)['failures'])
                 self.assertIn('roomvis_read_rejected',recognize(log+'\nDVR_ROOMVIS_READ_REJECT: f=3916 model=4685f454 mesh=123 idx=48 shape=1',name,[capture,capture,0],0)['failures'])
 
     def test_owner_crash_archive_is_not_pass(self):
