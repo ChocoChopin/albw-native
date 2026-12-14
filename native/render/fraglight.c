@@ -36,6 +36,7 @@
 #include "dvr_lut_row_memo.h"
 
 #include <pthread.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -417,6 +418,25 @@ void fraglight_exec(const ROp *op) {
             memcpy(s->pos, p.l[i].pos, sizeof s->pos);
             memcpy(s->spot, p.l[i].spot, sizeof s->spot);
             s->directional = p.l[i].directional;
+        }
+        break;
+    }
+    case FL_EYE_POS: {
+        FLEyePos p;
+        memcpy(&p, d, sizeof p);
+        if (!p.n || p.n > 8) return;
+        unsigned seen = 0;
+        for (int i = 0; i < p.n; i++) {
+            unsigned id = p.l[i].id;
+            if (id >= 8 || p.l[i].has_spot > 1 || (seen & (1u << id))) return;
+            for (int k = 0; k < 3; k++)
+                if (!isfinite(p.l[i].pos[k]) || (p.l[i].has_spot && !isfinite(p.l[i].spot[k]))) return;
+            seen |= 1u << id;
+        }
+        for (int i = 0; i < p.n; i++) {
+            LightState *s = &S.light[p.l[i].id];
+            memcpy(s->pos, p.l[i].pos, sizeof s->pos);
+            if (p.l[i].has_spot) memcpy(s->spot, p.l[i].spot, sizeof s->spot);
         }
         break;
     }

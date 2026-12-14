@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dvr_world_visual_discriminator import analyze, fields, region_clip
+from dvr_world_visual_discriminator import analyze, fields, region_clip, require_eye_light
 
 
 REGION = ('DVR_VISUAL_REGION: f=11 ordinal=0 eye_order=0 kind=ext_bind routed=0 draws=99 '
@@ -17,6 +17,12 @@ NATIVE = ('DVR_WORLD_VISUAL_MODEL: f=11 phase=native_submit name=fld_o_12 model=
 RESIDENT = ('DVR_WORLD_VISUAL_MODEL: f=11 phase=resident_submit name=FieldLight10 model=2000 added=2 alpha=1 env=15')
 SOURCE = 'DVR_WORLD_LIGHT_SOURCE: f=11 area=FieldLight10 model=1000 centre=1 added=2'
 DRAW = 'DVR_SWEEP_DRAW: f=11 model=fld_o_12 mesh=2 material=7 instance=0x1000 pos=-48,0,-48 up=0,1,0'
+LIGHT = ('DVR_VISUAL_LIGHT_SELECT: f=11 table=00001000 set=15 valid=1 bank=1 eye=0 '
+         'block=00002000 bytes=48 lights=03 raw_known=03 raw_match0=03 raw_match1=01 '
+         'raw_pair_diff=02 hash=00000021 exact_requested=0 native_override=0')
+LIGHT_RIGHT = (LIGHT.replace('eye=0', 'eye=1').replace('block=00002000', 'block=00003000')
+               .replace('raw_match0=03 raw_match1=01', 'raw_match0=01 raw_match1=03')
+               .replace('hash=00000021', 'hash=00000022'))
 
 
 class DiscriminatorTests(unittest.TestCase):
@@ -72,6 +78,52 @@ class DiscriminatorTests(unittest.TestCase):
         d = ('DVR_WORLD_VISUAL_PLAYER: f=11 actor=aaaa handle=bbbb pair0=cccc pair1=bbbb '
              'model=1000 optical_rejected=1 added=0')
         self.assertEqual(analyze('\n'.join((pf, s, s2, d)))['player_slots'][0]['state'], 'optical rejected')
+
+    def test_eye_light_pair_and_modes(self):
+        log = LIGHT + '\n' + LIGHT_RIGHT
+        report = analyze(log)
+        require_eye_light(report, 0, [11])
+        self.assertEqual(report['errors'], [])
+        self.assertEqual(report['eye_light_pairs'][0]['hashes'], [[33], [34]])
+        self.assertEqual(report['eye_light_selections'][1]['selected_only'], 2)
+        self.assertEqual(report['eye_light_selections'][1]['both_match'], 1)
+        require_eye_light(report, 1)
+        self.assertTrue(report['errors'])
+        exact = analyze(log.replace('exact_requested=0 native_override=0',
+                                    'exact_requested=1 native_override=1'))
+        require_eye_light(exact, 1)
+        self.assertEqual(exact['errors'], [])
+        self.assertEqual(exact['eye_light_pairs'][0]['recorded_overrides'], [1, 1])
+        self.assertIn('not raster execution', exact['eye_light_cause'])
+
+    def test_light_requires_same_directory_set_bank_and_frame(self):
+        for right in (LIGHT_RIGHT.replace('bank=1', 'bank=0'),
+                      LIGHT_RIGHT.replace('f=11', 'f=12'),
+                      LIGHT_RIGHT.replace('set=15', 'set=16'),
+                      LIGHT_RIGHT.replace('table=00001000', 'table=00001100')):
+            report = analyze(LIGHT + '\n' + right)
+            require_eye_light(report, 0, [11])
+            self.assertEqual(report['eye_light_pairs'], [])
+            self.assertTrue(report['errors'])
+        report = analyze(LIGHT + '\n' + LIGHT_RIGHT)
+        require_eye_light(report, 0, [11, 12])
+        self.assertTrue(report['errors'])
+
+    def test_light_masks_and_failed_override(self):
+        older = LIGHT.replace('raw_match0=03 raw_match1=01', 'raw_match0=01 raw_match1=01')
+        report = analyze(older)
+        self.assertFalse(report['errors'])
+        self.assertEqual(report['eye_light_selections'][0]['mapped_neither'], 2)
+        self.assertIn('scratch may be newer', report['eye_light_cause'])
+        for bad in (LIGHT.replace('bytes=48', 'bytes=32'),
+                    LIGHT.replace('raw_known=03', 'raw_known=01'),
+                    LIGHT.replace('raw_pair_diff=02', 'raw_pair_diff=00'),
+                    LIGHT.replace('native_override=0', 'native_override=1')):
+            self.assertTrue(analyze(bad)['errors'])
+        report = analyze((LIGHT+'\n'+LIGHT_RIGHT).replace('exact_requested=0', 'exact_requested=1'))
+        require_eye_light(report, 1)
+        self.assertTrue(report['errors'])
+        self.assertTrue(analyze('DVR_VISUAL_LIGHT_OVERFLOW: f=11 limit=256')['overflow'])
 
 
 if __name__ == '__main__':
