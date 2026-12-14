@@ -47,6 +47,7 @@
 #include "../include/gptr.h"
 #include "../render/fraglight.h"
 #include "../render/render.h"
+#include "dvr_eye_light.h"
 
 extern long g_plat_frames;
 #define GA(a) ((uintptr_t)(uint32_t)(a))
@@ -449,10 +450,59 @@ void func_00565B8C(int32_t *mat, int32_t *cur, uint16_t *state, int32_t *envarr)
     material_blobs(mat, cur, state);
 }
 
-/* USA 003FC2F8  CALL the per-eye light position block of the material's light set (ctx, state,
- * position table). Native: nothing - the positions of the (single, left) eye are recorded with
- * the environment by the material bind just before. High (role), the right eye is not rendered. */
-void func_003FC2F8(int32_t *cur, uint16_t *state, int32_t table) { (void)cur; (void)state; (void)table; }
+/* Only attest guest heap/device spans; no raw-pointer fallback in the
+ * optional diagnostic. The original selector uses an active bank and
+ * may deliberately select an earlier published block than raw scratch. */
+static const uint8_t *eye_light_read(void *unused,uint32_t addr,size_t bytes){
+    extern int albw_mem_ss_region(int,uint8_t **,uint32_t *) __attribute__((weak));
+    (void)unused;
+    if(!addr||!albw_mem_ss_region)return NULL;
+    for(int i=0;i<2;i++){
+        uint8_t *base=NULL;uint32_t committed=0;
+        if(albw_mem_ss_region(i,&base,&committed)||!base)continue;
+        uint64_t start=(uintptr_t)base;
+        if(addr>=start&&(uint64_t)addr-start<=committed&&bytes<=committed-((uint64_t)addr-start))
+            return base+((uint64_t)addr-start);
+    }
+    return NULL;
+}
+
+static void eye_light_trace(uint16_t *state,uint32_t table){
+    extern int dvr_visual_trace_frame(long) __attribute__((weak));
+    if(!dvr_visual_trace_frame||!dvr_visual_trace_frame(g_plat_frames)||!state||!(state[0]&1))return;
+    unsigned set=state[0x10];DvrEyeLightBlock b;
+    int valid=dvr_el_select(eye_light_read,NULL,table,set,&b);
+    unsigned match0=0,match1=0,different=0,seen=0,raw_known=0;uint32_t hash=2166136261u;
+    if(valid==1)for(unsigned i=0;i<b.n;i++){
+        const DvrEyeLightRecord *r=&b.light[i];
+        const uint8_t *raw=eye_light_read(NULL,dvr_el_add(b.raw,set*0x100+r->id*0x20),32);
+        unsigned cmp=dvr_el_compare(r,raw),bit=1u<<r->id;
+        seen|=bit;if(raw)raw_known|=bit;if(cmp&1)match0|=bit;if(cmp&2)match1|=bit;if(cmp&4)different|=bit;
+        hash=(hash^r->id)*16777619u;hash=(hash^r->xy)*16777619u;hash=(hash^r->z)*16777619u;
+        hash=(hash^r->spot)*16777619u;hash=(hash^r->spot_xy)*16777619u;hash=(hash^r->spot_z)*16777619u;
+    }
+    /* Bounded per-frame observations of each distinct selection, not one
+     * line per material. Keep both eyes and both published banks distinct. */
+    typedef struct {uint32_t table,addr,hash,raw_status;unsigned set,active,eye;int valid;} Seen;
+    static Seen keys[256];static unsigned n;static long frame=-1;static int overflow;
+    if(frame!=g_plat_frames){frame=g_plat_frames;n=0;overflow=0;}
+    Seen key={table,b.addr,hash,raw_known|(match0<<8)|(match1<<16)|(different<<24),set,b.active,b.eye,valid};
+    for(unsigned i=0;i<n;i++)if(keys[i].table==key.table&&keys[i].addr==key.addr&&
+       keys[i].hash==key.hash&&keys[i].raw_status==key.raw_status&&keys[i].set==key.set&&keys[i].active==key.active&&
+       keys[i].eye==key.eye&&keys[i].valid==key.valid)return;
+    if(n>=sizeof keys/sizeof keys[0]){
+        if(!overflow++)fprintf(stderr,"DVR_VISUAL_LIGHT_OVERFLOW: f=%ld limit=256\n",frame);
+        return;
+    }
+    keys[n++]=key;
+    fprintf(stderr,"DVR_VISUAL_LIGHT_SELECT: f=%ld table=%08x set=%u valid=%d bank=%u eye=%u block=%08x bytes=%u lights=%02x raw_known=%02x raw_match0=%02x raw_match1=%02x raw_pair_diff=%02x hash=%08x native_override=0\n",
+            frame,table,set,valid,(unsigned)b.active,(unsigned)b.eye,b.addr,(unsigned)b.bytes,seen,raw_known,match0,match1,different,hash);
+}
+
+/* USA 003FC2F8: original calls the selected eye-position block. Native
+ * currently records first-eye float vectors at the material bind instead.
+ * Observe the original selection without changing the active GL state. */
+void func_003FC2F8(int32_t *cur, uint16_t *state, int32_t table) { (void)cur; eye_light_trace(state,(uint32_t)table); }
 
 /* ------------------------------------------------------------------ light updates */
 
