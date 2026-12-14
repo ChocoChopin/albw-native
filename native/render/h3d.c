@@ -59,7 +59,6 @@ extern int albw_neighbour_full_course_active(void) __attribute__((weak));
 #include "../platform/platform.h"
 #include "fraglight.h"
 #include "interp.h"
-#include "dvr_scene_packet.h"
 #include "dvr_replay_range.h"
 #include "dvr_adapt.h"
 
@@ -998,7 +997,7 @@ static VtxShadow *vsh_get(const H3dVtx *v) {
     return &g_vsh[k];
 }
 /* host copies only while interpolation is on (otherwise nothing is captured and nothing is kept) */
-static int shadow_on(void) { return interp_enabled() || dvr_scene_producer_enabled(); }
+static int shadow_on(void) { return interp_enabled(); }
 
 static void ibuf_upload(Ibuf *b) {
     const uint8_t *src = (const uint8_t *)b->addr;

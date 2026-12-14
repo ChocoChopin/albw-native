@@ -45,7 +45,6 @@ int main(void){
     data_0070C8E0=GPTR_OF(map);data_00709DF8[0]=GPTR_OF(sm);data_00706E20[0]=GPTR_OF(manager);
     RF(sm,0x18,int8_t)=3;RF(sm,0x1c,int32_t)=0;RF(sm,0x48,int8_t)=-1;
     RF(map,0x38,uint32_t)=GPTR_OF(rooms);
-    assert(albw_dvr_indoor_scope_active());
     RF(a,0x2d6,uint8_t)=1;RF(a,0x2cc,uint32_t)=77;RF(a,0x54,int16_t)=3;
     RF(a,0x3ac,float)=10;RF(a,0x7a0,uint32_t)=GPTR_OF(m);RF(a,0x7a4,uint32_t)=GPTR_OF(second);
     RF(a,0x78c,uint32_t)=GPTR_OF(shadow);
@@ -80,7 +79,7 @@ int main(void){
     /* Same pointer but new room generation cannot reuse admission. */
     RF(sm,0x6a,uint8_t)=1;tick();assert(draw(m,1)==-1);gate();assert(!enabled(m));
     RF(a,0x2d4,uint8_t)=1;gate();assert(enabled(m)&&draw(m,1)==1);
-    RF(sm,0x48,int8_t)=0;assert(!albw_dvr_indoor_scope_active());assert(!albw_dvr_indoor_actor_packet(1));assert(draw(m,0)==-1);gate();assert(!enabled(m));
+    RF(sm,0x48,int8_t)=0;assert(!albw_dvr_indoor_actor_packet(1));assert(draw(m,0)==-1);gate();assert(!enabled(m));
     RF(sm,0x48,int8_t)=-1;tick();gate();assert(enabled(m));
     ++g_plat_frames;assert(!albw_dvr_indoor_actor_packet(0));assert(draw(m,0)==-1);gate();assert(!enabled(m));
     tick();gate();assert(enabled(m));g_plat_frames+=2;gate();assert(!enabled(m));
@@ -89,7 +88,7 @@ int main(void){
     native_visible=1;gate();assert(enabled(m)&&RF(a,0x471,uint8_t)==1&&shadow_updates==2);
     assert(!albw_dvr_indoor_actor_packet(0));assert(!draw(m,0));gate();assert(enabled(m));
     native_visible=0;gate();assert(!enabled(m)&&shadow_updates==3);
-    RF(sm,0x18,int8_t)=0;assert(!albw_dvr_indoor_scope_active());assert(!albw_dvr_indoor_actor_packet(1));gate();assert(!enabled(m));
+    RF(sm,0x18,int8_t)=0;assert(!albw_dvr_indoor_actor_packet(1));gate();assert(!enabled(m));
     RF(sm,0x18,int8_t)=3;RF(sm,0x1c,int32_t)=16;assert(!albw_dvr_indoor_actor_packet(1));
     RF(sm,0x1c,int32_t)=0;RF(sm,0x6a,uint8_t)=2;assert(!albw_dvr_indoor_actor_packet(1));
     puts("indoor native actor gate: pass");return 0;

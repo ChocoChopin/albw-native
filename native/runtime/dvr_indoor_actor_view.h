@@ -62,6 +62,4 @@ static inline int dvr_indoor_draw_policy(DvrIndoorModel r,DvrIndoorModelKey k,
 
 int albw_dvr_indoor_actor_packet(int have_optical);
 int albw_dvr_indoor_actor_draw(uint32_t model,int optical);
-/* World-model selection shares the live indoor scope, not actor admission. */
-int albw_dvr_indoor_scope_active(void);
 #endif

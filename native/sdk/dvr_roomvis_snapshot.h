@@ -15,8 +15,10 @@ static inline int dvr_roomvis_snapshot(uint32_t manager, uint32_t model,
     out->count = 0;
     if (!manager || !model || !mesh) return 0;
     char *mgr = GPTR_TO(char, manager), *m = GPTR_TO(char, model);
-    char *buf = rv_read_buffer(mgr);
-    if (!buf) return 0;
+    unsigned sel = RF(mgr, 0xb848, uint8_t);
+    if (sel > 1) return 0;
+    char *buf = rv_buffer(mgr, sel);
+    if (!RF(buf, 0x7c, uint8_t)) buf = rv_buffer(mgr, 1 - sel);
     unsigned idx = RF(m, 0x13c, uint32_t);
     if (idx >= rv_count(buf) || idx >= RF(buf, 0x84, uint32_t) ||
         !RF(buf, 0x88, uint32_t)) return 0;

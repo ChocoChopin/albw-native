@@ -83,7 +83,6 @@
 #include "../fraglight.h"
 #include "../h3d.h"
 #include "../interp.h"
-#include "../dvr_scene_packet.h"
 #include "../prog_cache.h"
 #include "../../platform/gl.h"
 
@@ -527,46 +526,6 @@ static void mk_GetTexParameteriv(GLenum t, GLenum pn, GLint *v) {
     if (!v || !tex || tex >= MAXN || !g_tex[tex].alive) return;
     if (pn == 0x813C) *v = g_tex[tex].base;
     else if (pn == 0x813D) *v = g_tex[tex].maxlev;
-    else if (pn == 0x2801) *v = g_tex[tex].p.min;
-    else if (pn == 0x2800) *v = g_tex[tex].p.mag;
-    else if (pn == 0x2802) *v = g_tex[tex].p.ws;
-    else if (pn == 0x2803) *v = g_tex[tex].p.wt;
-    else if (pn == 0x8072) *v = 0x2901;
-    else if (pn >= 0x8E42 && pn <= 0x8E45) {
-        static const GLint channels[] = {0x1903,0x1904,0x1905,0x1906};
-        *v = channels[pn-0x8E42];
-    } else *v = 0;
-}
-static void mk_GetTexParameterfv(GLenum t, GLenum pn, GLfloat *v) {
-    GLuint tex=bound_tex(t);
-    if(!v||!tex||tex>=MAXN||!g_tex[tex].alive)return;
-    MPar *p=&g_tex[tex].p;
-    if(pn==0x813A)*v=p->minlod;
-    else if(pn==0x813B)*v=p->maxlod;
-    else if(pn==0x8501)*v=p->lb;
-    else if(pn==0x1004)memcpy(v,p->bc,sizeof p->bc);
-    else *v=0;
-}
-static void mk_GetTexLevelParameteriv(GLenum t,GLint l,GLenum pn,GLint *v) {
-    GLuint tex=bound_tex(t);
-    if(!v||!tex||tex>=MAXN||!g_tex[tex].alive)return;
-    MTex *m=&g_tex[tex];
-    if(pn==0x1000)*v=m->w>>l;
-    else if(pn==0x1001)*v=m->h>>l;
-    else if(pn==0x1003)*v=0x8058;
-    else *v=0;
-}
-static void mk_CopyImageSubData(GLuint src,GLenum st,GLint sl,GLint sx,GLint sy,GLint sz,
-    GLuint dst,GLenum dt,GLint dl,GLint dx,GLint dy,GLint dz,GLsizei w,GLsizei h,GLsizei d) {
-    U(st);U(dt);
-    if(!src||!dst||src>=MAXN||dst>=MAXN||!g_tex[src].alive||!g_tex[dst].alive||
-       sl!=dl||sx||sy||sz||dx||dy||dz||w<1||h<1||d<1){g_gl_error=0x0502;return;}
-    MTex *a=&g_tex[src],*b=&g_tex[dst];
-    if(!sl){
-        free(b->px);b->px=NULL;b->pxn=a->pxn;
-        if(a->px){b->px=malloc(a->pxn);memcpy(b->px,a->px,a->pxn);}
-        b->sym=a->sym;
-    }else b->mip=a->mip;
 }
 /* sampler objects (GL 3.3 / ES 3.0) */
 static void mk_GenSamplers(GLsizei n, GLuint *ids) {
@@ -1222,7 +1181,6 @@ VoidFn SDL_GL_GetProcAddress(const char *name) {
     PROC(DepthRangef) PROC(GenSamplers) PROC(BindSampler) PROC(SamplerParameteri) PROC(SamplerParameterf)
     PROC(SamplerParameterfv) PROC(GetTexParameteriv) PROC(MapBufferRange) PROC(UnmapBuffer)
     PROC(GetVertexAttribfv) PROC(GetStringi) PROC(BufferStorageEXT)
-    PROC(GetTexParameterfv) PROC(GetTexLevelParameteriv) PROC(CopyImageSubData)
 #undef PROC
 #define PROC2(n) if (!strcmp(name, #n)) return (VoidFn)mk_##n;
     PROC2(glUniform1iv) PROC2(glUniform4iv) PROC2(glUniform2i) PROC2(glUniform3f) PROC2(glUniform4f)
@@ -5420,136 +5378,10 @@ static int run_persist_suite(void) {
     return 0;
 }
 
-/* Real renderer -> capture -> closure -> lease, with texture versions
- * copied through the mock GL interface, never the canonical name. */
-static uint8_t scene_fixture_panel[TOP_W*TOP_H*4];
-static int scene_fixture_capture(unsigned tick,int both) {
-    DvrScenePacketInfo info={.tick=tick,.tick_input_qpc=100*tick-5,
-        .tick_complete_qpc=100*tick,.qpc_hz=6000,.area=1,.panel_bottom=1};
-    RTexUnit u=tex_unit(g_tex1,16,16);
-    if(!dvr_scene_capture_begin(tick,tick,1))return 0;
-    render_fill(g_main,sizeof g_main,0x101020FFu,32);
-    draw_units_into(g_main,&u,NULL);
-    render_transfer(g_main,TOP_W,TOP_H,RFMT_RGBA8,g_disp_top,TOP_W,TOP_H,RFMT_RGBA8,0,0);
-    if(both){
-        render_fill(g_main,sizeof g_main,0x604020FFu,32);
-        draw_units_into(g_main,&u,NULL);
-        render_transfer(g_main,TOP_W,TOP_H,RFMT_RGBA8,g_disp_bot,TOP_W,TOP_H,RFMT_RGBA8,0,0);
-    }
-    return dvr_scene_capture_seal((uintptr_t)g_disp_top,(uintptr_t)g_disp_bot,
-        (uintptr_t)scene_fixture_panel,&info);
-}
-static GLuint scene_fixture_panel_texture(const DvrScenePacket *p,uint64_t *version) {
-    DvrScenePacketView v={0};
-    const DvrScenePacketInfo *i=dvr_scene_packet_info(p);
-    if(!i||!dvr_scene_packet_view(p,&v)||i->bottom_resource>=v.resource_count)return 0;
-    const DvrSceneResource *r=&v.resources[i->bottom_resource];
-    if(r->type!=DVR_SCENE_RESOURCE_TEXTURE)return 0;
-    *version=r->version;
-    return r->texture.gl_name;
-}
-static uint32_t scene_fixture_texture(const DvrScenePacket *p,uint64_t *version) {
-    DvrScenePacketView v={0};
-    if(!dvr_scene_packet_view(p,&v))return 0;
-    uint32_t latest=0;unsigned eyes=0;
-    for(uint32_t i=0;i<v.node_count;i++){
-        DvrSceneDrawResources r;
-        if(!v.nodes[i].keep||!dvr_scene_draw_resources(p,i,&r))continue;
-        CHECK(r.program<v.resource_count);
-        if(r.program<v.resource_count){
-            const DvrSceneResource *pr=&v.resources[r.program];
-            CHECK(pr->type==DVR_SCENE_RESOURCE_PROGRAM&&pr->program.vertex_source&&pr->program.fragment_source);
-        }
-        CHECK(r.texture[0]<v.resource_count);
-        if(r.texture[0]>=v.resource_count)continue;
-        const DvrSceneResource *res=&v.resources[r.texture[0]];
-        CHECK(res->type==DVR_SCENE_RESOURCE_TEXTURE&&res->texture.width==16&&res->texture.height==16);
-        CHECK(!latest||latest==res->texture.gl_name);
-        latest=res->texture.gl_name;*version=res->version;
-        eyes|=v.nodes[i].eye_mask;
-    }
-    CHECK(eyes==3);
-    return latest;
-}
-static int run_scene_suite(void) {
-    setenv("ALBW_DVR_SCENE_PRODUCER","1",1);
-    setenv("ALBW_NO_PREWARM","1",1);
-    setenv("ALBW_NO_PROGRAM_CACHE","1",1);
-    init_mock_gl();
-    CHECK(render_ready());
-    render_display_register(g_disp_top,sizeof g_disp_top,TOP_W,TOP_H,RFMT_RGBA8);
-    render_display_register(g_disp_bot,sizeof g_disp_bot,TOP_W,TOP_H,RFMT_RGBA8);
-    render_display_register(scene_fixture_panel,sizeof scene_fixture_panel,TOP_W,TOP_H,RFMT_RGBA8);
-    render_fill(g_main,sizeof g_main,0x123456FFu,32);
-    CHECK(render_transfer(g_main,TOP_W,TOP_H,RFMT_RGBA8,scene_fixture_panel,TOP_W,TOP_H,RFMT_RGBA8,0,0));
-    for(size_t i=0;i<sizeof g_tex1;i++)g_tex1[i]=(uint8_t)(i*7);
-    /* Upload before capture so texture name/content equality is inspectable. */
-    plain_draw_unit0(g_tex1,16,16);
-    GLuint canonical=G.t2d[0];
-    CHECK(scene_fixture_capture(1,1));
-    DvrSceneLease a={0},b={0},c={0};
-    if(!dvr_scene_try_acquire(&a)){CHECK(0);return 1;}
-    const DvrScenePacketInfo *ai=dvr_scene_packet_info(a.current);
-    CHECK(ai&&ai->tick==1&&ai->scene_sequence==1&&!a.previous);
-    CHECK(dvr_scene_packet_ready(a.current));
-    uint64_t av=0,bv=0,cv=0;
-    GLuint at=scene_fixture_texture(a.current,&av);
-    CHECK(at&&at!=canonical&&tex_content(at)==tex_content(canonical));
-    uint64_t original=tex_content(at);
-    uint64_t apv=0,bpv=0,cpv=0;
-    GLuint ap=scene_fixture_panel_texture(a.current,&apv);
-    CHECK(ap&&apv);
-    uint64_t panel_original=tex_content(ap);
-    CHECK(scene_fixture_capture(2,1));
-    if(!dvr_scene_try_acquire(&b)){CHECK(0);return 1;}
-    CHECK(b.previous==a.current&&scene_fixture_texture(b.current,&bv)==at&&bv==av);
-    CHECK(scene_fixture_panel_texture(b.current,&bpv)==ap&&bpv==apv);
-    DvrSceneSample sample={0};
-    CHECK(dvr_scene_sample(&b,250,&sample)&&sample.mode==DVR_SCENE_HELD_WORLD&&sample.current_tick==2&&sample.sample_qpc==200);
-    dvr_scene_release(&b);
-    render_fill(g_main,sizeof g_main,0x654321FFu,32);
-    CHECK(render_transfer(g_main,TOP_W,TOP_H,RFMT_RGBA8,scene_fixture_panel,TOP_W,TOP_H,RFMT_RGBA8,0,0));
-    g_tex1[5]^=0xA7;render_mem_written(g_tex1,sizeof g_tex1);
-    CHECK(scene_fixture_capture(3,1));
-    if(!dvr_scene_try_acquire(&c)){CHECK(0);return 1;}
-    GLuint ct=scene_fixture_texture(c.current,&cv);
-    CHECK(ct&&ct!=at&&cv!=av&&tex_content(at)==original&&tex_content(ct)!=original);
-    GLuint cp=scene_fixture_panel_texture(c.current,&cpv);
-    CHECK(cp&&cp!=ap&&cpv!=apv&&tex_content(ap)==panel_original&&tex_content(cp)!=panel_original);
-    dvr_scene_release(&c);
-    CHECK(!scene_fixture_capture(4,0));
-    CHECK(dvr_scene_try_acquire(&b)&&dvr_scene_packet_info(b.current)->tick==3);
-    dvr_scene_release(&b);
-    dvr_scene_capture_discontinuity();
-    CHECK(!dvr_scene_packet_admissible(a.current)&&!dvr_scene_try_acquire(&b));
-    CHECK(ai->tick==1&&tex_content(at)==original);
-    dvr_scene_release(&a);
-    CHECK(scene_fixture_capture(5,1));
-    CHECK(dvr_scene_try_acquire(&b)&&!b.previous&&dvr_scene_packet_info(b.current)->tick==5);
-    uint64_t bp5v=0,cp6v=0;
-    GLuint bp5=scene_fixture_panel_texture(b.current,&bp5v);
-    uint64_t panel5=tex_content(bp5);
-    render_fill(g_main,sizeof g_main,0xABCDEF80u,32);
-    render_block_copy(g_main,scene_fixture_panel,sizeof scene_fixture_panel);
-    CHECK(scene_fixture_capture(6,1));
-    CHECK(dvr_scene_try_acquire(&c));
-    GLuint cp6=scene_fixture_panel_texture(c.current,&cp6v);
-    CHECK(cp6&&cp6!=bp5&&cp6v!=bp5v&&tex_content(bp5)==panel5&&tex_content(cp6)!=panel5);
-    dvr_scene_release(&c);
-    dvr_scene_release(&b);
-    if(g_failures){fprintf(stderr,"retained scene producer (%zu-bit): %d FAILED\n",sizeof(void*)*8,g_failures);return 1;}
-    printf("retained scene producer (%zu-bit): canonical capture, stereo closure, lease rotation, texture and held panel versions (transfer/block copy), failed seal and epoch cut PASS\n",sizeof(void*)*8);
-    return 0;
-}
-
 int main(void) {
     /* the persistent-stream profile and the GLES profile each in a child (renderer statics start clean), then
        desktop core here */
     fflush(stdout); fflush(stderr);
-    pid_t scene_pid=fork();
-    if(scene_pid==0){int r=run_scene_suite();fflush(stdout);fflush(stderr);_exit(r);}
-    int scene_st=0;waitpid(scene_pid,&scene_st,0);
-    int scene_ok=scene_pid>0&&WIFEXITED(scene_st)&&WEXITSTATUS(scene_st)==0;
     pid_t ps_pid = fork();
     if (ps_pid == 0) {
         int r = run_persist_suite();
@@ -5572,5 +5404,5 @@ int main(void) {
     int r = run_suite();
     if (!es_ok) fprintf(stderr, "interp_sandbox_test: GLES profile FAILED\n");
     if (!ps_ok) fprintf(stderr, "interp_sandbox_test: GLES persistent stream profile FAILED\n");
-    return r || !es_ok || !ps_ok || !scene_ok;
+    return r || !es_ok || !ps_ok;
 }

@@ -16,9 +16,6 @@
 #include "dvr_temporal_index.h"
 #include "dvr_replay_compare.h"
 #include "dvr_model_lifetime.h"
-#include "dvr_scene_packet.h"
-#include "dvr_scene_capture_private.h"
-#include "dvr_rigid_rt64.h"
 
 #include <SDL3/SDL.h>
 #include <pthread.h>
@@ -133,7 +130,6 @@ void interp_debug_set_cfg_hook(void (*fn)(void)) { g_cfg_hook = fn; }
 #endif
 __attribute__((noinline)) void interp_notify_cfg_change(void) {
     __atomic_fetch_add(&g_interp_cfg_gen, 1, __ATOMIC_SEQ_CST);
-    dvr_scene_capture_discontinuity();
 #ifdef ALBW_TEST_HOOKS
     void (*hook)(void) = g_cfg_hook;
     if (hook) hook();
@@ -147,11 +143,16 @@ uint32_t interp_cfg_gen(void) { return __atomic_load_n(&g_interp_cfg_gen, __ATOM
 enum { REC_ENTRY = 1, REC_CHUNK, REC_OP, REC_BLOCK, REC_KEYED, REC_DRAW, REC_FILL, REC_BLIT, REC_CLEAR };
 typedef struct { uint16_t type, kind; uint32_t len; } RecHdr;   /* payload follows, 8-aligned */
 
-typedef DvrSceneNodeWrite NodeW;
-typedef DvrSceneNodeRead NodeR;
-typedef DvrSceneNode Node;
-_Static_assert((int)REC_DRAW==DVR_SCENE_REC_DRAW && (int)REC_FILL==DVR_SCENE_REC_FILL &&
-    (int)REC_BLIT==DVR_SCENE_REC_BLIT && (int)REC_CLEAR==DVR_SCENE_REC_CLEAR, "scene node kinds");
+typedef struct { int32_t surf; uint32_t ver; uint8_t load; } NodeW;
+typedef struct { int32_t surf; uint32_t ver; } NodeR;
+typedef struct {
+    uint8_t type;           /* REC_DRAW / REC_FILL / REC_BLIT / REC_CLEAR (INTERP_NODE_*) */
+    uint8_t nw, nr, keep;
+    uint8_t eye_mask;       /* exact dependency ownership: left=1, right=2 */
+    uint32_t rec;           /* payload offset in the arena */
+    NodeW w[2];
+    NodeR r[6];             /* 3 RTT units + read-only attachments */
+} Node;
 
 typedef struct {
     InterpSurfDesc d;
@@ -163,7 +164,7 @@ typedef struct {
 
 enum { FR_EMPTY = 0, FR_BUILDING, FR_SEALED };
 
-struct DvrScenePacket {
+typedef struct {
     int state;
     uint32_t submission_id, cfg_gen, inval_gen;
     long temporal_frame;
@@ -188,74 +189,9 @@ struct DvrScenePacket {
     uint64_t capture_epoch;
     uint32_t observers;
     uint64_t last_replay_fence;   /* fence point after the last replay of this frame (0 none) */
-    /* Producer-owned state. Once published through g_scene_slots, none of
-       this storage (including legacy fields) is changed before retirement. */
-    int scene;
-    int32_t bottom_out_node,bottom_out_surf;
-    DvrScenePacketInfo scene_info;
-    DvrSceneSurface *scene_surfaces;
-    uint32_t scene_surface_cap;
-    DvrSceneDrawResources *scene_draws;
-    uint32_t scene_draw_cap;
-    DvrSceneResource *scene_resources;
-    uint32_t *scene_registry;
-    uint32_t scene_resource_count,scene_resource_cap;
-    size_t scene_seed_bytes;
-    DvrRt64RigidPair *scene_pairs;
-    uint32_t scene_pair_cap;
-    uint64_t scene_pair_previous;
-    uint32_t scene_moving_eyes;
-    InterpSync scene_fence;
-    int scene_profile;
-    uint64_t scene_resource_ns,scene_stage_ns;
-};
-typedef struct DvrScenePacket Frame;
+} Frame;
 
-static Frame g_fr[DVR_CAPTURE_SLOT_COUNT];
-static DvrCaptureSlots g_scene_slots=DVR_CAPTURE_SLOTS_INIT;
-static uint32_t g_scene_enabled;
-static uint64_t g_scene_epoch=1;
-static uint64_t g_scene_sequence;
-static int32_t g_scene_last_area=-1;
-static uint64_t g_scene_published,g_scene_skipped;
-enum { SCENE_CACHE_SLOTS=8192, SCENE_CACHE_PROBES=48,
-       SCENE_RESOURCE_LIMIT=4096, SCENE_NODE_LIMIT=16384,
-       SCENE_SURFACE_LIMIT=512, SCENE_TEXTURE_VARIANTS=16 };
-#define SCENE_RESOURCE_BUDGET ((size_t)160<<20)
-#define SCENE_PACKET_BUDGET ((size_t)48<<20)
-#define SCENE_SEED_BUDGET ((size_t)64<<20)
-typedef struct {
-    DvrSceneResource resource;
-    uint32_t source,variant,active,refs;
-    uint64_t frame_stamp,last_use,producer_fence;
-    uint32_t frame_index;
-    size_t bytes;
-} SceneCacheEntry;
-static SceneCacheEntry g_scene_cache[SCENE_CACHE_SLOTS];
-static size_t g_scene_cache_bytes;
-static uint64_t g_scene_resource_serial,g_scene_cache_hits,g_scene_cache_misses;
-static int g_scene_created_resources;
-/* Independent capture is explicitly negotiated by the host. Keep legacy
- * replay diagnostics entirely outside the retained producer's rotation. */
-int dvr_scene_producer_enabled(void) {
-    uint32_t v=__atomic_load_n(&g_scene_enabled,__ATOMIC_ACQUIRE);
-    if(!v){
-        const char *e=getenv("ALBW_DVR_SCENE_PRODUCER");
-        if(!e)e=getenv("ALBW_DVR_INDEPENDENT_XR");
-        v=e && !strcmp(e,"1") ? 2u : 1u;
-        __atomic_store_n(&g_scene_enabled,v,__ATOMIC_RELEASE);
-    }
-    return v==2u;
-}
-void dvr_scene_capture_discontinuity(void) {
-    /* May be called by a loader thread. Do not touch the publication
-       indices, GL objects or capture storage here. Old leases remain
-       readable, but admission fails immediately across the epoch. */
-    __atomic_add_fetch(&g_scene_epoch,1,__ATOMIC_SEQ_CST);
-}
-static uint64_t scene_epoch(void) {
-    return __atomic_load_n(&g_scene_epoch,__ATOMIC_ACQUIRE);
-}
+static Frame g_fr[3];
 /* One table belongs only to the currently building capture. Retained
    frames reference their own byte arenas; nothing here survives rotation. */
 static DvrReplayRangeCache g_capture_ranges;
@@ -265,13 +201,6 @@ static int g_curr = -1, g_prev = -1, g_build = -1;
 static int g_cap_on;        /* a submission is open (g_build) */
 static int g_replaying;
 static unsigned g_out_tex;  /* replay_screen[0] after the last successful replay */
-int dvr_scene_capturing(void) {
-    return g_cap_on && g_build>=0 && g_fr[g_build].scene;
-}
-int dvr_scene_temporal_recording(void) {
-    return dvr_scene_producer_enabled() ||
-        __atomic_load_n(&interp_temporal_probe_frame,__ATOMIC_RELAXED)>1;
-}
 /* Sparse proof only. The sidecar never changes the native marker or pool
  * layout. Recording and lookup occur under the renderer mutex. A missed
  * marker is deliberately untagged, not guessed by draw order. */
@@ -322,7 +251,7 @@ void interp_temporal_set_probe(int pair) {
 }
 void interp_temporal_record_begin(const DvrTemporalTag *tag) {
     int at=__atomic_load_n(&interp_temporal_probe_frame,__ATOMIC_ACQUIRE);
-    if(!tag||(!dvr_scene_producer_enabled()&&(at<=1||tag->frame<at-3L||tag->frame>at)))return;
+    if(at<=1||!tag||tag->frame<at-3L||tag->frame>at)return;
     __atomic_store_n(&g_temporal_armed,1,__ATOMIC_RELAXED);
     pthread_t thread=pthread_self();
     pthread_mutex_lock(&g_temporal_scope_mx);
@@ -344,22 +273,6 @@ void interp_temporal_record_end(void) {
     }
     pthread_mutex_unlock(&g_temporal_scope_mx);
 }
-/* Command-pool identity is exact, never a hash-only correspondence. The
- * producer scopes a native draw command before it is recorded. */
-int dvr_scene_command_identity(DvrSceneCommandIdentity *out) {
-    if(!out||!dvr_scene_producer_enabled())return 0;
-    memset(out,0,sizeof *out);
-    pthread_t thread=pthread_self();
-    pthread_mutex_lock(&g_temporal_scope_mx);
-    for(unsigned i=0;i<64;i++)if(g_temporal_scopes[i].used&&g_temporal_scopes[i].thread==thread){
-        const DvrTemporalTag *t=&g_temporal_scopes[i].tag;
-        if(t->lifetime&&t->proof==DVR_RIGID_REQUIRED)
-            *out=(DvrSceneCommandIdentity){t->lifetime,t->owner,t->mesh,t->material,t->kind};
-        break;
-    }
-    pthread_mutex_unlock(&g_temporal_scope_mx);
-    return out->lifetime!=0;
-}
 static TemporalMark *temporal_marker(uintptr_t address,int create) {
     if(!g_temporal_marks){
         if(!create)return NULL;
@@ -379,7 +292,7 @@ static TemporalMark *temporal_marker(uintptr_t address,int create) {
     if(create)__atomic_store_n(&g_temporal_overflow,1,__ATOMIC_RELAXED);
     return NULL;
 }
-static void temporal_record_marker(uintptr_t address,uint32_t token,int proven) {
+void interp_temporal_record_marker(uintptr_t address,uint32_t token) {
     if(!__atomic_load_n(&g_temporal_armed,__ATOMIC_RELAXED)||__atomic_load_n(&g_temporal_overflow,__ATOMIC_RELAXED))return;
     DvrTemporalTag tag={0};pthread_t thread=pthread_self();
     pthread_mutex_lock(&g_temporal_scope_mx);
@@ -387,31 +300,8 @@ static void temporal_record_marker(uintptr_t address,uint32_t token,int proven) 
         tag=g_temporal_scopes[i].tag;break;
     }
     pthread_mutex_unlock(&g_temporal_scope_mx);
-    TemporalMark *m=NULL;
-    if(dvr_scene_producer_enabled()){
-        /* Continuous capture must not accumulate an address table for
-         * every command buffer ever allocated. Current-frame entries
-         * cannot be displaced; prior-frame entries are reusable. */
-        if(!tag.owner)return;
-        if(!g_temporal_marks){
-            g_temporal_marks=calloc(TEMPORAL_MARKS,sizeof *g_temporal_marks);
-            if(!g_temporal_marks)return;
-        }
-        uint32_t h=(uint32_t)(address>>2)*2654435761u;
-        for(unsigned i=0;i<64;i++){
-            TemporalMark *e=&g_temporal_marks[(h+i)&(TEMPORAL_MARKS-1)];
-            if(e->address==address&&e->tag.frame==tag.frame){m=e;break;}
-            if(!e->address||e->tag.frame!=tag.frame){if(!m)m=e;}
-        }
-        if(m){m->address=address;tag.command_proven=proven!=0;}
-    }else m=temporal_marker(address,tag.owner!=0 && token!=0);
+    TemporalMark *m=temporal_marker(address,tag.owner!=0 && token!=0);
     if(m) {m->token=token;m->tag=tag;}
-}
-void interp_temporal_record_marker(uintptr_t address,uint32_t token) {
-    temporal_record_marker(address,token,0);
-}
-void dvr_scene_record_command(uintptr_t address,uint32_t token,int proven) {
-    temporal_record_marker(address,token,proven);
 }
 void interp_temporal_capture_begin(long platform_frame,int32_t area) {
     if(g_build<0||!g_cap_on)return;
@@ -424,16 +314,7 @@ int interp_temporal_capturing(void) {
 }
 DvrTemporalTag interp_temporal_marker_enter(uintptr_t address,uint32_t token) {
     DvrTemporalTag saved=g_temporal_exec;
-    TemporalMark *m=NULL;
-    if(dvr_scene_producer_enabled()){
-        if(g_temporal_marks){
-            uint32_t h=(uint32_t)(address>>2)*2654435761u;
-            for(unsigned i=0;i<64;i++){
-                TemporalMark *e=&g_temporal_marks[(h+i)&(TEMPORAL_MARKS-1)];
-                if(e->address==address&&e->tag.frame==g_fr[g_build].temporal_frame){m=e;break;}
-            }
-        }
-    }else m=temporal_marker(address,0);
+    TemporalMark *m=temporal_marker(address,0);
     g_temporal_exec=(DvrTemporalTag){0};
     if(m) {
         if(m->token==token && m->tag.frame==g_fr[g_build].temporal_frame)
@@ -492,13 +373,6 @@ static bool ip_tref_has(const Frame *f, uint32_t tex) {
 }
 
 static Frame *ip_building(void) { return g_cap_on && g_build >= 0 ? &g_fr[g_build] : NULL; }
-int dvr_scene_seed_budget(size_t width,size_t height) {
-    Frame *f=ip_building();
-    if(!f||!f->scene)return 1;
-    if(!height||width>(SCENE_SEED_BUDGET-f->scene_seed_bytes)/4/height)return 0;
-    f->scene_seed_bytes+=width*height*4;
-    return 1;
-}
 uint64_t interp_cap_arena_stamp(size_t *bytes) {
     Frame *f=ip_building();
     if(bytes)*bytes=f&&!f->failed?f->alen:0;
@@ -614,10 +488,9 @@ __attribute__((noinline)) int interp_active_texture_referenced(unsigned tex) {
    frame's. No replay can be running (replays hold the render lock and never upload: rrp_guard). */
 __attribute__((noinline)) void interp_texture_mutated(unsigned tex) {
     if (!tex) return;
-    dvr_scene_resource_texture_changed(tex);
     for (int i = 0; i < 3; i++) {
         Frame *f = &g_fr[i];
-        if (f->scene || f->state == FR_EMPTY || !ip_tref_has(f, tex)) continue;
+        if (f->state == FR_EMPTY || !ip_tref_has(f, tex)) continue;
         if (f->state == FR_BUILDING) {
             if (g_cap_on && i == g_build) interp_cap_fail(INTERP_FB_TEX_MUTATED);
         } else if (f->eligible) {
@@ -669,148 +542,9 @@ static __attribute__((noinline)) void ip_retire_process(void) {
     if (need_mark && !no_ctx) ip_fence_mark();
 }
 
-/* Immutable resources live independently of the canonical texture/program
- * lifetime. All cache bookkeeping belongs to the GL producer. A packet
- * references an entry until its slot is no longer published or leased.
- * Producer fences also protect abandoned/unpublished copy work. */
-static uint32_t scene_cache_bucket(uint32_t type,uint32_t source,uint32_t variant) {
-    (void)variant; /* keep all variants of one source in the same probe set */
-    uint32_t h=source*2654435761u ^ type*0x85ebca6bu;
-    h^=h>>16;h*=0x7feb352du;h^=h>>15;
-    return h&(SCENE_CACHE_SLOTS-1u);
-}
-static void scene_resource_destroy(DvrSceneResource *r) {
-    if(r->type==DVR_SCENE_RESOURCE_PROGRAM){
-        free((void *)r->program.vertex_source);
-        free((void *)r->program.fragment_source);
-    }else if(r->type==DVR_SCENE_RESOURCE_TEXTURE && r->texture.gl_name){
-        GLuint n=r->texture.gl_name;
-        if(SDL_GL_GetCurrentContext())glDeleteTextures(1,&n);
-    }
-    memset(r,0,sizeof *r);
-}
-static int scene_cache_evictable(const SceneCacheEntry *e) {
-    return e->resource.type && !e->refs && e->producer_fence<=g_fence_done;
-}
-static void scene_cache_evict(SceneCacheEntry *e) {
-    g_scene_cache_bytes-=e->bytes;
-    scene_resource_destroy(&e->resource);
-    memset(e,0,sizeof *e);
-}
-int dvr_scene_resource_budget(size_t bytes) {
-    if(bytes>SCENE_RESOURCE_BUDGET)return 0;
-    if(bytes<=SCENE_RESOURCE_BUDGET-g_scene_cache_bytes)return 1;
-    /* Rare budget pressure only. Never evict a retained or GPU-pending
-       resource; preserve the complete old scene if capacity is unavailable. */
-    for(unsigned pass=0;pass<2;pass++)
-        for(unsigned i=0;i<SCENE_CACHE_SLOTS;i++){
-            SceneCacheEntry *e=&g_scene_cache[i];
-            if(scene_cache_evictable(e)&&(!e->active||pass)){
-                scene_cache_evict(e);
-                if(bytes<=SCENE_RESOURCE_BUDGET-g_scene_cache_bytes)return 1;
-            }
-        }
-    return 0;
-}
-static uint32_t scene_frame_resource(Frame *f,const DvrSceneResource *r,uint32_t registry) {
-    if(f->scene_resource_count>=SCENE_RESOURCE_LIMIT)return DVR_SCENE_NO_RESOURCE;
-    if(f->scene_resource_count==f->scene_resource_cap){
-        uint32_t cap=f->scene_resource_cap?f->scene_resource_cap*2:128;
-        f->scene_resources=xrealloc(f->scene_resources,cap*sizeof *f->scene_resources);
-        f->scene_registry=xrealloc(f->scene_registry,cap*sizeof *f->scene_registry);
-        f->scene_resource_cap=cap;
-    }
-    uint32_t i=f->scene_resource_count++;
-    f->scene_resources[i]=*r;f->scene_registry[i]=registry;
-    return i;
-}
-static uint32_t scene_cache_attach(Frame *f,uint32_t index) {
-    SceneCacheEntry *e=&g_scene_cache[index];
-    e->last_use=f->capture_epoch;
-    if(e->frame_stamp==f->capture_epoch)return e->frame_index;
-    uint32_t id=scene_frame_resource(f,&e->resource,index);
-    if(id!=DVR_SCENE_NO_RESOURCE){
-        e->refs++;e->frame_stamp=f->capture_epoch;e->frame_index=id;
-    }
-    return id;
-}
-uint32_t dvr_scene_resource_find(uint32_t type,uint32_t source,uint32_t variant) {
-    Frame *f=ip_building();
-    if(!f||!f->scene||!source)return DVR_SCENE_NO_RESOURCE;
-    uint32_t b=scene_cache_bucket(type,source,variant);
-    for(unsigned p=0;p<SCENE_CACHE_PROBES;p++){
-        uint32_t i=(b+p)&(SCENE_CACHE_SLOTS-1u);
-        SceneCacheEntry *e=&g_scene_cache[i];
-        if(e->active&&e->resource.type==type&&e->source==source&&e->variant==variant){
-            g_scene_cache_hits++;
-            return scene_cache_attach(f,i);
-        }
-    }
-    g_scene_cache_misses++;
-    return DVR_SCENE_NO_RESOURCE;
-}
-uint32_t dvr_scene_resource_store(uint32_t type,uint32_t source,uint32_t variant,
-                                  DvrSceneResource *r,size_t bytes) {
-    Frame *f=ip_building();
-    uint32_t result=DVR_SCENE_NO_RESOURCE;
-    if(f&&f->scene&&source&&r&&r->type==type&&g_scene_resource_serial!=UINT64_MAX&&
-       dvr_scene_resource_budget(bytes)){
-        uint32_t b=scene_cache_bucket(type,source,variant),slot=UINT32_MAX;
-        for(unsigned p=0;p<SCENE_CACHE_PROBES;p++){
-            uint32_t i=(b+p)&(SCENE_CACHE_SLOTS-1u);
-            SceneCacheEntry *e=&g_scene_cache[i];
-            if(!e->resource.type){slot=i;break;}
-            if(scene_cache_evictable(e) && (slot==UINT32_MAX ||
-               e->last_use<g_scene_cache[slot].last_use))slot=i;
-        }
-        if(slot!=UINT32_MAX){
-            SceneCacheEntry *e=&g_scene_cache[slot];
-            if(e->resource.type)scene_cache_evict(e);
-            r->producer_id=source;
-            r->lifetime=r->version=++g_scene_resource_serial;
-            *e=(SceneCacheEntry){.resource=*r,.source=source,.variant=variant,
-                 .active=1,.bytes=bytes,.producer_fence=g_fence_issued+1};
-            g_scene_cache_bytes+=bytes;
-            g_scene_created_resources=1;
-            memset(r,0,sizeof *r);
-            result=scene_cache_attach(f,slot);
-        }
-    }
-    if(r)scene_resource_destroy(r);
-    return result;
-}
-void dvr_scene_resource_texture_changed(uint32_t source) {
-    if(!source||!dvr_scene_producer_enabled())return;
-    /* Every variant of the former canonical GL name becomes unavailable
-       for future captures. Existing packet resources are untouched. */
-    uint32_t b=scene_cache_bucket(DVR_SCENE_RESOURCE_TEXTURE,source,0);
-    for(unsigned p=0;p<SCENE_CACHE_PROBES;p++){
-        SceneCacheEntry *e=&g_scene_cache[(b+p)&(SCENE_CACHE_SLOTS-1u)];
-        if(e->resource.type==DVR_SCENE_RESOURCE_TEXTURE&&e->source==source)e->active=0;
-    }
-}
-static void scene_resource_mark_created(void) {
-    if(g_scene_created_resources){ip_fence_mark();g_scene_created_resources=0;}
-}
-static void scene_frame_resources_clear(Frame *f) {
-    for(uint32_t i=0;i<f->scene_resource_count;i++){
-        uint32_t id=f->scene_registry[i];
-        if(id<SCENE_CACHE_SLOTS)g_scene_cache[id].refs--;
-    }
-    f->scene_resource_count=0;
-    f->scene_seed_bytes=0;
-    if(f->scene_fence && SDL_GL_GetCurrentContext() && igl_delete_sync)
-        igl_delete_sync(f->scene_fence);
-    f->scene_fence=NULL;
-    f->scene_pair_previous=0;f->scene_moving_eyes=0;
-    memset(&f->scene_info,0,sizeof f->scene_info);
-    f->scene=0;
-}
-
 /* forget a frame's contents (keeps its allocations and GL buffers for reuse). Its texture references
    end here: the queued ones it names wait for the fence after its last replay. */
 static void ip_frame_clear(Frame *f) {
-    scene_frame_resources_clear(f);
     if (f->ntref && f->last_replay_fence) ip_retire_stamp(f, f->last_replay_fence);
     for (uint32_t i = 0; i < f->nsurf; i++)
         if (f->surf[i].seed) { render_replay_seed_free(f->surf[i].seed); f->surf[i].seed = 0; }
@@ -828,7 +562,6 @@ static void ip_frame_clear(Frame *f) {
     f->why = INTERP_FB_NONE;
     f->out_node = f->out_surf = -1;
     f->right_out_node = f->right_out_surf = -1;
-    f->bottom_out_node = f->bottom_out_surf = -1;
     f->draws = f->kept = f->kept_draws = f->seeds_needed = f->ops = 0;
     f->ext_draws = f->kept_ext_draws = f->replayed_ext_draws = 0;
     f->last_replay_fence = 0;
@@ -857,11 +590,7 @@ int interp_cap_raw_enabled(void){ip_cfg_load();return g_raw_on;}
  * the returned payload before publishing its offset to any capture consumer. */
 static inline uint32_t ip_arena_reserve(Frame *f, uint16_t type, uint16_t kind, size_t n) {
     size_t at = ip_align8(f->alen), need = at + sizeof(RecHdr) + ip_align8(n);
-    if (need > g_arena_max || need > 0xFFFFFFF0u ||
-        (f->scene && ((type>=REC_DRAW&&f->nnode>=SCENE_NODE_LIMIT)||need > SCENE_PACKET_BUDGET ||
-         f->vlen+f->ilen>SCENE_PACKET_BUDGET-need))) {
-        interp_cap_fail(INTERP_FB_OVERFLOW); return 0;
-    }
+    if (need > g_arena_max || need > 0xFFFFFFF0u) { interp_cap_fail(INTERP_FB_OVERFLOW); return 0; }
     if (need > f->acap) {
         size_t c = f->acap ? f->acap : 65536;
         while (c < need) c *= 2;
@@ -990,9 +719,6 @@ __attribute__((noinline)) int interp_cap_surface(const InterpSurfDesc *d) {
             e->fmt == d->fmt && e->depth == d->depth && e->display == d->display && e->scale == d->scale)
             return (int)i;
     }
-    if(f->scene && f->nsurf>=SCENE_SURFACE_LIMIT){
-        interp_cap_fail(INTERP_FB_OVERFLOW);return -1;
-    }
     if (f->nsurf == f->capsurf) {
         f->capsurf = f->capsurf ? f->capsurf * 2 : 32;
         f->surf = xrealloc(f->surf, f->capsurf * sizeof *f->surf);
@@ -1025,10 +751,6 @@ static __attribute__((noinline)) int64_t ip_stage_put(Frame *f, uint8_t **buf, s
     if (!f || f->failed) return -1;
     size_t at = (*len + 15) & ~(size_t)15;
     if (at>g_stage_max || n>g_stage_max-at || at>0x7FFFFFF0u || n>0x7FFFFFF0u-at) { interp_cap_fail(INTERP_FB_OVERFLOW); return -1; }
-    if(f->scene && ((uint64_t)f->alen+f->vlen+f->ilen-*len+at+n>SCENE_PACKET_BUDGET)){
-        interp_cap_fail(INTERP_FB_OVERFLOW);return -1;
-    }
-    uint64_t start=f->scene_profile?ip_now_ns():0;
     if (at + n > *cap) {
         size_t c = *cap ? *cap : 1u << 20;
         while (c < at + n) c *= 2;
@@ -1038,7 +760,6 @@ static __attribute__((noinline)) int64_t ip_stage_put(Frame *f, uint8_t **buf, s
     if (at > *len) memset(*buf + *len, 0, at - *len);
     if (n) memcpy(*buf + at, src, n);
     *len = at + n;
-    if(f->scene_profile)f->scene_stage_ns+=ip_now_ns()-start;
     return (int64_t)at;
 }
 __attribute__((noinline)) int64_t interp_cap_vtx(const void *src, size_t n) {
@@ -1144,24 +865,6 @@ __attribute__((noinline)) void interp_cap_draw(const InterpDraw *d) {
     /* d belongs to the caller (the renderer's pending draw), outside the
        building arena. Copy the packet once, then attach provenance in its
        aligned, private record before publishing the graph node. */
-    DvrSceneDrawResources resources;
-    if(f->scene){
-        /* Resolve independent resource versions while the canonical draw
-           still owns its material and all resolved texture state. */
-        uint64_t start=f->scene_profile?ip_now_ns():0;
-        int captured=f->nnode<SCENE_NODE_LIMIT&&render_scene_capture_resources(d,&resources);
-        if(f->scene_profile)f->scene_resource_ns+=ip_now_ns()-start;
-        if(!captured){
-            interp_cap_fail(INTERP_FB_MISSING_RESOURCE);return;
-        }
-        if(f->nnode>=f->scene_draw_cap){
-            uint32_t cap=f->scene_draw_cap?f->scene_draw_cap:1024;
-            while(cap<=f->nnode)cap*=2;
-            f->scene_draws=xrealloc(f->scene_draws,cap*sizeof *f->scene_draws);
-            f->scene_draw_cap=cap;
-        }
-        f->scene_draws[f->nnode]=resources;
-    }
     uint32_t off = ip_arena_put(f, REC_DRAW, (uint16_t)d->kind, d, sizeof *d);
     if (!off) return;
     InterpDraw *packet = (InterpDraw *)(void *)(f->arena + off);
@@ -1170,8 +873,8 @@ __attribute__((noinline)) void interp_cap_draw(const InterpDraw *d) {
     for (int i = 0; i < 3; i++) {
         const InterpUnit *u = &d->unit[i];
         if (u->mode == INTERP_UNIT_RTT) ip_node_read(f, n, u->surf);
-        else if (!f->scene && (u->mode == INTERP_UNIT_TEX2D || u->mode == INTERP_UNIT_CUBE)) ip_tref_add(f, u->tex);
-        if (!f->scene && u->mode == INTERP_UNIT_CUBE && u->pair == INTERP_PAIR_TEX) ip_tref_add(f, u->pair_tex);
+        else if (u->mode == INTERP_UNIT_TEX2D || u->mode == INTERP_UNIT_CUBE) ip_tref_add(f, u->tex);
+        if (u->mode == INTERP_UNIT_CUBE && u->pair == INTERP_PAIR_TEX) ip_tref_add(f, u->pair_tex);
         /* the surface a cube unit leaves bound in 2D: replayed bound to its twin at this version */
         if (u->mode == INTERP_UNIT_CUBE && u->pair == INTERP_PAIR_RTT) ip_node_read(f, n, u->pair_surf);
     }
@@ -1196,32 +899,23 @@ __attribute__((noinline)) void interp_submission_abort(void) {
     if (!g_cap_on) return;
     render_cap_end();   /* closes the GL error window (the frame is dropped anyway) */
     g_cap_on = 0;
-    if (g_build >= 0) {
-        if(g_fr[g_build].scene){
-            scene_resource_mark_created();
-            dvr_capture_abort(&g_scene_slots,g_build);
-            g_scene_skipped++;
-        }
-        ip_frame_clear(&g_fr[g_build]);
-    }
+    if (g_build >= 0) ip_frame_clear(&g_fr[g_build]);
     g_build = -1;
     g_perf.aborted++;
 }
 
-static void ip_submission_begin_slot(uint32_t submission_id,int b,int scene) {
+__attribute__((noinline)) void interp_submission_begin(uint32_t submission_id) {
+    ip_cfg_load();
+    if (!g_enabled || g_replaying) return;
+    if (g_cap_on) interp_submission_abort();
+    int b = 0;
+    while (b == g_curr || b == g_prev) b++;
     Frame *f = &g_fr[b];
     ip_frame_clear(f);
     dvr_replay_range_reset(&g_capture_ranges);
     f->capture_epoch=g_capture_epoch==UINT64_MAX?0:++g_capture_epoch;
     f->observers=0;
     f->state = FR_BUILDING;
-    f->scene=scene;
-    /* Time individual hot capture operations only on one tick per 120.
-       The ordinary capture_ms window includes native rendering, so it
-       cannot by itself identify capture overhead. */
-    f->scene_profile=scene&&submission_id%120u==0;
-    f->scene_resource_ns=f->scene_stage_ns=0;
-    if(scene)f->scene_info.world_epoch=scene_epoch();
     f->submission_id = submission_id;
     f->cfg_gen = interp_cfg_gen();
     f->inval_gen = interp_inval_gen();
@@ -1231,34 +925,11 @@ static void ip_submission_begin_slot(uint32_t submission_id,int b,int scene) {
     g_perf.submissions++;
     render_cap_entry();   /* inherited targets and logical state */
 }
-__attribute__((noinline)) void interp_submission_begin(uint32_t submission_id) {
-    ip_cfg_load();
-    if (!g_enabled || g_replaying || dvr_scene_producer_enabled()) return;
-    if (g_cap_on) interp_submission_abort();
-    int b=0;
-    while (b==g_curr || b==g_prev)b++;
-    ip_submission_begin_slot(submission_id,b,0);
-}
-int dvr_scene_capture_begin(uint32_t submission_id,long platform_frame,int32_t area) {
-    ip_cfg_load();
-    if(!dvr_scene_producer_enabled()||g_replaying)return 0;
-    if(g_cap_on)interp_submission_abort();
-    if(area>=0&&area!=g_scene_last_area){
-        if(g_scene_last_area>=0)dvr_scene_capture_discontinuity();
-        g_scene_last_area=area;
-    }
-    int b=dvr_capture_reserve(&g_scene_slots);
-    if(b<0){g_scene_skipped++;return 0;}
-    ip_submission_begin_slot(submission_id,b,1);
-    interp_temporal_capture_begin(platform_frame,area);
-    return 1;
-}
 
 /* exact dependency closure of the top output (see interp.h) */
-static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display, uintptr_t right_display,uintptr_t bottom_display) {
+static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display, uintptr_t right_display) {
     f->out_node = -1;
     f->right_out_node = -1;
-    f->bottom_out_node=-1;
     for (uint32_t i = f->nnode; i-- > 0;) {
         const Node *n = &f->node[i];
         if (n->type != REC_BLIT || !n->nw) continue;
@@ -1270,11 +941,7 @@ static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display
         if (right_display && f->right_out_node < 0 && s->d.addr == right_display) {
             f->right_out_node = (int32_t)i; f->right_out_surf = n->w[0].surf;
         }
-        if(bottom_display && f->bottom_out_node<0 && s->d.addr==bottom_display){
-            f->bottom_out_node=(int32_t)i;f->bottom_out_surf=n->w[0].surf;
-        }
-        if (f->out_node >= 0 && (!right_display || f->right_out_node >= 0) &&
-            (!bottom_display||f->bottom_out_node>=0)) break;
+        if (f->out_node >= 0 && (!right_display || f->right_out_node >= 0)) break;
     }
     if (f->out_node < 0 || (right_display && (f->right_out_node < 0 || f->right_out_surf == f->out_surf))) {
         f->eligible = 0; f->why = INTERP_FB_NO_OUTPUT; return;
@@ -1287,10 +954,9 @@ static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display
 #define NEED(s, v) need[f->surf[s].need_base + (v)]
     for (uint32_t i = 0; i < f->nnode; i++) f->node[i].keep = f->node[i].eye_mask = 0;
     int32_t last = f->right_out_node > f->out_node ? f->right_out_node : f->out_node;
-    if(f->bottom_out_node>last)last=f->bottom_out_node;
     for (int32_t i = last; i >= 0; i--) {
         Node *n = &f->node[i];
-        uint8_t eyes=(i==f->out_node?1:0)|(i==f->right_out_node?2:0)|(i==f->bottom_out_node?4:0);
+        uint8_t eyes=(i==f->out_node?1:0)|(i==f->right_out_node?2:0);
         for (int k = 0; k < n->nw; k++) eyes |= NEED(n->w[k].surf,n->w[k].ver);
         if (!eyes) continue;
         n->keep = 1;
@@ -1324,91 +990,9 @@ static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display
     }
 }
 
-static int scene_prepare_bracket(Frame *f,const Frame *p);
-static void scene_classify_optical(Frame *f);
-static int scene_finish_surfaces(Frame *f) {
-    if(f->nsurf>f->scene_surface_cap){
-        f->scene_surfaces=xrealloc(f->scene_surfaces,f->nsurf*sizeof *f->scene_surfaces);
-        f->scene_surface_cap=f->nsurf;
-    }
-    for(uint32_t i=0;i<f->nsurf;i++){
-        Surf *s=&f->surf[i];
-        DvrSceneSurface *d=&f->scene_surfaces[i];
-        *d=(DvrSceneSurface){.d=s->d,.seed_resource=DVR_SCENE_NO_RESOURCE,
-            .final_version=0,.used=s->used};
-        if(s->need0){
-            DvrSceneResource r={.type=DVR_SCENE_RESOURCE_SEED};
-            if(!s->seed || !render_scene_seed_desc(s->seed,&r.texture) ||
-                g_scene_resource_serial==UINT64_MAX)return 0;
-            r.producer_id=s->d.addr;r.lifetime=r.version=++g_scene_resource_serial;
-            d->seed_resource=scene_frame_resource(f,&r,DVR_SCENE_NO_RESOURCE);
-            if(d->seed_resource==DVR_SCENE_NO_RESOURCE)return 0;
-        }
-    }
-    for(uint32_t i=0;i<f->nnode;i++){
-        const Node *n=&f->node[i];
-        if(!n->keep)continue;
-        for(unsigned k=0;k<n->nw;k++){
-            DvrSceneSurface *s=&f->scene_surfaces[n->w[k].surf];
-            s->eye_mask|=n->eye_mask;
-            s->final_version=n->w[k].ver;
-        }
-        for(unsigned k=0;k<n->nr;k++)f->scene_surfaces[n->r[k].surf].eye_mask|=n->eye_mask;
-    }
-    return 1;
-}
-static int scene_has_bottom_transfer(const Frame *f,uintptr_t bottom) {
-    if(!bottom)return 0;
-    for(uint32_t i=f->nnode;i-- >0;){
-        const Node *n=&f->node[i];
-        if(n->type==REC_BLIT&&n->nw&&f->surf[n->w[0].surf].d.display&&
-           f->surf[n->w[0].surf].d.addr==bottom)return 1;
-    }
-    return 0;
-}
-static int scene_publish(Frame *f,int b) {
-    int pslot=g_scene_slots.current;
-    Frame *p=pslot>=0?&g_fr[pslot]:NULL;
-    int adjacent=p&&p->scene_info.world_epoch==f->scene_info.world_epoch&&
-        p->scene_info.tick!=UINT64_MAX&&p->scene_info.tick+1==f->scene_info.tick&&
-        p->scene_info.tick_complete_qpc<f->scene_info.tick_complete_qpc&&
-        p->scene_info.qpc_hz==f->scene_info.qpc_hz&&p->scene_info.area==f->scene_info.area&&
-        p->cfg_gen==f->cfg_gen&&p->inval_gen==f->inval_gen;
-    if(adjacent)scene_prepare_bracket(f,p);
-    else f->scene_info.flags|=DVR_SCENE_DISCONTINUITY;
-    if(p && p->scene_info.world_epoch==f->scene_info.world_epoch &&
-       (f->scene_info.tick<=p->scene_info.tick ||
-        f->scene_info.tick_complete_qpc<=p->scene_info.tick_complete_qpc))return 0;
-    if(g_scene_sequence==UINT64_MAX)return 0;
-    f->scene_info.scene_sequence=g_scene_sequence+1;
-    if(!dvr_capture_publish(&g_scene_slots,b,adjacent))return 0;
-    g_scene_sequence++;
-    g_scene_published++;
-    return 1;
-}
-static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, uintptr_t right_display,
-                                                       uintptr_t bottom_display,const DvrScenePacketInfo *scene_info) {
+static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, uintptr_t right_display) {
     Frame *f = ip_building();
     if (!f) return 0;
-    if(f->scene){
-        if(!scene_info || !scene_info->tick || !scene_info->qpc_hz ||
-            !scene_info->tick_input_qpc ||
-            scene_info->tick_complete_qpc<scene_info->tick_input_qpc ||
-            scene_info->area<0 || scene_info->area!=f->temporal_area){
-            interp_submission_abort();return 0;
-        }
-        uint64_t epoch=f->scene_info.world_epoch;
-        f->scene_info=*scene_info;
-        f->scene_info.world_epoch=epoch;
-        f->scene_info.bottom_resource=DVR_SCENE_NO_RESOURCE;
-        if(!f->failed&&bottom_display&&!scene_has_bottom_transfer(f,bottom_display)){
-            uint64_t start=f->scene_profile?ip_now_ns():0;
-            f->scene_info.bottom_resource=render_scene_bottom_resource(bottom_display,scene_info->tick);
-            if(f->scene_profile)f->scene_resource_ns+=ip_now_ns()-start;
-            if(f->scene_info.bottom_resource==DVR_SCENE_NO_RESOURCE && scene_info->panel_bottom)
-                interp_cap_fail(INTERP_FB_MISSING_RESOURCE);
-        }
-    }
     uint64_t t0 = ip_now_ns();
     f->capture_ns=t0-f->t_begin;
     f->range_requests=g_capture_ranges.requests;f->range_hits=g_capture_ranges.hits;
@@ -1425,42 +1009,17 @@ static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, u
     } else if (interp_inval_gen() != f->inval_gen) {
         f->eligible = 0; f->why = INTERP_FB_INVAL_GEN;   /* invalidated while it was captured */
     } else {
-        ip_closure(f, top_display, right_display,bottom_display);
+        ip_closure(f, top_display, right_display);
     }
     uint64_t t_upload=ip_now_ns();f->closure_ns=t_upload-t0;
     /* the staged vertices / indices into the frame's own buffers */
-    if (!f->scene && f->eligible && (!render_replay_upload(0, f->vst, f->vlen, &f->vbo, &f->vbo_cap) ||
+    if (f->eligible && (!render_replay_upload(0, f->vst, f->vlen, &f->vbo, &f->vbo_cap) ||
                         !render_replay_upload(1, f->ist, f->ilen, &f->ibo, &f->ibo_cap))) {
         f->eligible = 0;
         f->why = INTERP_FB_MISSING_RESOURCE;
     }
     f->upload_ns=ip_now_ns()-t_upload;
-    if(f->scene){
-        /* The renderer owns its private VBO/IBO. Only immutable CPU staging
-           bytes and immutable shared texture/seed versions cross threads. */
-        scene_resource_mark_created();
-        if(f->eligible && (f->scene_info.world_epoch!=scene_epoch() ||
-           !scene_finish_surfaces(f))) {
-            f->eligible=0;f->why=INTERP_FB_MISSING_RESOURCE;
-        }
-        if(f->eligible){
-            f->scene_info.cfg_gen=f->cfg_gen;f->scene_info.inval_gen=f->inval_gen;
-            f->scene_info.node_count=f->nnode;f->scene_info.surface_count=f->nsurf;
-            f->scene_info.left_output=f->out_surf;f->scene_info.right_output=f->right_out_surf;
-            f->scene_info.bottom_output=f->bottom_out_surf;
-            f->scene_info.flags=DVR_SCENE_COMPLETE|DVR_SCENE_ELIGIBLE|
-                (f->scene_info.camera.valid?DVR_SCENE_CAMERA_VALID:0)|
-                (f->scene_info.panel_enabled?DVR_SCENE_PANEL_VALID:0)|
-                ((f->bottom_out_surf>=0||f->scene_info.bottom_resource!=DVR_SCENE_NO_RESOURCE)?DVR_SCENE_BOTTOM_VALID:0);
-            scene_classify_optical(f);
-            ip_gl_load();
-            if(!igl_fence_sync||!SDL_GL_GetCurrentContext()||!glFlush||
-               !(f->scene_fence=igl_fence_sync(IGL_SYNC_GPU_COMMANDS_COMPLETE,0))){
-                f->eligible=0;f->why=INTERP_FB_MISSING_RESOURCE;
-            }else glFlush(); /* submit the fence to the shared context; never wait */
-        }
-    }
-    if(f->temporal_frame>=0&&!f->scene){
+    if(f->temporal_frame>=0){
         /* Exact versioned dependencies; conservative unknown external
            consumers remain unknown, even if the output closure prunes a node. */
         int complete=f->eligible&&f->nsurf<=128&&f->nnode<=2048&&f->observers<=256;
@@ -1493,36 +1052,10 @@ static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, u
     if (f->alen > g_perf.arena_bytes_max) g_perf.arena_bytes_max = f->alen;
     if (f->vlen > g_perf.vtx_bytes_max) g_perf.vtx_bytes_max = f->vlen;
     if (f->ilen > g_perf.idx_bytes_max) g_perf.idx_bytes_max = f->ilen;
-    int result=f->eligible;
-    if(f->scene){
-        int b=g_build;
-        if(result)result=scene_publish(f,b);
-        if(!result){
-            dvr_capture_abort(&g_scene_slots,b);
-            g_scene_skipped++;
-        }
-        if(f->scene_profile)
-            fprintf(stderr,"DVR_SCENE_PROFILE: tick=%llu ok=%d native_capture_ms=%.3f resource_ms=%.3f stage_copy_ms=%.3f closure_ms=%.3f seal_ms=%.3f range_requests=%llu range_hits=%llu range_reused=%llu range_copied=%llu\n",
-                (unsigned long long)f->scene_info.tick,result,f->capture_ns/1e6,
-                f->scene_resource_ns/1e6,f->scene_stage_ns/1e6,f->closure_ns/1e6,(ip_now_ns()-t0)/1e6,
-                (unsigned long long)f->range_requests,(unsigned long long)f->range_hits,
-                (unsigned long long)f->range_reused,(unsigned long long)f->range_copied);
-        /* Only the producer reclaims unpublished/unleased slots. A slot
-           retired by the consumer is eligible for reclamation next tick. */
-        if(g_scene_published<=2||g_scene_published%120==0||(!result&&g_scene_skipped<=8))
-            fprintf(stderr,"DVR_SCENE_PRODUCER: tick=%llu published=%llu skipped=%llu ok=%d why=%s nodes=%u kept=%u resources=%u bytes=%zu/%zu/%zu cache_bytes=%zu hits=%llu misses=%llu moving_eyes=%u capture_ms=%.3f\n",
-                (unsigned long long)f->scene_info.tick,(unsigned long long)g_scene_published,
-                (unsigned long long)g_scene_skipped,result,interp_fallback_name(f->why),
-                f->nnode,f->kept,f->scene_resource_count,f->alen,f->vlen,f->ilen,g_scene_cache_bytes,
-                (unsigned long long)g_scene_cache_hits,(unsigned long long)g_scene_cache_misses,
-                f->scene_moving_eyes,f->capture_ns/1e6);
-        for(int i=0;i<DVR_CAPTURE_SLOT_COUNT;i++)
-            if(g_fr[i].scene&&!dvr_capture_slot_live(&g_scene_slots,i))ip_frame_clear(&g_fr[i]);
-    }else{
-        /* Legacy synchronous diagnostic rotation. */
-        if(g_prev>=0)ip_frame_clear(&g_fr[g_prev]);
-        g_prev=g_curr;g_curr=g_build;
-    }
+    /* rotate: the old previous frame is dropped (its texture references released) */
+    if (g_prev >= 0) ip_frame_clear(&g_fr[g_prev]);
+    g_prev = g_curr;
+    g_curr = g_build;
     g_build = -1;
     g_perf.sealed++;
     ip_retire_process();
@@ -1530,109 +1063,23 @@ static __attribute__((noinline)) int ip_submission_seal(uintptr_t top_display, u
     g_perf.seal_ns += t1 - t0;
     if (t1 - t0 > g_perf.seal_ns_max) g_perf.seal_ns_max = t1 - t0;
     ip_ring_put(INTERP_PCT_SEAL, t1 - t0);
-    return result;
+    return f->eligible;
 }
 
-int interp_submission_seal(uintptr_t top_display) { return ip_submission_seal(top_display,0,0,NULL); }
+int interp_submission_seal(uintptr_t top_display) { return ip_submission_seal(top_display, 0); }
 
 int interp_submission_seal_pair(uintptr_t left_display, uintptr_t right_display) {
     if (!left_display || !right_display || left_display == right_display) {
         interp_submission_abort();
         return 0;
     }
-    return ip_submission_seal(left_display,right_display,0,NULL);
-}
-int dvr_scene_capture_seal(uintptr_t left,uintptr_t right,uintptr_t bottom,const DvrScenePacketInfo *info) {
-    if(!dvr_scene_capturing())return 0;
-    if(!left||!right||left==right){interp_submission_abort();return 0;}
-    return ip_submission_seal(left,right,bottom,info);
-}
-uint64_t dvr_scene_last_published_sequence(void) {return g_scene_sequence;}
-
-int dvr_scene_try_acquire(DvrSceneLease *out) {
-    if(!out||out->current||out->previous)return 0;
-    DvrCaptureLease l=DVR_CAPTURE_LEASE_INIT;
-    if(!dvr_capture_acquire(&g_scene_slots,&l))return 0;
-    out->token=l;
-    out->previous=l.previous>=0?&g_fr[l.previous]:NULL;
-    out->current=&g_fr[l.current];
-    if(!dvr_scene_packet_admissible(out->current)){
-        dvr_scene_release(out);return 0;
-    }
-    return 1;
-}
-void dvr_scene_release(DvrSceneLease *lease) {
-    if(!lease||!lease->current)return;
-    dvr_capture_release(&g_scene_slots,&lease->token);
-    lease->current=lease->previous=NULL;
-}
-const DvrScenePacketInfo *dvr_scene_packet_info(const DvrScenePacket *packet) {
-    return packet&&packet->scene&&packet->state==FR_SEALED?&packet->scene_info:NULL;
-}
-int dvr_scene_packet_view(const DvrScenePacket *f,DvrScenePacketView *out) {
-    if(!out||!dvr_scene_packet_info(f))return 0;
-    *out=(DvrScenePacketView){f->arena,f->vst,f->ist,f->alen,f->vlen,f->ilen,
-        f->node,f->scene_surfaces,f->scene_resources,f->nnode,f->nsurf,f->scene_resource_count};
-    return 1;
-}
-int dvr_scene_draw_resources(const DvrScenePacket *f,uint32_t i,DvrSceneDrawResources *out) {
-    if(!out||!dvr_scene_packet_info(f)||i>=f->nnode||f->node[i].type!=REC_DRAW||
-       i>=f->scene_draw_cap)return 0;
-    *out=f->scene_draws[i];return 1;
-}
-int dvr_scene_packet_ready(const DvrScenePacket *f) {
-    if(!dvr_scene_packet_info(f)||!f->scene_fence||!igl_client_wait_sync)return 0;
-    GLenum r=igl_client_wait_sync(f->scene_fence,0,0);
-    return r==IGL_ALREADY_SIGNALED||r==IGL_CONDITION_SATISFIED;
-}
-int dvr_scene_packet_admissible(const DvrScenePacket *f) {
-    const DvrScenePacketInfo *i=dvr_scene_packet_info(f);
-    return i&&(i->flags&(DVR_SCENE_COMPLETE|DVR_SCENE_ELIGIBLE))==(DVR_SCENE_COMPLETE|DVR_SCENE_ELIGIBLE)&&
-        i->world_epoch==scene_epoch()&&i->cfg_gen==interp_cfg_gen();
-}
-static void scene_sample_endpoint(const Frame *f,uint64_t target,DvrSceneSample *out) {
-    const DvrScenePacketInfo *i=&f->scene_info;
-    *out=(DvrSceneSample){NULL,f,i->world_epoch,i->tick_complete_qpc,i->tick,i->tick,1.f,
-        target==i->tick_complete_qpc?DVR_SCENE_ENDPOINT:DVR_SCENE_HELD_WORLD};
-}
-int dvr_scene_sample(const DvrSceneLease *lease,uint64_t target,DvrSceneSample *out) {
-    if(!lease||!out||!dvr_scene_packet_admissible(lease->current))return 0;
-    const Frame *c=lease->current,*p=lease->previous;
-    uint64_t end=c->scene_info.tick_complete_qpc;
-    if(target>=end||!dvr_scene_packet_admissible(p)){
-        scene_sample_endpoint(c,target,out);return 1;
-    }
-    uint64_t start=p->scene_info.tick_complete_qpc;
-    if(target<=start||c->scene_pair_previous!=p->scene_info.scene_sequence||
-       c->scene_moving_eyes!=3||start>=end){
-        scene_sample_endpoint(p,target,out);return 1;
-    }
-    float alpha=(float)((double)(target-start)/(double)(end-start));
-    *out=(DvrSceneSample){p,c,c->scene_info.world_epoch,target,p->scene_info.tick,
-        c->scene_info.tick,alpha,DVR_SCENE_INTERPOLATED};
-    return 1;
-}
-int dvr_scene_sample_draw(const DvrSceneSample *sample,uint32_t i,float out_affine[12],uint32_t *flags) {
-    if(!sample||!flags||!sample->current||i>=sample->current->nnode||
-       sample->current->node[i].type!=REC_DRAW)return 0;
-    *flags=DVR_SCENE_DRAW_DISCRETE;
-    const Frame *f=sample->current;
-    if(sample->mode!=DVR_SCENE_INTERPOLATED)return 1;
-    if(!sample->previous||f->scene_pair_previous!=sample->previous->scene_info.scene_sequence||
-       i>=f->scene_pair_cap||!f->scene_pairs[i].valid){
-        return 1; /* discrete current endpoint for unmatched draws */
-    }
-    if(!out_affine||!dvr_rigid_eval_rt64(&f->scene_pairs[i],sample->alpha,out_affine))return 0;
-    *flags=DVR_SCENE_DRAW_AFFINE;return 1;
+    return ip_submission_seal(left_display, right_display);
 }
 
 void interp_reset(void) {
     interp_submission_abort();
-    dvr_scene_capture_discontinuity();
-    (void)dvr_capture_withdraw(&g_scene_slots);
-    for (int i = 0; i < DVR_CAPTURE_SLOT_COUNT; i++) {
+    for (int i = 0; i < 3; i++) {
         Frame *f = &g_fr[i];
-        if(dvr_capture_slot_live(&g_scene_slots,i))continue;
         ip_frame_clear(f);   /* stamps what it names with its last replay's fence point */
         /* frame-owned buffers: a replay of this frame may still be reading them */
         ip_retire(RET_BUF, f->vbo);
@@ -2049,94 +1496,6 @@ static int ip_temporal_rigid(const Frame *p,const Node *pn,const InterpDraw *y,
     return render_temporal_rigid_admit(y,p->arena,x,c->arena,
         (color<<32)|depth,eye-1,p->submission_id,c->submission_id,c->temporal_area,
         c->cfg_gen,c->inval_gen,alpha,out,changed);
-}
-
-/* Camera association is established from actual captured H3D world
- * matrices and ordered eye transfers, not by guessing the draw ordinal. */
-static void scene_classify_optical(Frame *f) {
-    DvrSceneCamera *cam=&f->scene_info.camera;
-    if(!cam->valid)return;
-    unsigned eyes=0;
-    for(uint32_t i=0;i<f->nnode;i++){
-        const Node *n=&f->node[i];
-        if(!n->keep||n->type!=REC_DRAW)continue;
-        const InterpDraw *d=(const InterpDraw *)(const void *)(f->arena+n->rec);
-        int eye=ip_temporal_eye(f,n,d);
-        if(!eye||!d->blk[INTERP_BLK_STATE]||!d->blk[INTERP_BLK_VSF])continue;
-        DvrSceneState st;DvrSceneVsf vs;
-        memcpy(&st,f->arena+d->blk[INTERP_BLK_STATE],sizeof st);
-        if(st.prog_id!=RPROG_H3D_DEFAULT)continue;
-        memcpy(&vs,f->arena+d->blk[INTERP_BLK_VSF],sizeof vs);
-        int equal=1;
-        for(int k=0;k<12;k++)if(!isfinite(vs.vsf[90*4+k])||
-            fabsf(vs.vsf[90*4+k]-cam->authored_view[eye-1][k])>1e-4f){equal=0;break;}
-        if(!equal)continue;
-        f->scene_draws[i].flags|=DVR_SCENE_DRAW_OPTICAL;
-        f->scene_draws[i].optical_eye=(uint32_t)eye;
-        eyes|=eye;
-    }
-    if(eyes!=3){cam->valid=0;f->scene_info.flags&=~DVR_SCENE_CAMERA_VALID;}
-}
-static int scene_same_resource(const Frame *p,uint32_t a,const Frame *c,uint32_t b) {
-    if(a==DVR_SCENE_NO_RESOURCE||b==DVR_SCENE_NO_RESOURCE)return a==b;
-    return a<p->scene_resource_count&&b<c->scene_resource_count&&
-        p->scene_resources[a].type==c->scene_resources[b].type&&
-        p->scene_resources[a].version==c->scene_resources[b].version;
-}
-static int scene_prepare_bracket(Frame *c,const Frame *p) {
-    c->scene_moving_eyes=0;c->scene_pair_previous=0;
-    if(c->nnode>c->scene_pair_cap){
-        c->scene_pairs=xrealloc(c->scene_pairs,c->nnode*sizeof *c->scene_pairs);
-        c->scene_pair_cap=c->nnode;
-    }
-    memset(c->scene_pairs,0,c->nnode*sizeof *c->scene_pairs);
-    InterpTemporalReport report={0};
-    uint32_t *map=ip_rigid_correspondence(p,c,&report);
-    if(!map)return 0;
-    for(uint32_t i=0;i<c->nnode;i++){
-        const Node *cn=&c->node[i];
-        uint32_t j=map[i];
-        if(!cn->keep||cn->type!=REC_DRAW||j>=p->nnode)continue;
-        const Node *pn=&p->node[j];
-        if(!pn->keep||pn->type!=REC_DRAW)continue;
-        InterpDraw x,y;
-        memcpy(&x,c->arena+cn->rec,sizeof x);memcpy(&y,p->arena+pn->rec,sizeof y);
-        int eye=ip_temporal_eye(c,cn,&x);
-        if(!eye||cn->eye_mask!=eye||pn->eye_mask!=eye||!x.temporal.command_proven||
-           !y.temporal.command_proven||x.instance_count||y.instance_count||
-           x.shadow_receiver||y.shadow_receiver||!ip_temporal_pass(c,cn,&x,p,pn,&y)||
-           !x.blk[INTERP_BLK_STATE]||!y.blk[INTERP_BLK_STATE]||
-           !x.blk[INTERP_BLK_VSF]||!y.blk[INTERP_BLK_VSF])continue;
-        const DvrSceneDrawResources *xr=&c->scene_draws[i],*yr=&p->scene_draws[j];
-        if(!scene_same_resource(p,yr->program,c,xr->program))continue;
-        int resources_equal=1;
-        for(int k=0;k<3;k++)if(!scene_same_resource(p,yr->texture[k],c,xr->texture[k])||
-            !scene_same_resource(p,yr->paired_texture[k],c,xr->paired_texture[k]))resources_equal=0;
-        if(!resources_equal)continue;
-        DvrSceneState ps,cs;DvrSceneVsf pv,cv;
-        memcpy(&ps,p->arena+y.blk[INTERP_BLK_STATE],sizeof ps);
-        memcpy(&cs,c->arena+x.blk[INTERP_BLK_STATE],sizeof cs);
-        if(memcmp(&ps,&cs,sizeof ps))continue;
-        memcpy(&pv,p->arena+y.blk[INTERP_BLK_VSF],sizeof pv);
-        memcpy(&cv,c->arena+x.blk[INTERP_BLK_VSF],sizeof cv);
-        DvrRigidEndpoint pe=ip_rigid_id(p,pn,&y),ce=ip_rigid_id(c,cn,&x);
-        pe.submission=p->submission_id;ce.submission=c->submission_id;
-        pe.area=p->temporal_area;ce.area=c->temporal_area;
-        pe.cfg_gen=p->cfg_gen;ce.cfg_gen=c->cfg_gen;
-        pe.inval_gen=p->inval_gen;ce.inval_gen=c->inval_gen;
-        pe.proof=y.temporal.proof;ce.proof=x.temporal.proof;
-        pe.sealed=ce.sealed=pe.eligible=ce.eligible=1;
-        pe.prog_id=ps.prog_id;ce.prog_id=cs.prog_id;
-        pe.variant=ps.prog_variant;ce.variant=cs.prog_variant;
-        pe.vsb=pv.vsb;ce.vsb=cv.vsb;
-        pe.vsf=pv.vsf;ce.vsf=cv.vsf;pe.vsf_count=ce.vsf_count=RENDER_VS_FLOATS*4;
-        if(dvr_rigid_prepare_rt64(&pe,&ce,c->cfg_gen,c->inval_gen,
-            ip_temporal_geometry(p,&y,c,&x,&report),1.0471975512f,&c->scene_pairs[i])!=DVR_RIGID_OK)continue;
-        if(memcmp(c->scene_pairs[i].previous,c->scene_pairs[i].current,12*sizeof(float)))c->scene_moving_eyes|=eye;
-    }
-    free(map);
-    c->scene_pair_previous=p->scene_info.scene_sequence;
-    return 1;
 }
 
 int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport *report,InterpFallback *why) {

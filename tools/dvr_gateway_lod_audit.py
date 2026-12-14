@@ -73,7 +73,7 @@ def measure(raw, spec):
     assert geo.u32(b,m)==4 and geo.u32(b,mesh+0x2c)==m
     # Exact metadata consumed by production dvr_gateway_shape.
     header=(geo.Path(__file__).resolve().parents[1]/'native/render/dvr_architecture.h').read_text()
-    row=re.search(r'\{"'+name+r'",1,'+str(mat_id)+','+str(nmesh)+','+str(nmat)+r',\{([^}]+)\},DVR_GATEWAY_PAIR_FOOT_Z,\{([^}]+)\},DVR_GATEWAY_LEAN_RAD\}',header)
+    row=re.search(r'\{"'+name+r'",1,'+str(mat_id)+','+str(nmesh)+','+str(nmat)+r',\{([^}]+)\},DVR_GATEWAY_PAIR_FOOT_Z,\{([^}]+)\}\}',header)
     assert row, name
     centre=tuple(float(x.rstrip('f')) for x in row[1].split(','))
     world=tuple(float(x.rstrip('f')) for x in row[2].split(','))

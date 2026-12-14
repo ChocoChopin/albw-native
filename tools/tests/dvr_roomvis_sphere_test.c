@@ -2,7 +2,6 @@
  * and draw-pass selector. Replace only the platform lock, matrix primitive,
  * unrelated environment calls and range-worker boundary. */
 #include "../../native/compilefix/roomvis_sphere.h"
-#include "../../native/compilefix/dvr_indoor_world_view.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -87,8 +86,7 @@ void func_001B7E40(float *view,int cs)
 }
 int func_004ECF14(int a,int *b) { (void)a; (void)b; assert(0); return 0; }
 int func_0052FBA0(int a,unsigned b) { (void)a; (void)b; assert(0); return 0; }
-static int owner_admitted;
-int func_00584150(int a,int *b) { assert(a==env);(void)b;return owner_admitted; }
+int func_00584150(int a,int *b) { (void)a; (void)b; assert(0); return 0; }
 
 static char *entry(unsigned b,unsigned i)
 { return rv_sphere_entry(rv_buffer(manager,b),i); }
@@ -212,17 +210,6 @@ int main(void)
     assert(culls==1 && RF(entry(0,0),0x35,uint8_t)==1);
     assert(func_004CEF4C((int *)models[0],1)==1);
     assert(!RF(models[0],0x168,uint8_t) && (RF(models[0],0x164,uint32_t)&0x20000));
-    DvrVisibility current={.box={8,-3,-3,12,3,3},.box_enabled=1};
-    assert(dvr_world_cull_kind(1,1,0,0,RF(models[0],0x164,uint32_t))==DVR_WORLD_SPHERE);
-    assert(dvr_world_apply_sphere(models[0],&current));
-    assert(RF(models[0],0x168,uint8_t)==0x7f);
-    RF(models[0],0x30,uint8_t)=0;
-    assert(!func_004CEF4C((int *)models[0],2));
-    assert(!dvr_world_cull_kind(1,0,0,0,RF(models[0],0x164,uint32_t)));
-    RF(models[0],0x30,uint8_t)=1;env=1;owner_admitted=0;
-    assert(!func_004CEF4C((int *)models[0],2));
-    assert(!dvr_world_cull_kind(1,0,0,0,RF(models[0],0x164,uint32_t)));
-    env=0;
     set_matrix(models[0]+0x104,-10); sync_bind(0,0);
     RF(models[0],0x164,uint32_t)|=0x5;
     assert(func_004CEF4C((int *)models[0],2)==1);
@@ -230,8 +217,6 @@ int main(void)
     set_matrix(skinned_matrix,10); RSETP(skeleton,0x14,skinned_matrix);
     RSETP(models[0],0x24,skeleton); RF(models[0],0x16b,uint8_t)=1;
     sync_bind(0,0); assert(RF(entry(0,0),0x35,uint8_t)==1);
-    assert(dvr_world_apply_sphere(models[0],&current)); /* native bone matrix, not stale root */
-    assert(RF(models[0],0x168,uint8_t)==0x7a);
     RF(models[0],0x13c,uint32_t)=CAP;
     assert(func_004CEF4C((int *)models[0],3)==1);
     assert(RF(models[0],0x168,uint8_t)==0x7a);

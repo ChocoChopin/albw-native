@@ -8,7 +8,7 @@
 #define NT_PIECE_MAX 8.0f
 #include "dvr_tree_runtime_helper.inc"
 static unsigned runtime_checks;
-static unsigned orphan_checks,gap_checks,gap_faces,source_only_checks,source_only_faces,crown_checks,crown_faces;
+static unsigned orphan_checks,gap_checks,gap_faces;
 
 
 typedef struct { long long x,y,z; unsigned i; } Key;
@@ -134,13 +134,9 @@ static void topology(const char *path,unsigned hash,const BchModel *md,const Bch
         runtime_checks++;
         const NtOrphanRule *orphan=nt_orphan_rule(raw,raw_n,area);
         const NtOrphanRule *gap=nt_gap_rule(raw,raw_n,area);
-        const NtOrphanRule *source_only=nt_find_recovery_rule(raw,raw_n,area,nt_source_only_rules,sizeof nt_source_only_rules/sizeof *nt_source_only_rules);
-        const NtOrphanRule *crown=nt_find_recovery_rule(raw,raw_n,area,nt_crown_rules,sizeof nt_crown_rules/sizeof *nt_crown_rules);
-        if((orphan!=NULL)+(gap!=NULL)+(source_only!=NULL)>1)exit(3);
-        const NtOrphanRule *rules[]={orphan,gap,source_only,crown};
-        for(unsigned rule=0;rule<sizeof rules/sizeof *rules;rule++){
-            orphan=rules[rule];
-            if(!orphan||(unsigned)mi!=orphan->mesh||strcmp(md->name,orphan->model))continue;
+        if(orphan&&gap)exit(3);
+        if(gap)orphan=gap;
+        if(orphan&&(unsigned)mi==orphan->mesh&&!strcmp(md->name,orphan->model)){
             /* Base clipping was independently verified above. Verify the
              * production restoration changes only its specified triplets. */
             unsigned restored=0,ordinal=0;
@@ -169,10 +165,8 @@ static void topology(const char *path,unsigned hash,const BchModel *md,const Bch
                 fprintf(stderr,"FAIL orphan restore %s mesh %d\n",path,mi);
                 exit(3);
             }
-            if(rule==3){crown_checks++;crown_faces+=restored;}
-            else if(rule==2){source_only_checks++;source_only_faces+=restored;}
-            else if(rule==1){gap_checks++;gap_faces+=restored;}else orphan_checks++;
-            fprintf(stderr,"EXACT_%s_BYTE_CHECK: %s mesh %d restored=%u\n",rule==3?"CROWN":rule==2?"SOURCE_ONLY":rule==1?"GAP":"ORPHAN",path,mi,restored);
+            if(gap){gap_checks++;gap_faces+=restored;}else orphan_checks++;
+            fprintf(stderr,"EXACT_%s_BYTE_CHECK: %s mesh %d restored=%u\n",gap?"GAP":"ORPHAN",path,mi,restored);
         }
         free(actual);free(expected);
     }
@@ -255,14 +249,12 @@ static void inspect(const char *path,unsigned hash,const uint8_t *buf,size_t n){
     bch_free(&f);
 }
 int main(int argc,char **argv){
-    int focused=argc==4&&!strcmp(argv[3],"--fieldlight9-only");
-    if(argc!=3&&!focused)return 2;
+    if(argc!=3)return 2;
     if(romfs_open(argv[1]))return 1;
     out=fopen(argv[2],"wb");if(!out)return 1;
     fputs("# mesh: archive hash model mesh material canonical vertices used_vertices triangles degenerate raw_components welded_components flat_y_components mixed_ownership_groups kept dropped source_open_edges retained_open_edges new_open_edges nonmanifold_edges up_area_fraction down_area_fraction side_area_fraction cull depth_test depth_write\n# mixed: archive hash model mesh material group local_min_xyz local_max_xyz\n# weld grid 0.0001 world units; source open edges include authored intentional seams; no raster proof.\n",out);
     for(size_t i=0;i<romfs_count();i++){
         const RomfsFile *f=romfs_file(i);
-        if(focused&&strcmp(f->path,"Archive/FieldLight9.szs"))continue;
         if(!suffix(f->path,".bch")&&!(strstr(f->path,"Archive/")==f->path&&suffix(f->path,".szs")))continue;
         size_t n=0;uint8_t *b=romfs_read(f->path,&n);if(!b)continue;
         if(suffix(f->path,".bch"))inspect(f->path,0,b,n);
@@ -283,9 +275,6 @@ int main(int argc,char **argv){
     printf("EXACT_RUNTIME_BYTE_CHECKS=%u\n",runtime_checks);
     printf("EXACT_ORPHAN_BYTE_CHECKS=%u\n",orphan_checks);
     printf("EXACT_GAP_BYTE_CHECKS=%u faces=%u\n",gap_checks,gap_faces);
-    printf("EXACT_SOURCE_ONLY_BYTE_CHECKS=%u faces=%u\n",source_only_checks,source_only_faces);
-    printf("EXACT_CROWN_BYTE_CHECKS=%u faces=%u\n",crown_checks,crown_faces);
-    if(focused)return !(runtime_checks==1&&candidate_cuts==0&&orphan_checks==0&&gap_checks==0&&source_only_checks==1&&source_only_faces==48&&crown_checks==1&&crown_faces==224);
-    if(runtime_checks!=41||candidate_cuts!=0||orphan_checks!=2||gap_checks!=6||gap_faces!=2201||source_only_checks!=3||source_only_faces!=805||crown_checks!=1||crown_faces!=224)return 3;
+    if(runtime_checks!=41||candidate_cuts!=0||orphan_checks!=2||gap_checks!=6||gap_faces!=2201)return 3;
     return 0;
 }

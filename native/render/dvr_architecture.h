@@ -21,36 +21,18 @@ typedef struct {
     const char *name;
     unsigned mesh,material,meshes,materials;
     float centre[3],pivot,world[3];
-    float lean;
 } DvrGatewaySpec;
-enum { DVR_GATEWAY_PRIMARY, DVR_GATEWAY_PAIR_HIGH, DVR_GATEWAY_PAIR_LOW,
-       DVR_GATEWAY_DARK_PRIMARY, DVR_GATEWAY_DARK_PAIR_HIGH, DVR_GATEWAY_DARK_PAIR_LOW,
-       DVR_GATEWAY_COUNT };
+enum { DVR_GATEWAY_PRIMARY, DVR_GATEWAY_PAIR_HIGH, DVR_GATEWAY_PAIR_LOW, DVR_GATEWAY_COUNT };
 static const DvrGatewaySpec dvr_gateway_specs[DVR_GATEWAY_COUNT]={
-    {"fld_o_18",0,20,34,32,{23.4809971f,2.1903579f,27.6535168f},DVR_GATEWAY_FOOT_Z,{-96,0,0},DVR_GATEWAY_LEAN_RAD},
-    {"fld_o_11",1,12,15,15,{3.00000238f,2.16909075f,11.11947632f},DVR_GATEWAY_PAIR_FOOT_Z,{-80,0,-48},DVR_GATEWAY_LEAN_RAD},
-    {"fld_o_11_low",1,10,11,11,{3.01061916f,2.06302071f,11.15673828f},DVR_GATEWAY_PAIR_FOOT_Z,{-80,0,-48},DVR_GATEWAY_LEAN_RAD},
-    /* Lorule geometry is not the Hyrule mesh: the two long post edges
-     * differ by .235 degrees in the paired asset. Apply the mean lean as
-     * one rigid transform; preserve the authored taper. Both levels have
-     * identical post geometry and a verified shared below-grade pivot. */
-    {"fld_u_18",0,19,35,35,{23.5741215f,2.66084695f,27.8454456f},28.95f,{-96,0,0},.34495695f},
-    {"fld_u_11",0,11,13,13,{3.15214634f,2.58756042f,11.0185547f},11.9f,{-80,0,-48},.34701116f},
-    {"fld_u_11_low",0,11,13,13,{3.15214634f,2.58756042f,11.0185547f},11.9f,{-80,0,-48},.34701116f}
+    {"fld_o_18",0,20,34,32,{23.4809971f,2.1903579f,27.6535168f},DVR_GATEWAY_FOOT_Z,{-96,0,0}},
+    {"fld_o_11",1,12,15,15,{3.00000238f,2.16909075f,11.11947632f},DVR_GATEWAY_PAIR_FOOT_Z,{-80,0,-48}},
+    {"fld_o_11_low",1,10,11,11,{3.01061916f,2.06302071f,11.15673828f},DVR_GATEWAY_PAIR_FOOT_Z,{-80,0,-48}}
 };
-/* Names distinguish original high/low assets with identical layouts. */
-static inline int dvr_gateway_layout(unsigned mesh,unsigned material,unsigned meshes,unsigned materials){
-    for(unsigned i=0;i<DVR_GATEWAY_COUNT;i++){
-        const DvrGatewaySpec *s=&dvr_gateway_specs[i];
-        if(s->mesh==mesh&&s->material==material&&s->meshes==meshes&&s->materials==materials)return 1;
-    }
-    return 0;
-}
-static inline const DvrGatewaySpec *dvr_gateway_shape(const char *name,unsigned mesh,unsigned material,
+static inline const DvrGatewaySpec *dvr_gateway_shape(unsigned mesh,unsigned material,
         unsigned meshes,unsigned materials,const float centre[3]){
     for(unsigned i=0;i<DVR_GATEWAY_COUNT;i++){
         const DvrGatewaySpec *s=&dvr_gateway_specs[i];
-        if(s->mesh==mesh&&s->material==material&&s->meshes==meshes&&s->materials==materials&&name&&!strcmp(name,s->name)&&
+        if(s->mesh==mesh&&s->material==material&&s->meshes==meshes&&s->materials==materials&&
            fabsf(centre[0]-s->centre[0])<.001f&&fabsf(centre[1]-s->centre[1])<.001f&&
            fabsf(centre[2]-s->centre[2])<.001f)return s;
     }
@@ -74,7 +56,7 @@ static inline int dvr_gateway_world_match(const DvrGatewaySpec *spec,const float
 static inline int dvr_gateway_delta_for(const DvrGatewaySpec *spec,float ratio,float d[12]){
     if(!spec||!isfinite(ratio)||ratio<0.f||ratio>2.f||fabsf(ratio-1.f)<1e-5f)
         return 0;
-    float a=spec->lean*(1.f-ratio);
+    float a=DVR_GATEWAY_LEAN_RAD*(1.f-ratio);
     float c=cosf(a),s=sinf(a);
     const float r[12]={1,0,0,0,
                        0,c,-s,s*spec->pivot,

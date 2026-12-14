@@ -36,8 +36,6 @@ float albw_view_zoom(void);   /* platform.c: zoom out (1 = off) */
 #include "../render/dvr_visibility.h"
 #include "../runtime/dvr_terrain_draw_trace.h"
 #include "../runtime/dvr_indoor_actor_view.h"
-#include "../runtime/dvr_visual_trace.h"
-#include "dvr_indoor_world_view.h"
 int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,void *optical);
 extern int albw_neighbour_draw_candidate(uint32_t,const void*) __attribute__((weak));
 extern void albw_neighbour_begin_submission(const void *,int,int) __attribute__((weak));
@@ -198,10 +196,6 @@ static void collect_nodes(char *sb)
  * by 004D033C during this same submission, so scope the mesh override to
  * that exact model. No new TLS or change to actor/simulation state. */
 static uint32_t dvr_actor_mesh_model;
-static DvrWorldRangeTicket dvr_world_mesh_ticket;
-DvrWorldRangeTicket albw_dvr_indoor_world_mesh_ticket(uint32_t model){
-    return dvr_world_take_ticket(&dvr_world_mesh_ticket,model);
-}
 int albw_dvr_actor_mesh_optical(uint32_t model){
     return model!=0&&model==dvr_actor_mesh_model;
 }
@@ -216,7 +210,21 @@ static int dvr_actor_view_enabled(void){
 static int dvr_actor_in_view(char *m,const DvrVisibility *v){
     /* A stale transform must not cause one-frame disappearing actors.
      * The world matrix is computed in 004CEAF0; fail open while dirty. */
-    return dvr_model_sphere_in_view(m,v);
+    if(!v||(RF(m,0x164,uint32_t)&0x40800000u))return 1;
+    const float *w=(const float *)(m+0x104);
+    const float *c=(const float *)(m+0x140);
+    float radius=RF(m,0x14c,float),box[6];
+    if(!isfinite(radius)||radius<=0||radius>512)return 1;
+    for(int i=0;i<3;i++){
+        float x=w[4*i]*c[0]+w[4*i+1]*c[1]+w[4*i+2]*c[2]+w[4*i+3];
+        float scale=sqrtf(w[4*i]*w[4*i]+w[4*i+1]*w[4*i+1]+w[4*i+2]*w[4*i+2]);
+        if(!isfinite(x)||!isfinite(scale)||scale<=0||scale>64)return 1;
+        /* Pad for animation and local shadow casting. This bound is
+         * projected against both eyes, never a radius around Link. */
+        float r=radius*scale+4.f;
+        box[i]=x-r;box[i+3]=x+r;
+    }
+    return dvr_visibility_intersects(v,box);
 }
 
 /* CPU wall time on the render-command producer, not GPU completion time.
@@ -250,10 +258,6 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     if(full)albw_neighbour_begin_submission(packet,RF(sb,0x5c,int32_t),RF(sb,0x60,int32_t));
     int actor_view=(full||indoor_view)&&dvr_actor_view_enabled();
     unsigned actor_tested=0,actor_recovered=0,actor_culled=0,actor_ineligible=0;
-    const char *world_off=packet&&!full?getenv("ALBW_DVR_INDOOR_WORLD_VIEW"):NULL;
-    int world_view=packet&&!full&&(!world_off||strcmp(world_off,"0"))&&albw_dvr_indoor_scope_active();
-    int world_trace=world_view&&dvr_visual_trace_frame(g_plat_frames);
-    unsigned world_spheres=0,world_recovered=0,world_culled=0,world_ranges=0;
     for(int pass=0;pass<(full?2:1);pass++){
     r5=0;
     if(RF(sb,0x5C,int32_t)<=0)break;
@@ -305,7 +309,6 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
              * Preserve explicit per-pass disables in +0x164. A missing
              * pose fails open, rather than reverting to the 3DS view. */
             dvr_actor_mesh_model=0;
-            dvr_world_mesh_ticket=(DvrWorldRangeTicket){0};
             int optical_rejected=0;
             if(indoor_decision<0){
                 RF(m,0x168,uint8_t)=0;
@@ -328,24 +331,6 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
                         optical_rejected=1;
                     }
                 }else ++actor_ineligible;
-            }else if(world_view&&pass==0&&resident<0){
-                uint32_t flags=RF(m,0x164,uint32_t);
-                unsigned kind=dvr_world_cull_kind(world_view,ok,indoor_decision,RF(m,0x13c,int32_t),flags);
-                if(kind&DVR_WORLD_SPHERE){
-                    unsigned before=RF(m,0x168,uint8_t);
-                    ++world_spheres;
-                    int in_view=dvr_world_apply_sphere(m,packet);
-                    unsigned after=RF(m,0x168,uint8_t);
-                    world_recovered+=!before&&after;
-                    world_culled+=!in_view;
-                    if(world_trace&&before!=after)
-                        fprintf(stderr,"DVR_INDOOR_WORLD_SPHERE: f=%ld model=%08x before=%02x after=%02x\n",
-                                g_plat_frames,GPTR_OF(m),before,after);
-                }
-                if((kind&DVR_WORLD_RANGE)&&RF(m,0x168,uint8_t)){
-                    ++world_ranges;
-                    dvr_world_mesh_ticket=(DvrWorldRangeTicket){GPTR_OF(m),packet,visible&&!shadow,world_trace};
-                }
             }
             int before=RF(sb,0x1870,int32_t);
             trace.optical_flags=RF(m,0x164,uint32_t);
@@ -353,7 +338,6 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
             trace.optical_rejected=optical_rejected;
             func_004D033C((int)GPTR_OF(m), mtx, pos, RF(sb, 0x2C1D, uint8_t) == 0 ? 1 : 0, 0.0f, 0.0f, 0.0f);
             dvr_actor_mesh_model=0;
-            dvr_world_mesh_ticket=(DvrWorldRangeTicket){0};
             int added=RF(sb,0x1870,int32_t)-before;
             if(full&&albw_neighbour_trace_draw_submission)
                 albw_neighbour_trace_draw_submission(GPTR_OF(m),sb,before,pass,&trace);
@@ -408,9 +392,6 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     if(actor_view&&g_plat_frames%120==0)
         fprintf(stderr,"DVR_ACTOR_VIS: f=%ld optical=%d tested=%u recovered=%u culled=%u ineligible=%u indoor=%d\n",
             g_plat_frames,packet!=NULL,actor_tested,actor_recovered,actor_culled,actor_ineligible,indoor_view);
-    if(world_view&&(world_trace||g_plat_frames%120==0))
-        fprintf(stderr,"DVR_INDOOR_WORLD_VIS: f=%ld spheres=%u recovered=%u culled=%u range_models=%u\n",
-            g_plat_frames,world_spheres,world_recovered,world_culled,world_ranges);
     if((static_drawn||static_culled)&&g_plat_frames%600==0)
         fprintf(stderr,"DVR_WORLD_SUBMIT: f=%ld resident_drawn=%u resident_culled=%u native_models=%u resident_queued=%u resident_elements=%u\n",
             g_plat_frames,static_drawn,static_culled,native_models,resident_queued,resident_elements);

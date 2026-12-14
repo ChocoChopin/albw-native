@@ -51,16 +51,6 @@ int main(void){
         // At least some genuinely non-visible world is excluded.
         float beyond[3]={b.box[3]+10,b.box[4]+10,b.box[5]+10};
         require(!inside(&b,beyond,0),"outside rejected");
-        DvrVisibility scope;
-        require(dvr_visibility_capture_scope(&scope,v,v[0],v[1]),"authored capture scope");
-        require(dvr_visibility_capture_scope(&scope,v,v[1],v[0]),"swapped authored capture scope");
-        require(!scope.box_enabled&&!scope.plane_count,"scope has no pose-derived cull");
-        float bb[6]={beyond[0],beyond[1],beyond[2],beyond[0]+1,beyond[1]+1,beyond[2]+1};
-        require(dvr_visibility_intersects(&scope,bb),"scope retains eligible offscreen geometry");
-        float wrong[12];memcpy(wrong,v[0],sizeof wrong);wrong[3]+=10.f;
-        require(!dvr_visibility_capture_scope(&scope,v,wrong,v[1]),"unrelated camera rejected");
-        wrong[3]=NAN;
-        require(!dvr_visibility_capture_scope(&scope,v,wrong,v[1]),"invalid camera rejected");
         require(!dvr_visibility_build(&b,v,t,0,f,pad),"invalid near");
         t[1][3]=NAN;require(!dvr_visibility_build(&b,v,t,n,f,pad),"invalid fov");
     }
