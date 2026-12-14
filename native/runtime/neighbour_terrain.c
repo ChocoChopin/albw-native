@@ -876,22 +876,23 @@ static void nt_refresh_house_story(NtSlot *s){
 }
 /* Independent identity at frame entry. A missing per-model submission
  * cannot distinguish a culled player from a model absent in TaskRender's
- * registration list without these live player slots. 004BFD14 uses the
- * common actor's +7a0/+7a4 primary/secondary models; +4c is the model's
+ * registration list without these live player slots. Player's dedicated
+ * +600 controller has models at +10/+14; +4c is the model's
  * TaskRender registration node. Report unknown mappings explicitly. */
 static void nt_visual_player_frame(void){
     extern char data_0070FB60[];
-    uint32_t root=0,player=0,handle=0,slots[2]={0};
+    uint32_t root=0,player=0,handle=0;
     memcpy(&root,data_0070FB60,4);
     const uint8_t *rp=nt_trace_guest(root,0x14);
     if(rp)memcpy(&player,rp+0x10,4);
-    const uint8_t *ap=nt_trace_guest(player,0x7a8);
-    if(ap){memcpy(&handle,ap+0x2cc,4);memcpy(slots,ap+0x7a0,sizeof slots);}
-    fprintf(stderr,"DVR_WORLD_VISUAL_PLAYER_FRAME: f=%ld data=%08x data_valid=%d actor=%08x actor_valid=%d handle=%08x primary=%08x secondary=%08x\n",
-        g_plat_frames,root,rp!=NULL,player,ap!=NULL,handle,slots[0],slots[1]);
+    const uint8_t *ap=nt_trace_guest(player,0x604);
+    if(ap)memcpy(&handle,ap+0x2cc,4);
+    DvrTerrainPlayerModels models=dvr_terrain_player_models(ap,nt_trace_guest);
+    fprintf(stderr,"DVR_WORLD_VISUAL_PLAYER_FRAME: f=%ld data=%08x data_valid=%d actor=%08x actor_valid=%d handle=%08x controller=%08x controller_valid=%d primary=%08x secondary=%08x\n",
+        g_plat_frames,root,rp!=NULL,player,ap!=NULL,handle,models.controller,models.valid,models.models[0],models.models[1]);
     if(!ap)return;
     for(int slot=0;slot<2;slot++){
-        uint32_t model=slots[slot],owner=0,pair[2]={0},node=0,node_model=0,flags=0;
+        uint32_t model=models.models[slot],owner=0,pair[2]={0},node=0,node_model=0,flags=0;
         unsigned enabled=0,passes=0,dead=0;
         const uint8_t *mp=nt_trace_guest(model,0x16c),*op=NULL,*np=NULL;
         if(mp){
@@ -901,7 +902,7 @@ static void nt_visual_player_frame(void){
             if(op)memcpy(pair,op,sizeof pair);
             if(np){memcpy(&node_model,np,4);dead=np[4];}
         }
-        int owner_match=op&&dvr_terrain_player_owner(player,handle,pair[0],pair[1]);
+        int owner_match=op&&handle&&dvr_terrain_player_owner(player,handle,pair[0],pair[1]);
         int registered=!mp?-1:!node?0:!np?-1:node_model==model&&!dead;
         fprintf(stderr,"DVR_WORLD_VISUAL_PLAYER_SLOT: f=%ld slot=%d model=%08x model_valid=%d owner=%08x owner_valid=%d pair0=%08x pair1=%08x handle_match=%d node=%08x node_valid=%d node_model=%08x dead=%u registered=%d enabled=%u flags=%08x previous_passes=%02x\n",
             g_plat_frames,slot,model,mp!=NULL,owner,op!=NULL,pair[0],pair[1],owner_match,

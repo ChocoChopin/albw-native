@@ -61,7 +61,7 @@ def positive(name):
             lines.append(draw(f,"Link_model",0,4,"0x44",pos))
             if case["resident"]:
                 lines.extend((
-                    f"DVR_WORLD_VISUAL_PLAYER_FRAME: f={f} data=00000050 data_valid=1 actor=00000051 actor_valid=1 handle=00000052 primary=00000044 secondary=00000045",
+                    f"DVR_WORLD_VISUAL_PLAYER_FRAME: f={f} data=00000050 data_valid=1 actor=00000051 actor_valid=1 handle=00000052 controller=00000056 controller_valid=1 primary=00000044 secondary=00000045",
                     f"DVR_WORLD_VISUAL_PLAYER_SLOT: f={f} slot=0 model=00000044 model_valid=1 owner=00000053 owner_valid=1 pair0=00000054 pair1=00000052 handle_match=1 node=00000055 node_valid=1 node_model=00000044 dead=0 registered=1 enabled=1 flags=00000000 previous_passes=7f",
                     f"DVR_WORLD_VISUAL_PLAYER: f={f} data=00000050 actor=00000051 handle=00000052 owner=00000053 pair0=00000054 pair1=00000052 model=00000044 name=Link_model native_ok=1 native_flags=00000000 native_passes=7f optical_flags=00000000 optical_passes=7f optical_rejected=0 added=6 resident=-1 pass=0",
                     f"DVR_WORLD_VISUAL_QUEUE: f={f} name=Link_model model=00000044 pass=0 before=20 after=26 cap=4096 primary=6 secondary=0 primary_only=6 secondary_only=0 shared=0 unknown=0 duplicate=0 primary_missing=0 secondary_missing=0 saturated=0",
@@ -169,6 +169,9 @@ class Receipts(unittest.TestCase):
         mutations=(
             ("model=Link_model mesh=0 material=4","model=Link_model_sl mesh=0 material=0","player_body_4199"),
             ("pos=23.25,-3.0,110.0","pos=23.25,-3.0,109.0","player_body_position_4199"),
+            ("controller_valid=1","controller_valid=0","player_live_owner_4199"),
+            ("controller=00000056","controller=00000000","player_live_owner_4199"),
+            ("pair1=00000052","pair1=00000053","player_live_owner_4199"),
             ("handle_match=1","handle_match=0","player_live_owner_4199"),
             ("node_model=00000044","node_model=00000045","player_live_owner_4199"),
             ("registered=1","registered=0","player_live_owner_4199"),

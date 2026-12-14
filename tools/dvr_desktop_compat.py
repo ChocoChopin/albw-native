@@ -287,8 +287,8 @@ def recognize(case, log, exit_code):
                 # existence of a named actor in an actor-list dump.
                 for ident in ids:
                     owners=[r for r in player_frames if at(r,frame) and
-                            number(r,"data_valid")==number(r,"actor_valid")==1 and
-                            min(address(r,k) for k in ("data","actor","handle"))>0 and
+                            number(r,"data_valid")==number(r,"actor_valid")==number(r,"controller_valid")==1 and
+                            min(address(r,k) for k in ("data","actor","handle","controller"))>0 and
                             ident in (address(r,"primary"),address(r,"secondary"))]
                     def owned_slot(r,o):
                         slot=number(r,"slot")
