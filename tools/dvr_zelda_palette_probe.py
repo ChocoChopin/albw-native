@@ -26,6 +26,8 @@ PREFIX = r'''
 #include "native/render/dvr_adapt.h"
 static unsigned char *buf;
 static size_t cap;
+static long g_plat_frames=1234;
+static int probe;
 static float factor;
 static void *GA(uint32_t p){assert(p<cap);return buf+p;}
 static uint32_t G32(uint32_t p,unsigned off){uint32_t v;memcpy(&v,GA(p+off),4);return v;}
@@ -35,7 +37,7 @@ static void read_mtx(uint32_t p,float *m,int n){assert((size_t)p+(size_t)n*4<=ca
 static uint32_t GPTR_OF(const void *p){assert(!p);return 0;}
 static float albw_dvr_incline_factor(void){return factor;}
 enum { RENV_DVR_ACTOR_PROBE };
-static const char *render_env(int e){assert(e==RENV_DVR_ACTOR_PROBE);return NULL;}
+static const char *render_env(int e){assert(e==RENV_DVR_ACTOR_PROBE);return probe?"1":NULL;}
 typedef struct {unsigned count;struct {uint32_t index,count;} ranges[1];} DvrRoomvisSnapshot;
 static unsigned draws,uploads;
 static float actual[20][20*12];
@@ -94,6 +96,35 @@ int main(int argc,char **argv){
         int corrected=dvr_model_incline(res,instance,delta);
         assert(corrected==(int)row[1]);
         const float *d=corrected?delta:NULL;uint32_t ctx[5]={0};
+        DvrZeldaPose pose;
+        assert(dvr_zelda_pose_sample(res,skel,instance,d,&pose));
+        assert(!memcmp(pose.native[0],instance,sizeof instance));
+        assert(!memcmp(pose.native[1],authored[0],sizeof instance));
+        assert(!memcmp(pose.native[2],authored[1],sizeof instance));
+        expect(pose.native[0],NULL,pose.native[0]);
+        if(d)expect(d,instance,pose.uploaded[0]);
+        else assert(!memcmp(pose.uploaded[0],instance,sizeof instance));
+        expect(expected[0],NULL,pose.uploaded[1]);
+        expect(expected[1],NULL,pose.uploaded[2]);
+        /* Reject invalid layout and nonfinite pose without writing output. */
+        DvrZeldaPose saved=pose;
+        assert(!dvr_zelda_pose_sample(res,0,instance,d,&pose));
+        uint32_t nb=27;memcpy(GA(res+0x74),&nb,4);
+        assert(!dvr_zelda_pose_sample(res,skel,instance,d,&pose));
+        nb=28;memcpy(GA(res+0x74),&nb,4);
+        float bad=NAN;memcpy(GA(world),&bad,4);
+        assert(!dvr_zelda_pose_sample(res,skel,instance,d,&pose));
+        assert(!memcmp(&saved,&pose,sizeof pose));
+        memcpy(GA(world),authored,sizeof authored);
+        if(cases==0){
+            /* The same actual receipt formatter used at all selected
+             * producers; no output until the explicit trace flag. */
+            dvr_zelda_pose_receipt(res,first,loc,skel,instance,0,d);
+            probe=1;
+            for(unsigned route=0;route<3;route++)
+                dvr_zelda_pose_receipt(res,first,loc,skel,instance,route,d);
+            probe=0;
+        }
         for(unsigned i=0;i<nm;i++){
             unsigned mesh=first+i*0x38;uploads=draws=0;
             dvr_mesh_skin(mesh,ctx,skel,loc,d);
@@ -182,7 +213,16 @@ def main():
                     if audit.geo.cstr(b,audit.geo.u32(b,audit.geo.u32(b,tab+4*i)+0x84))==name)
             asset=d/'asset.bin'; asset.write_bytes(b)
             cases=d/'cases.bin'; write_cases(cases,b,res)
-            subprocess.run([str(exe),hex(res),str(asset),str(cases)],check=True)
+            run=subprocess.run([str(exe),hex(res),str(asset),str(cases)],capture_output=True,text=True)
+            if run.returncode:
+                print(run.stdout,run.stderr);run.check_returncode()
+            receipts=run.stderr.splitlines()
+            assert len(receipts)==9,receipts
+            for i,line in enumerate(receipts):
+                assert line.startswith(f'DVR_ZELDA_POSE: f=1234 name={name} '),line
+                assert f' mesh=0 route={i//3} part={("instance","root","spine")[i%3]} ratio=0.0000000 corrected=0 ' in line,line
+                assert 'native_up=' in line and 'gpu_up=' in line,line
+            print(run.stdout,end='')
     print('Production raw/list palette parity; actual cutscene pose still requires runtime evidence.')
 
 
