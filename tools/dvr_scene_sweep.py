@@ -31,6 +31,7 @@ from event_catalog import romfs_files, byaml
 from dvr_camera_receipt import camera_receipt
 from dvr_wall_receipt import CASES as WALL_SOURCE_CASES, recognize as wall_source_recognize
 from dvr_crossing_receipt import CASES as CROSSING_CASES, recognize as crossing_recognize
+from dvr_stall_receipt import analyze as stall_analyze
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO.parent
@@ -549,16 +550,6 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         res["crossing_route"]=env["ALBW_ROUTE"]
         res["crossing_receipt"]=crossing_recognize(log,CROSSING_CASE,res["stereo"],rc)
         res["failures"].extend(res["crossing_receipt"]["failures"])
-        if CROSSING_CASES[CROSSING_CASE].get("profile"):
-            trace=evidence/"profile-current.txt.frames.tsv"
-            if not trace.is_file():res["failures"].append("crossing_profile_missing")
-            else:
-                lines=trace.read_text(encoding="utf-8",errors="replace").splitlines()
-                meta=re.fullmatch(r"# qpc_hz=(\d+) samples=(\d+) dropped=(\d+) raced=(\d+)",lines[1]) if len(lines)>1 else None
-                rows=[l.split("\t") for l in lines[2:]]
-                if not meta or int(meta[1])<=0 or int(meta[2])!=len(rows) or int(meta[3]) or any(len(r)!=7 for r in rows) or not rows:
-                    res["failures"].append("crossing_profile_incomplete")
-                else:res["frame_profile"]={"qpc_hz":int(meta[1]),"samples":len(rows),"dropped":int(meta[3]),"boundary_races":int(meta[4]),"timing_equivalent":False}
         if res["failures"]:res["status"]="fail"
         (evidence/"crossing-full-trace.txt").write_text(log,encoding="utf-8")
     if PLAYER_CAMERA:
@@ -772,6 +763,15 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         if bad or len(chosen)!=hi-lo or (not CROSSING_CASE and len(gpu_ms)!=hi-lo):
             res["failures"].append("frame_trace_incomplete");res["status"]="fail"
         res["render_options"]["ALBW_DVR_FRAME_TRACE"]="1"
+        if CROSSING_CASE and CROSSING_CASES[CROSSING_CASE].get("profile"):
+            samples=evidence/"profile-current.txt.frames.tsv"
+            if not samples.is_file():res["failures"].append("crossing_profile_missing")
+            else:
+                raw_frames=(l for src in (trace.with_suffix(".tsv.1"),trace) if src.is_file()
+                            for l in src.read_text(encoding="ascii",errors="replace").splitlines())
+                res["frame_profile"]=stall_analyze(raw_frames,samples.read_text(encoding="utf-8",errors="replace").splitlines(),capture=CAPTURE)
+                res["failures"].extend(res["frame_profile"]["failures"])
+            if res["failures"]:res["status"]="fail"
     atomic_json(evidence/"result.json",res)
     print(key,res["status"],"actors",len(res["actors"]),"images",len(res["images"]),"failures",res["failures"],flush=True)
     temp_profile.cleanup()
