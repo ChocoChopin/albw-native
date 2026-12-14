@@ -930,19 +930,34 @@ void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int 
     int n0=RF(m,0x5c,int32_t),n1=RF(m,0x68,int32_t);
     /* 004D033C appends one element for each eligible entry in these two
      * arrays. Partial submission is not proof of full terrain coverage. */
-    if(n0<0||n1<0||n0>4096||n1>4096||added!=n0+n1)return;
+    int complete=dvr_terrain_coverage_complete(added,n0,n1);
     const char *name=nt_model_name(m);
     if(!name||strncmp(name,"fld_",4))return;
     for(int a=0;a<NT_SLOTS;a++){
         const FieldArea *fa=field_areas+a;
-        if(fa->course!=g_full_course||strcmp(name,fa->model)||!nt_same_centre(m,fa))continue;
+        if(fa->course!=g_full_course||strcmp(name,fa->model))continue;
+        int centre=nt_same_centre(m,fa);
         /* Native transition code can rebind all resident materials AFTER
          * the frame hook. At f3660 (Light11->10) all 37 became env12 even
          * though the actual incoming terrain submitted env15. Nominate
-         * only enabled, complete native current-area submissions; never
-         * select a low-detail, resident, outgoing or rejected model. */
-        if(!optical_rejected&&RF(m,0x30,uint8_t))
-            dvr_terrain_light_note(&g_nt_submit_light,fa->course,fa->scene,RF(m,0x15c,int32_t));
+         * enabled native current-area submissions; never select a
+         * low-detail, resident, outgoing or rejected model. Unlike
+         * coverage, a partial visible mesh submission is sufficient
+         * evidence of its actual native room light environment. */
+        int accepted=dvr_terrain_light_observe(&g_nt_submit_light,fa->course,fa->scene,
+            RF(m,0x15c,int32_t),centre,RF(m,0x30,uint8_t),
+            (flags&M_FLAG_LISTDRAW)!=0,(flags&M_FLAG_HIDDEN)!=0,
+            RF(m,0x168,uint8_t),added,optical_rejected);
+        if(dvr_visual_trace_frame(g_plat_frames))
+            fprintf(stderr,"DVR_WORLD_LIGHT_SOURCE: f=%ld area=%s model=%08x current=%d centre=%d pos=%g,%g expected_pos=%g,%g added=%d expected=%d complete=%d enabled=%u env=%d accepted=%d\n",
+                g_plat_frames,fa->archive,model,g_nt_submit_light.scene,centre,
+                (double)RF(m,M_WORLD+0x0c,float),(double)RF(m,M_WORLD+0x2c,float),
+                (double)fa->x,(double)fa->z,added,n0>=0&&n0<=4096&&n1>=0&&n1<=4096?n0+n1:-1,
+                complete,(unsigned)RF(m,0x30,uint8_t),RF(m,0x15c,int32_t),accepted);
+        if(!centre)continue;
+        /* Retain the full original coverage/opacity rule unchanged.
+         * Light authority never suppresses a resident backing tile. */
+        if(!complete)break;
         /* 00582014 applies the room's transition fade to model+0x154,
          * even when every native mesh is submitted. A translucent native
          * tile is not complete pixel coverage: hiding its resident
@@ -973,6 +988,11 @@ void albw_neighbour_finish_native_submission(void){
     int late=sm?dvr_terrain_light_resolve(&g_nt_submit_light,RF(sm,SM_COURSE,int8_t),
                 RF(sm,SM_SCENE,int32_t),RF(sm,SM_PENDING,int8_t)):-1;
     int late_rebound=0;
+    if(dvr_visual_trace_frame(g_plat_frames))
+        fprintf(stderr,"DVR_WORLD_LIGHT_DECISION: f=%ld course=%d scene=%d pending=%d source_course=%d source_scene=%d candidate=%d conflict=%d resolved=%d tracked=%d\n",
+            g_plat_frames,sm?(int)RF(sm,SM_COURSE,int8_t):-1,sm?RF(sm,SM_SCENE,int32_t):-1,
+            sm?(int)RF(sm,SM_PENDING,int8_t):-1,g_nt_submit_light.course,g_nt_submit_light.scene,
+            g_nt_submit_light.environment,g_nt_submit_light.conflict,late,g_nt_light_id);
     if(late>=0&&g_nt_submit_light.course==g_full_course){
         if(late!=g_nt_light_id){
             fprintf(stderr,"DVR_WORLD_LIGHT_SUBMISSION: f=%ld course=%d scene=%d native_environment=%d previous=%d\n",
