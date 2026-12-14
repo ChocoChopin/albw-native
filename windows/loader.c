@@ -2071,6 +2071,7 @@ static void *lx_SDL_GL_GetProcAddress(const char *name) {
     void *p = real_GL_GetProcAddress(name);
     return p ? gl_thunk(p) : NULL;
 }
+#include "dvr_private_gl.h"
 /* Functions that return a struct (SDL_GUID, 16 bytes) take a hidden result pointer: Linux i386
    code expects the callee to pop it (`ret $4`); MinGW-built SDL3.dll leaves it to the caller. These
    adapters call SDL the Windows way and return the Linux way. */
@@ -2204,6 +2205,9 @@ static const Imp g_imports[] = {
     I("pthread_once", lx_once), I("sched_yield", lx_sched_yield),
     I("compress2", lx_compress2), I("compressBound", lx_compressBound), I("uncompress", lx_uncompress),
     I("SDL_GL_GetProcAddress", lx_SDL_GL_GetProcAddress), I("SDL_OpenAudioDeviceStream", lx_SDL_OpenAudioDeviceStream),
+    I("dvr_private_gl_open", lx_dvr_private_gl_open),
+    I("dvr_private_gl_get_proc", lx_dvr_private_gl_get_proc),
+    I("dvr_private_gl_close", lx_dvr_private_gl_close),
     I("SDL_DestroyAudioStream", lx_SDL_DestroyAudioStream),
     I("SDL_GetGamepadGUIDForID", lx_SDL_GetGamepadGUIDForID), I("SDL_GetJoystickGUID", lx_SDL_GetJoystickGUID),
     I("stderr", &lx_stderr_value),

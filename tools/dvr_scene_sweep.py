@@ -49,6 +49,9 @@ PAD_TIMING = DESKTOP_CONTROL and os.environ.get("DVR_SWEEP_LATENCY_TRACE")=="1"
 COMMAND_COST = os.environ.get("DVR_SWEEP_COMMAND_COST", "")
 if COMMAND_COST and (COMMAND_COST not in ("off","on") or not PAD_TIMING):
     raise SystemExit("Command cost requires desktop-native with the same pad timing in both cells")
+COMMAND_INSPECT = os.environ.get("DVR_SWEEP_COMMAND_INSPECT", "") == "1"
+if COMMAND_INSPECT and COMMAND_COST!="on":
+    raise SystemExit("Live inspection requires its own observer-on diagnostic cell")
 if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
     raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
 BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
@@ -425,6 +428,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if PAD_TIMING:key+="-pad-timing"
     if COMMAND_COST:
         key+="-command-cost-"+COMMAND_COST
+        if COMMAND_INSPECT:key+="-live-inspect"
         if (WORK/"evidence"/key).exists():raise SystemExit("Command cost evidence already exists; archive explicitly before rerun")
     if REPLAY_PAIR:key+="-replay-pair-"+build["albw"][:12]
     if TEMPORAL_PAIR:key+="-temporal-pair-"+build["albw"][:12]
@@ -631,6 +635,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                 # interval. Actual source entry and presentation IDs are logged.
                 env.update(ALBW_DVR_COMMAND_OBSERVE="1",ALBW_DVR_COMMAND_OBSERVE_RANGE="3719-4440",
                            ALBW_DVR_COMMAND_OBSERVE_PROFILE="120")
+                if COMMAND_INSPECT:env["ALBW_DVR_COMMAND_INSPECT"]="1"
     # Regression processes must not acquire the owner's physical gamepad.
     for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
                  "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
@@ -686,9 +691,16 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         cost.update(input_env={n:env[n] for n in ("ALBW_PRESS","ALBW_ROUTE","ALBW_DVR_NATIVE_LATENCY_TRACE")},
                     observer_env={n:env.get(n) for n in ("ALBW_DVR_COMMAND_OBSERVE","ALBW_DVR_COMMAND_OBSERVE_RANGE","ALBW_DVR_COMMAND_OBSERVE_PROFILE")})
         res["command_cost"]=cost
+        cost["live_inspect"]=COMMAND_INSPECT
         (evidence/"command-observer.txt").write_text("\n".join(cost["observer_receipts"]),encoding="utf-8")
         res["failures"].extend(cost["failures"])
         if cost["failures"]:res["status"]="fail"
+        if COMMAND_INSPECT:
+            lines=[line for line in log.splitlines() if line.startswith("DVR_LIVE_INSPECT:")]
+            res["live_inspection"]={"receipts":lines,"admission":"none"}
+            (evidence/"live-inspection.txt").write_text("\n".join(lines),encoding="utf-8")
+            if not any(line.startswith("DVR_LIVE_INSPECT: ready context=private ") for line in lines) or not any(line.startswith("DVR_LIVE_INSPECT: tick=") for line in lines):
+                res["failures"].append("live_inspection_unproved");res["status"]="fail"
     if ZELDA_FIXTURE:
         res["zelda_fixture"]=ZELDA_FIXTURE
         res["zelda_pose_receipts"]=[l for l in log.splitlines() if l.startswith("DVR_ZELDA_POSE:")]
@@ -1083,6 +1095,8 @@ def run_main():
             raise SystemExit("Command cost requires the same exact sealed guest for off/on cells")
         if any(marker not in (STAGE/"albw").read_bytes() for marker in (b"ALBW_DVR_COMMAND_OBSERVE",b"DVR_COMMAND_PROFILE:")):
             raise SystemExit("Command cost requires the compiled observer and profiler")
+        if COMMAND_INSPECT and b"DVR_LIVE_INSPECT:" not in (STAGE/"albw").read_bytes():
+            raise SystemExit("Live diagnostic requires the compiled private-context inspector")
     if ZELDA_FIXTURE and (build["albw"]!=os.environ.get("DVR_SWEEP_ZELDA_GUEST") or b"DVR_ZELDA_POSE:" not in (STAGE/"albw").read_bytes()):
         raise SystemExit("Zelda fixture requires the exact pose-enabled sealed guest")
     if CROSSING_CASE:

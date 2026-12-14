@@ -24,6 +24,10 @@ __attribute__((weak)) void prof_frame(void) {}
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
+#ifdef ALBW_WINDOWS
+void dvr_live_inspector_start(unsigned,unsigned) __attribute__((weak));
+void dvr_live_inspector_stop(void) __attribute__((weak));
+#endif
 #ifndef ALBW_WINDOWS
 #include "video_driver.h"   /* plat_init's second SDL_Init: SDL's own environment copy (GitHub #81) */
 #endif
@@ -1180,6 +1184,10 @@ sdl_ok:
     }
     perf_init();      /* perf metrics: settings, the main thread, the clock origin (GL renderer known) */
     plat_qol_init();
+#ifdef ALBW_WINDOWS
+    if(dvr_live_inspector_start)
+        dvr_live_inspector_start(cfg.render_scale,g_layout_cfg.widescreen?LAYOUT_WIDE_TOP_W:400);
+#endif
     pace_restart();   /* the frame grid starts here */
     return 0;
 }
@@ -1189,6 +1197,9 @@ static __attribute__((noinline)) void ui_gl_reset(void);
 
 static void dvr_panel_flush(void);
 void plat_shutdown(void) {
+#ifdef ALBW_WINDOWS
+    if(dvr_live_inspector_stop) dvr_live_inspector_stop();
+#endif
     dvr_panel_flush();
     perf_shutdown();   /* the "perf: total" line */
     if (texpack_shutdown_bounded) texpack_shutdown_bounded();

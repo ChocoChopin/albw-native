@@ -73,6 +73,7 @@ def compare(off,on):
     require(a["command_cost"]["input_env"]==b["command_cost"]["input_env"],"unmatched scripted input")
     require(all(x[f]["identity"]==y[f]["identity"] for f in x),"actual native area/input/period mismatch")
     off_cost,on_cost=a["command_cost"],b["command_cost"]
+    require(not off_cost.get("live_inspect") and not on_cost.get("live_inspect"),"private inspection is not a matched cost control")
     require(not off_cost["failures"] and not on_cost["failures"],"invalid observer receipt")
     require(not off_cost["observer_receipts"] and on_cost["profiles"] and on_cost["end"],"observer receipt mismatch")
     require(all(v is None for v in off_cost["observer_env"].values()),"observer controls leaked into off cell")
