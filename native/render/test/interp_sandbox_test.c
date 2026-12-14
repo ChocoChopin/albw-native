@@ -1854,6 +1854,81 @@ static void test_capture_tail32(void) {
     int status = 0; CHECK(waitpid(pid, &status, 0) == pid); CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+/* A complete record must have the exact former packet=*d; packet.temporal=...
+ * bytes, independent of later changes to the caller and arena reallocations.
+ * The ordinary and temporal replay tests below exercise the same production
+ * capture hook with real renderer-produced packets. */
+static void test_capture_draw_packet(void) {
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (pid == 0) {
+        enum { N = 240 };
+        InterpDraw *expected = calloc(N, sizeof *expected);
+        size_t *offs = calloc(N, sizeof *offs);
+        if (!expected || !offs) abort();
+        DvrTemporalTag tag;
+        memset(&tag, 0, sizeof tag);
+        tag.owner=123; tag.mesh=456; tag.material=789; tag.kind=1; tag.frame=999;
+        tag.xyz[0]=1.25f; tag.xyz[1]=-0.f; tag.xyz[2]=-2.5f;
+        tag.lifetime=UINT64_C(0x123456789abcdef); tag.proof=13; tag.command_proven=1;
+        const uintptr_t marker = 0x11223340u;
+        const uint32_t token = 0x13579bdfu;
+        interp_temporal_set_probe(1000);
+        interp_temporal_record_begin(&tag);
+        interp_temporal_record_marker(marker, token);
+        interp_temporal_record_end();
+        for (unsigned mode = 0; mode < 2; ++mode) {
+            interp_submission_begin(910 + mode);
+            if (mode) interp_temporal_capture_begin(tag.frame, 25);
+            InterpSurfDesc c = {.key=1,.addr=100,.w=20,.h=20,.ph=20,.scale=1};
+            InterpSurfDesc d = {.key=2,.addr=200,.w=20,.h=20,.ph=20,.scale=1,.depth=1};
+            int sc = interp_cap_surface(&c), sd = interp_cap_surface(&d);
+            CHECK(sc >= 0 && sd >= 0 && sc != sd);
+            size_t base=0, end=0;
+            CHECK(interp_cap_arena_stamp(&base) != 0);
+            for (unsigned i = 0; i < N; ++i) {
+                InterpDraw packet;
+                memset(&packet, 0, sizeof packet);
+                packet.kind=INTERP_DRAW_EXT; packet.surf_c=sc; packet.surf_d=sd;
+                packet.rw=INTERP_RW_C_WRITE|INTERP_RW_D_WRITE|INTERP_RW_D_READ;
+                packet.count=3+i; packet.index_generation=UINT64_C(0xdeadbeef0000)+i;
+                packet.attr[0].count=3; packet.attr[0].k[0]=(float)i;
+                packet.unit[0].mode=INTERP_UNIT_TEX2D; packet.unit[0].tex=42;
+                packet.temporal.owner=0xffffffffu; /* must be overwritten */
+                InterpDraw before=packet;
+                bool tagged = mode && (i % 3 == 0);
+                DvrTemporalTag saved = {0};
+                if (mode) saved=interp_temporal_marker_enter(marker,tagged?token:token+1);
+                expected[i]=packet;
+                expected[i].temporal=tagged?tag:(DvrTemporalTag){0};
+                size_t at=0;
+                CHECK(interp_cap_arena_stamp(&at) != 0);
+                offs[i]=((at+7)&~(size_t)7)+8;
+                interp_cap_draw(&packet);
+                CHECK(!memcmp(&packet,&before,sizeof packet));
+                if (mode) interp_temporal_marker_leave(saved);
+                memset(&packet,0xa5,sizeof packet);
+                CHECK(interp_cap_arena_stamp(&end) != 0);
+                CHECK(end==offs[i]+((sizeof packet+7)&~(size_t)7));
+                if (!interp_cap_arena() || end < offs[i]+sizeof packet) _exit(1);
+                CHECK(!memcmp(interp_cap_arena()+offs[i],&expected[i],sizeof packet));
+            }
+            CHECK(end-base>65536);
+            for (unsigned i = 0; i < N; ++i) {
+                const uint8_t *p=interp_cap_arena()+offs[i];
+                CHECK(!memcmp(p,&expected[i],sizeof expected[i]));
+                for (size_t k=sizeof expected[i]; k<((sizeof expected[i]+7)&~(size_t)7); ++k) CHECK(!p[k]);
+            }
+            interp_submission_abort();
+        }
+        interp_temporal_set_probe(0);
+        free(expected);free(offs);
+        if (!g_failures) fprintf(stderr,"Capture draw packet: 480 exact legacy packets, tag/miss/untagged, immutable caller and arena growth PASS\n");
+        _exit(g_failures?1:0);
+    }
+    if (pid<0) return;
+    int status=0; CHECK(waitpid(pid,&status,0)==pid); CHECK(WIFEXITED(status)&&WEXITSTATUS(status)==0);
+}
+
 static RTexUnit tex_unit(const void *addr, int w, int h) {
     RTexUnit u;
     memset(&u, 0, sizeof u);
@@ -4670,6 +4745,7 @@ static int run_suite(void) {
     test_h3d_pair_shadow();
     test_pool_hot_lookup();
     test_capture_tail32();
+    test_capture_draw_packet();
 
     /* load time (before any capture): LUTs, displays, texture bytes */
     for (int i = 0; i < 128; i++) { g_fog_lut[i][0] = (float)i / 128.0f; g_fog_lut[i][1] = 0.001f; }

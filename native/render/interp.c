@@ -862,10 +862,13 @@ __attribute__((noinline)) void interp_cap_draw(const InterpDraw *d) {
         if (s < 0) continue;
         if (s == d->surf_c || s == d->surf_d) { interp_cap_fail(INTERP_FB_UNCAPTURED_DRAW); return; }
     }
-    InterpDraw packet=*d;
-    packet.temporal=(f->temporal_frame>=0)?g_temporal_exec:(DvrTemporalTag){0};
-    uint32_t off = ip_arena_put(f, REC_DRAW, (uint16_t)d->kind, &packet, sizeof packet);
+    /* d belongs to the caller (the renderer's pending draw), outside the
+       building arena. Copy the packet once, then attach provenance in its
+       aligned, private record before publishing the graph node. */
+    uint32_t off = ip_arena_put(f, REC_DRAW, (uint16_t)d->kind, d, sizeof *d);
     if (!off) return;
+    InterpDraw *packet = (InterpDraw *)(void *)(f->arena + off);
+    packet->temporal = (f->temporal_frame >= 0) ? g_temporal_exec : (DvrTemporalTag){0};
     Node *n = ip_node_new(f, REC_DRAW, off);
     for (int i = 0; i < 3; i++) {
         const InterpUnit *u = &d->unit[i];
