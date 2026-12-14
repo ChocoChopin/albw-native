@@ -77,10 +77,13 @@ static Invocation *enter(DvrCmdSource *s,uint32_t kind,uint64_t address,uint32_t
     l.at.kind=kind==DVR_CMD_BLOB?DVR_CMD_CURSOR_DECODED:DVR_CMD_CURSOR_RAW;
     Invocation *i=&s->stack[s->depth++]; *i=(Invocation){.loc=l,.extent=extent}; return i;
 }
-void dvr_cmd_source_request(DvrCmdSource *s,const DvrCmdGraphicsRequest *r) {
-    if (!ready(s)) return;
-    if (s->depth || !r) { dvr_cmd_source_reject(s); return; }
-    if (append(s,root(s,DVR_CMD_REQUEST,0),r,sizeof *r,DVR_CMD_NO_REF)) ++s->stats.requests;
+uint64_t dvr_cmd_source_request(DvrCmdSource *s,const DvrCmdGraphicsRequest *r) {
+    if (!ready(s)) return 0;
+    if (s->depth || !r) { dvr_cmd_source_reject(s); return 0; }
+    DvrCmdLocation l=root(s,DVR_CMD_REQUEST,0);
+    if (!append(s,l,r,sizeof *r,DVR_CMD_NO_REF)) return 0;
+    ++s->stats.requests;
+    return l.occurrence;
 }
 void dvr_cmd_source_raw(DvrCmdSource *s,uint64_t address,const void *bytes,uint32_t size) {
     Invocation *i=enter(s,DVR_CMD_RANGE,address,size);
@@ -181,6 +184,16 @@ void dvr_cmd_source_unbind(DvrCmdSource *s,const DvrCmdResourceBinding *b,uint64
     DvrCmdLocation l=i?i->loc:root(s,DVR_CMD_UNBIND,key);
     l.kind=DVR_CMD_UNBIND; l.source=key;
     append(s,l,b,sizeof *b,DVR_CMD_NO_REF);
+}
+void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key) {
+    if (!ready(s)) return;
+    Invocation *i=top(s);
+    if (!o||o->kind<DVR_CMD_OBS_REGISTRY_BEGIN||o->kind>DVR_CMD_OBS_REQUEST_END||(i&&!i->at_valid)) {
+        dvr_cmd_source_reject(s); return;
+    }
+    DvrCmdLocation l=i?i->loc:root(s,DVR_CMD_OBSERVATION,key);
+    l.kind=DVR_CMD_OBSERVATION; l.source=key;
+    if(append(s,l,o,sizeof *o,DVR_CMD_NO_REF))++s->stats.observations;
 }
 void dvr_cmd_source_leave(DvrCmdSource *s) {
     if (!ready(s)) return;

@@ -7,7 +7,7 @@
 typedef struct DvrCmdSource DvrCmdSource;
 typedef struct {
     uint64_t ranges, markers, definitions, stale, blobs, returns, requests;
-    uint64_t resources, rejected, incomplete;
+    uint64_t resources, rejected, incomplete, observations;
 } DvrCmdSourceStats;
 
 /* token_slots is the native pool's slot bound, not a hash capacity. The
@@ -18,7 +18,7 @@ DvrCmdJournal *dvr_cmd_source_journal(DvrCmdSource *s);
 DvrCmdSourceStats dvr_cmd_source_stats(const DvrCmdSource *s);
 int dvr_cmd_source_begin(DvrCmdSource *s, DvrCmdTick tick);
 void dvr_cmd_source_scope(DvrCmdSource *s, uint64_t world, uint64_t camera, uint32_t pass);
-void dvr_cmd_source_request(DvrCmdSource *s, const DvrCmdGraphicsRequest *r);
+uint64_t dvr_cmd_source_request(DvrCmdSource *s, const DvrCmdGraphicsRequest *r);
 void dvr_cmd_source_raw(DvrCmdSource *s, uint64_t address, const void *bytes, uint32_t size);
 /* Compare actual native marker scanning with the retained segment. Reject
  * changed marker presence/token; unrelated ignored PICA words need not match. */
@@ -37,6 +37,7 @@ void dvr_cmd_source_return(DvrCmdSource *s, uint32_t call_offset, uint32_t units
 void dvr_cmd_source_resource(DvrCmdSource *s, const DvrCmdResourceBinding *b,
                              uint64_t key, DvrCmdRef version);
 void dvr_cmd_source_unbind(DvrCmdSource *s, const DvrCmdResourceBinding *b, uint64_t key);
+void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key);
 void dvr_cmd_source_leave(DvrCmdSource *s);
 void dvr_cmd_source_reject(DvrCmdSource *s);
 void dvr_cmd_source_cut(DvrCmdSource *s);

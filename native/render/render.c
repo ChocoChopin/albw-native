@@ -286,6 +286,8 @@ typedef struct {
     GLuint tex;          /* GL_RGBA8 or GL_DEPTH24_STENCIL8 texture, (w*scale) x (h*scale) */
     GLuint fbo;          /* single-attachment FBO (clears, blits) */
     int ph;              /* physical rows (logical units): h, or wider for top-screen buffers in widescreen */
+    bool allocation_complete; /* existing native allocation result */
+    uint64_t dvr_generation;  /* assigned lazily only by the observer */
 } Surface;
 
 /* ================================================================== widescreen
@@ -573,6 +575,7 @@ typedef struct {
     int w, h, fmt;
     Surface *img;        /* GL image (a colour surface not in the surface list) */
     bool valid;          /* received a transfer */
+    uint64_t dvr_generation; /* registration lifetime, separate from image */
 } Display;
 
 typedef struct { uintptr_t start, end; uint32_t value; int bits; } PendingFill;
@@ -2418,8 +2421,78 @@ int render_ready(void) {
 
 /* ================================================================== surfaces */
 
+/* Surface identities are host-only metadata; no GL handles cross the
+ * journal. The existing render lock protects these fields. Registration
+ * and allocation identities are deliberately separate. */
+static uint64_t g_dvr_surface_generation;
+static uint64_t dvr_surface_generation(uint64_t *generation) {
+    if (!*generation) {
+        if (g_dvr_surface_generation==UINT64_MAX) { dvr_native_unproven(); return 0; }
+        *generation=++g_dvr_surface_generation;
+    }
+    return *generation;
+}
+static DvrCmdSurfaceDesc dvr_surface_desc(Surface *s,unsigned kind) {
+    if(!s)return (DvrCmdSurfaceDesc){0};
+    return (DvrCmdSurfaceDesc){.key=s->addr,.generation=dvr_surface_generation(&s->dvr_generation),
+        .bytes=s->bytes,.w=s->w,.h=s->h,.physical_h=sph(s),.fmt=s->fmt,.scale=R.scale,
+        .kind=kind?kind:s->depth?DVR_CMD_SURF_DEPTH:DVR_CMD_SURF_COLOR,
+        .flags=s->allocation_complete?DVR_CMD_SURF_READY:0};
+}
+static DvrCmdSurfaceDesc dvr_display_desc(Display *d) {
+    if(!d)return (DvrCmdSurfaceDesc){0};
+    return (DvrCmdSurfaceDesc){.key=d->mem,.generation=dvr_surface_generation(&d->dvr_generation),
+        .bytes=d->bytes,.w=d->w,.h=d->h,.physical_h=d->h,.fmt=d->fmt,.scale=R.scale,
+        .kind=DVR_CMD_SURF_DISPLAY_REG,.flags=d->valid?DVR_CMD_SURF_VALID:0};
+}
+static void dvr_surface_event(unsigned kind,Surface *s,unsigned skind) {
+    DvrCmdObservation o={.kind=kind,.u.surface.dst=dvr_surface_desc(s,skind)};
+    dvr_native_observation(&o,s?s->addr:0);
+}
+static void dvr_display_event(unsigned kind,Display *d) {
+    DvrCmdObservation o={.kind=kind,.u.surface.dst=dvr_display_desc(d)};
+    if(d&&d->img)o.u.surface.src=dvr_surface_desc(d->img,DVR_CMD_SURF_DISPLAY_IMAGE);
+    dvr_native_observation(&o,d?d->mem:0);
+}
+static void dvr_target_receipt(void) {
+    DvrCmdObservation o={.kind=DVR_CMD_OBS_TARGET,
+        .u.surface.src=dvr_surface_desc(R.cur_c,0),.u.surface.dst=dvr_surface_desc(R.cur_d,0)};
+    if(R.cur_fbo)o.flags|=DVR_CMD_OBS_EXECUTED;
+    if(R.cur_fbo&&R.cur_d&&(!R.cur_c||
+        (R.cur_c->w==R.cur_d->w&&R.cur_c->h==R.cur_d->h)))o.flags|=DVR_CMD_OBS_DEPTH_ATTACHED;
+    dvr_native_observation(&o,R.cur_c?R.cur_c->addr:R.cur_d?R.cur_d->addr:0);
+}
+static void dvr_fill_receipt(unsigned kind,unsigned flags,Surface *s,uintptr_t a,uintptr_t end,
+                             uint32_t value,int bits,unsigned slot,unsigned count) {
+    DvrCmdObservation o={.kind=kind,.flags=flags,.u.surface={.dst=dvr_surface_desc(s,0),
+        .start=a,.end=end,.value=value,.bits=bits,.slot=slot,.count=count}};
+    if(s&&s->fbo)o.flags|=DVR_CMD_OBS_EXECUTED;
+    dvr_native_observation(&o,s?s->addr:a);
+}
+/* All callers are already under the native render lock. Only the first
+ * actual operation of a candidate walks the registry. A preexisting
+ * allocation, even if valid, has UNKNOWN pixel contents. */
+static void dvr_surface_registry(void) {
+    if(!dvr_native_registry_begin())return;
+    DvrCmdObservation o={.kind=DVR_CMD_OBS_REGISTRY_BEGIN,
+        .u.surface={.slot=R.pend_next,.count=(uint32_t)R.nsurf}};
+    o.u.surface.value=(uint32_t)R.ndisp;
+    dvr_native_observation(&o,0);
+    for(size_t i=0;i<R.nsurf;i++)dvr_surface_event(DVR_CMD_OBS_SURFACE,R.surf[i],0);
+    for(size_t i=0;i<R.ndisp;i++)dvr_display_event(DVR_CMD_OBS_SURFACE,&R.disp[i]);
+    for(unsigned i=0;i<16;i++) {
+        const PendingFill *f=&R.pend[i];
+        if(f->end)dvr_fill_receipt(DVR_CMD_OBS_PENDING_SLOT,0,NULL,f->start,f->end,f->value,f->bits,i,0);
+    }
+    dvr_target_receipt();
+    o=(DvrCmdObservation){.kind=DVR_CMD_OBS_REGISTRY_END};
+    dvr_native_observation(&o,0);
+}
+
 /* 0: the FBO is incomplete (logged) */
 static int surface_alloc(Surface *s) {
+    s->allocation_complete=false;
+    s->dvr_generation=0;
     s->ph = surf_wide_shape(s) ? (int)((long)s->h * g_ws_rows / 400) : s->h;
     int W = s->w * R.scale, H = s->ph * R.scale;
     /* A zero name (glGen* failed) is never bound: binding 0 would re-specify the default texture and set the DEFAULT
@@ -2473,6 +2546,7 @@ static int surface_alloc(Surface *s) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
     }
     int complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    s->allocation_complete=complete;
     if (!complete)
         rlog("surface %#lx (%dx%d %s) FBO incomplete", (unsigned long)s->addr, s->w, s->h, s->depth ? "depth" : "colour");
     bind_fbo(R.cur_fbo);
@@ -2530,11 +2604,13 @@ static Surface *surface_get(uintptr_t addr, int w, int h, int fmt, bool depth) {
         if (s->addr != addr || s->depth != depth) continue;
         if (s->w == w && s->h == h && s->fmt == fmt) return s;
         /* same memory, new shape: recreate */
+        if(dvr_native_observing())dvr_surface_event(DVR_CMD_OBS_RETIRE,s,0);
         fbo_forget(s);
         surface_free(s);
         s->w = w; s->h = h; s->fmt = fmt;
         s->bytes = (size_t)w * h * (depth ? depth_bytes(fmt) : fmt_bytes(fmt));
         surface_alloc(s);
+        if(dvr_native_observing())dvr_surface_event(DVR_CMD_OBS_ALLOC,s,0);
         return s;
     }
     Surface *s = calloc(1, sizeof *s);
@@ -2544,15 +2620,24 @@ static Surface *surface_get(uintptr_t addr, int w, int h, int fmt, bool depth) {
     surface_alloc(s);
     VEC_PUSH(R.surf, R.nsurf, R.capsurf);
     R.surf[R.nsurf++] = s;
+    if(dvr_native_observing())dvr_surface_event(DVR_CMD_OBS_ALLOC,s,0);
     if (g_trace) rlog("new %s surface %#lx %dx%d fmt %d", depth ? "depth" : "colour", (unsigned long)addr, w, h, fmt);
     /* a fill that happened before the surface existed, else a defined start (black / far) */
     unsigned k = 1;
     for (; k <= 16; k++) {
-        const PendingFill *f = &R.pend[(R.pend_next - k) % 16];
-        if (f->end && addr >= f->start && addr < f->end) { clear_surface(s, f->value, f->bits); break; }
+        unsigned slot=(R.pend_next-k)%16;
+        const PendingFill *f = &R.pend[slot];
+        if (f->end && addr >= f->start && addr < f->end) {
+            clear_surface(s, f->value, f->bits);
+            if(dvr_native_observing())dvr_fill_receipt(DVR_CMD_OBS_CLEAR,DVR_CMD_OBS_CLEAR_PENDING,s,
+                f->start,f->end,f->value,f->bits,slot,0);
+            break;
+        }
     }
     if (k > 16) {
         clear_surface(s, depth ? 0x00FFFFFFu : 0x000000FFu, 32);
+        if(dvr_native_observing())dvr_fill_receipt(DVR_CMD_OBS_CLEAR,DVR_CMD_OBS_CLEAR_DEFAULT,s,
+            0,0,depth?0x00FFFFFFu:0x000000FFu,32,0,0);
         R.st.fills--; /* not a game fill */
     }
     return s;
@@ -2646,26 +2731,42 @@ static void clear_surface(Surface *s, uint32_t value, int bits) {
 
 static bool dumping(void);
 int render_fill(const void *start, uint32_t size, uint32_t value, int bits) {
-    if (!start || !size || !render_ready()) return 0;
+    if (!start || !size || !render_ready()) {
+        if(dvr_native_observing())dvr_fill_receipt(DVR_CMD_OBS_FILL_END,DVR_CMD_OBS_SKIPPED,NULL,
+            (uintptr_t)start,(uintptr_t)start+size,value,bits,0,0);
+        return 0;
+    }
     lock();
     if (rrp_guard()) { unlock(); return 0; }
+    const int observe=dvr_native_observing();
+    if(observe)dvr_surface_registry();
     invalidate_fbo();
     invalidate_frag_gl();
     if (dumping()) rlog("dump: FILL %#lx +%#x value %#x bits %d", (unsigned long)(uintptr_t)start, size, value, bits);
     uintptr_t a = (uintptr_t)start;
     int done = 0;
+    unsigned observed_count=0;
     for (size_t i = 0; i < R.nsurf; i++) {
         Surface *s = R.surf[i];
-        if (s->addr >= a && s->addr < a + size) { clear_surface(s, value, bits); done = 1; }
+        if (s->addr >= a && s->addr < a + size) {
+            clear_surface(s, value, bits); done = 1;
+            if(observe)dvr_fill_receipt(DVR_CMD_OBS_CLEAR,DVR_CMD_OBS_CLEAR_RANGE,s,a,a+size,value,bits,0,++observed_count);
+        }
     }
     if (!done) {
         Surface *s = surface_at(a, -1);
-        if (s) { clear_surface(s, value, bits); done = 1; }
+        if (s) {
+            clear_surface(s, value, bits); done = 1;
+            if(observe)dvr_fill_receipt(DVR_CMD_OBS_CLEAR,DVR_CMD_OBS_CLEAR_CONTAINING,s,a,a+size,value,bits,0,++observed_count);
+        }
     }
     if (!done) {
-        PendingFill *f = &R.pend[R.pend_next++ % 16];
+        unsigned slot=R.pend_next++%16;
+        PendingFill *f = &R.pend[slot];
         f->start = a; f->end = a + size; f->value = value; f->bits = bits;
+        if(observe)dvr_fill_receipt(DVR_CMD_OBS_FILL_PENDING,0,NULL,a,a+size,value,bits,slot,0);
     }
+    if(observe)dvr_fill_receipt(DVR_CMD_OBS_FILL_END,0,NULL,a,a+size,value,bits,0,observed_count);
     unlock();
     return done;
 }
@@ -2684,9 +2785,11 @@ static Display *display_at(uintptr_t a) {
  * never accept output for a display that was already invalid. */
 void render_display_register(const void *mem, size_t bytes, int w, int h, int fmt) {
     lock();
+    uint64_t observed=0;
     if (dvr_native_observing()) {
+        dvr_surface_registry();
         DvrCmdGraphicsRequest r={.kind=DVR_CMD_REQ_DISPLAY_REGISTER,.u.display={(uintptr_t)mem,bytes,w,h,fmt}};
-        dvr_native_request(&r);
+        observed=dvr_native_request(&r);
     }
     interp_notify_cfg_change();   /* display change: retained frames show other buffers */
     Display *d = display_at((uintptr_t)mem);
@@ -2695,7 +2798,11 @@ void render_display_register(const void *mem, size_t bytes, int w, int h, int fm
         d = &R.disp[R.ndisp++];
         memset(d, 0, sizeof *d);
     }
+    if(dvr_native_observing()&&d->mem)dvr_display_event(DVR_CMD_OBS_DISPLAY_UNREGISTER,d);
     d->mem = (uintptr_t)mem; d->bytes = bytes; d->w = w; d->h = h; d->fmt = fmt; d->valid = false;
+    d->dvr_generation=0;
+    if(dvr_native_observing())dvr_display_event(DVR_CMD_OBS_DISPLAY_REGISTER,d);
+    if(observed)dvr_native_request_end(observed);
     unlock();
 }
 
@@ -2713,14 +2820,20 @@ static void dead_push(GLuint name, bool fbo) {
 }
 void render_display_unregister(const void *mem) {
     lock();
+    uint64_t observed=0;
     if (dvr_native_observing()) {
+        dvr_surface_registry();
         DvrCmdGraphicsRequest r={.kind=DVR_CMD_REQ_DISPLAY_UNREGISTER,.u.display={.addr=(uintptr_t)mem}};
-        dvr_native_request(&r);
+        observed=dvr_native_request(&r);
     }
+    int found=0;
     for (size_t i = 0; i < R.ndisp; i++)
         if (R.disp[i].mem == (uintptr_t)mem) {
+            found=1;
             Surface *img = R.disp[i].img;
+            if(dvr_native_observing())dvr_display_event(DVR_CMD_OBS_DISPLAY_UNREGISTER,&R.disp[i]);
             if (img) {
+                if(dvr_native_observing())dvr_surface_event(DVR_CMD_OBS_RETIRE,img,DVR_CMD_SURF_DISPLAY_IMAGE);
                 dead_push(img->fbo, true);
                 if (img->tex) {
                     rt_samp_forget(img->tex);
@@ -2740,29 +2853,48 @@ void render_display_unregister(const void *mem) {
             R.disp[i] = R.disp[--R.ndisp];
             break;
         }
+    if(dvr_native_observing()&&!found) {
+        DvrCmdObservation o={.kind=DVR_CMD_OBS_DISPLAY_UNREGISTER,.flags=DVR_CMD_OBS_SKIPPED,
+            .u.surface.start=(uintptr_t)mem};
+        dvr_native_observation(&o,(uintptr_t)mem);
+    }
     interp_notify_inval();
     interp_notify_cfg_change();
+    if(observed)dvr_native_request_end(observed);
     unlock();
 }
 
 static Surface *display_image(Display *d, int w, int h, int fmt) {
     /* a size change, or an image whose framebuffer could not be made (surface_alloc): allocated again, never kept */
-    if (d->img && (d->img->w != w || d->img->h != h || !d->img->fbo)) { surface_free(d->img); free(d->img); d->img = NULL; }
+    if (d->img && (d->img->w != w || d->img->h != h || !d->img->fbo)) {
+        if(dvr_native_observing())dvr_surface_event(DVR_CMD_OBS_RETIRE,d->img,DVR_CMD_SURF_DISPLAY_IMAGE);
+        surface_free(d->img); free(d->img); d->img = NULL;
+    }
     if (!d->img) {
         d->img = calloc(1, sizeof *d->img);
         if (!d->img) abort();
         d->img->addr = d->mem; d->img->w = w; d->img->h = h; d->img->fmt = fmt;
         d->img->bytes = d->bytes;
         surface_alloc(d->img);
+        if(dvr_native_observing())dvr_surface_event(DVR_CMD_OBS_ALLOC,d->img,DVR_CMD_SURF_DISPLAY_IMAGE);
     }
     return d->img;
 }
 
 unsigned long g_render_draws;   /* draws executed (both paths; ALBW_PASS_TRACE) */
 int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw, int dh, int dfmt, int flip, int aa) {
-    if (!src || !dst || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || !render_ready()) return 0;
+    if (!src || !dst || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || !render_ready()) {
+        if(dvr_native_observing()) {
+            DvrCmdObservation o={.kind=DVR_CMD_OBS_TRANSFER,.flags=DVR_CMD_OBS_SKIPPED,
+                .u.surface={.start=(uintptr_t)src,.end=(uintptr_t)dst}};
+            dvr_native_observation(&o,(uintptr_t)src);
+        }
+        return 0;
+    }
     lock();
     if (rrp_guard()) { unlock(); return 0; }
+    const int observe=dvr_native_observing();
+    if(observe)dvr_surface_registry();
     invalidate_fbo();
     invalidate_frag_gl();
     /* the source may start inside a larger colour surface: the game shares one render buffer
@@ -2799,6 +2931,10 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
         }
     }
     int ok = 0;
+    DvrCmdObservation observation;
+    if(observe)observation=(DvrCmdObservation){.kind=DVR_CMD_OBS_TRANSFER,
+        .u.surface={.src=dvr_surface_desc(s,0),.dst=dvr_surface_desc(t,d?DVR_CMD_SURF_DISPLAY_IMAGE:0),
+        .start=(uintptr_t)src,.end=(uintptr_t)dst,.slot=off_rows}};
     if (s && t && s != t) {
         int S = R.scale;
         /* AA downscale: 0 none, 1 2x horizontal, 2 2x2; the transfer reads only what the output
@@ -2896,11 +3032,23 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
             }
         }
         ok = copied;
+        if(observe) {
+            int *sr=observation.u.surface.src_rect,*dr=observation.u.surface.dst_rect;
+            sr[0]=0;sr[1]=(int)(sy0f*S);sr[2]=bw*S;sr[3]=(int)(sy1f*S);
+            dr[0]=0;dr[1]=(int)(dy0f*S);dr[2]=ow*S;dr[3]=(int)(dy1f*S);
+            int y0=dr[1]<dr[3]?dr[1]:dr[3],y1=dr[1]<dr[3]?dr[3]:dr[1];
+            if(copied)observation.flags|=DVR_CMD_OBS_EXECUTED;
+            if(y0<=0&&y1>=sph(t)*S&&dr[2]>=t->w*S)observation.flags|=DVR_CMD_OBS_FULL_DST;
+            if(ax>1||ay>1)observation.flags|=DVR_CMD_OBS_LINEAR;
+            if(d&&copied&&!keep_scanout)observation.flags|=DVR_CMD_OBS_POST_CLEAR;
+            if(d&&d->valid)observation.u.surface.dst.flags|=DVR_CMD_SURF_VALID;
+        }
         R.st.transfers++;
         if (g_trace || dumping()) rlog("transfer %#lx (+%d rows of %#lx) %dx%d -> %s %#lx %dx%d flip %d aa %d", (unsigned long)a,
                           off_rows, (unsigned long)s->addr, sw, sh, d ? "display" : "surface",
                           (unsigned long)(uintptr_t)dst, dw, dh, flip, aa);
     }
+    if(observe)dvr_native_observation(&observation,(uintptr_t)src);
     unlock();
     return ok;
 }
@@ -2909,15 +3057,28 @@ void render_block_copy(const void *src, void *dst, uint32_t size) {
     /* a GPU copy inside the submission: modelled by the dependency graph (textures at dst are re-uploaded in
        their own object: interp_texture_mutated marks the retained frames sampling them) */
     render_mem_written(dst, size);
-    if (!render_ready()) return;
+    if (!render_ready()) {
+        if(dvr_native_observing()) {
+            DvrCmdObservation o={.kind=DVR_CMD_OBS_COPY,.flags=DVR_CMD_OBS_SKIPPED,
+                .u.surface={.start=(uintptr_t)src,.end=(uintptr_t)dst,.count=size}};
+            dvr_native_observation(&o,(uintptr_t)src);
+        }
+        return;
+    }
     lock();
     if (rrp_guard()) { unlock(); return; }
+    const int observe=dvr_native_observing();
+    if(observe)dvr_surface_registry();
     invalidate_fbo();
     invalidate_frag_gl();
     Surface *s = surface_at((uintptr_t)src, 0);
+    DvrCmdObservation observation;
+    if(observe)observation=(DvrCmdObservation){.kind=DVR_CMD_OBS_COPY,
+        .u.surface={.src=dvr_surface_desc(s,0),.start=(uintptr_t)src,.end=(uintptr_t)dst,.count=size}};
     if (s && s->addr == (uintptr_t)src && size >= s->bytes / 2) {
         Display *d = display_at((uintptr_t)dst);
         Surface *t = d ? display_image(d, s->w, s->h, s->fmt) : surface_get((uintptr_t)dst, s->w, s->h, s->fmt, false);
+        if(observe)observation.u.surface.dst=dvr_surface_desc(t,d?DVR_CMD_SURF_DISPLAY_IMAGE:0);
         if (t && t != s && s->fbo && t->fbo) {   /* framebuffer 0 is the window's (surface_alloc failed) */
             if (interp_capturing()) {
                 InterpBlit b;
@@ -2942,16 +3103,35 @@ void render_block_copy(const void *src, void *dst, uint32_t size) {
             invalidate_frag_gl();
             R.frag_dirty = true;
             if (d) d->valid = true;
+            if(observe) {
+                observation.flags|=DVR_CMD_OBS_EXECUTED|DVR_CMD_OBS_FULL_DST;
+                observation.u.surface.src_rect[2]=s->w*R.scale;
+                observation.u.surface.src_rect[3]=sph(s)*R.scale;
+                observation.u.surface.dst_rect[2]=t->w*R.scale;
+                observation.u.surface.dst_rect[3]=sph(t)*R.scale;
+                if(d)observation.u.surface.dst.flags|=DVR_CMD_SURF_VALID;
+            }
         }
     }
+    if(observe)dvr_native_observation(&observation,(uintptr_t)src);
     unlock();
 }
 
 int render_scanout(int screen, const void *mem) {
-    if (!mem || !render_ready()) return 0;
+    if (!mem || !render_ready()) {
+        if(dvr_native_observing()) {
+            DvrCmdObservation o={.kind=DVR_CMD_OBS_SCANOUT,.flags=DVR_CMD_OBS_SKIPPED,
+                .u.surface={.start=(uintptr_t)mem,.slot=screen,.count=2,.value=UINT32_MAX}};
+            dvr_native_observation(&o,(uintptr_t)mem);
+        }
+        return 0;
+    }
     lock();
+    const int observe=dvr_native_observing();
+    if(observe)dvr_surface_registry();
     Display *d = display_at((uintptr_t)mem);
     int ok = 0;
+    int observed_rotation=-1;
     if (d && d->valid && d->img) {
         int sw, sh;
         plat_screen_size(screen, &sw, &sh);
@@ -2966,6 +3146,7 @@ int render_scanout(int screen, const void *mem) {
         glUseProgram(R.scan_prog);
         int rot = R.scanout_mode == 1 ? 0 : R.scanout_mode == 2 ? 1 : R.scanout_mode == 3 ? 2
                 : d->img->w < d->img->h ? 1 : 0; /* portrait buffer = rotated LCD */
+        if(observe)observed_rotation=rot;
         glUniform1i(R.scan_rot, rot);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, d->img->tex);
@@ -2983,6 +3164,12 @@ int render_scanout(int screen, const void *mem) {
         R.frag_dirty = true;
         R.tev_dirty = true;
         ok = 1;
+    }
+    if(observe) {
+        DvrCmdObservation o={.kind=DVR_CMD_OBS_SCANOUT,.flags=ok?DVR_CMD_OBS_EXECUTED:0,
+            .u.surface={.src=dvr_surface_desc(d?d->img:NULL,DVR_CMD_SURF_DISPLAY_IMAGE),
+                .dst=dvr_display_desc(d),.start=(uintptr_t)mem,.slot=screen,.count=2,.value=(uint32_t)observed_rotation}};
+        dvr_native_observation(&o,(uintptr_t)mem);
     }
     gl_shadow_invalidate_all();
     unlock();
@@ -3554,6 +3741,8 @@ static void dvr_texture_select(const TexEnt *t,int levels) {
         uint64_t off=0;
         for(int l=0;l<levels;l++) {
             DvrCmdResourceBinding b=dvr_texture_level(t,f,l,off);
+            b.u.texture.uploaded_levels=t->up_levels;
+            b.u.texture.selected_levels=levels;
             dvr_native_select_resource(&b,t->tex,t->tex);
             off+=texfmt_size(t->fmt,t->w>>l,t->h>>l);
         }
@@ -3927,7 +4116,11 @@ static void bind_unit(int i) {
         Surface *s = surface_at(u->addr, 0); /* render-to-texture */
         if (!s) s = surface_at(u->addr, 1);
         if (s && s->addr == u->addr) {
-            if(dvr_native_observing()) dvr_native_unproven(); /* persistent render-target lineage */
+            if(dvr_native_observing()) {
+                DvrCmdObservation o={.kind=DVR_CMD_OBS_RTT,.flags=s->tex?DVR_CMD_OBS_EXECUTED:0,
+                    .u.surface={.src=dvr_surface_desc(s,0),.start=u->addr,.slot=i}};
+                dvr_native_observation(&o,u->addr);
+            }
             if (!s->tex) {   /* its texture could not be made (surface_alloc): no sampler parameter goes to texture 0 */
                 bind_tex2d(i, 0);
                 if (cu) interp_cap_fail(INTERP_FB_MISSING_RESOURCE);
@@ -4323,6 +4516,7 @@ void render_set_scale(int scale) {
     lock();
     int old = R.scale;
     if (scale != old) {
+        if(dvr_native_observing())dvr_native_discontinuity();
         R.scale = scale;
         for (size_t i = 0; i < R.nfbo; i++) rglDeleteFramebuffers(1, &R.fbos[i].fbo);
         R.nfbo = 0;
@@ -4349,6 +4543,7 @@ void render_set_widescreen(int rows) {
     if (!render_ready()) { if (rows != g_ws_rows) interp_notify_cfg_change(); g_ws_rows = rows; return; }
     lock();
     if (rows != g_ws_rows) {
+        if(dvr_native_observing())dvr_native_discontinuity();
         g_ws_rows = rows;
         for (size_t i = 0; i < R.nfbo; i++) rglDeleteFramebuffers(1, &R.fbos[i].fbo);
         R.nfbo = 0;
@@ -4373,11 +4568,14 @@ void render_set_widescreen(int rows) {
 void render_set_target(uintptr_t color, int cfmt, uintptr_t depth, int dfmt, int w, int h) {
     if (!render_ready()) return;
     lock();
+    const int observe=dvr_native_observing();
+    if(observe)dvr_surface_registry();
     Surface *c = color ? surface_get(color, w, h, cfmt, false) : R.cur_c;
     Surface *d = depth ? surface_get(depth, w, h, dfmt, true) : R.cur_d;
     if (color) R.cur_c = c;
     if (depth) R.cur_d = d;
     R.cur_fbo = fbo_for(R.cur_c, R.cur_d);
+    if(observe)dvr_target_receipt();
     bind_fbo(R.cur_fbo);
     R.frag_dirty = true;
     unlock();
@@ -6676,6 +6874,7 @@ int render_exec_cmds(const void *addr, uint32_t size) {
     int n = 0;
     lock();
     if (rrp_guard()) { unlock(); return 0; }
+    if(dvr_native_observing())dvr_surface_registry();
     DvrCmdSource *source=dvr_native_observing()?dvr_native_source():NULL;
     uintptr_t source_base=(uintptr_t)addr;
     if (source) { uint64_t p=dvr_native_profile_begin(); dvr_cmd_source_raw(source,source_base,addr,size); dvr_native_profile_end(p); }

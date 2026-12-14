@@ -671,7 +671,7 @@ static void texture_copy(uintptr_t src, uintptr_t dst, uint32_t size, uint32_t s
 }
 
 static void exec_request_body(CmdList *l, const Request *r);
-static void observe_request(const Request *r) {
+static uint64_t observe_request(const Request *r) {
     DvrCmdGraphicsRequest q={0};
     switch(r->type) {
     case RQ_CMD3D:
@@ -696,9 +696,9 @@ static void observe_request(const Request *r) {
         q.u.copy.size=r->u.copy.size; q.u.copy.sw=r->u.copy.sw; q.u.copy.sgap=r->u.copy.sgap;
         q.u.copy.dw=r->u.copy.dw; q.u.copy.dgap=r->u.copy.dgap;
         break;
-    default: return; /* DMA/L2B never replay guest memory or callbacks */
+    default: return 0; /* DMA/L2B never replay guest memory or callbacks */
     }
-    dvr_native_request(&q);
+    return dvr_native_request(&q);
 }
 /* perf metrics: one render exec scope per request that renders (DMA and L2B are not timed) */
 static void exec_request(CmdList *l, const Request *r) {
@@ -708,7 +708,7 @@ static void exec_request(CmdList *l, const Request *r) {
     albw_perf_scope_end(PS_EXEC);
 }
 static void exec_request_body(CmdList *l, const Request *r) {
-    if (dvr_native_observing()) observe_request(r);
+    uint64_t observed=dvr_native_observing()?observe_request(r):0;
     switch (r->type) {
     case RQ_DMA:
         if (r->u.dma.src && r->u.dma.dst && r->u.dma.size) {
@@ -755,6 +755,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
                      r->u.copy.dw, r->u.copy.dgap);
         break;
     }
+    if(observed)dvr_native_request_end(observed);
 }
 
 /* ================================================================== command lists */
@@ -947,12 +948,13 @@ static uint8_t ctl_bits(uint32_t ctl) { return ctl & 0x200 ? 32 : ctl & 0x100 ? 
 void func_003E356C(void *start0, void *end0, uint32_t value0, uint16_t ctl0, void *start1, void *end1,
                    uint32_t value1, uint16_t ctl1) {
     lock();
+    uint64_t observed=0;
     if (dvr_native_observing()) {
         Request r={.type=RQ_FILL,.u.fill={.start={(uintptr_t)start0,(uintptr_t)start1},
             .size={start0&&end0>start0?(uint32_t)((uintptr_t)end0-(uintptr_t)start0):0,
                    start1&&end1>start1?(uint32_t)((uintptr_t)end1-(uintptr_t)start1):0},
             .value={value0,value1},.bits={ctl_bits(ctl0),ctl_bits(ctl1)}}};
-        observe_request(&r);
+        observed=observe_request(&r);
     }
     if (start0 && end0 > start0) {
         fill_record((uintptr_t)start0, (uint32_t)((uintptr_t)end0 - (uintptr_t)start0), value0, ctl_bits(ctl0));
@@ -962,6 +964,7 @@ void func_003E356C(void *start0, void *end0, uint32_t value0, uint16_t ctl0, voi
         fill_record((uintptr_t)start1, (uint32_t)((uintptr_t)end1 - (uintptr_t)start1), value1, ctl_bits(ctl1));
         render_fill(start1, (uint32_t)((uintptr_t)end1 - (uintptr_t)start1), value1, ctl_bits(ctl1));
     }
+    if(observed)dvr_native_request_end(observed);
     unlock();
 }
 
@@ -972,12 +975,14 @@ void func_003E356C(void *start0, void *end0, uint32_t value0, uint16_t ctl0, voi
 void gfx_cpu_fill(uint32_t start, uint32_t size, uint32_t value, int bits) {
     if (!start || !size) return;
     lock();
+    uint64_t observed=0;
     if (dvr_native_observing()) {
         Request r={.type=RQ_FILL,.u.fill={.start={start,0},.size={size,0},.value={value,0},.bits={(uint8_t)bits,0}}};
-        observe_request(&r);
+        observed=observe_request(&r);
     }
     fill_record((uintptr_t)start, size, value, (uint8_t)bits);
     render_fill((const void *)(uintptr_t)start, size, value, bits);
+    if(observed)dvr_native_request_end(observed);
     unlock();
 }
 
@@ -1008,12 +1013,14 @@ void func_003E3614(const void *addr, uint32_t size, uint32_t flush, uint32_t fla
 void func_003E36E0(const void *src, void *dst, uint32_t size, uint32_t sw, uint32_t sgap, uint32_t dw,
                    uint32_t dgap, uint32_t flags) {
     lock();
+    uint64_t observed=0;
     if (dvr_native_observing()) {
         Request r={.type=RQ_COPY,.u.copy={(uintptr_t)src,(uintptr_t)dst,size,sw*16,sgap*16,dw*16,dgap*16}};
-        observe_request(&r);
+        observed=observe_request(&r);
     }
     render_block_copy(src, dst, size);
     texture_copy((uintptr_t)src, (uintptr_t)dst, size, sw * 16, sgap * 16, dw * 16, dgap * 16);
+    if(observed)dvr_native_request_end(observed);
     unlock();
 }
 
@@ -1036,12 +1043,13 @@ void func_003E3AB4(int32_t *state) { wait_vblank_paced(); }
 void func_003E3AFC(const void *src, uint32_t sw, uint32_t sh, void *dst, uint32_t dw, uint32_t dh,
                    uint32_t flags) {
     lock();
+    uint64_t observed=0;
     if (dvr_native_observing()) {
         if (sw>UINT16_MAX || sh>UINT16_MAX || dw>UINT16_MAX || dh>UINT16_MAX) dvr_native_discontinuity();
         else {
             Request r={.type=RQ_B2L,.u.xfer={(uintptr_t)src,(uintptr_t)dst,sw,sh,dw,dh,
                 flags>>8&7,flags>>12&7,flags&1,flags>>24&3}};
-            observe_request(&r);
+            observed=observe_request(&r);
         }
     }
     DisplayBuffer *b = dbuf_at((uintptr_t)dst);
@@ -1049,6 +1057,7 @@ void func_003E3AFC(const void *src, uint32_t sw, uint32_t sh, void *dst, uint32_
     /* flags: bit 0 vertical flip, bits 8-10 input format, 12-14 output format, 24-25 scaling */
     render_transfer(src, (int)sw, (int)sh, (int)(flags >> 8 & 7), dst, (int)dw, (int)dh, (int)(flags >> 12 & 7),
                     (int)(flags & 1), (int)(flags >> 24 & 3));
+    if(observed)dvr_native_request_end(observed);
     unlock();
 }
 

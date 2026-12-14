@@ -1605,6 +1605,169 @@ static void test_native_command_registry(void) {
     if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
 }
 
+/* Real native surface-selection branches, not a duplicate of the registry
+ * algorithm. Candidate leases retain original generations across recreation.
+ * The mock verifies issued native operations; this is not GPU closure. */
+static void test_native_surface_outcomes(void) {
+    if(!g_h3d_on)return;
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid==0) {
+        int failures=g_failures;
+        interp_set_enabled(0);
+        const uintptr_t a=0x35000000u,b=a+0x400,d=a+0x2000,p=a+0x4000,
+                        display=a+0x6000,copy=a+0x8000;
+        render_set_target(a,RFMT_RGBA8,d,RDEPTH_D24S8,8,8);
+        render_set_target(b,RFMT_RGBA8,0,0,8,8);
+        CHECK(!render_fill((void *)p,0x100,0x102030ff,32));
+        CHECK(!render_fill((void *)(p+16),0x40,0x405060ff,32));
+        render_display_register((void *)display,16*7*4,16,7,RFMT_RGBA8);
+        DvrCmdLimits limits={512,131072,256,1u<<20};
+        CHECK(dvr_native_test_begin(limits,1));
+        DvrCmdGraphicsRequest rq={.kind=DVR_CMD_REQ_FILL,.u.fill={.start={a,a+4},.size={0x401,8},
+            .value={0xabcdef12,0x12345678},.bits={32,32}}};
+        uint64_t request=dvr_native_request(&rq);CHECK(request!=0);
+        CHECK(render_fill((void *)a,0x401,0xabcdef12,32));
+        CHECK(render_fill((void *)(a+4),8,0x12345678,32));
+        dvr_native_request_end(request);
+        CHECK(!render_fill((void *)(p+0x200),0x100,0x6789abcd,32));
+        /* Actual ROP target: selects newest containing pre-window fill;
+         * no synthetic pending-ring evaluation in the test. */
+        ROp target={.type=ROP_TARGET,.u.target={.color=p+32,.w=8,.h=8,
+            .cfmt=RFMT_RGBA8,.has_color=1}};
+        uint32_t *raw=(uint32_t *)(void *)(g_low+0x1400);
+        render_rec(raw,&target);CHECK(render_exec_cmds(raw,8)==1);
+        render_set_target(p+0x220,RFMT_RGBA8,0,0,8,8);
+        render_set_target(a,RFMT_RGBA8,0,0,16,8); /* recreate, mismatched depth */
+        CHECK(render_fill((void *)a,512,0x11223344,32));
+        CHECK(render_transfer((void *)(a+64),16,7,RFMT_RGBA8,(void *)display,16,7,RFMT_RGBA8,1,0));
+        render_block_copy((void *)a,(void *)copy,512);
+        render_block_copy((void *)(a+4),(void *)(copy+0x1000),512); /* interior rejected */
+        CHECK(!render_transfer(NULL,0,0,RFMT_RGBA8,(void *)display,16,7,RFMT_RGBA8,0,0));
+        CHECK(render_scanout(0,(void *)display));CHECK(!render_scanout(1,NULL));
+        DvrCmdPresent present={.display={display,0},.valid_mask=1};
+        dvr_native_present(&present,1100);
+        DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease old=DVR_CMD_LEASE_INIT;
+        CHECK(!dvr_cmd_acquire(j,&old));if(!dvr_cmd_acquire_candidate(j,&old))_exit(1);
+        unsigned begin=0,end=0,range=0,containing=0,fill_end=0,queued=0,latest=0,
+                 new_pending=0,retired=0,recreated=0,transfer=0,copy_ok=0,copy_no=0,
+                 transfer_no=0,scan=0,fallback=0,request_end=0,target_cursor=0;
+        uint64_t oldgen=0,newgen=0,imagegen=0,displaygen=0;
+        for(uint32_t i=0;i<old.current->event_count;i++) {
+            const DvrCmdEvent *e=&old.current->events[i];
+            if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+            DvrCmdObservation o;CHECK(e->size==sizeof o);memcpy(&o,old.current->bytes+e->offset,sizeof o);
+            const DvrCmdSurfaceDesc *s=&o.u.surface.src,*t=&o.u.surface.dst;
+            if(o.kind==DVR_CMD_OBS_REGISTRY_BEGIN)++begin;
+            else if(o.kind==DVR_CMD_OBS_REGISTRY_END)++end;
+            else if(o.kind==DVR_CMD_OBS_SURFACE) {
+                if(t->key==a&&t->kind==DVR_CMD_SURF_COLOR){CHECK(t->w==8&&t->h==8&&t->flags==DVR_CMD_SURF_READY);oldgen=t->generation;}
+                if(t->key==display&&t->kind==DVR_CMD_SURF_DISPLAY_REG){CHECK(!s->generation);displaygen=t->generation;}
+            } else if(o.kind==DVR_CMD_OBS_CLEAR) {
+                if(o.flags&DVR_CMD_OBS_CLEAR_RANGE&&o.request==request) {
+                    CHECK(t->key==a||t->key==b);CHECK(o.u.surface.count==range+1);++range;
+                }
+                if(o.flags&DVR_CMD_OBS_CLEAR_CONTAINING) {CHECK(t->key==a&&o.request==request);++containing;}
+                if(o.flags&DVR_CMD_OBS_CLEAR_PENDING) {
+                    if(t->key==p+32){CHECK(o.u.surface.value==0x405060ff&&o.u.surface.start==p+16);
+                        CHECK(e->location.at.kind==DVR_CMD_CURSOR_RAW&&e->location.at.offset==0);++latest;}
+                    if(t->key==p+0x220){CHECK(o.u.surface.value==0x6789abcd);++new_pending;}
+                }
+            } else if(o.kind==DVR_CMD_OBS_TARGET&&e->location.at.kind==DVR_CMD_CURSOR_RAW) {
+                CHECK(s->key==p+32&&t->key==d);++target_cursor;
+            } else if(o.kind==DVR_CMD_OBS_FILL_END&&o.request==request) {
+                CHECK(o.u.surface.count==(fill_end?1u:2u));++fill_end;
+            } else if(o.kind==DVR_CMD_OBS_FILL_PENDING) {
+                CHECK(o.u.surface.start==p+0x200&&o.u.surface.value==0x6789abcd);++queued;
+            } else if(o.kind==DVR_CMD_OBS_RETIRE&&t->key==a){CHECK(t->generation==oldgen);++retired;}
+            else if(o.kind==DVR_CMD_OBS_ALLOC&&t->key==a){CHECK(t->w==16&&t->h==8&&t->generation!=oldgen);newgen=t->generation;++recreated;}
+            else if(o.kind==DVR_CMD_OBS_TRANSFER) {
+                if(o.flags&DVR_CMD_OBS_EXECUTED) {
+                    CHECK(s->key==a&&s->generation==newgen&&t->key==display&&t->kind==DVR_CMD_SURF_DISPLAY_IMAGE);
+                    CHECK(o.u.surface.slot==1&&o.u.surface.src_rect[1]==0&&o.u.surface.src_rect[3]==7);
+                    CHECK(o.u.surface.dst_rect[1]==7&&o.u.surface.dst_rect[3]==0);
+                    CHECK(o.flags&DVR_CMD_OBS_FULL_DST);imagegen=t->generation;++transfer;
+                }else{CHECK(o.flags&DVR_CMD_OBS_SKIPPED);++transfer_no;}
+            } else if(o.kind==DVR_CMD_OBS_COPY) {
+                if(o.flags&DVR_CMD_OBS_EXECUTED){CHECK(s->key==a&&t->key==copy&&o.flags&DVR_CMD_OBS_FULL_DST);++copy_ok;}
+                else{CHECK(o.u.surface.start==a+4&&!t->generation);++copy_no;}
+            } else if(o.kind==DVR_CMD_OBS_SCANOUT) {
+                CHECK(o.u.surface.count==2);
+                if(o.flags&DVR_CMD_OBS_EXECUTED){CHECK(o.u.surface.slot==0&&s->generation==imagegen&&t->generation==displaygen);++scan;}
+                else{CHECK(o.u.surface.slot==1&&o.u.surface.value==UINT32_MAX&&!s->generation);++fallback;}
+            } else if(o.kind==DVR_CMD_OBS_REQUEST_END&&o.request==request) {
+                CHECK(o.u.surface.value==DVR_CMD_REQ_FILL);++request_end;
+            }
+        }
+        CHECK(begin==1&&end==1&&oldgen&&newgen&&imagegen&&displaygen&&range==2&&containing==1&&fill_end==2&&queued==1);
+        CHECK(latest==1&&new_pending==1&&retired==1&&recreated==1&&target_cursor==1&&transfer==1&&transfer_no==1);
+        CHECK(copy_ok==1&&copy_no==1&&scan==1&&fallback==1&&request_end==1);
+        CHECK(dvr_native_test_begin(limits,2));
+        render_display_unregister((void *)display);
+        render_display_register((void *)display,16*7*4,16,7,RFMT_RGBA8);
+        dvr_native_present(&present,2100);
+        DvrCmdLease newer=DVR_CMD_LEASE_INIT;if(!dvr_cmd_acquire_candidate(j,&newer))_exit(1);
+        unsigned reg_reuse=0,img_retire=0,shape_reuse=0;
+        for(uint32_t i=0;i<newer.current->event_count;i++) {
+            const DvrCmdEvent *e=&newer.current->events[i];if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+            DvrCmdObservation o;memcpy(&o,newer.current->bytes+e->offset,sizeof o);
+            const DvrCmdSurfaceDesc *t=&o.u.surface.dst;
+            if(o.kind==DVR_CMD_OBS_SURFACE&&t->key==a){CHECK(t->generation==newgen);++shape_reuse;}
+            if(o.kind==DVR_CMD_OBS_RETIRE&&t->key==display){CHECK(t->generation==imagegen);++img_retire;}
+            if(o.kind==DVR_CMD_OBS_DISPLAY_REGISTER&&t->key==display){CHECK(t->generation!=displaygen&&!t->flags);++reg_reuse;}
+        }
+        CHECK(reg_reuse==1&&img_retire==1&&shape_reuse==1&&!newer.previous&&old.current->tick.tick==1);
+        dvr_cmd_release(j,&newer);dvr_cmd_release(j,&old);dvr_native_test_stop();
+        if(g_failures==failures)printf("native surface outcomes: registry generations, pending/range/containing fills, raw target cursor, transfer/copy negatives, scanout, request association and retirement PASS\n");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
+/* A retained prior generation must not satisfy a later actual GL selection
+ * after observer ownership has been lost. No guest/GL mutation is required
+ * for the negative test; the producer must explicitly report the miss. */
+static void test_native_missing_generation(void) {
+    if(!g_h3d_on)return;
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid==0) {
+        int failures=g_failures;
+        interp_set_enabled(0);
+        render_set_target((uintptr_t)g_main,RFMT_RGBA8,(uintptr_t)g_depth,RDEPTH_D24S8,TOP_W,TOP_H);
+        render_set_viewport(0,0,TOP_W,TOP_H);render_set_program_variant(RPROG_H3D_DEFAULT,0);
+        RTexUnit tu={.addr=(uintptr_t)g_tex1,.w=16,.h=16,.min=3,.mag=1};
+        render_set_texunit(0,&tu);render_set_texconfig(1,0);
+        ROp call={.type=ROP_CALL,.u.call={.addr=g_h3d_blob,.size=64}};
+        uint32_t *raw=(uint32_t *)(void *)(g_low+0x1600);render_rec(raw,&call);raw[2]=raw[3]=0;
+        DvrCmdLimits limits={512,131072,256,1u<<20};CHECK(dvr_native_test_begin(limits,1));
+        CHECK(render_exec_cmds(raw,16)==1);unsigned tex=G.t2d[0];CHECK(tex!=0);
+        dvr_native_texture_invalidate(tex);
+        CHECK(render_exec_cmds(raw,16)==1&&G.t2d[0]==tex);
+        DvrCmdPresent p={0};dvr_native_present(&p,1100);
+        DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease l=DVR_CMD_LEASE_INIT;
+        CHECK(!dvr_cmd_acquire(j,&l));if(!dvr_cmd_acquire_candidate(j,&l))_exit(1);
+        unsigned bindings=0,unbinds=0,misses=0;
+        for(uint32_t i=0;i<l.current->event_count;i++){
+            const DvrCmdEvent *e=&l.current->events[i];
+            if(e->location.kind==DVR_CMD_RESOURCE||e->location.kind==DVR_CMD_UNBIND) {
+                DvrCmdResourceBinding b;memcpy(&b,l.current->bytes+e->offset,sizeof b);
+                if(b.kind!=DVR_CMD_RES_TEXTURE_LEVEL||b.source!=(uintptr_t)g_tex1)continue;
+                if(e->location.kind==DVR_CMD_RESOURCE){CHECK(b.u.texture.uploaded_levels==1&&b.u.texture.selected_levels==1);++bindings;}
+                else{CHECK(bindings==1);++unbinds;}
+            }else if(e->location.kind==DVR_CMD_OBSERVATION){
+                DvrCmdObservation o;memcpy(&o,l.current->bytes+e->offset,sizeof o);if(o.kind!=DVR_CMD_OBS_MISSING)continue;
+                CHECK(bindings==1&&unbinds==1&&o.u.missing.reason==DVR_CMD_MISSING_SELECTED_RESOURCE);
+                CHECK(o.u.missing.binding.source==(uintptr_t)g_tex1&&o.u.missing.binding.u.texture.selected_levels==1);
+                CHECK(e->location.at.kind==DVR_CMD_CURSOR_DECODED&&e->location.at.offset==1);++misses;
+            }
+        }
+        CHECK(bindings==1&&unbinds==1&&misses==1);
+        dvr_cmd_release(j,&l);dvr_native_test_stop();
+        if(g_failures==failures)printf("native missing generation: exact prior unbind and actual decoded selected miss PASS\n");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
 /* Actual ordinary H3D extension, not a duplicate of the state-cache logic.
  * Model undefined array-backed generic values aggressively in this child. */
 static void test_h3d_constant_shadow(void) {
@@ -5079,6 +5242,8 @@ static int run_suite(void) {
     h3d_fixture_init();
     test_native_command_observer();
     test_native_command_registry();
+    test_native_surface_outcomes();
+    test_native_missing_generation();
     test_h3d_constant_shadow();
     test_h3d_pair_shadow();
     test_pool_hot_lookup();

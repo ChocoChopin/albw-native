@@ -23,7 +23,12 @@ void dvr_native_present(const DvrCmdPresent *present, uint64_t seal_ns);
  * other threads set an atomic discontinuity latch, never write the journal. */
 void dvr_native_discontinuity(void);
 void dvr_native_unproven(void); /* missing source dependency, keep observing */
-void dvr_native_request(const DvrCmdGraphicsRequest *request);
+/* One registry snapshot per independently rooted candidate, at its first
+ * already locked native renderer operation. No additional lock. */
+int dvr_native_registry_begin(void);
+void dvr_native_observation(const DvrCmdObservation *o,uint64_t key);
+uint64_t dvr_native_request(const DvrCmdGraphicsRequest *request);
+void dvr_native_request_end(uint64_t request);
 /* revision=0 is a one-off native dynamic translation. Registered blobs
  * have nonzero host-only revision assigned under their existing lock. */
 void dvr_native_blob_enter(uintptr_t address, const ROp *ops, uint32_t count, uint64_t revision);

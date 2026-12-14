@@ -72,9 +72,60 @@ typedef struct {
             uint64_t base,faces[6]; /* exact native texture cache tuple */
             uint16_t w,h,level_w,level_h;
             uint8_t fmt,cube,face,level,levels,encoding;
+            /* Actual native uploaded and selected clamp counts. Both zero
+             * on an upload definition; selected bindings carry both. */
+            uint8_t uploaded_levels,selected_levels;
         } texture;
     } u;
 } DvrCmdResourceBinding;
+
+/* Exact native operation outcomes. No GL handles or pixel readback.
+ * The initial registry declares identity/shape only, never contents.
+ * A surface generation is process-monotonic within the observer lifetime;
+ * a display registration is distinct from its allocated image.
+ * CLEAR declares the actual issued whole-surface operation, not a claim
+ * that the GPU succeeded. The interpreter must still prove contents/reads.
+ * Original root requests remain descriptors in observation candidates. */
+enum DvrCmdSurfaceKind {
+    DVR_CMD_SURF_COLOR=1,DVR_CMD_SURF_DEPTH,DVR_CMD_SURF_DISPLAY_REG,DVR_CMD_SURF_DISPLAY_IMAGE
+};
+enum { DVR_CMD_SURF_READY=1u,DVR_CMD_SURF_VALID=2u };
+typedef struct {
+    uint64_t key,generation,bytes;
+    uint32_t w,h,physical_h,fmt,scale,kind,flags;
+} DvrCmdSurfaceDesc;
+enum DvrCmdObservationKind {
+    DVR_CMD_OBS_REGISTRY_BEGIN=1,DVR_CMD_OBS_SURFACE,DVR_CMD_OBS_PENDING_SLOT,DVR_CMD_OBS_REGISTRY_END,
+    DVR_CMD_OBS_ALLOC,DVR_CMD_OBS_RETIRE,DVR_CMD_OBS_TARGET,DVR_CMD_OBS_CLEAR,
+    DVR_CMD_OBS_FILL_PENDING,DVR_CMD_OBS_FILL_END,DVR_CMD_OBS_TRANSFER,DVR_CMD_OBS_COPY,
+    DVR_CMD_OBS_DISPLAY_REGISTER,DVR_CMD_OBS_DISPLAY_UNREGISTER,DVR_CMD_OBS_SCANOUT,
+    DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END
+};
+enum {
+    DVR_CMD_OBS_EXECUTED=1u,DVR_CMD_OBS_FULL_DST=2u,DVR_CMD_OBS_POST_CLEAR=4u,
+    DVR_CMD_OBS_LINEAR=8u,DVR_CMD_OBS_DEPTH_ATTACHED=16u,
+    DVR_CMD_OBS_CLEAR_DEFAULT=32u,DVR_CMD_OBS_CLEAR_PENDING=64u,
+    DVR_CMD_OBS_CLEAR_RANGE=128u,DVR_CMD_OBS_CLEAR_CONTAINING=256u,
+    DVR_CMD_OBS_SKIPPED=512u
+};
+enum { DVR_CMD_MISSING_OTHER=1,DVR_CMD_MISSING_SELECTED_RESOURCE };
+typedef struct {
+    uint32_t kind,flags;
+    /* Exact originating REQUEST occurrence, or zero for a direct operation.
+     * REQUEST_END closes this association; it does not execute a request. */
+    uint64_t request;
+    union {
+        struct {
+            DvrCmdSurfaceDesc src,dst;
+            uint64_t start,end;
+            uint32_t value,bits,slot,count;
+            /* Actual physical GL endpoint rectangles (x0,y0,x1,y1).
+             * Transfer: source/dest; copy likewise. */
+            int32_t src_rect[4],dst_rect[4];
+        } surface;
+        struct { uint32_t reason; DvrCmdResourceBinding binding; } missing;
+    } u;
+} DvrCmdObservation;
 /* DVR_CMD_UNBIND uses this same descriptor and no version. flags=0 means
  * remove precisely the complete typed binding key. No range wildcard or
  * address-only deletion; namespace discontinuities require a journal cut. */
@@ -146,6 +197,9 @@ static inline int dvr_cmd_resource_size_valid(const DvrCmdResourceBinding *b,
         uint32_t w=b->u.texture.level_w,h=b->u.texture.level_h;
         if (!w || !h || !b->u.texture.w || !b->u.texture.h || !b->u.texture.levels ||
             b->u.texture.level>=b->u.texture.levels || b->u.texture.face>=(b->u.texture.cube?6:1)) return 0;
+        if ((b->u.texture.uploaded_levels||b->u.texture.selected_levels) &&
+            (!b->u.texture.selected_levels||b->u.texture.selected_levels>b->u.texture.uploaded_levels||
+             b->u.texture.uploaded_levels>b->u.texture.levels||b->u.texture.level>=b->u.texture.selected_levels)) return 0;
         if (b->u.texture.encoding==DVR_CMD_TEX_RGBA8) return (uint64_t)w*h*4==v->size;
         if (b->u.texture.encoding!=DVR_CMD_TEX_TILED || (w&7) || (h&7) ||
             b->u.texture.fmt>=TEXFMT_COUNT || b->u.texture.level>=16 ||

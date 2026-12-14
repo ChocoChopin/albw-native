@@ -32,7 +32,8 @@ enum DvrCmdEventKind {
     DVR_CMD_RESOURCE,        /* exact resource generation/binding */
     DVR_CMD_UNBIND,          /* ordered retirement or namespace invalidation */
     DVR_CMD_RETURN,          /* native-observed terminal CALL size slot */
-    DVR_CMD_PRESENT          /* native presentation selection, not a swap */
+    DVR_CMD_PRESENT,         /* native presentation selection, not a swap */
+    DVR_CMD_OBSERVATION      /* actual native registry/operation outcome, inline */
 };
 enum DvrCmdVersionKind {
     DVR_CMD_V_TOKEN = 1, DVR_CMD_V_BLOB, DVR_CMD_V_RESOURCE, DVR_CMD_V_RANGE

@@ -259,7 +259,7 @@ static int valid_location(DvrCmdLocation l) {
         return l.at.kind==DVR_CMD_CURSOR_NONE && !l.parent;
     if (l.kind==DVR_CMD_TOKEN || l.kind==DVR_CMD_RETURN) return l.at.kind==DVR_CMD_CURSOR_RAW;
     /* Resource/unbind may be ordered at a request boundary, or at an op. */
-    return l.kind==DVR_CMD_RESOURCE || l.kind==DVR_CMD_UNBIND;
+    return l.kind==DVR_CMD_RESOURCE || l.kind==DVR_CMD_UNBIND || l.kind==DVR_CMD_OBSERVATION;
 }
 static const DvrCmdEvent *last_event(const FrameSlot *f) {
     return f->frame.event_count?&f->events[f->frame.event_count-1]:NULL;
@@ -291,11 +291,12 @@ int dvr_cmd_append(DvrCmdJournal *j,DvrCmdLocation location,const void *bytes,
         location.kind==DVR_CMD_BLOB?DVR_CMD_V_BLOB:
         location.kind==DVR_CMD_RESOURCE?DVR_CMD_V_RESOURCE:
         location.kind==DVR_CMD_RANGE && !size?DVR_CMD_V_RANGE:0;
-    if (location.kind<DVR_CMD_RANGE || location.kind>DVR_CMD_PRESENT ||
+    if (location.kind<DVR_CMD_RANGE || location.kind>DVR_CMD_OBSERVATION ||
         !valid_location(location) || (size && !bytes) ||
         (stale && (size || version.generation)) ||
         (location.kind==DVR_CMD_RETURN && (size!=sizeof(uint32_t) || version.generation)) ||
         (location.kind==DVR_CMD_RANGE && size && version.generation) ||
+        (location.kind==DVR_CMD_OBSERVATION && (!size || version.generation)) ||
         (version.generation && (!v || !v->owned)) ||
         (expected && (!v || v->view.kind!=expected || v->view.key!=location.source)) ||
         !valid_continuation(f,location,size?size:v?v->view.size:0) ||
