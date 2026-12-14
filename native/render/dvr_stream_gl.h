@@ -49,6 +49,9 @@ typedef struct {
     uint64_t dependency;
     unsigned detail; /* register, unit, stage or state-bit index */
     unsigned draws_checked, presents_checked;
+    /* Authored identity evidence is diagnostic; absent pass/camera authority
+     * never authorizes correspondence or fractional output. */
+    unsigned authored_calls_checked, authored_draws_checked, authored_palette_checked, authored_unscoped;
 } DvrStreamCandidateReport;
 /* Diagnostic scratch context only. No texture/fence output, no applied
  * state, no promotion; even a successful result remains a candidate. */

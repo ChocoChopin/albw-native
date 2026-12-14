@@ -471,8 +471,42 @@ static void observed_transfer(DvrCmdSource *s,DvrCmdSurfaceDesc a,DvrCmdSurfaceD
     DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_TRANSFER,.u.transfer={.src=a.key,.dst=img.key,.sw=w,.sh=400,.dw=240,.dh=400,.sfmt=RFMT_RGBA8,.dfmt=RFMT_RGBA8}};
     uint64_t req=dvr_cmd_source_request(s,&q);assert(req);img.flags|=DVR_CMD_SURF_VALID;
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_TRANSFER,.flags=DVR_CMD_OBS_EXECUTED|DVR_CMD_OBS_POST_CLEAR|(w==240?DVR_CMD_OBS_FULL_DST:0),.request=req,
-        .u.surface={.src=a,.dst=img,.start=a.key,.end=img.key,.src_rect={0,0,w,400},.dst_rect={0,0,w,400}}},a.key);
+        .u.surface={.src=a,.dst=img,.start=a.key,.end=img.key,.src_rect={0,0,w,400},.dst_rect={0,0,w,400},.post_clear_rect={0,0,w,400}}},a.key);
     if(end)obs_end(s,req,q.kind);
+}
+static void (*real_scissor)(GLint,GLint,GLsizei,GLsizei);
+static int32_t issued_scissor[4];static unsigned scissor_calls;
+static void record_scissor(GLint x,GLint y,GLsizei w,GLsizei h){
+    issued_scissor[0]=x;issued_scissor[1]=y;issued_scissor[2]=w;issued_scissor[3]=h;++scissor_calls;
+    real_scissor(x,y,w,h);
+}
+static void *scissor_proc(const char *n){
+    if(strcmp(n,"glScissor"))return proc(n);
+    real_scissor=(__typeof__(real_scissor))proc(n);assert(real_scissor);return (void*)record_scissor;
+}
+/* Native fractional-wide receipt: independently rounded blit height=2,
+ * issued post-clear height=1. Exercise the actual private GL dispatch. */
+static void observed_fractional_clear_test(void){
+    DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){128,65536,256,1<<20},1024);assert(s);
+    DvrCmdJournal *j=dvr_cmd_source_journal(s);
+    DvrStreamGl *c=dvr_stream_gl_create(scissor_proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=427,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);
+    DvrCmdSurfaceDesc a=observed_desc(0x100000,1,DVR_CMD_SURF_COLOR),d=observed_desc(0x300000,2,DVR_CMD_SURF_DISPLAY_REG),img=observed_desc(d.key,3,DVR_CMD_SURF_DISPLAY_IMAGE);
+    a.physical_h=427;d.h=d.physical_h=img.h=img.physical_h=1;d.bytes=img.bytes=240*4;
+    for(unsigned k=0;k<2;k++){
+        assert(dvr_cmd_source_begin(s,(DvrCmdTick){.tick=k+1,.scene=1,.cut=1,.time_ns=(k+1)*100}));
+        observed_registry(s,a,d,img);observed_fill(s,a);
+        DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_TRANSFER,.u.transfer={.src=a.key,.dst=img.key,.sw=240,.sh=1,.dw=240,.dh=1,.sfmt=RFMT_RGBA8,.dfmt=RFMT_RGBA8}};
+        uint64_t req=dvr_cmd_source_request(s,&q);assert(req);DvrCmdSurfaceDesc shown=img;shown.flags|=DVR_CMD_SURF_VALID;
+        obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_TRANSFER,.flags=DVR_CMD_OBS_EXECUTED|DVR_CMD_OBS_POST_CLEAR|DVR_CMD_OBS_FULL_DST,.request=req,
+            .u.surface={.src=a,.dst=shown,.start=a.key,.end=img.key,.src_rect={0,425,240,427},.dst_rect={0,0,240,1},.post_clear_rect={0,425,240,k?3:1}}},a.key);
+        obs_end(s,req,q.kind);DvrCmdPresent p={0};assert(dvr_cmd_source_finish_candidate(s,&p,(k+1)*100+1));
+        DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire_candidate(j,&l));DvrStreamCandidateReport r={0};DvrStreamWalkStats st={0};
+        scissor_calls=0;DvrStreamFrameResult res=dvr_stream_gl_inspect_candidate(c,j,&l,100,&st,&r);
+        if(!k){if(res!=DVR_STREAM_FRAME_OK)fprintf(stderr,"fractional scissor: %s\n",r.reason);assert(res==DVR_STREAM_FRAME_OK&&scissor_calls==1&&!memcmp(issued_scissor,(int32_t[]){0,425,240,1},sizeof issued_scissor));}
+        else assert(res!=DVR_STREAM_FRAME_OK&&r.reason&&!strcmp(r.reason,"observed post-clear rectangle mismatch")&&!scissor_calls);
+        dvr_cmd_release(j,&l);
+    }
+    dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));puts("actual fractional wide post-clear GL scissor receipt PASS");
 }
 /* Real producer source bridge, not synthetic consumer state. Registry
  * metadata alone never establishes any pixel; only issued operations do. */
@@ -584,6 +618,63 @@ static void observed_draw_test(void){
 /* Native GL texture parameters are shared by two units referencing the
  * same allocation. The later repeat sampler must affect tex0, even though
  * tex0 originally asked for clamp. Verify an actual output texel. */
+static void source_resource(DvrCmdSource *s,DvrCmdResourceBinding b,const void *p,size_t n){
+    DvrCmdJournal *j=dvr_cmd_source_journal(s);b.bytes=n;
+    DvrCmdRef r=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,b.source,p,n);assert(r.generation);
+    dvr_cmd_source_resource(s,&b,b.source,r);assert(dvr_cmd_version_release(j,r));
+}
+static void authored_call_test(void){
+    DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){128,65536,256,1<<20},1024);assert(s);
+    DvrCmdJournal *j=dvr_cmd_source_journal(s);DvrStreamGl *c=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);
+    DvrCmdSurfaceDesc a=observed_desc(0x100000,1,DVR_CMD_SURF_COLOR),d=observed_desc(0x300000,2,DVR_CMD_SURF_DISPLAY_REG),img=observed_desc(d.key,3,DVR_CMD_SURF_DISPLAY_IMAGE);
+    for(unsigned k=0;k<5;k++){
+        assert(dvr_cmd_source_begin(s,(DvrCmdTick){.tick=k+1,.scene=1,.cut=1,.time_ns=(k+1)*100}));
+        observed_registry(s,a,d,img);observed_fill(s,a);
+        ROp ops[18];unsigned n=0;float vs[96*4];h3d_regs(vs,0,2);
+        ops[n++]=(ROp){.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}};
+        ops[n++]=(ROp){.type=ROP_SCISSOR};ops[n++]=(ROp){.type=ROP_FRAG,.u.frag={.color_mask=15,.depth_far=1}};
+        ops[n++]=(ROp){.type=ROP_TEXCONFIG};ROp tev={.type=ROP_TEV};for(unsigned i=0;i<6;i++)tev.u.tev.stage[i].src_rgb[0]=tev.u.tev.stage[i].src_a[0]=i?15:0;ops[n++]=tev;
+        ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_PROGRAM,.a=H3D_VARIANT(H3D_SKIN_S2,H3D_LIGHT_NL,3)}};
+        ops[n++]=(ROp){.type=ROP_VS_BOOL,.u.vsb.mask=2};ops[n++]=(ROp){.type=ROP_FOG,.flags=RFOG_MODE};ops[n++]=(ROp){.type=ROP_EXT,.u.ext.kind=H3D_DVR_BATCH};
+        FLEnv env={0};ops[n]=(ROp){.type=ROP_FL,.u.fl.kind=FL_ENV};memcpy(ops[n++].u.fl.data,&env,sizeof env);
+        rows(&ops[n++],6,3,vs+6*4);rows(&ops[n++],21,1,vs+21*4);rows(&ops[n++],25,6,vs+25*4);rows(&ops[n++],86,7,vs+86*4);
+        unsigned call=n;ops[n++]=(ROp){.type=ROP_CALL,.u.call={.addr=0x600000,.size=64}};ops[n++]=(ROp){.type=ROP_NONE};
+        uint32_t raw[36];for(unsigned i=0;i<n;i++){raw[i*2]=++source_token;raw[i*2+1]=RENDER_MARK;}
+        DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={.addr=0x410000,.size=n*8}};
+        uint64_t req=dvr_cmd_source_request(s,&q);assert(req);dvr_cmd_source_raw(s,q.u.command.addr,raw,n*8);
+        for(unsigned i=0;i<n;i++){
+            dvr_cmd_source_raw_word(s,i*8,1,raw[i*2]);dvr_cmd_source_marker(s,i*8,raw[i*2],raw[i*2],&ops[i]);
+            if(i!=call)continue;
+            DvrCmdAuthoredCall author={.lifetime=1,.owner=1,.node=2,.mesh=3,.material=4,.submesh=1,.submesh_key=5,.kind=1,.flags=DVR_CMD_AUTHOR_SKINNED,.skeleton=6,.blob=k==1?0x600004:0x600000,.bytes=64,.skin_mode=1,.palette_count=k==2?1:2,.first_register=25,.bone={8,9}};
+            if(k!=4)obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_AUTHORED_CALL,.request=req,.u.authored=author},q.u.command.addr+i*8);
+            ROp child[3];unsigned nc=0;if(k==3)rows(&child[nc++],25,3,vs+25*4);
+            child[nc++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_VTX,.ptr=0x610000}};
+            child[nc++]=(ROp){.type=ROP_EXT,.flags=1,.u.ext={.kind=H3D_DRAW,.a=0x700000,.b=3,.c=RPRIM_TRIANGLES}};
+            DvrCmdRef v=dvr_cmd_version_copy(j,DVR_CMD_V_BLOB,0x600000,child,nc*sizeof *child);assert(v.generation);
+            dvr_cmd_source_blob(s,0x600000,v,nc);assert(dvr_cmd_version_release(j,v));
+            for(unsigned z=0;z<nc;z++){
+                dvr_cmd_source_decoded(s,z);
+                if(child[z].type!=ROP_EXT)continue;
+                if(child[z].u.ext.kind==H3D_VTX){
+                    DvrCmdH3dLayout layout={.addr=0x500000,.stride=28,.nattr=3,.nbuffers=1,.attr={{.reg=0,.type=RATTR_FLOAT,.comps=3},{.reg=7,.type=RATTR_FLOAT,.comps=2,.offset=12},{.reg=8,.type=RATTR_FLOAT,.comps=2,.offset=20}}};
+                    source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_H3D_LAYOUT,.source=0x610000},&layout,sizeof layout);
+                }else{
+                    const float xyz[]={-.5f,-.5f,-.5f,0,1,.5f,.5f, .5f,-.5f,-.5f,0,1,.5f,.5f, 0,.5f,-.5f,0,1,.5f,.5f};const unsigned char ix[]={0,1,2};
+                    source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_VERTEX,.source=0x500000,.u.buffer={.layout=0x610000,.element_count=3,.stride=28}},xyz,sizeof xyz);
+                    source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_INDEX,.source=0x700000,.u.buffer={.layout=0x610000,.element_count=3,.stride=1}},ix,sizeof ix);
+                }
+            }
+            dvr_cmd_source_leave(s);
+        }
+        dvr_cmd_source_leave(s);obs_end(s,req,q.kind);observed_transfer(s,a,img,240,1);DvrCmdPresent p={0};assert(dvr_cmd_source_finish_candidate(s,&p,(k+1)*100+1));
+        DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(!dvr_cmd_acquire(j,&l)&&dvr_cmd_acquire_candidate(j,&l));DvrStreamCandidateReport r={0};DvrStreamWalkStats st={0};
+        DvrStreamFrameResult res=dvr_stream_gl_inspect_candidate(c,j,&l,100,&st,&r);
+        if(k==1)assert(res!=DVR_STREAM_FRAME_OK&&r.reason&&!strcmp(r.reason,"authored CALL marker mismatch")&&r.cursor.location.at.offset==call*8&&!r.authored_calls_checked);
+        else{if(res!=DVR_STREAM_FRAME_OK)fprintf(stderr,"authored case %u: %s row=%u\n",k,r.reason,r.detail);assert(res==DVR_STREAM_FRAME_OK&&r.draws_checked==1&&r.authored_calls_checked==(k!=4)&&r.authored_draws_checked==(k!=4)&&r.authored_unscoped==(k!=4)&&r.authored_palette_checked==(k==0));}
+        dvr_cmd_release(j,&l);
+    }
+    dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));puts("authored CALL actual decoded indexed weighted draw, exact palette read subset, mismatch and unscoped negatives PASS");
+}
 static void sampler_alias_test(void){
     DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){128,65536,256,1<<20},1024);assert(s);
     DvrCmdJournal *j=dvr_cmd_source_journal(s);DvrStreamGl *c=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);
@@ -637,7 +728,9 @@ int main(void){
     surface_dependency_test();
     dynamic_uniform_test();
     observation_test();
+    observed_fractional_clear_test();
     observed_draw_test();
+    authored_call_test();
     sampler_alias_test();
     DvrCmdJournal *j=dvr_cmd_create((DvrCmdLimits){128,65536,256,1<<20});assert(j);
     DvrStreamGl *c=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=128,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);

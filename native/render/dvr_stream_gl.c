@@ -123,6 +123,10 @@ typedef struct {
     unsigned request_outcomes,fill_done,fill_count,fill_pending,fill_serial;
     uint64_t retired_key;
     unsigned retired_kind;
+    DvrCmdAuthoredCall authored;
+    DvrCmdLocation authored_at;
+    uint64_t authored_child;
+    unsigned authored_pending, authored_palette_modified;
 } Observed;
 struct DvrStreamGl {
     Dispatch gl; DvrStreamGlOptions opt; DvrStreamInterpreter *interpreter; DvrStreamState state;
@@ -1025,8 +1029,8 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     if(ext){if(!h3d_geometry(c,locn,s,op,&index,&u16,(c->collector||c->diagnostic)?&geo:NULL))return 0;}
     else if(!generic_geometry(c,locn,s,op,&index,&u16,&mn))return 0;
     if(c->diagnostic&&!dynamic_rows(c,s,op,&geo,index,u16,mn,count))return 0;
+    unsigned mask=0;
     if(c->diagnostic&&ext&&s->program==RPROG_H3D_DEFAULT){
-        unsigned mask=0;
         if(!dvr_stream_palette_mask(s,&geo,&mask))return missing(c,"unproved H3D palette register read set",s->h3d_layout,0);
         for(unsigned i=0;i<DVR_STREAM_BONES;i++)if(mask&(1u<<i))if(!known_rows(c,s,25+3*i,3))return 0;
     }
@@ -1039,7 +1043,23 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
         else G(DrawElementsBaseVertex)(mode,count,type,NULL,ext?0:-(GLint)mn);
     }else G(DrawArrays)(mode,0,count);
     if(errors(c))return fail(c,"draw GL error");
-    if(c->diagnostic)++c->diagnostic->draws_checked;
+    if(c->diagnostic){
+        ++c->diagnostic->draws_checked;
+        if(c->obs.mode&&c->obs.authored_child==locn->occurrence&&ext&&op->u.ext.kind==H3D_DRAW){
+            const DvrCmdAuthoredCall *a=&c->obs.authored;
+            ++c->diagnostic->authored_draws_checked;
+            if(!a->pass||!a->camera)++c->diagnostic->authored_unscoped;
+            /* Verify the actual indexed shader read set against the authored
+             * slots. This is local evidence only, not palette equivalence
+             * across endpoints or proof of a world-space render pass. */
+            unsigned skin=(unsigned)s->variant&7u;
+            int smooth=skin==H3D_SKIN_SS||skin==H3D_SKIN_S2||((skin==H3D_SKIN_ANY||skin==H3D_SKIN_U2)&&(s->bools&2));
+            if(mask&&!c->obs.authored_palette_modified&&(a->flags&DVR_CMD_AUTHOR_SKINNED)&&!(a->flags&(DVR_CMD_AUTHOR_CORRECTED|DVR_CMD_AUTHOR_PALETTE_CLAMPED))&&
+               smooth==!!(a->skin_mode&1u)&&
+               a->skeleton&&a->first_register==25&&a->palette_count&&!(mask&~((1u<<a->palette_count)-1)))
+                ++c->diagnostic->authored_palette_checked;
+        }
+    }
     return 1;
 }
 
@@ -1047,6 +1067,26 @@ static const DvrStreamStateOps state_ops={alias,lighting_op,draw};
 static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
     DvrStreamGl *c=ctx;
     if(c->diagnostic)observe(c,op);
+    if(c->obs.authored_pending){
+        Observed *s=&c->obs;const DvrCmdAuthoredCall *a=&s->authored;
+        if(op->type!=ROP_CALL||!same_cursor(locn,&s->authored_at)||locn->source>UINT64_MAX-locn->at.offset||
+           s->authored_at.source!=locn->source+locn->at.offset||a->blob!=op->u.call.addr||a->bytes!=op->u.call.size)
+            return missing(c,"authored CALL marker mismatch",s->authored_at.source,0);
+        s->authored_pending=0;s->authored_child=0;s->authored_palette_modified=0;
+        ++c->diagnostic->authored_calls_checked;
+        /* Only the immediate validated child inherits this evidence. A
+         * nested or subsequent invocation is not the same authored draw. */
+        size_t i=c->diagnostic->cursor.next_event;
+        if(i<s->frame->event_count){
+            const DvrCmdLocation *ch=&s->frame->events[i].location;
+            if((ch->kind==DVR_CMD_BLOB||ch->kind==DVR_CMD_RANGE)&&ch->parent==locn->occurrence&&
+               ch->occurrence!=locn->occurrence&&ch->source==a->blob&&ch->caller.kind==locn->at.kind&&
+               ch->caller.segment==locn->at.segment&&ch->caller.offset==locn->at.offset)
+                s->authored_child=ch->occurrence;
+        }
+    }
+    if(c->obs.authored_child&&op->type==ROP_VS_FLOAT&&op->u.vsf.reg<85&&
+       (unsigned)op->u.vsf.reg+op->unit>25)c->obs.authored_palette_modified=1;
     /* Allocate only the attachments explicitly selected by this original
      * command, before updating state. A reshape may clear an old selection;
      * the current ROP_TARGET then selects the newly created object. */
@@ -1171,7 +1211,7 @@ static int obs_request(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdGra
 }
 static int obs_request_end(DvrStreamGl *c,const DvrCmdObservation *o){
     Observed *s=&c->obs;const DvrCmdGraphicsRequest *q=&s->request;
-    if(!s->request_id||o->u.surface.value!=q->kind)return fail(c,"observed request end mismatch");
+    if(!s->request_id||o->u.surface.value!=q->kind||s->authored_pending)return fail(c,"observed request end mismatch");
     if(q->kind==DVR_CMD_REQ_COMMAND){
         unsigned n=0;
         for(size_t i=s->request_event+1;i<c->diagnostic->cursor.next_event;i++){
@@ -1185,7 +1225,7 @@ static int obs_request_end(DvrStreamGl *c,const DvrCmdObservation *o){
         unsigned want=(q->u.fill.start[0]&&q->u.fill.size[0]?1u:0)|(q->u.fill.start[1]&&q->u.fill.size[1]?2u:0);
         if(s->fill_done!=want||s->fill_count||s->fill_pending)return missing(c,"unknown fill request outcome",q->u.fill.start[0],want^s->fill_done);
     }else if(s->request_outcomes!=1)return missing(c,"unknown graphics request outcome",s->request_id,q->kind);
-    s->request_id=0;return 1;
+    s->request_id=0;s->authored_child=0;return 1;
 }
 static int obs_fill_index(DvrStreamGl *c,const DvrCmdObservation *o){
     Observed *s=&c->obs;const DvrCmdGraphicsRequest *q=&s->request;
@@ -1279,23 +1319,15 @@ static int obs_blit(DvrStreamGl *c,const DvrCmdObservation *o){
     coverage_add(c,dst,dr);if(reg){reg->valid=dst->valid=1;}
     if(o->flags&DVR_CMD_OBS_POST_CLEAR){
         if(!reg)return fail(c,"observed post-clear without display");
-        /* Native computes the scissor height before integer conversion,
-         * independently of the two blit endpoints. Reconstruct from the
-         * original transfer and require the observed endpoints to agree. */
-        const unsigned ay=q->u.transfer.aa>=2?2u:1u;
-        unsigned off=o->u.surface.slot,bh=q->u.transfer.dh*ay;
-        if(off>=src->h)return fail(c,"observed post-clear source offset");
-        if(bh>q->u.transfer.sh)bh=q->u.transfer.sh;
-        if(bh>src->h-off)bh=src->h-off;
-        float y1=(float)(src->h-off),y0=y1-bh;
-        if(!off&&src->ph!=src->h){float k=(float)src->ph/src->h;y0*=k;y1*=k;}
-        int scale=(int)c->opt.scale,h=(int)((y1-y0)*scale);
-        if((int)(y0*scale)!=sr.y0||(int)(y1*scale)!=sr.y1||h<=0||h>sf.y1-sr.y0)return fail(c,"observed post-clear rectangle mismatch");
-        KnownRect clear={sr.x0,sr.y0,sr.x1,sr.y0+h};
+        /* The issued GL scissor is authoritative. Its independently rounded
+         * height need not equal the difference of the two blit endpoints. */
+        const int32_t *cr=o->u.surface.post_clear_rect;
+        if(cr[0]!=sr.x0||cr[1]!=sr.y0||cr[2]!=sr.x1-sr.x0||cr[3]<0||cr[3]>sf.y1-cr[1])return fail(c,"observed post-clear rectangle mismatch");
+        KnownRect clear={cr[0],cr[1],cr[0]+cr[2],cr[1]+cr[3]};
         const float black[4]={0};G(BindFramebuffer)(GL_FRAMEBUFFER,src->fbo);clear_masks(c);G(Enable)(GL_SCISSOR_TEST);
         G(Scissor)(clear.x0,clear.y0,clear.x1-clear.x0,clear.y1-clear.y0);G(ClearBufferfv)(COLOR,0,black);G(ClearBufferfi)(DEPTH_STENCIL,0,1,0);G(Disable)(GL_SCISSOR_TEST);
         if(errors(c))return fail(c,"observed post-clear GL error");
-        coverage_add(c,src,clear);
+        if(rect_nonempty(clear))coverage_add(c,src,clear);
     }
     return 1;
 }
@@ -1336,6 +1368,13 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
     }
     if(s->registry!=2){if(!(o->flags&DVR_CMD_OBS_SKIPPED))return missing(c,"missing initial surface registry",locn->source,0);}
     switch(o->kind){
+    case DVR_CMD_OBS_AUTHORED_CALL:{
+        const DvrCmdAuthoredCall *a=&o->u.authored;
+        if(s->authored_pending||locn->at.kind!=DVR_CMD_CURSOR_RAW||!locn->occurrence||o->flags||
+           !a->lifetime||!a->owner||!a->node||!a->mesh||!a->submesh||!a->blob||!a->bytes||a->palette_count>20||
+           (a->flags&~(DVR_CMD_AUTHOR_SKINNED|DVR_CMD_AUTHOR_CORRECTED|DVR_CMD_AUTHOR_PALETTE_CLAMPED)))
+            return missing(c,"invalid authored CALL receipt",locn->source,0);
+        s->authored=*a;s->authored_at=*locn;s->authored_pending=1;s->authored_child=0;return 1;}
     case DVR_CMD_OBS_ALLOC:{
         Target *t=dd->kind!=DVR_CMD_SURF_DISPLAY_REG?observed_add(c,dd,0):NULL;
         if(!t)return missing(c,"invalid allocation generation",dd->key,0);
@@ -1386,7 +1425,7 @@ static int present(DvrStreamGl *c,const DvrCmdPresent *p){
     if(c->presented||(p->valid_mask&~3u))return fail(c,"presentation selection");
     if(c->obs.mode){
         Observed *s=&c->obs;
-        if(s->request_id||s->registry!=2||s->target_seen||s->rtt[0]||s->rtt[1]||s->rtt[2])return missing(c,"incomplete observed command closure",s->request_id,0);
+        if(s->request_id||s->registry!=2||s->target_seen||s->rtt[0]||s->rtt[1]||s->rtt[2]||s->authored_pending)return missing(c,"incomplete observed command closure",s->request_id,0);
         if(s->scan_valid!=p->valid_mask)return missing(c,"unproved observed scanout mask",0,s->scan_valid^p->valid_mask);
         for(unsigned i=0;i<2;i++)if((p->valid_mask&(1u<<i))&&s->scan_key[i]!=p->display[i])return missing(c,"observed scanout selection mismatch",p->display[i],i);
         c->presented=1;++c->diagnostic->presents_checked;return 1;
