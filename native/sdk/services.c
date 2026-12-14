@@ -861,6 +861,17 @@ uint32_t func_003D5608(void) { return RESULT_OK; }
  * prev & ~hold; zeroes the status when APT says the application lost the input; prev = hold.
  * Native: identical, with the newest entry taken from plat_input() (same button bit layout,
  * circle pad -156..156 = the raw hardware range the clamp expects). Confidence: high. */
+/* Optional measurement observer, installed only at platform init. It sees
+ * the game's actual sanitized PadStatus, not a second poll of the controller.
+ * No clock, allocation, or extra input API call when it is disabled. */
+static void (*g_pad_observer)(uint32_t, int, int);
+void albw_input_set_pad_observer(void (*observer)(uint32_t, int, int)) {
+    __atomic_store_n(&g_pad_observer, observer, __ATOMIC_RELEASE);
+}
+static inline void pad_observe(const PadStatus *out) {
+    void (*observer)(uint32_t, int, int) = __atomic_load_n(&g_pad_observer, __ATOMIC_ACQUIRE);
+    if (observer) observer(out->hold, out->stick_x, out->stick_y);
+}
 uint32_t func_003D3800(PadReader *r, PadStatus *out) {
     if (func_003D5638()) return 0;
     func_003D4978(r->clamp);
@@ -880,6 +891,7 @@ uint32_t func_003D3800(PadReader *r, PadStatus *out) {
     r->prev_hold = out->hold;
     extern void albw_gfx_dvr_input_sample(void) __attribute__((weak));
     if(albw_gfx_dvr_input_sample)albw_gfx_dvr_input_sample();
+    pad_observe(out);
     return 1;
 }
 

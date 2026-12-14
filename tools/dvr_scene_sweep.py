@@ -38,14 +38,18 @@ ROOT = REPO.parent
 BENCHMARK_MODE = os.environ.get("DVR_SWEEP_BENCHMARK", "")
 if BENCHMARK_MODE=="1":BENCHMARK_MODE="stereo-full-side"
 BENCHMARK_CONFIGS={"mono-local":("reference","authored"),
+                   "desktop-native":("reference","authored"),
                    "stereo-local-authored":("reference","authored"),
                    "stereo-local-side":("reference","side"),
                    "stereo-full-side":("neighbours","side")}
 BENCHMARK = bool(BENCHMARK_MODE)
+DESKTOP_CONTROL = BENCHMARK_MODE=="desktop-native"
+MONO_BENCHMARK = BENCHMARK_MODE in ("mono-local","desktop-native")
+PAD_TIMING = DESKTOP_CONTROL and os.environ.get("DVR_SWEEP_LATENCY_TRACE")=="1"
 if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
     raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
 BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
-FRAME_TRACE = os.environ.get("DVR_SWEEP_FRAME_TRACE")=="1"
+FRAME_TRACE = DESKTOP_CONTROL or os.environ.get("DVR_SWEEP_FRAME_TRACE")=="1"
 REPLAY_PAIR = os.environ.get("DVR_SWEEP_REPLAY_PAIR")=="1"
 TEMPORAL_PAIR = os.environ.get("DVR_SWEEP_TEMPORAL_PAIR")=="1"
 PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
@@ -379,7 +383,7 @@ def benchmark_metrics(log, scene):
     attribution=dict(threshold_ms=25,sampled_frames=len(frame_samples),limit_hit="frame-ms: further lines suppressed" in log,
                      selected_slow_frames=True,mean_ms={k:statistics.mean(r[k] for r in frame_samples) for k in frame_keys if frame_samples and all(k in r for r in frame_samples)},
                      top_causes=dict(collections.Counter(r["top"] for r in frame_samples)))
-    return dict(version=BENCHMARK_VERSION,configuration=BENCHMARK_MODE,frames=[MEASURE_START,MEASURE_END],mode="unpaced offline; not live XR or an original stock executable",windows=windows,phase_ms=phases,residency=residency,optical=optical,scene_boundaries=boundaries,failures=failures,
+    return dict(version=BENCHMARK_VERSION,configuration=BENCHMARK_MODE,frames=[MEASURE_START,MEASURE_END],mode="paced VR-free desktop control on isolated desktop; no physical scanout/latency claim" if DESKTOP_CONTROL else "unpaced offline; not live XR or an original stock executable",windows=windows,phase_ms=phases,residency=residency,optical=optical,scene_boundaries=boundaries,failures=failures,
         fps=sum(w["n"] for w in windows)/sum(w["n"]/w["fps"] for w in windows) if windows else None,
         window_p95_median=statistics.median(w["p95"] for w in windows) if windows else None,
         phase_medians={k:statistics.median(p[k] for p in phases) for k in ("native","terrain","batch","detached","total")} if phases else {},frame_attribution=attribution)
@@ -391,6 +395,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if benchmark_repeat:key+="-bench-"+build["albw"][:12]+"-v"+str(BENCHMARK_VERSION)+"-"+BENCHMARK_MODE+"-r"+str(benchmark_repeat)
     if BENCHMARK_PROFILE and benchmark_repeat:key+="-cpu-profile"
     if FRAME_TRACE:key+="-frame-trace"
+    if PAD_TIMING:key+="-pad-timing"
     if REPLAY_PAIR:key+="-replay-pair-"+build["albw"][:12]
     if TEMPORAL_PAIR:key+="-temporal-pair-"+build["albw"][:12]
     if ZELDA_FIXTURE:
@@ -570,13 +575,27 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         # Pin all comparison cells. These are diagnostic modes on the same
         # modified guest, never proposed live visual reductions.
         full=BENCHMARK_MODE=="stereo-full-side"
-        stereo=BENCHMARK_MODE!="mono-local"
+        stereo=not MONO_BENCHMARK
         env.update(ALBW_DVR_FULL_COURSE=str(int(full)),ALBW_DVR_NEIGHBOUR=str(int(full)),
                    ALBW_NEIGHBOURS=str(int(full)),ALBW_DVR_FOG_WORLD=str(int(full)),
                    ALBW_DVR_VR=str(int(stereo)),ALBW_DVR_CAMERA=str(int(stereo)))
         env.pop("ALBW_DVR_HUD_OFFLINE_PROBE",None)
         if stereo:env["ALBW_DVR_NATIVE_STEREO"]="1"
         else:env.pop("ALBW_DVR_NATIVE_STEREO",None)
+        if DESKTOP_CONTROL:
+            # Boot fast, then use the native 100% pacer well before the
+            # measured interval. No stereo, replacement camera or resident
+            # world. Preserve the fixture's normal display/swap settings.
+            env["ALBW_SPEED"]="0:3600"
+            for name in ("ALBW_FRAME_MS","ALBW_DVR_FOG_TIMING","ALBW_DVR_NATIVE_DUMP_AT",
+                         "ALBW_DVR_HUD_OFFLINE_PROBE","ALBW_DVR_SWEEP_DRAW_AT"):
+                env.pop(name,None)
+            for name in ("ALBW_DVR_VR","ALBW_DVR_CAMERA","ALBW_DVR_FULL_COURSE",
+                         "ALBW_DVR_NEIGHBOUR","ALBW_NEIGHBOURS","ALBW_DVR_FOG_WORLD"):
+                env.pop(name,None)
+            if PAD_TIMING:
+                env["ALBW_DVR_NATIVE_LATENCY_TRACE"]="1"
+                env["ALBW_PRESS"]+=",3820:CRIGHT:6,3880:CLEFT:6,4100:CUP:6,4160:CDOWN:6"
     # Regression processes must not acquire the owner's physical gamepad.
     for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
                  "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
@@ -664,7 +683,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         if res["failures"]:res["status"]="fail"
         (evidence/"camera-adapt.txt").write_text("\n".join(
             l for l in log.splitlines() if l.startswith("DVR_CAMERA_ADAPT:")),encoding="utf-8")
-    if benchmark_repeat and BENCHMARK_MODE=="mono-local":
+    if benchmark_repeat and MONO_BENCHMARK:
         # Mono intentionally has no stereo pair records. Preserve all other
         # process, scene and image checks.
         if "stereo_missing" in res["failures"]:res["failures"].remove("stereo_missing")
@@ -750,7 +769,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
 
 
     # Save compact evidence; raw captures and logs are overwritten, not accumulated.
-    capture_names=(f"shot_{CAPTURE}_top.ppm",f"shot_{CAPTURE}_bottom.ppm") if benchmark_repeat and BENCHMARK_MODE=="mono-local" else ("dvr-native-left.pam","dvr-native-right.pam",f"shot_{CAPTURE}_top.ppm")
+    capture_names=(f"shot_{CAPTURE}_top.ppm",f"shot_{CAPTURE}_bottom.ppm") if benchmark_repeat and MONO_BENCHMARK else ("dvr-native-left.pam","dvr-native-right.pam",f"shot_{CAPTURE}_top.ppm")
     if REPLAY_PAIR:capture_names+=("dvr-replay-left.pam","dvr-replay-right.pam")
     if TEMPORAL_PAIR:capture_names+=temporal_names
     for name in capture_names:
@@ -847,6 +866,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if FRAME_TRACE:
         trace=scratch/"dvr-guest-frames.tsv"
         frames={};gpu={};missing={};bad=0
+        pad_reads={};present_rows={};frame_times={}
         for src in (trace.with_suffix(".tsv.1"),trace):
             if not src.exists():continue
             shutil.copy2(src,evidence/src.name)
@@ -858,9 +878,18 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                         f=int(p[1]);vals=[float(x) for x in p[7:]]
                         if f in frames or not all(math.isfinite(x) and x>=0 for x in vals):bad+=1
                         frames[f]=(int(p[5]),vals)
+                        frame_times[f]=int(p[2])
                     elif p[0]=="G" and len(p)==3:gpu[int(p[1])]=int(p[2])/1e6
                     elif p[0]=="M" and len(p)==3:missing[int(p[1])]=int(p[2])
                     elif p[0]=="P" and len(p)==10:pass
+                    elif p[0]=="I" and len(p)==7 and PAD_TIMING:
+                        seq,frame,stamp,held,x,y=map(int,p[1:])
+                        if seq<=0 or seq in pad_reads or stamp<=0:bad+=1
+                        pad_reads[seq]=(frame,stamp,held,x,y)
+                    elif p[0]=="V" and len(p)==7 and PAD_TIMING:
+                        frame,seq,prior,stamp,submit,ret=map(int,p[1:])
+                        if frame in present_rows or not 0<stamp<=submit<=ret:bad+=1
+                        present_rows[frame]=(seq,prior,stamp,submit,ret)
                     else:bad+=1
                 except (ValueError,IndexError):bad+=1
         lo,hi=(MEASURE_START,MEASURE_END) if benchmark_repeat else (CAMERA_START,CAPTURE)
@@ -879,6 +908,25 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             "gpu_timestamp_span_ms":stats(gpu_ms)}
         if bad or len(chosen)!=hi-lo or (not CROSSING_CASE and len(gpu_ms)!=hi-lo):
             res["failures"].append("frame_trace_incomplete");res["status"]="fail"
+        if PAD_TIMING:
+            valid=[];errors=0;last_seq=0;fresh=0;states=set()
+            for frame,(seq,prior,stamp,submit,ret) in sorted(present_rows.items()):
+                if not lo<=frame<hi:continue
+                sample=pad_reads.get(seq)
+                if not sample or sample[:2]!=(prior,stamp) or frame_times.get(frame)!=submit or seq<last_seq:
+                    errors+=1;continue
+                if seq>last_seq:
+                    fresh+=1
+                    states.add(sample[2:])
+                    valid.append(((submit-stamp)/1e6,(ret-stamp)/1e6,(ret-submit)/1e6))
+                last_seq=seq
+            res["pad_timing"]={"scope":"last observed sanitized pad read to primary swap submit/return; not causal pixel response or physical scanout",
+                "fresh_sample_presents":fresh,"observed_input_states":len(states),"lineage_errors":errors,
+                "sample_to_submit_ms":stats([v[0] for v in valid]),
+                "sample_to_swap_return_ms":stats([v[1] for v in valid]),
+                "swap_call_ms":stats([v[2] for v in valid])}
+            if errors or fresh==0 or len(states)<2 or sum(lo<=f<hi for f in present_rows)!=hi-lo:
+                res["failures"].append("pad_timing_incomplete");res["status"]="fail"
         res["render_options"]["ALBW_DVR_FRAME_TRACE"]="1"
         if CROSSING_CASE and CROSSING_CASES[CROSSING_CASE].get("profile"):
             samples=evidence/"profile-current.txt.frames.tsv"
