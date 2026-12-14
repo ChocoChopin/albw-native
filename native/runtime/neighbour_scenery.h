@@ -41,7 +41,10 @@ static unsigned g_sc_count,g_sc_res_count,g_sc_copy_count,g_sc_epoch,g_sc_drawn,
 static uint32_t g_sc_block,g_sc_heap;
 static int g_sc_current=-1,g_sc_registry_count,g_sc_registry_cap;
 static DvrVisibility g_sc_view;
-static int g_sc_have_view,g_sc_enabled,g_sc_tree_compat,g_sc_authored,g_sc_build_detached;
+static int g_sc_have_view,g_sc_enabled,g_sc_tree_compat,g_sc_authored;
+/* Synchronous model construction only. Never make a concurrent native
+ * constructor inherit the detached render-only registration policy. */
+static _Thread_local int g_sc_build_detached;
 static unsigned char g_sc_seeded[NT_SLOTS],g_sc_origin_valid[NT_SLOTS];
 static float g_sc_origin[NT_SLOTS][3];
 static int g_sc_course_read=-1;
