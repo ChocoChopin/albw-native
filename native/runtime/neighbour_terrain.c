@@ -1183,7 +1183,9 @@ void albw_neighbour_finish_native_submission(void){
 }
 
 void albw_neighbour_note_resident_submission(uint32_t model,int added){
-    if(sc_proxy_index(model)>=0){
+    int proxy=sc_proxy_index(model);
+    if(proxy>=0){
+        sc_trace_wall(g_sc_record+proxy,"resident",added,model,1);
         if(added>0){
             unsigned mult=albw_dvr_scenery_batch(model,NULL);if(!mult)mult=1;
             g_sc_drawn+=mult;
