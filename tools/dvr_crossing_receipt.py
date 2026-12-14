@@ -11,12 +11,24 @@ CASES = {
         areas=(32,26,32,26),
         route="at 3300;scene 0 33 5 0;at 3540;log;at 3560;goto 14.5 60.5 0.5;wait 90;log;goto 14.5 68 0.5;wait 90;log;goto 14.5 60.5 0.5;wait 90;log;at 4196;log;actors;at 4260;quit"),
     "sanctuary-return": dict(scene="FieldLight11", view="authored", initial_room=10, initial_point=3,
-        areas=(9,16,9,10),
-        route="at 3300;scene 0 10 3 0;at 3540;log;at 3560;goto -52 -27 0.5;wait 90;log;goto -52 -38 0.5;wait 90;log;goto -36 -39 0.5;goto -28 -47 0.5;wait 90;log;at 4196;log;actors;at 4260;quit"),
+        areas=(9,16,9,10), capture=4800, visual_window=(3570,3625),
+        # Exact first two edges confirmed on a76fff3b. On return, turn
+        # before the blocked (-52,-38) target and the sign at (-49,-36.75);
+        # approach the authored east-exit road from the south. The last
+        # leg is still a candidate until the native edge receipt passes.
+        route="at 3300;scene 0 10 3 0;at 3540;log;at 3560;goto -52 -27 0.5;wait 90;log;goto -52 -34.5 0.8;wait 90;log;goto -43 -34.5 0.8;goto -39 -41 0.8;goto -34.5 -46.5 0.8;goto -29.5 -47 0.8;wait 90;log;at 4796;log;actors;at 4860;quit"),
     "sanctuary-stall": dict(scene="FieldLight17", view="authored", initial_room=10, initial_point=3,
         areas=(9,16), capture=5700, profile=True,
         route="at 3300;scene 0 10 3 0;at 3540;log;at 3560;goto -52 -27 0.5;wait 90;log;at 5696;log;actors;at 5760;quit"),
 }
+
+
+def capacity_receipt(log, required=512):
+    """Require real paired initialization, not merely absence of rejects."""
+    rows=re.findall(r"(?m)^DVR_ROOMVIS_CAPACITY:.*$",log)
+    matches=[re.fullmatch(r"DVR_ROOMVIS_CAPACITY: manager=([0-9a-fA-F]{8}) paired=(\d+) bytes=(\d+)",l) for l in rows]
+    valid=bool(rows) and all(m and int(m[1],16)!=0 and int(m[2])==required and int(m[3])==16+2*required*0x70 for m in matches)
+    return {"required":required,"lines":rows,"failures":[] if valid else ["roomvis_paired_capacity_unconfirmed"]}
 
 
 def recognize(log, name, stereo, exit_code):
@@ -43,5 +55,10 @@ def recognize(log, name, stereo, exit_code):
     if re.search(r"(?m)^route: (?:blocked|FAILED|warp to)",log):errors.append("crossing_steering_failed")
     if exit_code!=0 or not re.search(r"(?m)^route: quit at f=\d+$",log):errors.append("crossing_clean_exit_missing")
     if not stereo or stereo[0]!=stereo[1] or stereo[2]!=0 or stereo[0]<case.get("capture",4200):errors.append("crossing_stereo_incomplete")
+    admission=re.findall(r"(?m)^DVR_ROOMVIS_ADMISSION:.*$",log)
+    rejects=re.findall(r"(?m)^DVR_ROOMVIS_READ_REJECT:.*$",log)
+    if admission:errors.append("roomvis_admission_rejected")
+    if rejects:errors.append("roomvis_read_rejected")
     return {"expected_areas":case["areas"],"observed_areas":actual,"route_receipts":rows,
-            "native_edges":edges,"initial_warp":requested,"failures":sorted(set(errors))}
+            "native_edges":edges,"initial_warp":requested,"roomvis_admission":admission,
+            "roomvis_read_reject":rejects,"failures":sorted(set(errors))}
