@@ -46,6 +46,9 @@ BENCHMARK = bool(BENCHMARK_MODE)
 DESKTOP_CONTROL = BENCHMARK_MODE=="desktop-native"
 MONO_BENCHMARK = BENCHMARK_MODE in ("mono-local","desktop-native")
 PAD_TIMING = DESKTOP_CONTROL and os.environ.get("DVR_SWEEP_LATENCY_TRACE")=="1"
+COMMAND_COST = os.environ.get("DVR_SWEEP_COMMAND_COST", "")
+if COMMAND_COST and (COMMAND_COST not in ("off","on") or not PAD_TIMING):
+    raise SystemExit("Command cost requires desktop-native with the same pad timing in both cells")
 if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
     raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
 BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
@@ -388,6 +391,30 @@ def benchmark_metrics(log, scene):
         window_p95_median=statistics.median(w["p95"] for w in windows) if windows else None,
         phase_medians={k:statistics.median(p[k] for p in phases) for k in ("native","terrain","batch","detached","total")} if phases else {},frame_attribution=attribution)
 
+def command_cost_receipt(log, mode):
+    """An enabled observer, not merely a diagnostic message, is required."""
+    receipts=[line for line in log.splitlines() if line.startswith(("DVR_COMMAND:","DVR_COMMAND_PROFILE:"))]
+    failures=[]
+    def fields(line):
+        return {key:int(value) for key,value in re.findall(r"\b(\w+)=(\d+)\b",line)}
+    profiles=[fields(line) for line in receipts if line.startswith("DVR_COMMAND_PROFILE:")]
+    ends=[fields(line) for line in receipts if line.startswith("DVR_COMMAND: kind=end ")]
+    if mode=="off":
+        if receipts:failures.append("command_observer_unexpected_when_off")
+    else:
+        enabled=[line for line in receipts if line.startswith("DVR_COMMAND: source observer enabled ")]
+        if len(enabled)!=1 or "range=3719-4440 profile_every=120 " not in enabled[0]:
+            failures.append("command_observer_enable_unproved")
+        frames=[row.get("frame",-1) for row in profiles]
+        if (len(frames)<6 or not frames or frames[0]>MEASURE_START or frames[-1]<MEASURE_END-120
+                or frames!=sorted(set(frames)) or any(not 3719<=f<=4440 for f in frames)
+                or any(not {"observer_ns","hooks","bytes","version_bytes","adopted_bytes","candidate"}<=row.keys() for row in profiles)):
+            failures.append("command_observer_profile_incomplete")
+        if len(ends)!=1 or ends[0].get("frame")!=4440 or not {"candidates","lost","incomplete","requests","markers","peak_bytes"}<=ends[0].keys():
+            failures.append("command_observer_end_unproved")
+    return {"mode":mode,"observer_receipts":receipts,"profiles":profiles,
+            "end":ends[0] if len(ends)==1 else None,"failures":failures}
+
 def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story, camera=None, benchmark_repeat=0):
     key=scene["scene"]+"-p"+str(point)+"-"+mode+"-"+view+("-"+story if story else "")
     if camera is not None:
@@ -396,6 +423,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if BENCHMARK_PROFILE and benchmark_repeat:key+="-cpu-profile"
     if FRAME_TRACE:key+="-frame-trace"
     if PAD_TIMING:key+="-pad-timing"
+    if COMMAND_COST:
+        key+="-command-cost-"+COMMAND_COST
+        if (WORK/"evidence"/key).exists():raise SystemExit("Command cost evidence already exists; archive explicitly before rerun")
     if REPLAY_PAIR:key+="-replay-pair-"+build["albw"][:12]
     if TEMPORAL_PAIR:key+="-temporal-pair-"+build["albw"][:12]
     if ZELDA_FIXTURE:
@@ -596,6 +626,11 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             if PAD_TIMING:
                 env["ALBW_DVR_NATIVE_LATENCY_TRACE"]="1"
                 env["ALBW_PRESS"]+=",3820:CRIGHT:6,3880:CLEFT:6,4100:CUP:6,4160:CDOWN:6"
+            if COMMAND_COST=="on":
+                # Include the prior-present frame at the start of the measured
+                # interval. Actual source entry and presentation IDs are logged.
+                env.update(ALBW_DVR_COMMAND_OBSERVE="1",ALBW_DVR_COMMAND_OBSERVE_RANGE="3719-4440",
+                           ALBW_DVR_COMMAND_OBSERVE_PROFILE="120")
     # Regression processes must not acquire the owner's physical gamepad.
     for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
                  "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
@@ -646,6 +681,14 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             candidate=p.read_text(errors="replace")
             if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
     res=parse_log(log,scene,view,rc)
+    if COMMAND_COST:
+        cost=command_cost_receipt(log,COMMAND_COST)
+        cost.update(input_env={n:env[n] for n in ("ALBW_PRESS","ALBW_ROUTE","ALBW_DVR_NATIVE_LATENCY_TRACE")},
+                    observer_env={n:env.get(n) for n in ("ALBW_DVR_COMMAND_OBSERVE","ALBW_DVR_COMMAND_OBSERVE_RANGE","ALBW_DVR_COMMAND_OBSERVE_PROFILE")})
+        res["command_cost"]=cost
+        (evidence/"command-observer.txt").write_text("\n".join(cost["observer_receipts"]),encoding="utf-8")
+        res["failures"].extend(cost["failures"])
+        if cost["failures"]:res["status"]="fail"
     if ZELDA_FIXTURE:
         res["zelda_fixture"]=ZELDA_FIXTURE
         res["zelda_pose_receipts"]=[l for l in log.splitlines() if l.startswith("DVR_ZELDA_POSE:")]
@@ -1034,6 +1077,12 @@ def run_main():
     if args.report:report(inventory);return 0
     if not 1<=args.limit<=RUN_MAX or args.offset<0:raise SystemExit("Bounded batch: 1..24 cases; offset >=0")
     build=stage_package()
+    if COMMAND_COST:
+        expected=os.environ.get("DVR_SWEEP_COMMAND_GUEST","")
+        if not re.fullmatch(r"[0-9a-f]{64}",expected) or build["albw"]!=expected:
+            raise SystemExit("Command cost requires the same exact sealed guest for off/on cells")
+        if any(marker not in (STAGE/"albw").read_bytes() for marker in (b"ALBW_DVR_COMMAND_OBSERVE",b"DVR_COMMAND_PROFILE:")):
+            raise SystemExit("Command cost requires the compiled observer and profiler")
     if ZELDA_FIXTURE and (build["albw"]!=os.environ.get("DVR_SWEEP_ZELDA_GUEST") or b"DVR_ZELDA_POSE:" not in (STAGE/"albw").read_bytes()):
         raise SystemExit("Zelda fixture requires the exact pose-enabled sealed guest")
     if CROSSING_CASE:
