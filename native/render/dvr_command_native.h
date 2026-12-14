@@ -30,9 +30,9 @@ void dvr_native_present(const DvrCmdPresent *present, uint64_t seal_ns);
  * other threads set an atomic discontinuity latch, never write the journal. */
 void dvr_native_discontinuity(void);
 void dvr_native_unproven(void); /* missing source dependency, keep observing */
-/* Owner-only seal-to-next-begin diagnostic. These flags identify actual
+/* Owner-only seal-to-next-begin and active-source coverage. These flags identify actual
  * canonical mutation boundaries, not pixel/state equality or frame closure.
- * The watch is off both in the disabled renderer and within active ticks. */
+ * The same watch word is zero on the disabled renderer. */
 enum {
     DVR_NATIVE_GAP_COMMAND=1u<<0, DVR_NATIVE_GAP_FILL=1u<<1,
     DVR_NATIVE_GAP_TRANSFER=1u<<2, DVR_NATIVE_GAP_COPY=1u<<3,
@@ -48,9 +48,32 @@ typedef struct {
     unsigned mutations,previous_structure,clean;
 } DvrNativeGapAudit;
 extern unsigned dvr_native_gap_watch;
+enum { DVR_NATIVE_WATCH_GAP=1u,DVR_NATIVE_WATCH_ROOT=2u };
+enum {
+    DVR_NATIVE_ROOT_UNSCOPED=1u<<0,DVR_NATIVE_ROOT_DRAW_DROPPED=1u<<1,
+    DVR_NATIVE_ROOT_OVERRIDE=1u<<2,DVR_NATIVE_ROOT_BAD_SCOPE=1u<<3,
+    DVR_NATIVE_ROOT_REPLAY=1u<<4,DVR_NATIVE_ROOT_RESET=1u<<5
+};
+typedef struct {
+    uint64_t operations,draw_operations,draws_issued;
+    unsigned blockers,reset_seen,source_complete;
+} DvrNativeRootAudit;
 void dvr_native_gap_note(unsigned mutations);
 static inline void dvr_native_gap_write(unsigned mutations) {
     if (__atomic_load_n(&dvr_native_gap_watch,__ATOMIC_RELAXED)) dvr_native_gap_note(mutations);
+}
+/* Wrap the original ROp only after its actual raw/decoded source position
+ * has been recorded. A recursive CALL saves/restores the parent's scope. */
+void dvr_native_recorded_op(const ROp *op);
+void dvr_native_check_op(const ROp *op);
+void dvr_native_root_block(unsigned reason);
+void dvr_native_root_draw_issued(void);
+void dvr_native_root_reset(int begin);
+static inline int dvr_native_root_watching(void) {
+    return !!(__atomic_load_n(&dvr_native_gap_watch,__ATOMIC_RELAXED)&DVR_NATIVE_WATCH_ROOT);
+}
+static inline void dvr_native_root_unsupported(unsigned reason) {
+    if(dvr_native_root_watching())dvr_native_root_block(reason);
 }
 /* One registry snapshot per independently rooted candidate, at its first
  * already locked native renderer operation. No additional lock. */
@@ -101,6 +124,8 @@ int dvr_native_test_finish(uint64_t seal_ns,int closure_proven);
 DvrCmdJournal *dvr_native_test_journal(void);
 DvrCmdSourceStats dvr_native_test_stats(void);
 DvrNativeGapAudit dvr_native_test_gap(void);
+void dvr_native_test_root_watch(void);
+DvrNativeRootAudit dvr_native_test_root(void);
 void dvr_native_test_stop(void);
 #endif
 #endif

@@ -1744,7 +1744,7 @@ static void draw(const ROp *op) {
     if (noat >= 0) { /* debug: alpha test off for one variant */
         int wv = 0;
         int pr = render_current_program(&wv);
-        if (pr == RPROG_H3D_DEFAULT && wv == noat) { render_frag_state()->alpha_test = 0; render_frag_dirty(); }
+        if (pr == RPROG_H3D_DEFAULT && wv == noat) { dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);render_frag_state()->alpha_test = 0; render_frag_dirty(); }
         (void)pr;
     }
     /* eft non-instanced programs (Fire / Tornado Rod rings and cones, BOOT_LOG 162 / 202): since 162 their meshes
@@ -1789,7 +1789,7 @@ static void draw(const ROp *op) {
     int two_sided=g_cur_dvr_foliage&&!(op->flags&2u)&&
         op->u.ext.c==RPRIM_TRIANGLES&&albw_neighbour_full_course_active&&
         albw_neighbour_full_course_active()&&render_dvr_tree_twosided_allowed();
-    if(two_sided){render_frag_state()->cull=0;render_frag_dirty();}
+    if(two_sided){dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);render_frag_state()->cull=0;render_frag_dirty();}
     /* Ordinary H3D draws use only the model VAO's declared arrays (the
      * instanced path additionally uses register 12, outside the PICA
      * shadow). Keep the conservative external interface for live effects
@@ -1881,7 +1881,7 @@ static void draw(const ROp *op) {
         if (nc >= 0) {
             int wv = 0;
             render_current_program(&wv);
-            if (wv == nc) { glDisable(GL_CULL_FACE); render_frag_dirty(); }
+            if (wv == nc) { dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);glDisable(GL_CULL_FACE); render_frag_dirty(); }
         }
     }
     {
@@ -1891,6 +1891,7 @@ static void draw(const ROp *op) {
             int wv = 0;
             render_current_program(&wv);
             if (wv == dv) {
+                dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);
                 static void (GLPCS *dfn)(GLenum);
                 if (!dfn) dfn = (void (GLPCS *)(GLenum))SDL_GL_GetProcAddress("glDepthFunc");
                 dfn(df); render_frag_dirty();
@@ -1900,6 +1901,7 @@ static void draw(const ROp *op) {
     if (nod >= 0 || noa >= 0) { /* debug: no depth test / no blending for one variant */
         int wv = 0;
         render_current_program(&wv);
+        if(wv==nod||wv==noa)dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);
         if (wv == nod) glDisable(GL_DEPTH_TEST);
         if (wv == noa) glDisable(GL_BLEND);
         if (wv == nod && getenv("ALBW_H3D_NOCULL") && !strcmp(getenv("ALBW_H3D_NOCULL"), "1")) glDisable(GL_CULL_FACE);
@@ -1912,6 +1914,7 @@ static void draw(const ROp *op) {
         }
     }
     if (white && white_now) { /* debug: geometry coverage only (logic op SET, no depth test / culling) */
+        dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);
         static void (GLPCS *logic)(GLenum);
         if (!logic) logic = (void (GLPCS *)(GLenum))SDL_GL_GetProcAddress("glLogicOp");
         glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
@@ -1998,6 +2001,10 @@ static void draw(const ROp *op) {
     unsigned instances=0;int receiver=0;
     if(!dvr_shadow_receiver_draw(op,PRIM[op->u.ext.c % 3],u16?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE,&receiver))
         instances=dvr_draw_batch(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, v);
+    if(dvr_native_root_watching()) {
+        dvr_native_root_draw_issued();
+        if(receiver)dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
+    }
     if (interp_capturing())
         h3d_interp_capture(v,ib,op,u16,white||skipv>=0||nod>=0||noa>=0||qon||noat>=0||
                            getenv("ALBW_H3D_NOCULL")||getenv("ALBW_H3D_DFUNC_VAR"),
@@ -2023,6 +2030,7 @@ static void draw(const ROp *op) {
         fog_bind(0x8CA8,(GLuint)fog_read);
     }
     if(op->flags&12u)fog=dvr_fog_extend(v,ib,op);
+    if(fog)dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);
     if(ft){ft->cpu_ns=SDL_GetTicksNS()-ft->cpu_ns;dvr_ft_end(0x88bf);ft->extended=fog;ft->pending=1;}
     if(fog_before){
         fog_bind(0x8CA8,(GLuint)fog_draw);
@@ -2131,7 +2139,7 @@ static void draw(const ROp *op) {
 }
 
 static void ext_op(const ROp *op) {
-    if (!gl_ok()) return;
+    if (!gl_ok()) {dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);return;}
     const uint32_t a = op->u.ext.a, b = op->u.ext.b, c = op->u.ext.c;
     switch (op->u.ext.kind) {
     case H3D_VTX:
@@ -2189,7 +2197,8 @@ static void ext_op(const ROp *op) {
         break;
     case H3D_BLENDCOLOR: memcpy(render_frag_state()->blend_color, &a, 4); render_frag_dirty(); break;
     case H3D_TEXBORDER: memcpy(render_texunit(op->unit)->border, &a, 4); break;
-    default: break;
+    case H3D_FRAGLIGHT_UNUSED: case H3D_DVR_FOG_TAG: break;
+    default: dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);break;
     }
 }
 
@@ -2212,7 +2221,7 @@ static int ext_call(uintptr_t addr, uint32_t size) {
             if (tn > 0) {
                 if (dvr_native_observing()) {
                     dvr_native_blob_enter(addr,tops,(uint32_t)tn,0);
-                    for (int i=0;i<tn;i++) { dvr_native_blob_op((uint32_t)i); render_exec_op(&tops[i]); }
+                    for (int i=0;i<tn;i++) { dvr_native_blob_op((uint32_t)i); dvr_native_recorded_op(&tops[i]); }
                     dvr_native_blob_leave();
                 } else for (int i=0;i<tn;i++) render_exec_op(&tops[i]);
                 free(tops);
@@ -2237,7 +2246,7 @@ static int ext_call(uintptr_t addr, uint32_t size) {
     g_st.blob_calls++;
     if (observe) {
         dvr_native_blob_enter(addr,ops,(uint32_t)n,revision);
-        for (int i=0;i<n;i++) { dvr_native_blob_op((uint32_t)i); render_exec_op(&ops[i]); }
+        for (int i=0;i<n;i++) { dvr_native_blob_op((uint32_t)i); dvr_native_recorded_op(&ops[i]); }
         dvr_native_blob_leave();
     } else for (int i=0;i<n;i++) render_exec_op(&ops[i]);
     if (ops != stack_ops) free(ops);

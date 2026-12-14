@@ -2412,7 +2412,9 @@ int render_ready(void) {
     gl_shadow_invalidate_all();
     g_gl_rvao_enabled_valid = false;
     g_spec_cache_gen++;
+    if(dvr_native_root_watching())dvr_native_root_reset(1);
     reset_state();
+    if(dvr_native_root_watching())dvr_native_root_reset(0);
     R.ready = true;
     dvr_native_resource_bootstrap();
     rlog("OpenGL renderer ready (internal scale %d, polyofs scale %.3f)", R.scale, (double)g_polyofs_unit_scale);
@@ -4737,7 +4739,9 @@ static bool alias_get(uintptr_t key, int *prog, int *variant) {
 
 void render_set_ext(const RenderExt *ext) {
     lock();
-    dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
+    /* Initial extension installation precedes the actual reset; replacing
+     * an established interpreter outside recorded execution is unproved. */
+    if(R.ready)dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     R.ext = *ext;
     unlock();
 }
@@ -4918,6 +4922,7 @@ void render_draw_h3d_constant(unsigned reg, const float value[4]) {
  * runtime/neighbour_terrain.c): wherever the game's own area draws, it wins over a neighbour.
  * The next draw re-applies the game's fragment state. */
 void render_draw_behind(float units) {
+    dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);
     if (g_cap_pending) { g_cap_d.behind = 1; g_cap_d.behind_units = units; }
     if (glshadow_disabled()) invalidate_frag_gl();
     if (!g_frag_gl.valid || !g_frag_gl.poly_offset_en) {
@@ -5954,6 +5959,10 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
         visual_overlay_trace("arrays",count,routed);
         glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
+        if(dvr_native_root_watching()) {
+            dvr_native_root_draw_issued();
+            if(routed||dmp)dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
+        }
         if(dvr_panel_restore_draw(routed)){
             glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
             dvr_panel_finish_depth();
@@ -6048,6 +6057,10 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         visual_overlay_trace("indexed",count,routed);
         rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                   (const void *)(uintptr_t)o, -(GLint)mn);
+        if(dvr_native_root_watching()) {
+            dvr_native_root_draw_issued();
+            if(routed||dmp)dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
+        }
         if(dvr_panel_restore_draw(routed)){
             rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                       (const void *)(uintptr_t)o, -(GLint)mn);
@@ -6690,6 +6703,7 @@ static int exec_depth;
 
 void render_exec_op(const ROp *op) {
     if (rrp_guard()) return;   /* replay never executes ops (it replays resolved packets) */
+    if(dvr_native_root_watching())dvr_native_check_op(op);
     if(op&&op->type!=ROP_NONE)dvr_native_gap_write(DVR_NATIVE_GAP_COMMAND);
     if (op && op->type != ROP_CALL && interp_capturing()) interp_cap_op(op, op_len(op));
     if (dumping() && op->type != ROP_DRAW) {
@@ -6793,6 +6807,7 @@ void render_exec_op(const ROp *op) {
     }
     case ROP_EXT:
         if (R.ext.op) R.ext.op(op);
+        else dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);
         break;
     case ROP_FL:
         fraglight_exec(op);
@@ -6996,9 +7011,9 @@ int render_exec_cmds(const void *addr, uint32_t size) {
             ROp copy = *op; /* the pool may grow (realloc) while the op runs */
             if(temporal){
                 DvrTemporalTag saved=interp_temporal_marker_enter(a,w[0]);
-                render_exec_op(&copy);
+                if(source)dvr_native_recorded_op(&copy);else render_exec_op(&copy);
                 interp_temporal_marker_leave(saved);
-            } else render_exec_op(&copy);
+            } else if(source)dvr_native_recorded_op(&copy);else render_exec_op(&copy);
             n++;
             a += 4;
             call_slot = copy.type == ROP_CALL ? a + 4 : 0;
