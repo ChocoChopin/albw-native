@@ -48,6 +48,29 @@ typedef struct {
     DvrWireRequest request;
     DvrWireResult result;
 } DvrWireSlot;
+typedef struct {
+    uint32_t memory_handle,bytes_lo,bytes_hi,width,height;
+} DvrWirePlane;
+typedef struct {
+    DvrWirePlane planes[DVR_WIRE_PLANES];
+    uint32_t ready_handle,done_handle;
+} DvrWireSlotResource;
+/* Shared by the host, GL transport and Windows reserved-child loader.
+   The loader must never maintain a separate protocol/size constant. */
+typedef struct {
+    uint32_t abi,size,epoch,producer_pid,consumer_pid,stop;
+    uint8_t device_uuid[16],driver_uuid[16];
+    DvrWireSlotResource resources[DVR_WIRE_SLOTS];
+    DvrWireSlot slots[DVR_WIRE_SLOTS];
+#if DVR_WIRE_VERSION >= 3u
+    uint32_t panel_control,recenter_serial;
+#endif
+} DvrWireMapping;
+static inline int dvr_wire_child_registration_valid(const DvrWireMapping *m,uint32_t host,uint32_t parent) {
+    return m && host && parent && m->abi==DVR_WIRE_VERSION &&
+           m->size==sizeof(DvrWireMapping) && m->epoch &&
+           m->consumer_pid==host && m->producer_pid==parent && !m->stop;
+}
 static inline int dvr_ticket_equal(const DvrWireTicket *a,const DvrWireTicket *b) {
     return a->epoch==b->epoch && a->serial==b->serial &&
            a->time_lo==b->time_lo && a->time_hi==b->time_hi;
@@ -78,11 +101,17 @@ static_assert(sizeof(DvrWireRequest)==(DVR_WIRE_VERSION>=4u?512:488),"request AB
 static_assert(sizeof(DvrWireSample)==36,"sample ABI");
 static_assert(sizeof(DvrWireResult)==(DVR_WIRE_VERSION>=4u?68:32),"result ABI");
 static_assert(sizeof(DvrWireSlot)==(DVR_WIRE_VERSION>=4u?584:524),"slot ABI");
+static_assert(sizeof(DvrWirePlane)==20,"plane ABI");
+static_assert(sizeof(DvrWireSlotResource)==68,"resource ABI");
+static_assert(sizeof(DvrWireMapping)==(DVR_WIRE_VERSION>=4u?2020:(DVR_WIRE_VERSION>=3u?1840:1832)),"mapping ABI");
 #else
 _Static_assert(sizeof(DvrWireTicket)==16,"ticket ABI");
 _Static_assert(sizeof(DvrWireRequest)==(DVR_WIRE_VERSION>=4u?512:488),"request ABI");
 _Static_assert(sizeof(DvrWireSample)==36,"sample ABI");
 _Static_assert(sizeof(DvrWireResult)==(DVR_WIRE_VERSION>=4u?68:32),"result ABI");
 _Static_assert(sizeof(DvrWireSlot)==(DVR_WIRE_VERSION>=4u?584:524),"slot ABI");
+_Static_assert(sizeof(DvrWirePlane)==20,"plane ABI");
+_Static_assert(sizeof(DvrWireSlotResource)==68,"resource ABI");
+_Static_assert(sizeof(DvrWireMapping)==(DVR_WIRE_VERSION>=4u?2020:(DVR_WIRE_VERSION>=3u?1840:1832)),"mapping ABI");
 #endif
 #endif

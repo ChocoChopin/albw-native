@@ -47,6 +47,7 @@
 #include "update_check.h"
 #include "update_install.h"
 #include "dvr_mixer.h"
+#include "diorama/frame_wire.h"
 
 /* ------------------------------------------------------------------ small helpers */
 
@@ -239,11 +240,12 @@ static int dvr_register_reserved_child(DWORD pid) {
     HANDLE process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, host), mapping = NULL;
     int ok = 0;
     if (process && DuplicateHandle(process,(HANDLE)handle,GetCurrentProcess(),&mapping,0,FALSE,DUPLICATE_SAME_ACCESS)) {
-        uint32_t *words = (uint32_t*)MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,1840);
-        if (words) {
-            if (words[0] == 3 && words[1] == 1840 && words[2] && words[4] == host && !words[5])
-                ok = InterlockedCompareExchange((volatile LONG*)&words[3],(LONG)pid,(LONG)GetCurrentProcessId()) == (LONG)GetCurrentProcessId();
-            UnmapViewOfFile(words);
+        DvrWireMapping *wire = (DvrWireMapping*)MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(DvrWireMapping));
+        if (wire) {
+            DWORD parent=GetCurrentProcessId();
+            if (pid && dvr_wire_child_registration_valid(wire,host,parent))
+                ok = InterlockedCompareExchange((volatile LONG*)&wire->producer_pid,(LONG)pid,(LONG)parent) == (LONG)parent;
+            UnmapViewOfFile(wire);
         }
         CloseHandle(mapping);
     }
