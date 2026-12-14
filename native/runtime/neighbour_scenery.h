@@ -11,9 +11,11 @@
  */
 #include "dvr_tree_scenery_policy.h"
 #include "dvr_authored_stage.h"
+#include "dvr_sign_scenery_policy.h"
 #include "dvr_residency_budget.h"
 enum { SC_MAX_RECORDS=4096, SC_LEGACY_COPIES=192, SC_MAX_RESOURCES=256,
-       SC_HEAP_SIZE=32*1024*1024, SC_NATIVE_RESERVE=128, SC_MASK_BYTES=32 };
+       SC_HEAP_SIZE=32*1024*1024, SC_NATIVE_RESERVE=128, SC_MASK_BYTES=32,
+       SC_SIGN_UPPER=29,SC_SIGN_LOWER=30,SC_RENTAL_UPPER=34,SC_RENTAL_LOWER=35 };
 static const char *const sc_names[]={
     "GrassLight","GrassDark","LawnLight","LawnDark","ShrubLight","ShrubDark",
     "TileTornado","YukaPeraWind","YukaPeraDark",
@@ -24,8 +26,11 @@ static const char *const sc_names[]={
     "HammerStopLight","HammerStopDark","Scarecrow","Signboard_Upper","Signboard_Lower",
     /* BCH model names (distinct from the corresponding actor names).
      * Append rather than renumber existing saved ScRecord.kind values. */
-    "TreeLight_Yellow","TreeDark_Yellow","TreeDark_Red"
+    "TreeLight_Yellow","TreeDark_Yellow","TreeDark_Red",
+    /* Separate resource-cache identity despite identical model names. */
+    "Signboard_Upper","Signboard_Lower"
 };
+_Static_assert(sizeof sc_names/sizeof *sc_names==SC_RENTAL_LOWER+1,"scenery kind ordering");
 typedef struct {
     int area,kind;
     uint32_t source,seen,copy;
@@ -34,6 +39,7 @@ typedef struct {
     float home[3],world[12];
     uint8_t mask[SC_MASK_BYTES];
     long retry;
+    unsigned sign_key;
 } ScRecord;
 typedef struct {int kind,area;uint32_t res,mres;int batch_ok;} ScResource;
 static ScRecord g_sc_record[SC_MAX_RECORDS];
@@ -49,6 +55,8 @@ static _Thread_local int g_sc_build_detached;
 static unsigned char g_sc_seeded[NT_SLOTS],g_sc_origin_valid[NT_SLOTS];
 static float g_sc_origin[NT_SLOTS][3];
 static int g_sc_course_read=-1;
+static uint8_t g_sc_sign_events[DVR_SIGN_EVENT_BYTES];
+static int g_sc_sign_events_valid;
 static unsigned g_sc_authored_count,g_sc_authored_areas,g_sc_flagged,g_sc_unsupported_srt;
 int albw_dvr_scenery_detached_build(void){return g_sc_build_detached;}
 static unsigned sc_model_slot[8192]; /* open-addressed copy identity -> record + 1 */
@@ -66,6 +74,39 @@ static int sc_kind(const char *name){
     for(unsigned i=0;i<sizeof sc_names/sizeof *sc_names;i++)
         if(!strcmp(name,sc_names[i]))return (int)i;
     return -1;
+}
+static int sc_sign_profile(int kind){
+    return kind==SC_SIGN_UPPER||kind==SC_SIGN_LOWER?DVR_SIGN_NORMAL:
+           kind==SC_RENTAL_UPPER||kind==SC_RENTAL_LOWER?DVR_SIGN_RENTAL:0;
+}
+/* Both original assets have one mesh/material, no bones, and different
+ * exact texture-name references in the relocated material resource. */
+static int sc_live_sign_kind(const char *m,int kind){
+    const uint8_t *r=nt_trace_guest(RF(m,0x50,uint32_t),12);
+    const uint8_t *mr=r?nt_trace_guest(RF(r,8,uint32_t),0x88):NULL;
+    if(!mr||RF(mr,0x38,uint32_t)!=1||RF(mr,0x44,uint32_t)!=1||RF(mr,0x74,uint32_t)!=0)return -1;
+    const uint8_t *mat=nt_trace_guest(RF(mr,0x34,uint32_t),0x2c);
+    if(!mat)return -1;
+    uint32_t tex=RF(mat,0x1c,uint32_t);
+    const uint8_t *name=nt_trace_guest(tex,sizeof "Signboard");
+    int profile=dvr_sign_texture_profile(name,sizeof "Signboard");
+    if(!profile){
+        name=nt_trace_guest(tex,sizeof "SignboardRental");
+        profile=dvr_sign_texture_profile(name,sizeof "SignboardRental");
+    }
+    if(profile==DVR_SIGN_NORMAL)return kind;
+    if(profile==DVR_SIGN_RENTAL)return kind==SC_SIGN_UPPER?SC_RENTAL_UPPER:SC_RENTAL_LOWER;
+    return -1;
+}
+static int sc_sign_allowed(unsigned key){
+    return dvr_sign_allowed(key,g_sc_sign_events_valid?g_sc_sign_events:NULL);
+}
+static void sc_sign_sample_events(void){
+    extern char data_0070B728[];
+    uint32_t em=0;memcpy(&em,data_0070B728,4);
+    const uint8_t *p=nt_trace_guest(em,0x48+DVR_SIGN_EVENT_BYTES);
+    g_sc_sign_events_valid=p!=NULL;
+    if(p)memcpy(g_sc_sign_events,p+0x48,DVR_SIGN_EVENT_BYTES);
 }
 static int sc_current_area(void){
     char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
@@ -167,6 +208,7 @@ static void sc_begin(const void *packet,int count,int cap){
     g_sc_registry_cap=cap;
     g_sc_have_view=packet!=NULL;
     if(packet)memcpy(&g_sc_view,packet,sizeof g_sc_view);
+    sc_sign_sample_events();
 }
 /* Existing sweep-only diagnostics: correlate the observed native tree
  * with its render-only instance and original position across scene exit.
@@ -181,6 +223,13 @@ static void sc_trace_tree(const ScRecord *s,const char *event,int added,int opti
         (unsigned)(s-g_sc_record),s->source,s->copy,s->authored,s->observed,
         s->enabled,added,optical,s->world[3],s->world[7],s->world[11]);
 }
+static void sc_trace_sign(const ScRecord *s,const char *event,int added){
+    const DvrSignPlacement *p=dvr_sign_placement(s->sign_key);
+    if(!p||(!getenv("ALBW_DVR_SWEEP_DRAW_AT")&&!dvr_visual_trace_frame(g_plat_frames)))return;
+    fprintf(stderr,"DVR_SIGN_SCENERY: f=%ld event=%s course=%d scene=%d unq=%d profile=%d model=%s source=%#x copy=%#x enabled=%u added=%d allowed=%d pos=%.4f,%.4f,%.4f\n",
+        g_plat_frames,event,p->course,p->scene,p->unq,p->profile,sc_names[s->kind],s->source,s->copy,
+        s->enabled,added,sc_sign_allowed(s->sign_key),s->world[3],s->world[7],s->world[11]);
+}
 static void sc_note(uint32_t model,int added,int optical_rejected){
     if(!g_sc_enabled||g_sc_current<0||!model)return;
     char *m=GPTR_TO(char,model);
@@ -191,12 +240,35 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
     for(int k=0;k<12;k++)if(!isfinite(w[k])||fabsf(w[k])>512.f)return;
     if(fabsf(w[0])+fabsf(w[1])+fabsf(w[2])<.001f)return;
     int area=sc_area(w[3],w[11]);
+    unsigned sign_key=0;
+    if(sc_sign_profile(kind)){
+        kind=sc_live_sign_kind(m,kind);
+        if(kind<0)return;
+        sign_key=dvr_sign_match(g_full_course,sc_sign_profile(kind),w);
+        const DvrSignPlacement *p=dvr_sign_placement(sign_key);
+        if(!p){
+            /* A moving/broken half observed in its active stage invalidates
+             * its original snapshot. Don't mistake a later pointer reuse
+             * in another stage for a state change of the old sign. */
+            for(unsigned j=0;j<g_sc_count;j++){
+                ScRecord *s=g_sc_record+j;
+                if(s->sign_key&&s->area==g_sc_current&&s->kind==kind&&s->source==model&&
+                   (s->seen==g_sc_epoch||s->seen+1==g_sc_epoch))s->enabled=0;
+            }
+            return;
+        }
+        area=-1;
+        for(int a=0;a<NT_SLOTS;a++)if(field_areas[a].course==p->course&&field_areas[a].scene==p->scene){area=a;break;}
+        if(!sc_sign_allowed(sign_key))return;
+    }
     if(area<0)return;
     unsigned i;
     /* First use a continuously observed live identity. Never dereference
      * a saved source pointer: allocator reuse after teardown is normal. */
     for(i=0;i<g_sc_count;i++){
         ScRecord *s=g_sc_record+i;
+        if(sign_key){if(s->sign_key==sign_key&&s->kind==kind)break;continue;}
+        if(s->sign_key)continue;
         if(s->source==model&&s->kind==kind&&s->seen+1==g_sc_epoch&&s->area==area)break;
         if(tree_compat&&s->source==model&&s->kind==kind&&s->area>=0&&s->area<NT_SLOTS){
             const FieldArea *old=field_areas+s->area;
@@ -211,7 +283,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
             }
         }
     }
-    if(i==g_sc_count){
+    if(!sign_key&&i==g_sc_count){
         for(i=0;i<g_sc_count;i++){
             ScRecord *s=g_sc_record+i;
             if(s->area==area&&s->kind==kind&&s->seen!=g_sc_epoch&&
@@ -224,18 +296,21 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         /* A verified optical rejection also proves that an enabled tree
          * exists. Otherwise an offscreen tree can vanish forever after
          * leaving its stage, because no snapshot was ever made. */
-        int node_enabled=tree_compat&&optical_rejected&&area==g_sc_current&&enabled&&sc_has_enabled_mesh(m);
-        if(!dvr_tree_scenery_seed(enabled,added,tree_compat,optical_rejected,
+        int retain_offscreen=tree_compat||sign_key;
+        int node_enabled=retain_offscreen&&optical_rejected&&area==g_sc_current&&enabled&&sc_has_enabled_mesh(m);
+        if(!dvr_tree_scenery_seed(enabled,added,retain_offscreen,optical_rejected,
                                  area==g_sc_current,node_enabled)||
            g_sc_count==SC_MAX_RECORDS)return;
-        if(added==0){g_sc_tree_offscreen_records++;g_sc_tree_area_offscreen[area]++;}
+        if(added==0&&tree_compat){g_sc_tree_offscreen_records++;g_sc_tree_area_offscreen[area]++;}
         ScRecord *s=g_sc_record+g_sc_count++;
         memset(s,0,sizeof *s);s->area=area;s->kind=kind;
+        s->sign_key=sign_key;
         s->home[0]=w[3];s->home[1]=w[7];s->home[2]=w[11];
         s->enabled=1;
     }
     ScRecord *s=g_sc_record+i;
-    int already_submitted=tree_compat&&s->seen==g_sc_epoch&&s->submitted;
+    int already_submitted=(tree_compat||sign_key)&&s->seen==g_sc_epoch&&s->submitted;
+    if(sign_key&&already_submitted&&added<=0)return;
     int first_observation=!s->observed||s->source!=model;
     s->source=model;s->seen=g_sc_epoch;s->submitted=already_submitted||added>0;
     /* At teardown the game disables its old actors. That is a lifetime
@@ -253,6 +328,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         s->mask_bytes=n;
         if(n)memcpy(s->mask,RP(m,0x28),n);
         if(first_observation)sc_trace_tree(s,"observe",added,optical_rejected);
+        if(sign_key&&(first_observation||g_nt_coverage_probe))sc_trace_sign(s,"observe",added);
     }
 }
 static void sc_finish(void){
@@ -261,6 +337,9 @@ static void sc_finish(void){
      * Never resurrect it on a later scroll. */
     for(unsigned i=0;i<g_sc_count;i++){
         ScRecord *s=g_sc_record+i;
+        /* Invalidated conditions do not resurrect an old broken/intact
+         * observation if the flag returns. Require a fresh native state. */
+        if(s->sign_key&&!sc_sign_allowed(s->sign_key)){s->enabled=0;continue;}
         /* Authored records are not a side effect of visibility: never
          * interpret absence from a render registry as actor destruction.
          * Explicit native node/enable state above still wins. */
@@ -273,6 +352,7 @@ static int sc_candidate(uint32_t model,const void *packet){
     if(i<0)return -1;
     ScRecord *s=g_sc_record+i;
     if(!g_sc_enabled||!s->enabled||
+       (s->sign_key&&!sc_sign_allowed(s->sign_key))||
        (s->seen==g_sc_epoch&&s->submitted))return 0;
     if(s->area==g_sc_current&&(!s->authored||s->seen==g_sc_epoch))return 0;
     return sc_intersects(s,packet);
@@ -296,7 +376,7 @@ static int sc_bch_has_model(const uint8_t *b,size_t n,const char *name){
     }
     return 0;
 }
-static uint8_t *sc_read_archive(const char *archive,const char *name,size_t *size){
+static uint8_t *sc_read_archive_kind(const char *archive,const char *name,int sign_profile,size_t *size){
     if(romfs_open(albw_rom_path())!=0)return NULL;
     char path[96];
     snprintf(path,sizeof path,"Archive/%s.szs",archive);
@@ -307,22 +387,32 @@ static uint8_t *sc_read_archive(const char *archive,const char *name,size_t *siz
     if(!arc)return NULL;
     uint8_t *out=NULL;Sarc sarc;
     if(sarc_open(&sarc,arc,n)==0){
-        snprintf(path,sizeof path,"World/Actor/%s.bch",name);
-        const SarcFile *f=sarc_find(&sarc,path);
-        if(!f){
-            snprintf(path,sizeof path,"Actor/%s.bch",name);
+        const SarcFile *f=NULL;
+        if(sign_profile){
+            const char *exact=dvr_sign_asset_path(sign_profile);
+            f=exact?sarc_find(&sarc,exact):NULL;
+            if(f&&(!dvr_sign_asset_guard(sign_profile,f->data,f->size)||!sc_bch_has_model(f->data,f->size,name)))f=NULL;
+        }else{
+            snprintf(path,sizeof path,"World/Actor/%s.bch",name);
             f=sarc_find(&sarc,path);
-        }
-        if(f&&!sc_bch_has_model(f->data,f->size,name))f=NULL;
-        if(!f)for(size_t i=0;i<sarc.count;i++)
-            if(sc_bch_has_model(sarc.files[i].data,sarc.files[i].size,name)){
-                f=sarc.files+i;break;
+            if(!f){
+                snprintf(path,sizeof path,"Actor/%s.bch",name);
+                f=sarc_find(&sarc,path);
             }
+            if(f&&!sc_bch_has_model(f->data,f->size,name))f=NULL;
+            if(!f)for(size_t i=0;i<sarc.count;i++)
+                if(sc_bch_has_model(sarc.files[i].data,sarc.files[i].size,name)){
+                    f=sarc.files+i;break;
+                }
+        }
         if(f&&(out=malloc(f->size))!=NULL){memcpy(out,f->data,f->size);*size=f->size;}
         sarc_close(&sarc);
     }
     free(arc);
     return out;
+}
+static uint8_t *sc_read_archive(const char *archive,const char *name,size_t *size){
+    return sc_read_archive_kind(archive,name,0,size);
 }
 /* Exact original BCH copies with all material textures embedded.
  * The scenery owner is a spatial tile, not necessarily the archive which
@@ -378,7 +468,7 @@ static int sc_common(int kind){
 static int sc_shared_field(int kind){
     const char *n=sc_names[kind];
     return !strcmp(n,"LawnLight")||!strcmp(n,"LawnDark")||
-           !strcmp(n,"TileTornado")||!strcmp(n,"TreeLight")||!strcmp(n,"TreeDark");
+           !strcmp(n,"TileTornado")||!strcmp(n,"TreeLight")||!strcmp(n,"TreeDark")||sc_sign_profile(kind);
 }
 /* Only verified static, unskinned authored meshes may share a draw.
  * The native resource and all non-translation state must agree. */
@@ -421,9 +511,12 @@ static uint32_t sc_resource(ScRecord *s){
     if(missed||g_sc_res_count==SC_MAX_RESOURCES)return 0;
     size_t n=0;
     const char *name=sc_names[s->kind];
-    uint8_t *bch=sc_read_archive(common?"ActorCommon":field_areas[s->area].archive,name,&n);
-    if(!bch&&!common)bch=sc_read_archive("ActorCommon",name,&n);
-    if(!bch)bch=sc_read_tree_fallback(name,s->area,&n);
+    int sign_profile=sc_sign_profile(s->kind);
+    uint8_t *bch=sc_read_archive_kind(common?"ActorCommon":field_areas[s->area].archive,name,sign_profile,&n);
+    if(!sign_profile){
+        if(!bch&&!common)bch=sc_read_archive("ActorCommon",name,&n);
+        if(!bch)bch=sc_read_tree_fallback(name,s->area,&n);
+    }
     if(!bch||!n||n>2u*1024*1024){
         free(bch);
         g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,miss_area,0,0};
@@ -525,6 +618,7 @@ static int sc_create(ScRecord *s){
             else fprintf(stderr,"DVR_SCENERY_CREATE: f=%ld area=%s model=%s count=%u\n",
                 g_plat_frames,field_areas[s->area].archive,sc_names[s->kind],g_sc_copy_count);
             sc_trace_tree(s,"copy",0,0);
+            sc_trace_sign(s,"copy",0);
         }
     }
     func_0010983C(heap_mgr(),prev);
@@ -742,6 +836,7 @@ static void sc_clear(void){
     g_sc_tree_compat=0;g_sc_tree_offscreen_records=g_sc_tree_boundary_reuses=0;
     memset(g_sc_tree_area_offscreen,0,sizeof g_sc_tree_area_offscreen);
     g_sc_authored=g_sc_build_detached=0;g_sc_course_read=-1;
+    g_sc_sign_events_valid=0;
     g_sc_authored_count=g_sc_authored_areas=g_sc_flagged=g_sc_unsupported_srt=0;
     memset(g_sc_seeded,0,sizeof g_sc_seeded);
     memset(g_sc_origin_valid,0,sizeof g_sc_origin_valid);

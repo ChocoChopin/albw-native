@@ -804,7 +804,16 @@ __attribute__((noinline)) void interp_cap_blit(const InterpBlit *b) {
     off = ip_arena_put(f, REC_CLEAR, 0, &c, sizeof c);
     if (!off) return;
     n = ip_node_new(f, REC_CLEAR, off);
-    ip_node_write(f, n, b->src, 1);
+    /* The actual post-transfer clear is on the source colour-only FBO.
+       A whole physical colour attachment overwrite does not load its old
+       version. Partial clears must preserve the untouched colour; do not
+       infer any overwrite of the separate depth attachment. */
+    const InterpSurfDesc *d = &f->surf[b->src].d;
+    bool full = !d->depth && d->w > 0 && d->ph > 0 && d->scale > 0 &&
+        b->pc[0] == 0 && b->pc[1] == 0 &&
+        (int64_t)b->pc[2] == (int64_t)d->w * d->scale &&
+        (int64_t)b->pc[3] == (int64_t)d->ph * d->scale;
+    ip_node_write(f, n, b->src, !full);
 }
 
 __attribute__((noinline)) void interp_cap_draw(const InterpDraw *d) {
@@ -1645,6 +1654,19 @@ void interp_perf_report(FILE *fp) {
         if (p->fallback[i]) fprintf(fp, " %s %llu", FB_NAME[i], (unsigned long long)p->fallback[i]);
     fputc('\n', fp);
 }
+
+#ifdef ALBW_TEST_HOOKS
+int interp_debug_draw_eyes(uint32_t counts[4]) {
+    memset(counts, 0, 4 * sizeof *counts);
+    if (g_curr < 0 || !g_fr[g_curr].eligible) return 0;
+    const Frame *f = &g_fr[g_curr];
+    for (uint32_t i = 0; i < f->nnode; ++i) {
+        const Node *n = &f->node[i];
+        if (n->keep && n->type == REC_DRAW) ++counts[n->eye_mask & 3];
+    }
+    return 1;
+}
+#endif
 
 int interp_debug_frame_info(int which, InterpFrameInfo *out) {
     int idx = which == 0 ? g_curr : which == 1 ? g_prev : g_build;
