@@ -2557,6 +2557,8 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
                 fprintf(stderr,"DVR_TEMPORAL_GEOMETRY: vertex_proven=%llu index_proven=%llu index_compared=%llu index_scanned=%llu\n",
                     (unsigned long long)report.vertex_proven,(unsigned long long)report.index_proven,
                     (unsigned long long)report.index_compared,(unsigned long long)report.index_scanned);
+                fprintf(stderr,"DVR_TEMPORAL_CORRESPONDENCE: matched=%u ambiguous=%u missing=%u invalid=%u\n",
+                    report.explicit_matched,report.explicit_ambiguous,report.explicit_missing,report.explicit_invalid);
                 interp_reset();interp_set_enabled(temporal_previous_interp);interp_temporal_set_probe(0);
             }
         }

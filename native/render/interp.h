@@ -130,6 +130,7 @@ typedef struct {
     uint64_t index_proven,vertex_proven,index_compared,index_scanned;
     uint32_t moving_eye[2];
     uint32_t rigid_ok,rigid_moving,rigid_rejected,shared_moving,unproven_command;
+    uint32_t explicit_matched,explicit_ambiguous,explicit_missing,explicit_invalid;
 } InterpTemporalReport;
 extern int interp_temporal_probe_frame;
 void interp_temporal_set_probe(int pair);

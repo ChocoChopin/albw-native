@@ -1409,6 +1409,38 @@ static int ip_temporal_pass(const Frame *a,const Node *nx,const InterpDraw *x,
     return 1;
 }
 
+#include "dvr_rigid_correspondence.h"
+static DvrRigidEndpoint ip_rigid_id(const Frame *f,const Node *n,const InterpDraw *d){
+    DvrRigidEndpoint e={0};
+    int eye=ip_temporal_eye(f,n,d);
+    if(!eye||d->surf_c<0||(unsigned)d->surf_c>=f->nsurf||
+       (d->surf_d>=0&&(unsigned)d->surf_d>=f->nsurf))return e;
+    uint64_t color=f->surf[d->surf_c].d.addr,depth=d->surf_d>=0?f->surf[d->surf_d].d.addr:0;
+    if(!color||color>UINT32_MAX||depth>UINT32_MAX)return e;
+    e.tag=d->temporal;e.lifetime=d->temporal.lifetime;e.pass=(color<<32)|depth;
+    e.submesh=d->index_generation;e.eye=eye-1;
+    return e;
+}
+static uint32_t *ip_rigid_correspondence(const Frame *p,const Frame *c,InterpTemporalReport *r){
+    if(p->nnode>DVR_RIGID_MATCH_MAX||c->nnode>DVR_RIGID_MATCH_MAX)return NULL;
+    DvrRigidEndpoint *pe=calloc(p->nnode,sizeof *pe),*ce=calloc(c->nnode,sizeof *ce);
+    DvrRigidMatchScratch *scratch=malloc(sizeof *scratch);
+    uint32_t *map=malloc(c->nnode*sizeof *map);
+    if(!pe||!ce||!scratch||!map){free(pe);free(ce);free(scratch);free(map);return NULL;}
+    /* Include every captured authoritative ID, even if its draw would be
+       rejected by a subsequent motion/shader gate. */
+    for(unsigned side=0;side<2;side++){
+        const Frame *f=side?c:p;DvrRigidEndpoint *out=side?ce:pe;
+        for(uint32_t i=0;i<f->nnode;i++)if(f->node[i].type==REC_DRAW){
+            InterpDraw d;memcpy(&d,f->arena+f->node[i].rec,sizeof d);
+            out[i]=ip_rigid_id(f,&f->node[i],&d);
+        }
+    }
+    DvrRigidMatchReport mr;
+    if(!dvr_rigid_match_explicit(pe,p->nnode,ce,c->nnode,scratch,map,&mr)){free(map);map=NULL;}
+    else{r->explicit_matched=mr.matched;r->explicit_ambiguous=mr.ambiguous;r->explicit_missing=mr.missing;r->explicit_invalid=mr.invalid;}
+    free(pe);free(ce);free(scratch);return map;
+}
 static int ip_temporal_rigid(const Frame *p,const Node *pn,const InterpDraw *y,
                             const Frame *c,const Node *cn,const InterpDraw *x,
                             unsigned eye,float alpha,float out[12],int *changed) {
@@ -1449,6 +1481,7 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
     float (*offset)[3]=calloc(c->nnode,sizeof *offset);
     TemporalAffine *affine=calloc(c->nnode,sizeof *affine);
     if(!offset||!affine){free(offset);free(affine);if(why)*why=INTERP_FB_OVERFLOW;return 0;}
+    uint32_t *rigid_map=ip_rigid_correspondence(p,c,&r);
     for(uint32_t i=0;i<c->nnode;i++) {
         if(!c->node[i].keep||c->node[i].type!=REC_DRAW)continue;
         InterpDraw x;memcpy(&x,c->arena+c->node[i].rec,sizeof x);
@@ -1459,7 +1492,7 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
            render_replay_program_id(&x,c->arena)!=RPROG_H3D_DEFAULT){r.rejected++;continue;}
         DvrTemporalTag match={0};int ambiguous=0;unsigned matches=0;uint32_t match_node=0;
         uint32_t handle=0,j=0;
-        if(dvr_temporal_index_find(&g_temporal_index,&x.temporal,&handle)<0){free(affine);free(offset);if(why)*why=INTERP_FB_OVERFLOW;return 0;}
+        if(dvr_temporal_index_find(&g_temporal_index,&x.temporal,&handle)<0){free(rigid_map);free(affine);free(offset);if(why)*why=INTERP_FB_OVERFLOW;return 0;}
         while(dvr_temporal_index_next(&g_temporal_index,&handle,&j)>0) {
             r.candidate_visits++;
             InterpDraw y;memcpy(&y,p->arena+p->node[j].rec,sizeof y);
@@ -1474,7 +1507,7 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
         float mag=sqrtf(offset[i][0]*offset[i][0]+offset[i][1]*offset[i][1]+offset[i][2]*offset[i][2]);
         InterpDraw y;memcpy(&y,p->arena+p->node[match_node].rec,sizeof y);
         int changed=0;
-        if(matches==1 && ip_temporal_rigid(p,&p->node[match_node],&y,c,&c->node[i],&x,eye,alpha,affine[i].matrix,&changed)) {
+        if(matches==1 && rigid_map&&rigid_map[i]==match_node&&ip_temporal_rigid(p,&p->node[match_node],&y,c,&c->node[i],&x,eye,alpha,affine[i].matrix,&changed)) {
             r.rigid_ok++;
             if(changed){r.rigid_moving++;affine[i].use=1;memset(offset[i],0,sizeof offset[i]);}
         }else r.rigid_rejected++;
@@ -1497,7 +1530,7 @@ int interp_replay_temporal_pair(float alpha,unsigned tex[2],InterpTemporalReport
         g_temporal_affines=NULL;
     } else if(why)*why=INTERP_FB_ALPHA;
     if(report)*report=r;
-    free(affine);free(offset);return ok;
+    free(rigid_map);free(affine);free(offset);return ok;
 }
 
 unsigned interp_replay_output_tex(void) { return g_out_tex; }
