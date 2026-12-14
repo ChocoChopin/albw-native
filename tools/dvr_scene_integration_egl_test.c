@@ -50,6 +50,7 @@ static void init_real_gl(void){
 static void finish_gl(void){((void(*)(void))real_proc("glFinish"))();}
 static void id16(float m[16]){memset(m,0,16*sizeof(float));m[0]=m[5]=m[10]=m[15]=1.f;}
 static uint8_t right_display[TOP_W*TOP_H*4];
+static uint8_t *world_color;
 static void capture_native(unsigned tick){
     DvrScenePacketInfo info={.tick=tick,.tick_input_qpc=100*tick-5,.tick_complete_qpc=100*tick,.qpc_hz=6000,.area=1,
         .panel_enabled=1,.panel_bottom=1,.panel_cursor_x=.95f,.panel_cursor_y=.95f};
@@ -68,16 +69,19 @@ static void capture_native(unsigned tick){
     render_transfer(g_bot,TOP_W,320,RFMT_RGBA8,g_disp_bot,TOP_W,320,RFMT_RGBA8,0,0);
     uint32_t *cmd=(uint32_t *)(void *)(g_low+0x900);
     ROp call={0};call.type=ROP_CALL;call.u.call.addr=g_h3d_blob;call.u.call.size=64;
-    render_rec(cmd,&call);
+    float tx=tick==1?-.1f:.1f;
+    DvrTemporalTag tag={.owner=123,.mesh=456,.material=789,.kind=1,.frame=tick,
+        .xyz={tx,0,.25f},.lifetime=1,.proof=7};
+    interp_temporal_record_begin(&tag);render_rec(cmd,&call);interp_temporal_record_end();
     for(unsigned eye=0;eye<2;eye++){
         float vs[RENDER_VS_FLOATS*4]={0};
         vs[7*4]=1.f;vs[7*4+3]=1.f;vs[20*4+3]=1.f;vs[21*4+3]=1.f;
-        vs[25*4]=vs[26*4+1]=vs[27*4+2]=1.f;vs[27*4+3]=.25f;
+        vs[25*4]=vs[26*4+1]=vs[27*4+2]=1.f;vs[25*4+3]=tx;vs[27*4+3]=.25f;
         vs[86*4]=vs[87*4+1]=vs[89*4+3]=1.f;vs[88*4+2]=-1.f;
         vs[90*4]=vs[91*4+1]=vs[92*4+2]=1.f;
         memcpy(c->authored_view[eye],vs+90*4,12*sizeof(float));memcpy(c->authored_projection[eye],vs+86*4,16*sizeof(float));
-        render_fill(g_main,sizeof g_main,0x101020FFu,32);
-        render_set_target((uintptr_t)g_main,RFMT_RGBA8,0,0,TOP_W,TOP_H);
+        render_fill(world_color,sizeof g_main,0x101020FFu,32);
+        render_set_target((uintptr_t)world_color,RFMT_RGBA8,0,0,TOP_W,TOP_H);
         render_set_viewport(0,0,TOP_W,TOP_H);
         RFragState *f=render_frag_state();f->depth_test=f->depth_write=f->stencil_test=f->blend_enable=0;render_frag_dirty();
         render_set_program_variant(RPROG_H3D_DEFAULT,0);render_set_texconfig(0,0);
@@ -85,7 +89,7 @@ static void capture_native(unsigned tick){
         render_exec_op(&fog);
         render_set_vs_float(0,vs,RENDER_VS_FLOATS);render_set_vs_bool(0);
         REQUIRE(render_exec_cmds(cmd,8)==1);
-        render_transfer(g_main,TOP_W,TOP_H,RFMT_RGBA8,eye?right_display:g_disp_top,TOP_W,TOP_H,RFMT_RGBA8,0,0);
+        render_transfer(world_color,TOP_W,TOP_H,RFMT_RGBA8,eye?right_display:g_disp_top,TOP_W,TOP_H,RFMT_RGBA8,0,0);
     }
     ROp fog_off={0};fog_off.type=ROP_FOG;render_exec_op(&fog_off);
     REQUIRE(dvr_scene_capture_seal((uintptr_t)g_disp_top,(uintptr_t)right_display,(uintptr_t)g_disp_bot,&info));
@@ -98,7 +102,19 @@ static void capture_native(unsigned tick){
         if(dr.flags&DVR_SCENE_DRAW_FOG)fog_eyes|=dr.optical_eye;
         if(dr.texture[0]<pv.resource_count&&pv.resources[dr.texture[0]].type==DVR_SCENE_RESOURCE_TEXTURE)texture_draws++;
     }
-    REQUIRE(fog_eyes==3&&texture_draws>0);dvr_scene_release(&l);
+    REQUIRE(fog_eyes==3&&texture_draws>0);
+    if(tick==2){
+        DvrSceneSample sample={0};REQUIRE(dvr_scene_sample(&l,150,&sample));
+        REQUIRE(sample.mode==DVR_SCENE_INTERPOLATED&&sample.previous_tick==1&&sample.current_tick==2&&sample.alpha==.5f);
+        unsigned affines=0;
+        for(uint32_t i=0;i<pv.node_count;i++){
+            DvrSceneDrawResources dr={0};if(!pv.nodes[i].keep||!dvr_scene_draw_resources(l.current,i,&dr)||!dr.optical_eye)continue;
+            float affine[12];uint32_t flags=0;REQUIRE(dvr_scene_sample_draw(&sample,i,affine,&flags));
+            REQUIRE(flags==DVR_SCENE_DRAW_AFFINE&&fabsf(affine[3])<1e-6f&&fabsf(affine[11]-.25f)<1e-6f);affines|=dr.optical_eye;
+        }
+        REQUIRE(affines==3);
+    }
+    dvr_scene_release(&l);
 }
 enum { OW=128,OH=96 };
 static unsigned pixel_reads;
@@ -126,14 +142,16 @@ static void *consume_scene(void *opaque){
     }
     GLuint fbo=0;glGenFramebuffers(1,&fbo);double first[2][2];uint8_t panel[OW*OH*4];
     for(unsigned i=0;i<4;i++){
+        q.target_world_qpc=150+50*i;
         q.view[0][12]=-.1f+.1f*i;q.view[1][12]=.1f+.1f*i;
         DvrSceneRenderResult r={0};REQUIRE(dvr_scene_executor_render(e,&q,&r));
-        REQUIRE(r.optical_draws==2&&r.current_tick==2&&r.sample_qpc==200&&r.mode==(i?DVR_SCENE_HELD_WORLD:DVR_SCENE_ENDPOINT));
+        REQUIRE(r.optical_draws==2&&r.current_tick==2&&r.sample_qpc==(i?200:150)&&
+            r.mode==(!i?DVR_SCENE_INTERPOLATED:i==1?DVR_SCENE_ENDPOINT:DVR_SCENE_HELD_WORLD));
         REQUIRE((r.flags&(DVR_SCENE_RENDER_PANEL|DVR_SCENE_RENDER_BOTTOM))==(DVR_SCENE_RENDER_PANEL|DVR_SCENE_RENDER_BOTTOM));
         finish_gl();REQUIRE(dvr_scene_executor_pending_admissible(e));dvr_scene_executor_retire(e,1);
         for(unsigned eye=0;eye<2;eye++){
             double xy[2];red_centroid(fbo,q.texture[eye],xy);
-            if(!i)memcpy(first[eye],xy,sizeof xy);else REQUIRE(fabs(xy[0]-first[eye][0]-.1*i*OW/2)<2.0);
+            if(!i)memcpy(first[eye],xy,sizeof xy);else REQUIRE(fabs(xy[0]-first[eye][0]-.1*(i+1)*OW/2)<2.0);
         }
         glBindFramebuffer(GL_FRAMEBUFFER,fbo);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,q.texture[2],0);
         uint8_t pixels[OW*OH*4];((void(*)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*))real_proc("glReadPixels"))(0,0,OW,OH,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
@@ -155,6 +173,8 @@ int main(void){
     REQUIRE(a!=EGL_NO_SURFACE&&b!=EGL_NO_SURFACE&&x!=EGL_NO_CONTEXT&&y!=EGL_NO_CONTEXT&&eglMakeCurrent(d,a,a,x));
     init_real_gl();const char *renderer=(const char *)glGetString(GL_RENDERER);REQUIRE(renderer&&(strstr(renderer,"llvmpipe")||strstr(renderer,"softpipe")));
     REQUIRE(render_ready());h3d_fixture_init();REQUIRE(g_h3d_on);
+    world_color=mmap((void *)0x42000000u,sizeof g_main,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    REQUIRE(world_color!=MAP_FAILED&&(uintptr_t)world_color+sizeof g_main<=UINT32_MAX);
     static const float red[4][7]={{-.2f,-.2f,0,1,0,0,1},{.2f,-.2f,0,1,0,0,1},{-.2f,.2f,0,1,0,0,1},{.2f,.2f,0,1,0,0,1}};
     memcpy(g_h3d_pos,red,sizeof red);
     render_display_register(g_disp_top,sizeof g_disp_top,TOP_W,TOP_H,RFMT_RGBA8);
