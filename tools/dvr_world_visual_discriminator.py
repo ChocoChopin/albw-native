@@ -88,15 +88,79 @@ def queue_summary(row):
                 saturated=after == cap)
 
 
+def eye_light_summary(row):
+    f, set_id, valid, bank, eye, size, requested, override = [integer(row, k) for k in
+        ('f', 'set', 'valid', 'bank', 'eye', 'bytes', 'exact_requested', 'native_override')]
+    table, block, digest = [integer(row, k, 16) for k in ('table', 'block', 'hash')]
+    lights, known, match0, match1, diff = [integer(row, k, 16) for k in
+        ('lights', 'raw_known', 'raw_match0', 'raw_match1', 'raw_pair_diff')]
+    if not (f >= 0 and 0 <= set_id <= 65535 and valid in (-1, 0, 1) and
+            bank in (0, 1) and eye in (0, 1) and requested in (0, 1) and override in (0, 1) and
+            all(0 <= v <= 0xffffffff for v in (table, block, digest)) and
+            all(0 <= v <= 0xff for v in (lights, known, match0, match1, diff)) and
+            not (known & ~lights or (match0 | match1 | diff) & ~known) and
+            not ((match0 ^ match1) & ~diff or match0 & match1 & diff)):
+        raise ValueError('inconsistent eye light receipt')
+    if valid == 1:
+        if not (table and block and lights and set_id < 51 and 32 <= size <= 208 and size % 16 == 0):
+            raise ValueError('invalid nonempty eye light block')
+        n = lights.bit_count()
+        sizes = {((n * 16 + spots * 8 + 8 + 15) // 16) * 16 for spots in range(n + 1)}
+        if size not in sizes:
+            raise ValueError('eye light block size inconsistent with unique records')
+    elif block or size or lights or known or match0 or match1 or diff:
+        raise ValueError('invalid empty or rejected eye light receipt')
+    if override and (not requested or valid != 1):
+        raise ValueError('override without selected nonempty block and opt-in')
+    selected, other = (match0, match1) if eye == 0 else (match1, match0)
+    return dict(frame=f, table=table, set=set_id, valid=valid, bank=bank, eye=eye,
+                block=block, bytes=size, hash=digest, lights=lights, raw_mapped=known,
+                selected_only=selected & ~other, other_only=other & ~selected,
+                both_match=selected & other, mapped_neither=known & ~(selected | other),
+                unmapped=lights & ~known, scratch_eye_difference=diff,
+                exact_requested=requested, override_recorded=override)
+
+
+def eye_light_pairs(rows):
+    # Join only within a run, a frame, the same directory, set and bank.
+    # Multiple observations can reflect different calls/material state.
+    pairs = defaultdict(lambda: [[], []])
+    for r in rows:
+        if r['valid'] == 1:
+            pairs[r['frame'], r['table'], r['set'], r['bank']][r['eye']].append(r)
+    return [dict(frame=k[0], table=k[1], set=k[2], bank=k[3],
+                 observations=[len(v[0]), len(v[1])],
+                 hashes=[sorted({r['hash'] for r in a}) for a in v],
+                 recorded_overrides=[sum(r['override_recorded'] for r in a) for a in v])
+            for k, v in sorted(pairs.items()) if all(v)]
+
+
+def require_eye_light(report, requested, frames=None):
+    rows = report['eye_light_selections']
+    pairs = report['eye_light_pairs']
+    expected_frames = set(frames) if frames else {r['frame'] for r in rows}
+    if not rows:
+        report['errors'].append('missing eye light selection receipts')
+    if any(r['exact_requested'] != requested for r in rows):
+        report['errors'].append('unexpected eye light opt-in mode')
+    if any(r['valid'] == -1 for r in rows):
+        report['errors'].append('rejected or unreadable eye light blocks')
+    if requested and any(r['valid'] == 1 and not r['override_recorded'] for r in rows):
+        report['errors'].append('nonempty eye light block without recorded override')
+    for f in sorted(expected_frames - {p['frame'] for p in pairs}):
+        report['errors'].append(f'{f}: missing matched directory/set/bank eye light pair')
+
+
 def analyze(log, selected=None):
     models, sources, producers = defaultdict(list), defaultdict(list), defaultdict(set)
     queues, player_frames, slots, player_draws = {}, {}, defaultdict(list), defaultdict(list)
-    regions, invalid, overflow, errors = [], [], [], []
+    regions, invalid, overflow, errors, lights = [], [], [], [], []
     count = defaultdict(int)
     for line in log.splitlines():
         tag, _, _ = line.partition(':')
         if not tag.startswith(('DVR_WORLD_VISUAL_', 'DVR_WORLD_LIGHT_SOURCE',
-                               'DVR_SWEEP_DRAW', 'DVR_VISUAL_REGION', 'DVR_VISUAL_OVERLAY_OVERFLOW')):
+                               'DVR_SWEEP_DRAW', 'DVR_VISUAL_REGION', 'DVR_VISUAL_OVERLAY_OVERFLOW',
+                               'DVR_VISUAL_LIGHT_')):
             continue
         row = fields(line)
         try:
@@ -149,6 +213,8 @@ def analyze(log, selected=None):
                 clip = region_clip(row)
                 if clip is not None:
                     regions.append(clip)
+            elif tag == 'DVR_VISUAL_LIGHT_SELECT':
+                lights.append(eye_light_summary(row))
             elif tag.endswith('_OVERFLOW'):
                 overflow.append(dict(tag=tag, frame=f))
         except (KeyError, ValueError) as exc:
@@ -225,6 +291,8 @@ def analyze(log, selected=None):
         player_frame_receipts=sorted(player_frames),
         clipped_regions=[r for r in regions if any(r['excluded_gl']) or r['depth_extent_mismatch']],
         player_slots=players,
+        eye_light_selections=lights, eye_light_pairs=eye_light_pairs(lights),
+        eye_light_cause='not established; scratch may be newer than selected bank; recorded override is not raster execution',
         visual_cause='not established; match actual primitive/raster evidence and headset framing')
 
 
@@ -233,6 +301,8 @@ def main():
     p.add_argument('log', type=Path)
     p.add_argument('--frame', type=int, action='append')
     p.add_argument('--require-new', action='store_true', help='require new queue, region and player frame markers')
+    p.add_argument('--require-eye-light', type=int, choices=(0, 1),
+                   help='require complete matched eye-light selection pairs and this opt-in mode (receipt gate, not raster acceptance)')
     a = p.parse_args()
     report = analyze(a.log.read_text(encoding='utf-8', errors='replace'), set(a.frame) if a.frame else None)
     if a.require_new:
@@ -246,6 +316,8 @@ def main():
                 report['errors'].append(f'{f}: missing player frame receipt')
             if not all((f, e) in report['region_eye_pairs'] for e in (0, 1)):
                 report['errors'].append(f'{f}: missing applied region receipt for both eyes')
+    if a.require_eye_light is not None:
+        require_eye_light(report, a.require_eye_light, a.frame)
     print(json.dumps(report, indent=2))
     return 1 if report['errors'] or report['invalid_queue_receipts'] or report['overflow'] else 0
 
