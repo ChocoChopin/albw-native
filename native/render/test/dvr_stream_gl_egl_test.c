@@ -1,0 +1,227 @@
+/* Retained native command journal -> independent actual GL -> LCD compositor.
+ * Software EGL only; no game, headset, native window or native GL context. */
+#include "../dvr_stream_gl.h"
+#include "../dvr_command_payloads.h"
+#include "../../platform/dvr_desktop_composite.h"
+#include "../../platform/gl.h"
+#include <EGL/egl.h>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void *proc(const char *n){return (void*)eglGetProcAddress(n);}
+static void (*finish)(void);
+static void (*genfbo)(GLsizei,GLuint*);
+static void (*bindfbo)(GLenum,GLuint);
+static void (*attach)(GLenum,GLenum,GLenum,GLuint,GLint);
+static GLenum (*status)(GLenum);
+static void (*readpixel)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*);
+static void (*gen)(GLsizei,GLuint*);
+static void (*bind)(GLenum,GLuint);
+static void (*image)(GLenum,GLint,GLint,GLsizei,GLsizei,GLint,GLenum,GLenum,const void*);
+static void (*deltex)(GLsizei,const GLuint*);
+static void (*delfbo)(GLsizei,const GLuint*);
+static GLuint fbo;
+
+static void check(GLuint tex,int x,int y,unsigned r,unsigned g,unsigned b){
+    unsigned char p[4]={0};bindfbo(GL_FRAMEBUFFER,fbo);
+    attach(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex,0);
+    assert(status(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE);
+    readpixel(x,y,1,1,GL_RGBA,GL_UNSIGNED_BYTE,p);
+    if(p[0]!=r||p[1]!=g||p[2]!=b||p[3]!=255){
+        fprintf(stderr,"pixel (%d,%d) got %u %u %u %u expected %u %u %u 255\n",x,y,p[0],p[1],p[2],p[3],r,g,b);
+        assert(0);
+    }
+}
+static void event(DvrCmdJournal *j,unsigned kind,unsigned occ,const void *data,size_t n){
+    assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=kind,.occurrence=occ},data,n,DVR_CMD_NO_REF));
+}
+static void resource(DvrCmdJournal *j,unsigned occ,unsigned offset,DvrCmdResourceBinding b,const void *data,size_t n){
+    b.bytes=n;DvrCmdRef ref=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,b.source,data,n);assert(ref.generation);
+    assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=DVR_CMD_RESOURCE,.occurrence=occ,.source=b.source,.at={DVR_CMD_CURSOR_RAW,0,offset}},&b,sizeof b,ref));
+    assert(dvr_cmd_version_release(j,ref));
+}
+static void rows(ROp *o,unsigned start,unsigned count,const float *v){
+    *o=(ROp){.type=ROP_VS_FLOAT,.unit=count,.u.vsf.reg=start};memcpy(o->u.vsf.v,v,count*4*sizeof(float));
+}
+static void h3d_regs(float vs[96*4],float tx,int mode){
+    memset(vs,0,96*4*sizeof(float));vs[7*4]=1;vs[21*4+1]=vs[21*4+3]=1;
+    vs[25*4]=vs[26*4+1]=vs[27*4+2]=1;vs[25*4+3]=tx;
+    vs[90*4]=vs[91*4+1]=vs[92*4+2]=1;
+    vs[86*4]=vs[87*4+1]=vs[88*4+2]=vs[89*4+3]=1;
+    if(mode==2){
+        vs[25*4+3]=tx*.5f;
+        vs[28*4]=vs[29*4+1]=vs[30*4+2]=1;vs[28*4+3]=tx*1.5f;
+        vs[8*4]=vs[8*4+3]=1;
+        vs[11*4+3]=tx<0?.125f:.625f;vs[12*4+3]=.5f;
+    }
+}
+static void frame(DvrCmdJournal *j,unsigned tick,int h3d,int independent,float tx,int missing){
+    assert(dvr_cmd_begin(j,(DvrCmdTick){.tick=tick,.base_tick=independent?0:tick-1,.scene=1,.cut=1,.time_ns=tick*100}));
+    if(independent){
+        DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_DISPLAY_REGISTER,.u.display={.addr=0x300000,.bytes=240*400*4,.w=240,.h=400,.fmt=RFMT_RGBA8}};
+        event(j,DVR_CMD_REQUEST,1,&q,sizeof q);
+    }
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_FILL,.u.fill={.start={0x100000,0x200000},.size={240*400*4,240*400*4},.value={0x000000ff,0x00ffffff},.bits={32,32}}};
+    event(j,DVR_CMD_REQUEST,2,&q,sizeof q);
+    ROp ops[16];unsigned n=0;
+    ops[n++]=(ROp){.type=ROP_TARGET,.u.target={.color=0x100000,.depth=0x200000,.w=240,.h=400,.cfmt=RFMT_RGBA8,.dfmt=RDEPTH_D24S8,.has_color=1,.has_depth=1}};
+    ops[n++]=(ROp){.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}};
+    ops[n++]=(ROp){.type=ROP_FRAG,.u.frag={.depth_test=1,.depth_write=1,.depth_func=4,.color_mask=15,.depth_far=1}};
+    static const float xyz[]={-.5f,-.5f,-.5f, .5f,-.5f,-.5f, 0,.5f,-.5f};
+    if(h3d){
+        unsigned variant=h3d==2?H3D_VARIANT(H3D_SKIN_S2,H3D_LIGHT_NL,2):H3D_VARIANT(H3D_SKIN_RS,H3D_LIGHT_NL,3);
+        ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_PROGRAM,.a=variant}};
+        float vs[96*4];h3d_regs(vs,tx,h3d);
+        rows(&ops[n++],6,3,vs+6*4);rows(&ops[n++],21,1,vs+21*4);
+        rows(&ops[n++],25,h3d==2?6:3,vs+25*4);rows(&ops[n++],86,7,vs+86*4);
+        if(h3d==2){
+            rows(&ops[n++],10,3,vs+10*4);
+            ops[n++]=(ROp){.type=ROP_VS_BOOL,.u.vsb.mask=1u<<9};
+            ops[n++]=(ROp){.type=ROP_TEXUNIT,.u.tex={.addr=0x800000,.w=4,.h=1,.fmt=TEXFMT_RGBA8}};
+            ops[n++]=(ROp){.type=ROP_TEXCONFIG,.u.texcfg.enable_mask=1};
+            ROp tev={.type=ROP_TEV};for(unsigned k=0;k<6;k++)tev.u.tev.stage[k].src_rgb[0]=tev.u.tev.stage[k].src_a[0]=k?15:3;
+            ops[n++]=tev;
+        }
+        ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_VTX,.ptr=0x600000}};
+        ops[n++]=(ROp){.type=ROP_EXT,.flags=1,.u.ext={.kind=H3D_DRAW,.a=0x700000,.b=3,.c=RPRIM_TRIANGLES}};
+    }else{
+        ops[n++]=(ROp){.type=ROP_PROGRAM,.u.program.id=RPROG_CLIP};
+        ops[n++]=(ROp){.type=ROP_ATTRIB,.unit=0,.u.attrib={.ptr=0x500000,.stride=12,.type=RATTR_FLOAT,.count=3}};
+        ops[n++]=(ROp){.type=ROP_ATTRIB,.unit=1,.u.attrib.konst={1,0,0,1}};
+        ops[n++]=(ROp){.type=ROP_DRAW,.u.draw={.count=3,.prim=RPRIM_TRIANGLES}};
+    }
+    uint32_t raw[32];for(unsigned i=0;i<n;i++){raw[2*i]=tick*32+i+1;raw[2*i+1]=RENDER_MARK;}
+    assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=DVR_CMD_RANGE,.source=0x400000,.occurrence=3,.at={DVR_CMD_CURSOR_RAW,0,0}},raw,n*8,DVR_CMD_NO_REF));
+    for(unsigned i=0;i<n;i++){
+        DvrCmdRef ref=dvr_cmd_version_copy(j,DVR_CMD_V_TOKEN,raw[i*2],&ops[i],dvr_cmd_token_size(&ops[i]));assert(ref.generation);
+        assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=DVR_CMD_TOKEN,.source=raw[i*2],.occurrence=3,.at={DVR_CMD_CURSOR_RAW,0,i*8}},NULL,0,ref));
+        assert(dvr_cmd_version_release(j,ref));
+        if(h3d&&ops[i].type==ROP_EXT&&ops[i].u.ext.kind==H3D_VTX){
+            DvrCmdH3dLayout layout={.addr=0x500000,.stride=12,.nattr=1,.nbuffers=1,.attr={{.reg=0,.type=RATTR_FLOAT,.comps=3}}};
+            if(h3d==2){
+                layout.nattr=4;
+                layout.attr[1]=(H3dAttr){.reg=4,.fixed=1,.comps=2};
+                layout.attr[2]=(H3dAttr){.reg=7,.fixed=1,.comps=2,.value={0,1,0,0}};
+                layout.attr[3]=(H3dAttr){.reg=8,.fixed=1,.comps=2,.value={.5f,.5f,0,0}};
+            }
+            resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_H3D_LAYOUT,.source=0x600000},&layout,sizeof layout);
+        }
+        if(i==n-1&&!missing){
+            if(h3d){
+                static const unsigned char ix[]={0,1,2};
+                resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_VERTEX,.source=0x500000,.u.buffer={.layout=0x600000,.element_count=3,.stride=12}},xyz,sizeof xyz);
+                resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_INDEX,.source=0x700000,.u.buffer={.layout=0x600000,.element_count=3,.stride=1}},ix,sizeof ix);
+                if(h3d==2){
+                    const unsigned char rgba[]={255,0,0,255,0,255,0,255,0,0,255,255,255,255,0,255};
+                    resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_TEXTURE_LEVEL,.source=0x800000,
+                        .u.texture={.base=0x800000,.w=4,.h=1,.level_w=4,.level_h=1,.fmt=TEXFMT_RGBA8,.levels=1,.encoding=DVR_CMD_TEX_RGBA8}},rgba,sizeof rgba);
+                }
+            }else resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_STREAM,.source=0x500000},xyz,sizeof xyz);
+        }
+        if(i==n-1&&missing&&h3d){
+            DvrCmdResourceBinding b={.kind=DVR_CMD_RES_INDEX,.source=0x700000,.bytes=3,.u.buffer={.layout=0x600000,.element_count=3,.stride=1}};
+            assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=DVR_CMD_UNBIND,.occurrence=3,.source=b.source,.at={DVR_CMD_CURSOR_RAW,0,i*8}},&b,sizeof b,DVR_CMD_NO_REF));
+        }
+    }
+    q=(DvrCmdGraphicsRequest){.kind=DVR_CMD_REQ_TRANSFER,.u.transfer={.src=0x100000,.dst=0x300000,.sw=240,.sh=400,.dw=240,.dh=400,.sfmt=RFMT_RGBA8,.dfmt=RFMT_RGBA8}};
+    event(j,DVR_CMD_REQUEST,4,&q,sizeof q);
+    DvrCmdPresent p={.display={0x300000,0},.valid_mask=1,.clear={{0,0,0,1},{0,0,1,1}}};
+    event(j,DVR_CMD_PRESENT,5,&p,sizeof p);assert(dvr_cmd_commit(j,tick*100+1));
+}
+static DvrStreamGlOutput output(DvrStreamGl *c,DvrCmdJournal *j){
+    DvrCmdLease lease=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&lease));
+    DvrStreamGlOutput o={0};DvrStreamWalkStats st={0};
+    DvrStreamFrameResult r=dvr_stream_gl_endpoint(c,j,lease.current,&o,100,&st);
+    if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"stream result=%d: %s ops=%zu\n",r,dvr_stream_gl_error(c),st.ops);
+    assert(r==DVR_STREAM_FRAME_OK);dvr_cmd_release(j,&lease);
+    finish(); /* fixture readback only; production readiness is nonblocking */
+    assert(dvr_stream_gl_output_ready(c,&o)==1&&o.alpha==1.f);
+    assert(o.width[0]==400&&o.height[0]==240&&o.width[1]==320&&o.height[1]==240);
+    return o;
+}
+int main(void){
+    EGLDisplay d=eglGetDisplay(EGL_DEFAULT_DISPLAY);assert(d!=EGL_NO_DISPLAY&&eglInitialize(d,NULL,NULL)&&eglBindAPI(EGL_OPENGL_API));
+    EGLint ca[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_BIT,EGL_NONE};EGLConfig cfg;EGLint n;
+    assert(eglChooseConfig(d,ca,&cfg,1,&n)&&n==1);
+    EGLint pa[]={EGL_WIDTH,8,EGL_HEIGHT,8,EGL_NONE},ctxa[]={EGL_CONTEXT_MAJOR_VERSION,3,EGL_CONTEXT_MINOR_VERSION,3,EGL_CONTEXT_OPENGL_PROFILE_MASK,EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,EGL_NONE};
+    EGLSurface s=eglCreatePbufferSurface(d,cfg,pa);EGLContext ctx=eglCreateContext(d,cfg,EGL_NO_CONTEXT,ctxa);
+    assert(s!=EGL_NO_SURFACE&&ctx!=EGL_NO_CONTEXT&&eglMakeCurrent(d,s,s,ctx));
+#define LOAD(v,name) v=(__typeof__(v))proc("gl" #name);assert(v)
+    LOAD(finish,Finish);LOAD(genfbo,GenFramebuffers);LOAD(bindfbo,BindFramebuffer);LOAD(attach,FramebufferTexture2D);
+    LOAD(status,CheckFramebufferStatus);LOAD(readpixel,ReadPixels);LOAD(gen,GenTextures);LOAD(bind,BindTexture);LOAD(image,TexImage2D);LOAD(deltex,DeleteTextures);LOAD(delfbo,DeleteFramebuffers);
+#undef LOAD
+    genfbo(1,&fbo);
+    DvrCmdJournal *j=dvr_cmd_create((DvrCmdLimits){128,65536,256,1<<20});assert(j);
+    DvrStreamGl *c=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=128,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);
+    frame(j,1,0,1,0,0);DvrStreamGlOutput first=output(c,j);
+    check(first.texture[0],200,120,255,0,0);check(first.texture[0],10,10,0,0,0);check(first.texture[1],160,120,0,0,255);
+    frame(j,2,1,0,0,0);DvrStreamGlOutput second=output(c,j);
+    check(second.texture[0],200,120,0,255,0);check(second.texture[0],10,10,0,0,0);check(first.texture[0],200,120,255,0,0);
+    assert(second.tick==2&&first.tick==1&&second.generation>first.generation);
+    DvrDesktopComposite *comp=dvr_desktop_composite_create(proc);assert(comp);
+    GLuint target;gen(1,&target);bind(GL_TEXTURE_2D,target);image(GL_TEXTURE_2D,0,GL_RGBA8,800,480,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+    GLuint cfbo;genfbo(1,&cfbo);bindfbo(GL_FRAMEBUFFER,cfbo);attach(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,target,0);
+    LayoutConfig lc;layout_defaults(&lc);lc.linear_filter=0;lc.brightness=100;lc.contrast=100;lc.cvd=0;
+    Layout l={.ww=800,.wh=480,.r={{0,0,400,240},{0,240,320,240}},.visible={1,1},.order={0,1}};
+    assert(dvr_desktop_composite_draw(comp,cfbo,&l,&lc,second.texture));
+    check(target,200,360,0,255,0);check(target,160,120,0,0,255);check(target,799,479,0,0,0);
+    /* The fixture owns exact semantic object identity and identical layout,
+     * index and vertex bytes. Two independent endpoint recordings make this
+     * fractional draw repeatable without applying a delta twice. */
+    frame(j,3,1,1,-.6f,0);DvrStreamGlOutput left=output(c,j);
+    frame(j,4,1,1,.6f,0);DvrStreamGlOutput right=output(c,j);
+    check(left.texture[0],200,120,0,0,0);check(right.texture[0],200,120,0,0,0);
+    check(left.texture[0],200,48,0,255,0);check(right.texture[0],200,192,0,255,0);
+    float pv[96*4],cv[96*4];h3d_regs(pv,-.6f,1);h3d_regs(cv,.6f,1);
+    DvrStreamTransformEndpoint pe={.id={.lifetime=1,.pass=1,.submesh=1,.owner=1,.mesh=1,.kind=1},
+        .geometry=1,.program=RPROG_H3D_DEFAULT,.variant=H3D_VARIANT(H3D_SKIN_RS,H3D_LIGHT_NL,3),
+        .eligible=1,.known_rows={(7u<<6)|(1u<<21)|(7u<<25),0,127u<<22},.vsf=pv};
+    DvrStreamTransformEndpoint ce=pe;ce.vsf=cv;
+    DvrCmdLocation where={.source=0x400000,.occurrence=3,.kind=DVR_CMD_RANGE,.at={DVR_CMD_CURSOR_RAW,0,72}};
+    DvrStreamGlMatches matches={.previous=&pe,.current=&ce,.current_locations=&where,.np=1,.nc=1,.max_turn_rad=1,.max_translation=2};
+    DvrStreamGl *scratch=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=128,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(scratch);
+    DvrCmdLease lease=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&lease)&&lease.previous&&lease.current);
+    DvrStreamGlOutput middle={0};DvrStreamWalkStats st={0};
+    DvrStreamFrameResult sr=dvr_stream_gl_sample(scratch,j,&lease,&matches,.5f,&middle,100,&st);
+    if(sr!=DVR_STREAM_FRAME_OK)fprintf(stderr,"sample result=%d: %s\n",sr,dvr_stream_gl_error(scratch));
+    assert(sr==DVR_STREAM_FRAME_OK&&middle.previous_tick==3&&middle.tick==4&&middle.alpha==.5f);
+    dvr_cmd_release(j,&lease);finish();assert(dvr_stream_gl_output_ready(scratch,&middle)==1);
+    check(middle.texture[0],200,120,0,255,0);check(middle.texture[0],200,48,0,0,0);check(middle.texture[0],200,192,0,0,0);
+    check(left.texture[0],200,48,0,255,0);check(right.texture[0],200,192,0,255,0);
+    dvr_stream_gl_output_release(scratch,&middle);
+    /* Two actual weighted bone slots plus direct texture-coordinate
+     * translation. Neither endpoint covers the midpoint pixel, and the
+     * midpoint texture color is a different texel from both endpoints. */
+    frame(j,5,2,1,-.6f,0);DvrStreamGlOutput skin_a=output(c,j);
+    frame(j,6,2,1,.6f,0);DvrStreamGlOutput skin_b=output(c,j);
+    check(skin_a.texture[0],200,48,255,0,0);check(skin_b.texture[0],200,192,0,0,255);
+    check(skin_a.texture[0],200,120,0,0,0);check(skin_b.texture[0],200,120,0,0,0);
+    h3d_regs(pv,-.6f,2);h3d_regs(cv,.6f,2);
+    pe.variant=H3D_VARIANT(H3D_SKIN_S2,H3D_LIGHT_NL,2);pe.bools=1u<<9;
+    pe.palette_mask=3;pe.palette_layout=1;pe.uv_binding[0]=1;
+    pe.known_rows[0]|=(7u<<10)|(7u<<28);
+    ce=pe;ce.vsf=cv;where.at.offset=112;
+    assert(dvr_cmd_acquire(j,&lease)&&lease.previous&&lease.current);
+    sr=dvr_stream_gl_sample(scratch,j,&lease,&matches,.5f,&middle,100,&st);
+    if(sr!=DVR_STREAM_FRAME_OK)fprintf(stderr,"skinned sample result=%d: %s\n",sr,dvr_stream_gl_error(scratch));
+    assert(sr==DVR_STREAM_FRAME_OK&&middle.previous_tick==5&&middle.tick==6&&middle.alpha==.5f);
+    dvr_cmd_release(j,&lease);finish();assert(dvr_stream_gl_output_ready(scratch,&middle)==1);
+    check(middle.texture[0],200,120,0,255,0);check(middle.texture[0],200,48,0,0,0);check(middle.texture[0],200,192,0,0,0);
+    dvr_stream_gl_output_release(scratch,&middle);dvr_stream_gl_destroy(scratch);
+    /* Ordered exact retirement prevents the old index buffer from becoming
+     * an accidental substitute for a missing current upload. */
+    frame(j,7,2,0,.6f,1);assert(dvr_cmd_acquire(j,&lease));
+    DvrStreamGlOutput rejected={0};
+    assert(dvr_stream_gl_endpoint(c,j,lease.current,&rejected,100,&st)!=DVR_STREAM_FRAME_OK&&!rejected.fence&&!rejected.texture[0]);
+    dvr_cmd_release(j,&lease);
+    check(skin_b.texture[0],200,192,0,0,255);
+    dvr_stream_gl_output_release(c,&skin_a);dvr_stream_gl_output_release(c,&skin_b);
+    dvr_stream_gl_output_release(c,&left);dvr_stream_gl_output_release(c,&right);
+    dvr_desktop_composite_destroy(comp);delfbo(1,&cfbo);deltex(1,&target);
+    dvr_stream_gl_output_release(c,&second);dvr_stream_gl_output_release(c,&first);
+    dvr_stream_gl_destroy(c);assert(dvr_cmd_destroy(j));delfbo(1,&fbo);
+    eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);eglDestroyContext(d,ctx);eglDestroySurface(d,s);eglTerminate(d);
+    puts("native journal -> private GL clip/H3D indexed geometry -> immutable LCD/composed desktop -> explicit rigid and weighted bone/UV fractional geometry; exact unbind rejection PASS");
+    return 0;
+}

@@ -859,6 +859,31 @@ static char *fs_source(bool fl, const char *spec) {
     return s;
 }
 
+/* Consumer-only source recipe. Reuse the actual authored GLSL, not the
+ * native Program (uniforms and binding shadows are mutable even within a
+ * GL share group). All configuration is explicit and no canonical cache,
+ * state, lock, GL operation or environment lookup is touched here. */
+int render_stream_shader_sources(int program, const char *h3d_body,
+        const char *h3d_defines, int debug_mode, char **vertex, char **fragment) {
+    if (!vertex || !fragment || vertex == fragment) return 0;
+    *vertex = *fragment = NULL;
+    if (program < 0 || program >= RPROG_COUNT) return 0;
+    int fl = program == RPROG_H3D_DEFAULT;
+    if (fl && (!h3d_body || !h3d_defines)) return 0;
+    const char *vs = fl ? h3d_body : VS_SRC[program];
+    if (!vs) return 0;
+    size_t vn = strlen(vs) + (fl ? strlen(h3d_defines) + 32 : 1);
+    size_t fn = strlen(FS_HEAD) + strlen(FS_TEV) + (fl ? strlen(RENDER_FS_FRAGLIGHT) : 0) + 64;
+    char *v = malloc(vn), *f = malloc(fn);
+    if (!v || !f) { free(v); free(f); return 0; }
+    if (fl) snprintf(v,vn,"#version 330 core\n%s\n%s",h3d_defines,vs);
+    else memcpy(v,vs,vn);
+    snprintf(f,fn,"#version 330 core\n#define FL %d\n#define DBGOUT %d\n%s%s%s",fl,debug_mode,
+        FS_HEAD,fl ? RENDER_FS_FRAGLIGHT : "",FS_TEV);
+    *vertex = v; *fragment = f;
+    return 1;
+}
+
 #define FL_LUT_UNIT 4   /* texture unit of the fragment-lighting LUT texture */
 #define FOG_LUT_UNIT 6  /* texture unit of the fog LUT (128 x 1 RG32F) */
 

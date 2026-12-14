@@ -1,0 +1,740 @@
+#include "dvr_stream_gl.h"
+#include "dvr_stream_state.h"
+#include "dvr_stream_shader.h"
+#include "dvr_command_payloads.h"
+#include "../platform/gl.h"
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Desktop core GL dispatch, private to the consumer context. */
+#define EXTRA(X) \
+ X(void,glBlitFramebuffer,(GLint,GLint,GLint,GLint,GLint,GLint,GLint,GLint,GLbitfield,GLenum)) \
+ X(void,glColorMask,(GLboolean,GLboolean,GLboolean,GLboolean)) \
+ X(void,glStencilFunc,(GLenum,GLint,GLuint)) \
+ X(void,glStencilOp,(GLenum,GLenum,GLenum)) \
+ X(void,glStencilMask,(GLuint)) \
+ X(void,glBlendFuncSeparate,(GLenum,GLenum,GLenum,GLenum)) \
+ X(void,glBlendEquationSeparate,(GLenum,GLenum)) \
+ X(void,glBlendColor,(GLfloat,GLfloat,GLfloat,GLfloat)) \
+ X(void,glCullFace,(GLenum)) \
+ X(void,glFrontFace,(GLenum)) \
+ X(void,glPolygonOffset,(GLfloat,GLfloat)) \
+ X(void,glDepthRange,(double,double)) \
+ X(void,glLogicOp,(GLenum)) \
+ X(void,glClearBufferfv,(GLenum,GLint,const GLfloat *)) \
+ X(void,glClearBufferfi,(GLenum,GLint,GLfloat,GLint)) \
+ X(void,glUniform4iv,(GLint,GLsizei,const GLint *)) \
+ X(void,glUniform2i,(GLint,GLint,GLint)) \
+ X(void,glUniform4f,(GLint,GLfloat,GLfloat,GLfloat,GLfloat)) \
+ X(void,glVertexAttrib4f,(GLuint,GLfloat,GLfloat,GLfloat,GLfloat)) \
+ X(void,glDisableVertexAttribArray,(GLuint)) \
+ X(void,glDrawElementsInstanced,(GLenum,GLsizei,GLenum,const void *,GLsizei)) \
+ X(void,glDrawElementsBaseVertex,(GLenum,GLsizei,GLenum,const void *,GLint)) \
+ X(void,glVertexAttribDivisor,(GLuint,GLuint)) \
+ X(void,glDrawBuffers,(GLsizei,const GLenum *)) \
+ X(void,glReadBuffer,(GLenum)) \
+ X(void,glGenSamplers,(GLsizei,GLuint *)) \
+ X(void,glDeleteSamplers,(GLsizei,const GLuint *)) \
+ X(void,glBindSampler,(GLuint,GLuint)) \
+ X(void,glSamplerParameteri,(GLuint,GLenum,GLint)) \
+ X(void,glSamplerParameterf,(GLuint,GLenum,GLfloat)) \
+ X(void,glSamplerParameterfv,(GLuint,GLenum,const GLfloat *)) \
+ X(void,glDeleteVertexArrays,(GLsizei,const GLuint *)) \
+ X(void,glDeleteProgram,(GLuint)) \
+ X(void *,glFenceSync,(GLenum,GLbitfield)) \
+ X(GLenum,glClientWaitSync,(void *,GLbitfield,uint64_t)) \
+ X(void,glDeleteSync,(void *))
+typedef struct {
+#define DECL(r,n,a) r(GLPCS *p_##n)a;
+ GL_FUNCS(DECL)
+ EXTRA(DECL)
+#undef DECL
+} Dispatch;
+#define G(n) c->gl.p_gl##n
+#define READ_FBO 0x8CA8
+#define DRAW_FBO 0x8CA9
+#define COLOR 0x1800
+#define DEPTH_STENCIL 0x84F9
+#define STENCIL_TEST 0x0B90
+#define POLYGON_OFFSET_FILL 0x8037
+#define COLOR_LOGIC_OP 0x0BF2
+#define CUBE 0x8513
+#define RG32F 0x8230
+#define RG 0x8227
+
+typedef struct { uint64_t key,bytes; size_t gpu_bytes; unsigned w,h,ph,fmt,depth,display,valid; GLuint tex,fbo; } Target;
+typedef struct { uint64_t start,end; uint32_t value; unsigned bits; } PendingFill;
+typedef struct {
+    uint64_t generation,source,bytes;
+    size_t gpu_bytes;
+    unsigned flags,w,h,levels,encoding;
+} TextureLevel;
+typedef struct { GLuint tex; DvrCmdResourceBinding b; TextureLevel level[6][16]; unsigned levels[6]; } Texture;
+typedef struct {
+    DvrCmdResourceBinding b; uint64_t generation;
+    size_t bytes; GLuint buffer; void *cpu;
+    unsigned min_index,max_index;
+    uint64_t occurrence; DvrCmdCursor cursor;
+} Resource;
+typedef struct {
+    GLuint name; GLint regs,b,src,cmb,konst,buf,bufcol,alpha,texcfg,scale,ws,fog,fog_color;
+    GLint batch,receiver,offset,fl_cfg,fl_in,fl_scale,fl_amb,fl_light;
+} Program;
+typedef struct {
+    uint8_t diffuse[3],ambient[3],spec0[3],spec1[3],directional,two_sided,geo0,geo1;
+    float pos[3],spot[3],da_scale,da_bias;
+} Light;
+struct DvrStreamGl {
+    Dispatch gl; DvrStreamGlOptions opt; DvrStreamInterpreter *interpreter; DvrStreamState state;
+    Resource *res; unsigned nr; size_t resource_bytes;
+    Texture *textures; unsigned nt;
+    Target *targets; unsigned ns;
+    PendingFill pending[16]; unsigned np;
+    Program program[RPROG_COUNT][RENDER_PROG_VARIANTS];
+    FLEnv light_env; Light lights[8]; FLLutCfg light_in; uint32_t light_bound[24];
+    GLuint vao,combined,scan,scan_fbo,samplers[4],fog,light;
+    GLint scan_rot;
+    DvrStreamGlOutput staged;
+    DvrCmdTick tick; uint64_t generation;
+    const DvrStreamGlMatches *matches; const uint32_t *match_map;
+    unsigned sample_applied; uint64_t sample_previous; float sample_alpha;
+    int active,presented; const char *error;
+};
+
+static int fail(DvrStreamGl *c,const char *why){if(!c->error)c->error=why;return 0;}
+static unsigned errors(DvrStreamGl *c){unsigned first=0;for(unsigned i=0;i<16;i++){unsigned e=G(GetError)();if(!e)break;if(!first)first=e;}return first;}
+static void toggle(DvrStreamGl *c,GLenum k,int on){if(on)G(Enable)(k);else G(Disable)(k);}
+static void clear_masks(DvrStreamGl *c){G(Disable)(GL_SCISSOR_TEST);G(ColorMask)(1,1,1,1);G(DepthMask)(1);G(StencilMask)(255);}
+static GLint loc(DvrStreamGl *c,GLuint p,const char *n){return G(GetUniformLocation)(p,n);}
+static GLuint shader(DvrStreamGl *c,GLenum stage,const char *src){
+    GLuint s=G(CreateShader)(stage);if(!s)return 0;
+    G(ShaderSource)(s,1,&src,NULL);G(CompileShader)(s);GLint ok=0;G(GetShaderiv)(s,GL_COMPILE_STATUS,&ok);
+    if(!ok){char log[512]={0};G(GetShaderInfoLog)(s,sizeof log-1,NULL,log);fprintf(stderr,"DVR_STREAM_GL shader: %s\n",log);G(DeleteShader)(s);return 0;}return s;
+}
+static GLuint link_program(DvrStreamGl *c,const char *vs,const char *fs){
+    GLuint v=shader(c,GL_VERTEX_SHADER,vs),f=v?shader(c,GL_FRAGMENT_SHADER,fs):0,p=0;
+    if(v&&f){p=G(CreateProgram)();if(p){G(AttachShader)(p,v);G(AttachShader)(p,f);G(LinkProgram)(p);GLint ok=0;G(GetProgramiv)(p,GL_LINK_STATUS,&ok);
+        if(!ok){char log[512]={0};G(GetProgramInfoLog)(p,sizeof log-1,NULL,log);fprintf(stderr,"DVR_STREAM_GL link: %s\n",log);G(DeleteProgram)(p);p=0;}}}
+    if(v)G(DeleteShader)(v);
+    if(f)G(DeleteShader)(f);
+    return p;
+}
+static Program *program(DvrStreamGl *c,int id,int variant){
+    if(id<0||id>=RPROG_COUNT)return NULL;
+    if(id!=RPROG_H3D_DEFAULT)variant=0;
+    if(variant<0||variant>=RENDER_PROG_VARIANTS)return NULL;
+    Program *p=&c->program[id][variant];if(p->name)return p;
+    char defines[160];snprintf(defines,sizeof defines,"#define H3D_SKIN %d\n#define H3D_LIGHT %d\n#define H3D_PROG %d\n%s",variant&7,(variant>>3)&3,(variant>>5)&3,c->opt.h3d_flipv?"#define H3D_FLIPV 1\n":"");
+    char *vs=NULL,*fs=NULL;if(!render_stream_shader_sources(id,RENDER_VS_H3D,defines,0,&vs,&fs))return NULL;
+    GLuint n=link_program(c,vs,fs);free(vs);free(fs);if(!n)return NULL;p->name=n;G(UseProgram)(n);
+#define L(field,s) p->field=loc(c,n,s)
+    L(regs,"c");L(b,"b");L(src,"tev_src");L(cmb,"tev_cmb");L(konst,"tev_const");L(buf,"tev_buf");L(bufcol,"tev_bufcol");
+    L(alpha,"alpha_test");L(texcfg,"texcfg");L(scale,"res_scale");L(ws,"u_ws");L(fog,"fog");L(fog_color,"fog_color");
+    L(batch,"dvr_batch_active");L(receiver,"dvr_shadow_receiver");L(offset,"dvr_temporal_offset");
+    L(fl_cfg,"fl_cfg");L(fl_in,"fl_in");L(fl_scale,"fl_scale");L(fl_amb,"fl_amb");L(fl_light,"fl_l");
+#undef L
+    const char *names[]={"tex0","tex1","tex2","texcube0","fl_lut","fog_lut"};const int units[]={0,1,2,3,4,6};
+    for(unsigned i=0;i<6;i++)G(Uniform1i)(loc(c,n,names[i]),units[i]);
+    return p;
+}
+
+static int color_bytes(unsigned fmt){return fmt==RFMT_RGBA8?4:fmt==RFMT_RGB8?3:2;}
+static unsigned physical_rows(DvrStreamGl *c,unsigned w,unsigned h){return w>=120&&w*5==h*3?(unsigned)((uint64_t)h*c->opt.wide_rows/400):h;}
+static int new_tex(DvrStreamGl *c,GLuint *out,unsigned depth,unsigned fmt,unsigned w,unsigned h){
+    if(!w||!h||w>16384||h>16384)return 0;
+    GLuint t=0;G(GenTextures)(1,&t);if(!t)return 0;G(ActiveTexture)(GL_TEXTURE0);G(BindTexture)(GL_TEXTURE_2D,t);
+    if(depth)G(TexImage2D)(GL_TEXTURE_2D,0,GL_DEPTH24_STENCIL8,w,h,0,DEPTH_STENCIL,0x84FA,NULL);
+    else {G(TexImage2D)(GL_TEXTURE_2D,0,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        if(fmt==RFMT_RGB8||fmt==RFMT_RGB565)G(TexParameteri)(GL_TEXTURE_2D,0x8E45,1);}
+    G(TexParameteri)(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);G(TexParameteri)(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    G(TexParameteri)(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);G(TexParameteri)(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    if(errors(c)){G(DeleteTextures)(1,&t);return 0;}*out=t;return 1;
+}
+static GLuint make_fbo(DvrStreamGl *c,GLuint tex,unsigned depth){
+    GLuint f=0;G(GenFramebuffers)(1,&f);if(!f)return 0;G(BindFramebuffer)(GL_FRAMEBUFFER,f);
+    G(FramebufferTexture2D)(GL_FRAMEBUFFER,depth?GL_DEPTH_STENCIL_ATTACHMENT:GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex,0);
+    if(depth){const GLenum none=0;G(DrawBuffers)(1,&none);G(ReadBuffer)(0);}
+    if(G(CheckFramebufferStatus)(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE||errors(c)){G(DeleteFramebuffers)(1,&f);return 0;}return f;
+}
+static void target_drop(DvrStreamGl *c,Target *t){if(t->fbo)G(DeleteFramebuffers)(1,&t->fbo);if(t->tex)G(DeleteTextures)(1,&t->tex);c->resource_bytes-=t->gpu_bytes;memset(t,0,sizeof *t);}
+static Target *find_target(DvrStreamGl *c,uint64_t addr,int depth,int display,int contain){
+    Target *best=NULL;
+    for(unsigned i=0;i<c->ns;i++){Target *t=&c->targets[i];if(!t->key||t->depth!=(unsigned)depth||t->display!=(unsigned)display)continue;
+        if(t->key==addr)return t;
+        if(contain&&addr>t->key&&addr-t->key<t->bytes&&!best)best=t;}
+    return best;
+}
+static void fill_color(unsigned fmt,uint32_t v,float a[4]){
+    switch(fmt){
+    case RFMT_RGBA8:a[0]=(v>>24&255)/255.f;a[1]=(v>>16&255)/255.f;a[2]=(v>>8&255)/255.f;a[3]=(v&255)/255.f;break;
+    case RFMT_RGB8:a[0]=(v>>16&255)/255.f;a[1]=(v>>8&255)/255.f;a[2]=(v&255)/255.f;a[3]=1;break;
+    case RFMT_RGB565:a[0]=(v>>11&31)/31.f;a[1]=(v>>5&63)/63.f;a[2]=(v&31)/31.f;a[3]=1;break;
+    case RFMT_RGB5A1:a[0]=(v>>11&31)/31.f;a[1]=(v>>6&31)/31.f;a[2]=(v>>1&31)/31.f;a[3]=(float)(v&1);break;
+    default:a[0]=(v>>12&15)/15.f;a[1]=(v>>8&15)/15.f;a[2]=(v>>4&15)/15.f;a[3]=(v&15)/15.f;break;}
+}
+static void clear_target(DvrStreamGl *c,Target *t,uint32_t value){
+    G(BindFramebuffer)(GL_FRAMEBUFFER,t->fbo);clear_masks(c);
+    if(t->depth){float z=t->fmt==RDEPTH_D16?(value&65535)/65535.f:(value&0xffffff)/16777215.f;G(ClearBufferfi)(DEPTH_STENCIL,0,z,t->fmt==RDEPTH_D24S8?(int)(value>>24):0);}
+    else{float a[4];fill_color(t->fmt,value,a);G(ClearBufferfv)(COLOR,0,a);}
+}
+static Target *target(DvrStreamGl *c,uint64_t key,unsigned w,unsigned h,unsigned fmt,unsigned depth,unsigned display){
+    if(!key||!w||!h||w>4096||h>4096||(!depth&&fmt>RFMT_RGBA4))return NULL;
+    Target *t=find_target(c,key,depth,display,0);
+    if(t&&t->tex&&t->w==w&&t->h==h&&t->fmt==fmt)return t;
+    uint64_t regbytes=t&&display?t->bytes:0;
+    if(t)target_drop(c,t);
+    else{for(unsigned i=0;i<c->ns;i++)if(!c->targets[i].key){t=&c->targets[i];break;}if(!t){if(c->ns==c->opt.max_surfaces)return NULL;t=&c->targets[c->ns++];}}
+    unsigned ph=physical_rows(c,w,h),scale=c->opt.scale;
+    uint64_t gpu=(uint64_t)w*ph*scale*scale*4;
+    if(gpu>c->opt.max_resource_bytes-c->resource_bytes)return NULL;
+    *t=(Target){.key=key,.w=w,.h=h,.ph=ph,.fmt=fmt,.depth=depth,.display=display,
+        .bytes=regbytes?regbytes:(uint64_t)w*h*(depth?(fmt==RDEPTH_D16?2:fmt==RDEPTH_D24?3:4):color_bytes(fmt)),.gpu_bytes=(size_t)gpu};
+    c->resource_bytes+=t->gpu_bytes;
+    if(!new_tex(c,&t->tex,depth,fmt,w*scale,ph*scale)||(t->fbo=make_fbo(c,t->tex,depth))==0){target_drop(c,t);return NULL;}
+    uint32_t v=depth?0x00ffffffu:0x000000ffu;
+    for(unsigned i=1;i<=16&&i<=c->np;i++){PendingFill *p=&c->pending[(c->np-i)%16];if(key>=p->start&&key<p->end){v=p->value;break;}}
+    clear_target(c,t,v);return t;
+}
+
+static GLuint bind_targets(DvrStreamGl *c,Target *a,Target *b){
+    if(!a)return b?b->fbo:0;
+    if(!b||a->w!=b->w||a->h!=b->h)return a->fbo;
+    G(BindFramebuffer)(GL_FRAMEBUFFER,c->combined);
+    G(FramebufferTexture2D)(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,a->tex,0);
+    G(FramebufferTexture2D)(GL_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,b->tex,0);
+    return G(CheckFramebufferStatus)(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE?c->combined:0;
+}
+
+static int buffer_kind(unsigned k){return k==DVR_CMD_RES_VERTEX||k==DVR_CMD_RES_INDEX||k==DVR_CMD_RES_STREAM||k==DVR_CMD_RES_INSTANCE;}
+static int same_resource(const DvrCmdResourceBinding *a,const DvrCmdResourceBinding *b){
+    if(a->kind!=b->kind||a->source!=b->source||a->bytes!=b->bytes||a->flags!=b->flags)return 0;
+    if(buffer_kind(a->kind))return a->u.buffer.layout==b->u.buffer.layout&&a->u.buffer.buffer==b->u.buffer.buffer&&
+        a->u.buffer.index_u16==b->u.buffer.index_u16&&a->u.buffer.element_count==b->u.buffer.element_count&&
+        a->u.buffer.stride==b->u.buffer.stride&&a->u.buffer.dst_offset==b->u.buffer.dst_offset;
+    return 1;
+}
+static Resource *find_resource(DvrStreamGl *c,unsigned kind,uint64_t src,uint64_t layout,unsigned buffer){
+    Resource *found=NULL;
+    for(unsigned i=0;i<c->nr;i++){
+        Resource *r=&c->res[i];if(r->b.kind!=kind||r->b.source!=src)continue;
+        if(buffer_kind(kind)&&(r->b.u.buffer.layout!=layout||r->b.u.buffer.buffer!=buffer))continue;
+        if(found)return NULL; /* ambiguous is not a retained proof */
+        found=r;
+    }return found;
+}
+static void resource_drop(DvrStreamGl *c,Resource *r){if(r->buffer)G(DeleteBuffers)(1,&r->buffer);free(r->cpu);c->resource_bytes-=r->bytes;memset(r,0,sizeof *r);}
+static int same_texture(const DvrCmdResourceBinding *a,const DvrCmdResourceBinding *b){
+    return a->u.texture.base==b->u.texture.base&&a->u.texture.w==b->u.texture.w&&a->u.texture.h==b->u.texture.h&&
+        a->u.texture.fmt==b->u.texture.fmt&&a->u.texture.cube==b->u.texture.cube&&
+        (!a->u.texture.cube||!memcmp(a->u.texture.faces,b->u.texture.faces,sizeof a->u.texture.faces));
+}
+static int same_level(const TextureLevel *l,const DvrCmdResourceBinding *b){
+    return l->source==b->source&&l->bytes==b->bytes&&l->flags==b->flags&&
+        l->w==b->u.texture.level_w&&l->h==b->u.texture.level_h&&
+        l->levels==b->u.texture.levels&&l->encoding==b->u.texture.encoding;
+}
+static void texture_drop(DvrStreamGl *c,Texture *t){
+    if(t->tex)G(DeleteTextures)(1,&t->tex);
+    for(unsigned f=0;f<6;f++)for(unsigned l=0;l<16;l++)c->resource_bytes-=t->level[f][l].gpu_bytes;
+    memset(t,0,sizeof *t);
+}
+static int texture_event(DvrStreamGl *c,const DvrCmdResourceBinding *b,const DvrCmdVersion *v){
+    unsigned face=b->u.texture.face,l=b->u.texture.level,w=b->u.texture.level_w,h=b->u.texture.level_h;
+    if(l>=16||b->u.texture.levels>16||w>16384||h>16384||(uint64_t)w*h*4>c->opt.max_resource_bytes)return fail(c,"texture dimensions");
+    Texture *t=NULL;for(unsigned i=0;i<c->nt;i++)if(c->textures[i].tex&&same_texture(&c->textures[i].b,b)){t=&c->textures[i];break;}
+    if(!t){for(unsigned i=0;i<c->nt;i++)if(!c->textures[i].tex){t=&c->textures[i];break;}
+        if(!t){if(c->nt==c->opt.max_resources)return fail(c,"texture capacity");t=&c->textures[c->nt++];}
+        memset(t,0,sizeof *t);t->b=*b;G(GenTextures)(1,&t->tex);if(!t->tex)return fail(c,"texture allocation");}
+    TextureLevel *old=&t->level[face][l];
+    if(old->generation==v->generation)return same_level(old,b)||fail(c,"texture binding descriptor mismatch");
+    if(old->generation&&!same_level(old,b))return fail(c,"texture binding requires explicit unbind");
+    size_t gpu=(size_t)w*h*4;
+    if(gpu>c->opt.max_resource_bytes-c->resource_bytes+old->gpu_bytes)return fail(c,"texture byte capacity");
+    const void *pixels=v->data;uint8_t *decoded=NULL;
+    if(b->u.texture.encoding==DVR_CMD_TEX_TILED){decoded=malloc((size_t)w*h*4);if(!decoded)return fail(c,"texture decode allocation");
+        if(tex_decode(b->u.texture.fmt,v->data,w,h,decoded)){free(decoded);return fail(c,"texture decode");}pixels=decoded;}
+    GLenum target=b->u.texture.cube?CUBE:GL_TEXTURE_2D;
+    G(ActiveTexture)(GL_TEXTURE0);G(BindTexture)(target,t->tex);G(PixelStorei)(GL_UNPACK_ALIGNMENT,1);
+    G(TexImage2D)(b->u.texture.cube?0x8515+face:target,l,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);free(decoded);
+    if(errors(c))return fail(c,"texture upload");
+    c->resource_bytes=c->resource_bytes-old->gpu_bytes+gpu;
+    *old=(TextureLevel){.generation=v->generation,.source=b->source,.bytes=b->bytes,.gpu_bytes=gpu,.flags=b->flags,
+        .w=w,.h=h,.levels=b->u.texture.levels,.encoding=b->u.texture.encoding};
+    t->levels[face]|=1u<<l;t->b.u.texture.levels=b->u.texture.levels;return 1;
+}
+static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdResourceBinding *b,const DvrCmdVersion *v){
+    if(!dvr_cmd_resource_size_valid(b,v))return fail(c,"resource payload");
+    if(b->kind==DVR_CMD_RES_TEXTURE_LEVEL)return texture_event(c,b,v);
+    Resource *r=NULL;for(unsigned i=0;i<c->nr;i++)if(same_resource(&c->res[i].b,b)){r=&c->res[i];break;}
+    if(r&&r->generation==v->generation){r->occurrence=locn->occurrence;r->cursor=locn->at;return 1;}
+    if(r)resource_drop(c,r);
+    else{for(unsigned i=0;i<c->nr;i++)if(!c->res[i].b.kind){r=&c->res[i];break;}if(!r){if(c->nr==c->opt.max_resources)return fail(c,"resource capacity");r=&c->res[c->nr++];}}
+    if(v->size>PTRDIFF_MAX||v->size>c->opt.max_resource_bytes-c->resource_bytes)return fail(c,"resource byte capacity");
+    r->b=*b;r->generation=v->generation;r->bytes=v->size;r->occurrence=locn->occurrence;r->cursor=locn->at;c->resource_bytes+=v->size;
+    if(buffer_kind(b->kind)){
+        G(GenBuffers)(1,&r->buffer);if(!r->buffer)return fail(c,"buffer allocation");
+        G(BindBuffer)(0x8F37,r->buffer);G(BufferData)(0x8F37,(GLsizeiptr)v->size,v->data,GL_STATIC_DRAW);
+        if(b->kind==DVR_CMD_RES_INDEX){const uint8_t *p=v->data;r->min_index=UINT_MAX;r->max_index=0;
+            for(unsigned i=0;i<b->u.buffer.element_count;i++){unsigned x=b->u.buffer.index_u16?(unsigned)p[2*i]|(unsigned)p[2*i+1]<<8:p[i];if(x<r->min_index)r->min_index=x;if(x>r->max_index)r->max_index=x;}}
+    }else{r->cpu=malloc(v->size);if(!r->cpu)return fail(c,"resource copy");memcpy(r->cpu,v->data,v->size);}
+    return errors(c)?fail(c,"buffer upload"):1;
+}
+static int resource_unbind(DvrStreamGl *c,const DvrCmdResourceBinding *b){
+    if(b->flags!=DVR_CMD_UNBIND_EXACT)return fail(c,"unsupported unbind flags");
+    if(b->kind==DVR_CMD_RES_TEXTURE_LEVEL){
+        unsigned f=b->u.texture.face,l=b->u.texture.level;
+        if(f>=6||l>=16)return fail(c,"unbind texture level bounds");
+        for(unsigned i=0;i<c->nt;i++){Texture *t=&c->textures[i];
+            if(!t->tex||!same_texture(&t->b,b)||!t->level[f][l].generation||!same_level(&t->level[f][l],b))continue;
+            t->level[f][l].generation=0;t->levels[f]&=~(1u<<l);
+            unsigned live=0;for(unsigned face=0;face<6;face++)live|=t->levels[face];
+            if(!live)texture_drop(c,t);
+            return 1;
+        }
+    }else for(unsigned i=0;i<c->nr;i++)if(same_resource(&c->res[i].b,b)){resource_drop(c,&c->res[i]);return 1;}
+    return fail(c,"unbind missing exact descriptor");
+}
+static int alias(void *ctx,uintptr_t key,int *id,int *variant){
+    DvrStreamGl *c=ctx;Resource *r=find_resource(c,DVR_CMD_RES_PROGRAM_ALIAS,key,0,0);
+    if(!r)return fail(c,"missing program alias");
+    const DvrCmdProgramAlias *a=r->cpu;*id=(int)a->program;*variant=(int)a->variant;return 1;
+}
+
+static int lighting_op(void *ctx,const DvrCmdLocation *where,const ROp *op){
+    (void)where;DvrStreamGl *c=ctx;const void *p=op->u.fl.data;
+    switch(op->u.fl.kind){
+    case FL_ENV:memcpy(&c->light_env,p,sizeof c->light_env);break;
+    case FL_LIGHT:{FLLight l;memcpy(&l,p,sizeof l);Light *s=&c->lights[l.id&7];
+        if(l.parts&FLL_COLOR){memcpy(s->diffuse,l.diffuse,3);memcpy(s->ambient,l.ambient,3);memcpy(s->spec0,l.spec0,3);memcpy(s->spec1,l.spec1,3);}
+        if(l.parts&FLL_CONFIG){s->directional=l.directional;s->two_sided=l.two_sided;s->geo0=l.geo0;s->geo1=l.geo1;}
+        if(l.parts&FLL_DIST){s->da_scale=l.da_scale;s->da_bias=l.da_bias;}break;}
+    case FL_POS:{FLPos l;memcpy(&l,p,sizeof l);for(unsigned i=0;i<l.n&&i<8;i++){Light *s=&c->lights[l.l[i].id&7];memcpy(s->pos,l.l[i].pos,sizeof s->pos);memcpy(s->spot,l.l[i].spot,sizeof s->spot);s->directional=l.l[i].directional;}break;}
+    case FL_EYE_POS:{FLEyePos l;memcpy(&l,p,sizeof l);if(!l.n||l.n>8)break;unsigned seen=0;
+        for(unsigned i=0;i<l.n;i++){unsigned id=l.l[i].id;if(id>=8||l.l[i].has_spot>1||(seen&(1u<<id)))return 1;
+            for(unsigned k=0;k<3;k++)if(!isfinite(l.l[i].pos[k])||(l.l[i].has_spot&&!isfinite(l.l[i].spot[k])))return 1;
+            seen|=1u<<id;}
+        for(unsigned i=0;i<l.n;i++){Light *s=&c->lights[l.l[i].id];memcpy(s->pos,l.l[i].pos,sizeof s->pos);if(l.l[i].has_spot)memcpy(s->spot,l.l[i].spot,sizeof s->spot);}break;}
+    case FL_LUTCFG:{FLLutCfg l;memcpy(&l,p,sizeof l);c->light_in.abs=l.abs;for(unsigned i=0;i<FLI_COUNT;i++)if(l.set&(1u<<i)){c->light_in.sel[i]=l.sel[i];c->light_in.scale[i]=l.scale[i];}break;}
+    case FL_LUT:{FLLutBind l;memcpy(&l,p,sizeof l);if(l.id<24)c->light_bound[l.id]=l.lut;break;}
+    case FL_POLYOFFSET:break; /* reducer owns fragment state */
+    default:return fail(c,"unknown lighting op");
+    }return 1;
+}
+
+static int lut_make(DvrStreamGl *c,GLuint *tex,int w,int h){
+    G(GenTextures)(1,tex);if(!*tex)return 0;G(BindTexture)(GL_TEXTURE_2D,*tex);G(TexImage2D)(GL_TEXTURE_2D,0,RG32F,w,h,0,RG,GL_FLOAT,NULL);
+    G(TexParameteri)(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);G(TexParameteri)(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    G(TexParameteri)(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);G(TexParameteri)(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);return !errors(c);
+}
+static unsigned light_config(unsigned n){
+    const unsigned d0=1u<<FLI_D0,d1=1u<<FLI_D1,sp=1u<<FLI_SP,fr=1u<<FLI_FR,rb=1u<<FLI_RB,rg=1u<<FLI_RG,rr=1u<<FLI_RR;
+    switch(n){case 0:return d0|rr|sp;case 1:return rr|fr|sp;case 2:return rr|d0|d1;case 3:return d0|d1|fr;case 4:return rr|rg|rb|d0|d1|sp;case 5:return rr|rg|rb|d0|fr|sp;case 6:return rr|d0|d1|fr|sp;default:return 0x7f;}
+}
+static int lighting_upload(DvrStreamGl *c,Program *p){
+    if(p->fl_light<0)return 1;
+    const FLEnv *e=&c->light_env;unsigned n=e->enable?(e->nlights?e->nlights:1):0;if(n>8)n=8;
+    unsigned luts=light_config(e->config);const unsigned off[]={FLI_D0,FLI_D1,FLI_FR,FLI_RR,FLI_RG,FLI_RB};
+    for(unsigned i=0;i<6;i++)if(e->lut_off&(1u<<i))luts&=~(1u<<off[i]);
+    GLint cfg[4]={(GLint)n,(GLint)luts,(e->fresnel_sel&3)|(e->clamp_highlights?4:0)|((e->bump_mode&3)<<4)|((e->bump_sel&3)<<6)|(e->bump_renorm?256:0),c->light_in.abs};
+    GLint in[8]={0};float scale[8]={0};const float scales[8]={1,2,4,8,1,1,.25f,.5f};
+    for(unsigned i=0;i<FLI_COUNT;i++){in[i]=c->light_in.sel[i]&7;scale[i]=scales[c->light_in.scale[i]&7];}
+    G(Uniform4iv)(p->fl_cfg,1,cfg);G(Uniform4iv)(p->fl_in,2,in);G(Uniform4fv)(p->fl_scale,2,scale);
+    float amb[]={e->ambient[0]/255.f,e->ambient[1]/255.f,e->ambient[2]/255.f,0};G(Uniform4fv)(p->fl_amb,1,amb);
+    if(!n)return 1;
+    G(ActiveTexture)(GL_TEXTURE0+4);G(BindSampler)(4,0);
+    if(!c->light){if(!lut_make(c,&c->light,256,24))return fail(c,"light LUT texture");}else G(BindTexture)(GL_TEXTURE_2D,c->light);
+    static const float zero[512]={0};
+    for(unsigned i=0;i<24;i++){
+        const float *data=zero;
+        if(c->light_bound[i]){Resource *r=find_resource(c,DVR_CMD_RES_LIGHT_LUT,c->light_bound[i],0,0);if(!r)return fail(c,"missing light LUT");data=r->cpu;}
+        G(TexSubImage2D)(GL_TEXTURE_2D,0,0,(GLint)i,256,1,RG,GL_FLOAT,data);
+    }
+    float values[224]={0};for(unsigned k=0;k<n;k++){unsigned id=e->perm[k]&7;const Light *s=&c->lights[id];float *v=values+k*28;
+        for(unsigned j=0;j<3;j++){v[j]=s->diffuse[j]/255.f;v[4+j]=s->ambient[j]/255.f;v[8+j]=s->spec0[j]/255.f;v[12+j]=s->spec1[j]/255.f;v[16+j]=s->pos[j];v[20+j]=s->spot[j];}
+        v[19]=s->directional?1.f:0.f;v[23]=(float)((s->two_sided?1:0)|(s->geo0?2:0)|(s->geo1?4:0)|((e->spot_mask>>id&1)&&(luts>>FLI_SP&1)?8:0)|(e->da_mask>>id&1?16:0));
+        v[24]=s->da_scale;v[25]=s->da_bias;v[26]=(float)id;}
+    G(Uniform4fv)(p->fl_light,(GLsizei)n*7,values);return 1;
+}
+
+static const GLenum testf[]={0x0200,0x0207,0x0202,0x0205,0x0201,0x0203,0x0204,0x0206};
+static const GLenum beq[]={0x8006,0x800A,0x800B,0x8007,0x8008};
+static const GLenum bf[]={0,1,0x0300,0x0301,0x0306,0x0307,0x0302,0x0303,0x0304,0x0305,0x8001,0x8002,0x8003,0x8004,0x0308};
+static const GLenum sop[]={0x1E00,0,0x1E01,0x1E02,0x1E03,0x150A,0x8507,0x8508};
+static const unsigned logic[]={0,1,2,3,15,12,5,10,14,7,8,6,9,4,11,13};
+static float fragment(DvrStreamGl *c,const DvrStreamState *s,const Target *t,unsigned off){
+    const RFragState *f=&s->frag;unsigned cm=f->color_mask;
+    toggle(c,COLOR_LOGIC_OP,f->logic_enable);if(f->logic_enable)G(LogicOp)(0x1500+logic[f->logic_op&15]);
+    int blend=f->blend_enable&&!f->logic_enable&&!(off&4);toggle(c,GL_BLEND,blend);
+    if(blend){G(BlendEquationSeparate)(beq[f->eq_rgb<5?f->eq_rgb:0],beq[f->eq_a<5?f->eq_a:0]);G(BlendFuncSeparate)(bf[f->src_rgb%15],bf[f->dst_rgb%15],bf[f->src_a%15],bf[f->dst_a%15]);G(BlendColor)(f->blend_color[0]/255.f,f->blend_color[1]/255.f,f->blend_color[2]/255.f,f->blend_color[3]/255.f);}
+    int dt=(f->depth_test||f->depth_write)&&!(off&1);toggle(c,GL_DEPTH_TEST,dt);if(dt)G(DepthFunc)(f->depth_test?testf[f->depth_func&7]:0x0207);
+    G(DepthMask)(f->depth_write!=0);G(ColorMask)(cm&1,cm>>1&1,cm>>2&1,cm>>3&1);
+    int st=f->stencil_test&&!(off&16);toggle(c,STENCIL_TEST,st);if(st){G(StencilFunc)(testf[f->stencil_func&7],f->stencil_ref,f->stencil_mask);G(StencilOp)(sop[f->stencil_fail&7],sop[f->stencil_zfail&7],sop[f->stencil_zpass&7]);G(StencilMask)(f->stencil_write);}
+    int cc=f->cull&&!(off&8);toggle(c,GL_CULL_FACE,cc);if(cc){G(FrontFace)(0x0901);G(CullFace)((f->cull==1)!=(c->opt.cull_flip!=0)?0x0404:0x0405);}
+    float near=f->depth_near,far=f->depth_far;if(near==far){near=0;far=1;}G(DepthRange)(fminf(1,fmaxf(0,near)),fminf(1,fmaxf(0,far)));
+    toggle(c,POLYGON_OFFSET_FILL,f->poly_offset_enable);if(f->poly_offset_enable)G(PolygonOffset)(0,f->poly_offset_units*c->opt.polyofs_scale);
+    float fy=t->ph!=t->h&&s->vp[1]==0&&s->vp[3]==(int)t->h?(float)t->ph/t->h:1.f;int z=(int)c->opt.scale;
+    toggle(c,GL_SCISSOR_TEST,s->scissor);if(s->scissor)G(Scissor)(s->sc[0]*z,(int)(s->sc[1]*fy*z),s->sc[2]*z,(int)(s->sc[3]*fy*z+.5f));
+    G(Viewport)(s->vp[0]*z,(int)(s->vp[1]*fy*z),s->vp[2]*z,(int)(s->vp[3]*fy*z+.5f));return fy;
+}
+static void bind_tex(DvrStreamGl *c,unsigned unit,GLenum kind,GLuint tex){G(ActiveTexture)(GL_TEXTURE0+unit);G(BindTexture)(kind,tex);}
+static const GLenum wraps[]={GL_CLAMP_TO_EDGE,0x812D,0x2901,0x8370};
+static const GLenum minf[]={GL_NEAREST,0x2700,0x2702,GL_LINEAR,0x2701,0x2703};
+static void sampler(DvrStreamGl *c,unsigned i,const RTexUnit *u,unsigned levels){
+    GLuint s=c->samplers[i];unsigned m=u->min<6?u->min:3,g=u->mag&1;
+    if(c->opt.force_linear){m=levels>1?5:3;g=1;}if(levels<=1)m=m>=3?3:0;
+    G(SamplerParameteri)(s,GL_TEXTURE_WRAP_S,wraps[u->wrap_s&3]);G(SamplerParameteri)(s,GL_TEXTURE_WRAP_T,wraps[u->wrap_t&3]);
+    G(SamplerParameteri)(s,GL_TEXTURE_MIN_FILTER,minf[m]);G(SamplerParameteri)(s,GL_TEXTURE_MAG_FILTER,g?GL_LINEAR:GL_NEAREST);
+    float border[4];for(unsigned j=0;j<4;j++)border[j]=u->border[j]/255.f;G(SamplerParameterfv)(s,0x1004,border);
+    G(SamplerParameterf)(s,0x8501,u->lod_bias+c->opt.texture_lod_bias);
+    G(SamplerParameterf)(s,0x813A,levels>1?fminf((float)u->min_level,(float)(levels-1)):-1000.f);
+    G(SamplerParameterf)(s,0x813B,(float)(levels-1));G(BindSampler)(i,s);
+}
+static int bind_unit(DvrStreamGl *c,unsigned i,const DvrStreamState *s){
+    const RTexUnit *u=&s->unit[i];if(!(s->tex_enable&(1u<<i))||!u->addr||u->type==5){bind_tex(c,i,GL_TEXTURE_2D,0);G(BindSampler)(i,0);return 1;}
+    int cube=u->type==1||u->type==4;
+    if(cube&&i!=0)return fail(c,"unsupported cube unit");
+    if(!cube){Target *t=find_target(c,u->addr,0,0,0);if(t&&t->tex&&t->w==u->w&&t->h==u->h){bind_tex(c,i,GL_TEXTURE_2D,t->tex);sampler(c,i,u,1);return 1;}}
+    Texture *t=NULL;for(unsigned k=0;k<c->nt;k++){Texture *q=&c->textures[k];const DvrCmdResourceBinding *b=&q->b;
+        if(!q->tex||b->u.texture.base!=u->addr||b->u.texture.w!=u->w||b->u.texture.h!=u->h||b->u.texture.fmt!=u->fmt||b->u.texture.cube!=(unsigned)cube)continue;
+        if(cube){int same=1;for(unsigned f=0;f<6;f++)if(b->u.texture.faces[f]!=u->cube[f])same=0;if(!same)continue;}
+        if(t)return fail(c,"ambiguous texture tuple");
+        t=q;}
+    if(!t)return fail(c,"missing texture version");
+    unsigned levels=t->b.u.texture.levels;unsigned wanted=(unsigned)u->max_level+1;if(wanted<levels)levels=wanted;
+    if(!levels||levels>16)return fail(c,"texture levels");
+    unsigned mask=(1u<<levels)-1;
+    for(unsigned f=0;f<(cube?6u:1u);f++)if((t->levels[f]&mask)!=mask)return fail(c,"missing texture level");
+    unsigned unit=cube?3:i;GLenum kind=cube?CUBE:GL_TEXTURE_2D;bind_tex(c,unit,kind,t->tex);
+    G(TexParameteri)(kind,0x813C,0);G(TexParameteri)(kind,0x813D,(GLint)levels-1);sampler(c,unit,u,levels);
+    if(cube){bind_tex(c,i,GL_TEXTURE_2D,0);G(BindSampler)(i,0);}return 1;
+}
+static int uniforms(DvrStreamGl *c,Program *p,const DvrStreamState *s,const float *vsf,float fy,unsigned off,unsigned batch,unsigned receiver,uint16_t bools){
+    G(Uniform4fv)(p->regs,RENDER_VS_FLOATS,vsf);G(Uniform1i)(p->b,bools);G(Uniform1f)(p->ws,fy);G(Uniform1f)(p->scale,(float)c->opt.scale);
+    GLint src[24],cmb[24];float k[24];for(unsigned i=0;i<6;i++){const RTevStage *t=&s->tev.stage[i];
+        src[4*i]=t->src_rgb[0]|t->src_rgb[1]<<4|t->src_rgb[2]<<8;src[4*i+1]=t->src_a[0]|t->src_a[1]<<4|t->src_a[2]<<8;
+        src[4*i+2]=t->op_rgb[0]|t->op_rgb[1]<<4|t->op_rgb[2]<<8;src[4*i+3]=t->op_a[0]|t->op_a[1]<<4|t->op_a[2]<<8;
+        cmb[4*i]=t->combine_rgb;cmb[4*i+1]=t->combine_a;cmb[4*i+2]=t->scale_rgb;cmb[4*i+3]=t->scale_a;
+        for(unsigned j=0;j<4;j++)k[4*i+j]=t->konst[j]/255.f;}
+    G(Uniform4iv)(p->src,6,src);G(Uniform4iv)(p->cmb,6,cmb);G(Uniform4fv)(p->konst,6,k);
+    G(Uniform2i)(p->buf,s->tev.buf_update_rgb,s->tev.buf_update_a);G(Uniform4f)(p->bufcol,s->tev.buf_color[0]/255.f,s->tev.buf_color[1]/255.f,s->tev.buf_color[2]/255.f,s->tev.buf_color[3]/255.f);
+    GLint a[]={s->frag.alpha_test&&!(off&2),s->frag.alpha_func,s->frag.alpha_ref,0};G(Uniform4iv)(p->alpha,1,a);
+    GLint tc[]={s->tex_enable,s->tex2_tc1,(s->unit[0].type==1||s->unit[0].type==4)?1:s->unit[0].type==3?2:0,0};G(Uniform4iv)(p->texcfg,1,tc);
+    int fog=s->fog.mode==5&&s->program!=RPROG_FONT_RECT&&s->program!=RPROG_CLIP;G(Uniform2i)(p->fog,fog?5:0,s->fog.flip);
+    if(fog){Resource *r=find_resource(c,DVR_CMD_RES_FOG_LUT,s->fog.key,0,0);if(!r)return fail(c,"missing fog LUT");G(ActiveTexture)(GL_TEXTURE0+6);G(BindSampler)(6,0);
+        if(!c->fog){if(!lut_make(c,&c->fog,128,1))return fail(c,"fog texture");}else G(BindTexture)(GL_TEXTURE_2D,c->fog);
+        G(TexSubImage2D)(GL_TEXTURE_2D,0,0,0,128,1,RG,GL_FLOAT,r->cpu);G(Uniform3f)(p->fog_color,s->fog.rgb[0],s->fog.rgb[1],s->fog.rgb[2]);}
+    G(Uniform1i)(p->batch,batch!=0);G(Uniform1i)(p->receiver,receiver!=0);G(Uniform3f)(p->offset,0,0,0);
+    return lighting_upload(c,p);
+}
+
+static const GLenum attr_type[]={0x1400,GL_UNSIGNED_BYTE,0x1402,GL_FLOAT};
+static const unsigned attr_size[]={1,1,2,4};
+static const GLenum prim_type[]={GL_TRIANGLES,GL_TRIANGLE_STRIP,6};
+static Resource *index_resource(DvrStreamGl *c,const DvrCmdLocation *locn,uint64_t layout,uint64_t address,unsigned u16,unsigned count){
+    Resource *exact=NULL,*at_draw=NULL;
+    for(unsigned i=0;i<c->nr;i++){
+        Resource *r=&c->res[i];if(r->b.kind!=DVR_CMD_RES_INDEX||r->b.u.buffer.layout!=layout||r->b.u.buffer.index_u16!=u16||r->b.u.buffer.element_count!=count)continue;
+        if(r->b.source==address){if(exact)return NULL;exact=r;}
+        if(r->occurrence==locn->occurrence&&r->cursor.kind==locn->at.kind&&r->cursor.segment==locn->at.segment&&r->cursor.offset==locn->at.offset){if(at_draw)return NULL;at_draw=r;}
+    }
+    return at_draw?at_draw:exact;
+}
+static int bind_attrib(DvrStreamGl *c,unsigned reg,Resource *r,unsigned type,unsigned count,unsigned stride,size_t offset,unsigned max){
+    if(!r||!r->buffer||type>3||count<1||count>4||!stride||stride>INT_MAX||offset>r->bytes||
+       (uint64_t)max*stride+(uint64_t)count*attr_size[type]>r->bytes-offset)return fail(c,"vertex span");
+    G(BindBuffer)(GL_ARRAY_BUFFER,r->buffer);G(VertexAttribPointer)(reg,count,attr_type[type],GL_FALSE,(GLsizei)stride,(const void *)(uintptr_t)offset);G(EnableVertexAttribArray)(reg);return 1;
+}
+static void constant_attr(DvrStreamGl *c,unsigned i,const float *v){G(DisableVertexAttribArray)(i);G(VertexAttrib4f)(i,v[0],v[1],v[2],v[3]);}
+static int h3d_geometry(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrStreamState *s,const ROp *op,Resource **index,unsigned *u16){
+    Resource *layout=find_resource(c,DVR_CMD_RES_H3D_LAYOUT,s->h3d_layout,0,0);if(!layout)return fail(c,"missing H3D layout");
+    const DvrCmdH3dLayout *v=layout->cpu;if(v->nattr>12||v->nbuffers>H3D_MAX_VBUF)return fail(c,"H3D layout bounds");
+    *u16=(op->flags&1)?(op->unit!=0):(op->u.ext.a>>31);
+    uint64_t address=(op->flags&1)?op->u.ext.a:(uint32_t)(v->base+(op->u.ext.a&0x7fffffffu));
+    *index=index_resource(c,locn,s->h3d_layout,address,*u16,op->u.ext.b);if(!*index)return fail(c,"missing H3D index");
+    if((op->flags&1)&&(*index)->b.source!=address)return fail(c,"H3D absolute index mismatch");
+    static const float def[4]={0,0,0,1};for(unsigned i=0;i<12;i++)constant_attr(c,i,def);
+    for(unsigned i=0;i<v->nattr;i++){const H3dAttr *a=&v->attr[i];if(a->reg>=12)continue;if(a->fixed){constant_attr(c,a->reg,a->value);continue;}
+        unsigned b=v->nbuffers>1&&a->buf<v->nbuffers?a->buf:0;
+        uint32_t src=v->nbuffers>1?v->baddr[b]:v->addr;unsigned stride=v->nbuffers>1?v->bstride[b]:v->stride;
+        Resource *r=find_resource(c,DVR_CMD_RES_VERTEX,src,s->h3d_layout,b);
+        if(!bind_attrib(c,a->reg,r,a->type,a->comps,stride,a->offset,(*index)->max_index))return 0;
+    }return 1;
+}
+static Resource *generic_span(DvrStreamGl *c,uint64_t start,size_t bytes){
+    Resource *found=NULL;for(unsigned i=0;i<c->nr;i++){Resource *r=&c->res[i];if(r->b.kind!=DVR_CMD_RES_STREAM||start<r->b.source||start-r->b.source>r->bytes||bytes>r->bytes-(size_t)(start-r->b.source))continue;if(found)return NULL;found=r;}return found;
+}
+static int generic_geometry(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrStreamState *s,const ROp *op,Resource **index,unsigned *u16,unsigned *minimum){
+    unsigned mn=op->u.draw.first,mx=0,count=op->u.draw.count;*index=NULL;*u16=op->u.draw.index_u16!=0;
+    if(op->u.draw.indexed){uint64_t address=op->u.draw.indices;
+        if(op->flags&0x80){uintptr_t low=op->u.draw.indices&0x0fffffffu,ia=low;
+            for(unsigned i=0;i<12;i++)if(s->attr[i].array&&s->attr[i].key){uintptr_t p=s->attr[i].key,top=p&~(uintptr_t)0x0fffffffu,best=top|low;
+                for(int k=-1;k<=1;k+=2){uintptr_t x=(uintptr_t)((intptr_t)top+k*(intptr_t)0x10000000)|low;uintptr_t dx=x>p?x-p:p-x,db=best>p?best-p:p-best;if(dx<db)best=x;}ia=best;break;}
+            if(ia==low)return fail(c,"unresolved generic index");
+            address=ia;}
+        *index=index_resource(c,locn,0,address,*u16,count);if(!*index||(*index)->b.source!=address)return fail(c,"missing generic index");
+        mn=(*index)->min_index;mx=(*index)->max_index;
+    }else{if(!count||count-1>UINT_MAX-mn)return fail(c,"generic draw count");mx=mn+count-1;}
+    if(mn>mx||mn>INT_MAX)return fail(c,"generic vertex index range");
+    *minimum=mn;
+    for(unsigned i=0;i<12;i++){const DvrStreamAttr *a=&s->attr[i];if(!a->array){constant_attr(c,i,a->k);continue;}
+        unsigned es=a->count*attr_size[a->type&3],st=a->stride?a->stride:es;uint64_t start=(uint64_t)a->key+(uint64_t)mn*st,n=(uint64_t)(mx-mn)*st+es;
+        if(start<(uint64_t)a->key||n>SIZE_MAX)return fail(c,"generic vertex span overflow");
+        Resource *r=generic_span(c,start,(size_t)n);if(!r||!bind_attrib(c,i,r,a->type,a->count,st,(size_t)(start-r->b.source),mx-mn))return fail(c,"missing generic vertex span");
+    }return 1;
+}
+static int same_draw_location(const DvrCmdLocation *a,const DvrCmdLocation *b){
+    return a->occurrence==b->occurrence&&a->source==b->source&&a->at.kind==b->at.kind&&
+        a->at.segment==b->at.segment&&a->at.offset==b->at.offset&&
+        a->world==b->world&&a->camera==b->camera&&a->pass==b->pass;
+}
+static const float *sample_rows(DvrStreamGl *c,const DvrCmdLocation *where,const DvrStreamState *s,float *private_vsf){
+    if(!c->matches)return s->vsf;
+    const DvrStreamGlMatches *m=c->matches;unsigned found=UINT_MAX;
+    for(unsigned i=0;i<m->nc;i++)if(same_draw_location(where,&m->current_locations[i])){
+        if(found!=UINT_MAX){fail(c,"ambiguous sample draw location");return NULL;}
+        found=i;
+    }
+    if(found==UINT_MAX||c->match_map[found]==DVR_RIGID_NO_MATCH)return s->vsf;
+    const DvrStreamTransformEndpoint *cur=&m->current[found],*prev=&m->previous[c->match_map[found]];
+    if(!cur->eligible||!prev->eligible)return s->vsf;
+    if(s->program!=cur->program||s->variant!=cur->variant||s->bools!=cur->bools||s->batch_count>=2||!cur->vsf){
+        fail(c,"sample current shader mismatch");return NULL;
+    }
+    for(unsigned row=0;row<RENDER_VS_FLOATS;row++)if(cur->known_rows[row/32]&(1u<<(row%32))){
+        if(!(s->known_rows[row/32]&(1u<<(row%32)))||memcmp(s->vsf+row*4,cur->vsf+row*4,4*sizeof(float))){
+            fail(c,"sample current register mismatch");return NULL;
+        }
+    }
+    DvrStreamTransformPair pair;
+    if(!dvr_stream_prepare_transforms(prev,cur,1,m->max_turn_rad,m->max_translation,&pair))return s->vsf;
+    memcpy(private_vsf,s->vsf,sizeof s->vsf);
+    if(!dvr_stream_apply_transforms(&pair,c->sample_alpha,private_vsf)){fail(c,"sample evaluation");return NULL;}
+    ++c->sample_applied;return private_vsf;
+}
+static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,const ROp *op){
+    DvrStreamGl *c=ctx;int ext=op->type==ROP_EXT;unsigned count=ext?op->u.ext.b:op->u.draw.count;
+    if(!count)return 1;
+    if(count>INT_MAX)return fail(c,"draw count");
+    Target *a=s->color.key?target(c,s->color.key,s->color.w,s->color.h,s->color.fmt,0,0):NULL;
+    Target *b=s->depth.key?target(c,s->depth.key,s->depth.w,s->depth.h,s->depth.fmt,1,0):NULL;
+    if((s->color.key&&!a)||(s->depth.key&&!b)||(!a&&!b))return fail(c,"draw target");
+    GLuint f=bind_targets(c,a,b);if(!f)return fail(c,"combined framebuffer");G(BindFramebuffer)(GL_FRAMEBUFFER,f);
+    Program *p=program(c,s->program,s->variant);if(!p)return fail(c,"shader program");G(UseProgram)(p->name);
+    unsigned off=ext&&s->program==RPROG_EFT?c->opt.eft_frag_mask|16u:0;
+    if(s->program==RPROG_EFT)off|=c->opt.eft_frag_mask&2u;
+    float fy=fragment(c,s,a?a:b,off);uint16_t bools=s->bools;
+    if(!ext&&op->u.draw.indexed&&s->program==RPROG_EFT&&!(bools&16))bools|=32;
+    unsigned batch=ext&&s->batch_count>=2?s->batch_count:0;
+    if(batch&&s->program!=RPROG_H3D_DEFAULT)return fail(c,"non-H3D batch");
+    /* Native desktop path uses its ordinary authored shadow geometry. The
+     * VR-only receiver correction is not enabled by this executor. */
+    float private_vsf[RENDER_VS_FLOATS*4];
+    const float *vsf=sample_rows(c,locn,s,private_vsf);
+    if(!vsf||!uniforms(c,p,s,vsf,fy,off,batch,0,bools))return 0;
+    for(unsigned i=0;i<3;i++)if(!bind_unit(c,i,s))return 0;
+    G(BindVertexArray)(c->vao);Resource *index=NULL;unsigned u16=0,mn=0;
+    if(ext){if(!h3d_geometry(c,locn,s,op,&index,&u16))return 0;}
+    else if(!generic_geometry(c,locn,s,op,&index,&u16,&mn))return 0;
+    GLenum mode=prim_type[(ext?op->u.ext.c:op->u.draw.prim)%3];
+    G(DisableVertexAttribArray)(12);G(VertexAttribDivisor)(12,0);
+    if(index){G(BindBuffer)(GL_ELEMENT_ARRAY_BUFFER,index->buffer);GLenum type=u16?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE;
+        if(batch){Resource *r=find_resource(c,DVR_CMD_RES_INSTANCE,s->batch,0,0);if(!r||r->b.u.buffer.element_count!=batch||batch>INT_MAX||!bind_attrib(c,12,r,RATTR_FLOAT,3,12,0,batch-1))return fail(c,"missing instance offsets");
+            G(VertexAttribDivisor)(12,1);G(DrawElementsInstanced)(mode,count,type,NULL,batch);G(VertexAttribDivisor)(12,0);G(DisableVertexAttribArray)(12);}
+        else G(DrawElementsBaseVertex)(mode,count,type,NULL,ext?0:-(GLint)mn);
+    }else G(DrawArrays)(mode,0,count);
+    return errors(c)?fail(c,"draw GL error"):1;
+}
+
+static const DvrStreamStateOps state_ops={alias,lighting_op,draw};
+static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
+    DvrStreamGl *c=ctx;
+    if(!dvr_stream_state_op(&c->state,locn,op,&state_ops,c))return fail(c,"ROp state");
+    if(op->type==ROP_TARGET){const DvrStreamState *s=&c->state;
+        if(s->color.key&&!target(c,s->color.key,s->color.w,s->color.h,s->color.fmt,0,0))return fail(c,"color target");
+        if(s->depth.key&&!target(c,s->depth.key,s->depth.w,s->depth.h,s->depth.fmt,1,0))return fail(c,"depth target");}
+    return 1;
+}
+static int fill(DvrStreamGl *c,uint64_t start,uint32_t size,uint32_t value,unsigned bits){
+    if(!start||!size)return 1;
+    if(size>UINT64_MAX-start)return fail(c,"fill overflow");
+    int done=0;
+    for(unsigned i=0;i<c->ns;i++){Target *t=&c->targets[i];if(t->key&&!t->display&&t->key>=start&&t->key-start<size){clear_target(c,t,value);done=1;}}
+    if(!done){Target *t=find_target(c,start,0,0,1);if(!t)t=find_target(c,start,1,0,1);if(t){clear_target(c,t,value);done=1;}}
+    if(!done)c->pending[c->np++%16]=(PendingFill){start,start+size,value,bits};
+    return 1;
+}
+static int transfer(DvrStreamGl *c,const DvrCmdGraphicsRequest *q){
+    uint64_t addr=q->u.transfer.src,dst=q->u.transfer.dst;int sw=q->u.transfer.sw,sh=q->u.transfer.sh,dw=q->u.transfer.dw,dh=q->u.transfer.dh;
+    if(!addr||!dst||!sw||!sh||!dw||!dh)return 1;
+    Target *s=find_target(c,addr,0,0,1);int off=0;
+    if(s&&s->key!=addr){uint64_t row=(uint64_t)s->w*color_bytes(s->fmt),d=addr-s->key;if(d%row||d/row>=s->h)s=NULL;else off=(int)(d/row);}
+    if(!s)s=target(c,addr,sw,sh,q->u.transfer.sfmt,0,0);
+    Target *d=find_target(c,dst,0,1,1);
+    Target *t=target(c,d?d->key:dst,dw,dh,q->u.transfer.dfmt,0,d!=NULL);
+    if(!s||!t)return fail(c,"transfer target");
+    if(s==t)return 1;
+    int ax=q->u.transfer.aa>=1?2:1,ay=q->u.transfer.aa>=2?2:1,bw=dw*ax,bh=dh*ay;
+    if(bw>sw)bw=sw;
+    if(bh>sh)bh=sh;
+    if(bw>(int)s->w)bw=(int)s->w;
+    if(bh>(int)s->h-off)bh=(int)s->h-off;
+    int ow=bw/ax,oh=bh/ay,z=(int)c->opt.scale;
+    float sy1=(float)s->h-off,sy0=sy1-bh,dy1=(float)dh,dy0=dy1-oh;
+    if(!off&&s->ph!=s->h){float k=(float)s->ph/s->h;sy0*=k;sy1*=k;}
+    if(t->ph!=t->h){float k=(float)t->ph/t->h;dy0*=k;dy1*=k;}
+    if(q->u.transfer.flip){float x=dy0;dy0=dy1;dy1=x;}
+    clear_masks(c);G(BindFramebuffer)(READ_FBO,s->fbo);G(BindFramebuffer)(DRAW_FBO,t->fbo);
+    G(BlitFramebuffer)(0,(int)(sy0*z),bw*z,(int)(sy1*z),0,(int)(dy0*z),ow*z,(int)(dy1*z),GL_COLOR_BUFFER_BIT,ax>1||ay>1?GL_LINEAR:GL_NEAREST);
+    if(errors(c))return fail(c,"transfer GL error");
+    if(d){t->valid=1;if(!c->opt.keep_scanout){static const float black[4]={0};G(BindFramebuffer)(GL_FRAMEBUFFER,s->fbo);clear_masks(c);G(Enable)(GL_SCISSOR_TEST);G(Scissor)(0,(int)(sy0*z),bw*z,(int)((sy1-sy0)*z));G(ClearBufferfv)(COLOR,0,black);G(ClearBufferfi)(DEPTH_STENCIL,0,1,0);G(Disable)(GL_SCISSOR_TEST);}}
+    return 1;
+}
+static int copy(DvrStreamGl *c,const DvrCmdGraphicsRequest *q){
+    Target *s=find_target(c,q->u.copy.src,0,0,0);if(!s||q->u.copy.size<s->bytes/2)return 1;
+    Target *d=find_target(c,q->u.copy.dst,0,1,1);Target *t=target(c,d?d->key:q->u.copy.dst,s->w,s->h,s->fmt,0,d!=NULL);
+    if(!t)return fail(c,"copy target");
+    if(s==t)return 1;
+    int z=(int)c->opt.scale;
+    clear_masks(c);G(BindFramebuffer)(READ_FBO,s->fbo);G(BindFramebuffer)(DRAW_FBO,t->fbo);
+    G(BlitFramebuffer)(0,0,s->w*z,s->ph*z,0,0,t->w*z,t->ph*z,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+    if(errors(c))return fail(c,"copy GL error");
+    if(d)t->valid=1;
+    return 1;
+}
+static int request(DvrStreamGl *c,const DvrCmdGraphicsRequest *q){
+    switch(q->kind){
+    case DVR_CMD_REQ_COMMAND:return 1; /* following RANGE is the actual command */
+    case DVR_CMD_REQ_FILL:for(unsigned i=0;i<2;i++)if(!fill(c,q->u.fill.start[i],q->u.fill.size[i],q->u.fill.value[i],q->u.fill.bits[i]))return 0;return 1;
+    case DVR_CMD_REQ_TRANSFER:return transfer(c,q);
+    case DVR_CMD_REQ_COPY:return copy(c,q);
+    case DVR_CMD_REQ_DISPLAY_REGISTER:{
+        uint64_t addr=q->u.display.addr;if(!addr||!q->u.display.bytes)return fail(c,"display register");
+        Target *t=find_target(c,addr,0,1,1);
+        if(!t){for(unsigned i=0;i<c->ns;i++)if(!c->targets[i].key){t=&c->targets[i];break;}if(!t){if(c->ns==c->opt.max_surfaces)return fail(c,"display capacity");t=&c->targets[c->ns++];}}
+        target_drop(c,t);*t=(Target){.key=addr,.bytes=q->u.display.bytes,.display=1};return 1;}
+    case DVR_CMD_REQ_DISPLAY_UNREGISTER:{Target *t=find_target(c,q->u.display.addr,0,1,0);if(t)target_drop(c,t);return 1;}
+    default:return fail(c,"unknown graphics request");
+    }
+}
+static const char scan_vs[]="#version 330 core\nout vec2 uv;void main(){vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1);uv=p;gl_Position=vec4(p*2.-1.,0.,1.);}";
+static const char scan_fs[]="#version 330 core\nin vec2 uv;out vec4 o;uniform sampler2D img;uniform int rot;void main(){vec2 t=rot==0?uv:rot==1?vec2(uv.y,1.-uv.x):vec2(uv.y,uv.x);o=vec4(texture(img,t).rgb,1.);}";
+static int present(DvrStreamGl *c,const DvrCmdPresent *p){
+    if(c->presented||(p->valid_mask&~3u))return fail(c,"presentation selection");
+    for(unsigned i=0;i<2;i++){
+        Target *t=NULL;unsigned w=(i?320:c->opt.wide_rows)*c->opt.scale,h=240*c->opt.scale;
+        if(p->valid_mask&(1u<<i)){t=find_target(c,p->display[i],0,1,1);if(!t||!t->valid||!t->tex)return fail(c,"missing selected display");}
+        if(!new_tex(c,&c->staged.texture[i],0,RFMT_RGBA8,w,h))return fail(c,"output texture");
+        c->staged.width[i]=w;c->staged.height[i]=h;
+        G(BindFramebuffer)(GL_FRAMEBUFFER,c->scan_fbo);G(FramebufferTexture2D)(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,c->staged.texture[i],0);
+        if(G(CheckFramebufferStatus)(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)return fail(c,"output FBO");
+        clear_masks(c);G(Disable)(GL_DEPTH_TEST);G(Disable)(GL_BLEND);G(Disable)(GL_CULL_FACE);G(Disable)(COLOR_LOGIC_OP);G(Disable)(STENCIL_TEST);G(Disable)(POLYGON_OFFSET_FILL);G(Viewport)(0,0,w,h);
+        if(t){G(UseProgram)(c->scan);int rot=c->opt.scanout_mode==1?0:c->opt.scanout_mode==2?1:c->opt.scanout_mode==3?2:t->w<t->h?1:0;
+            G(Uniform1i)(c->scan_rot,rot);bind_tex(c,0,GL_TEXTURE_2D,t->tex);G(BindSampler)(0,0);G(BindVertexArray)(c->vao);G(DrawArrays)(GL_TRIANGLE_STRIP,0,4);}
+        else G(ClearBufferfv)(COLOR,0,p->clear[i]);
+        G(FramebufferTexture2D)(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
+    }
+    c->presented=1;return !errors(c)||fail(c,"output GL error");
+}
+static int event(void *ctx,const DvrCmdEvent *e,const void *bytes,const DvrCmdVersion *v){
+    DvrStreamGl *c=ctx;
+    switch(e->location.kind){
+    case DVR_CMD_RESOURCE:{DvrCmdResourceBinding b;if(e->size!=sizeof b||!bytes||!v)return fail(c,"resource event shape");memcpy(&b,bytes,sizeof b);return resource_event(c,&e->location,&b,v);}
+    case DVR_CMD_REQUEST:{DvrCmdGraphicsRequest q;if(e->size!=sizeof q||!bytes)return fail(c,"request shape");memcpy(&q,bytes,sizeof q);return request(c,&q);}
+    case DVR_CMD_PRESENT:{DvrCmdPresent p;if(e->size!=sizeof p||!bytes)return fail(c,"present shape");memcpy(&p,bytes,sizeof p);return present(c,&p);}
+    case DVR_CMD_UNBIND:{DvrCmdResourceBinding b;if(e->size!=sizeof b||!bytes||v)return fail(c,"unbind event shape");memcpy(&b,bytes,sizeof b);return resource_unbind(c,&b);}
+    default:return fail(c,"unknown journal event");
+    }
+}
+static void reset(DvrStreamGl *c){
+    for(unsigned i=0;i<c->nr;i++)resource_drop(c,&c->res[i]);
+    c->nr=0;
+    for(unsigned i=0;i<c->nt;i++)texture_drop(c,&c->textures[i]);
+    c->nt=0;
+    for(unsigned i=0;i<c->ns;i++)target_drop(c,&c->targets[i]);
+    c->ns=0;c->np=0;c->resource_bytes=0;
+    memset(c->pending,0,sizeof c->pending);dvr_stream_state_reset(&c->state);
+    memset(&c->light_env,0,sizeof c->light_env);memset(c->lights,0,sizeof c->lights);memset(&c->light_in,0,sizeof c->light_in);memset(c->light_bound,0,sizeof c->light_bound);
+    c->light_in.abs=(1u<<FLI_COUNT)-1;
+}
+static int begin(void *ctx,const DvrCmdFrame *frame){
+    DvrStreamGl *c=ctx;if(c->active)return fail(c,"nested replay");c->active=1;c->tick=frame->tick;c->presented=0;
+    if(errors(c))return fail(c,"initial GL error");
+    if(!frame->tick.base_tick)reset(c);
+    for(unsigned i=0;i<c->nr;i++)c->res[i].occurrence=0;
+    return 1;
+}
+void dvr_stream_gl_output_release(DvrStreamGl *c,DvrStreamGlOutput *o){
+    if(!c||!o)return;
+    if(o->fence)G(DeleteSync)(o->fence);
+    G(DeleteTextures)(2,o->texture);memset(o,0,sizeof *o);
+}
+int dvr_stream_gl_output_ready(DvrStreamGl *c,const DvrStreamGlOutput *o){
+    if(!c||!o||!o->fence)return -1;
+    GLenum r=G(ClientWaitSync)(o->fence,0,0);
+    return r==0x911A||r==0x911C?1:r==0x911B?0:-1;
+}
+static int end(void *ctx,int success){
+    DvrStreamGl *c=ctx;c->active=0;
+    if(success&&!c->presented){success=0;fail(c,"missing present event");}
+    if(success&&c->matches&&!c->sample_applied){success=0;fail(c,"no admitted fractional substitution");}
+    if(errors(c)){success=0;fail(c,"endpoint GL error");}
+    if(success){c->staged.fence=G(FenceSync)(0x9117,0);if(!c->staged.fence){success=0;fail(c,"output fence");}else G(Flush)();}
+    if(!success){dvr_stream_gl_output_release(c,&c->staged);reset(c);return 0;}
+    c->staged.tick=c->tick.tick;c->staged.scene=c->tick.scene;c->staged.cut=c->tick.cut;
+    c->staged.alpha=c->matches?c->sample_alpha:1.f;c->staged.previous_tick=c->matches?c->sample_previous:0;
+    c->staged.generation=++c->generation;
+    return 1;
+}
+static const DvrStreamInterpreterOps replay_ops={begin,event,interpret,end};
+DvrStreamFrameResult dvr_stream_gl_endpoint(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdFrame *f,DvrStreamGlOutput *out,size_t budget,DvrStreamWalkStats *stats){
+    if(!c||!out||out->texture[0]||out->texture[1]||out->fence)return DVR_STREAM_FRAME_BACKEND;
+    c->error=NULL;DvrStreamFrameResult r=dvr_stream_interpreter_apply(c->interpreter,j,f,&replay_ops,c,budget,stats);
+    if(r==DVR_STREAM_FRAME_OK){*out=c->staged;memset(&c->staged,0,sizeof c->staged);}return r;
+}
+DvrStreamFrameResult dvr_stream_gl_sample(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdLease *lease,
+        const DvrStreamGlMatches *m,float alpha,DvrStreamGlOutput *out,size_t budget,DvrStreamWalkStats *stats){
+    if(!c||!lease||!m||!m->current_locations||!lease->previous||!lease->current||lease->held_after_loss||
+       !m->np||!m->nc||m->np>DVR_RIGID_MATCH_MAX||m->nc>DVR_RIGID_MATCH_MAX||!isfinite(alpha)||alpha<0||alpha>=1||
+       !isfinite(m->max_turn_rad)||m->max_turn_rad<0||!isfinite(m->max_translation)||m->max_translation<0||
+       dvr_stream_interpreter_applied(c->interpreter))return DVR_STREAM_FRAME_BASE;
+    const DvrCmdTick *p=&lease->previous->tick,*q=&lease->current->tick;
+    if(q->base_tick||p->tick==UINT64_MAX||q->tick!=p->tick+1||p->scene!=q->scene||p->cut!=q->cut||
+       p->time_ns>=q->time_ns)return DVR_STREAM_FRAME_BASE;
+    DvrRigidMatchScratch *scratch=malloc(sizeof *scratch);uint32_t *map=malloc(m->nc*sizeof *map);
+    if(!scratch||!map){free(scratch);free(map);return DVR_STREAM_FRAME_BACKEND;}
+    if(!dvr_stream_match(m->previous,m->np,m->current,m->nc,scratch,map,NULL)){
+        free(scratch);free(map);return DVR_STREAM_FRAME_BASE;
+    }
+    free(scratch);c->matches=m;c->match_map=map;c->sample_alpha=alpha;c->sample_previous=p->tick;c->sample_applied=0;
+    DvrStreamFrameResult result=dvr_stream_gl_endpoint(c,j,lease->current,out,budget,stats);
+    c->matches=NULL;c->match_map=NULL;free(map);
+    dvr_stream_interpreter_invalidate(c->interpreter);reset(c);
+    return result;
+}
+const char *dvr_stream_gl_error(const DvrStreamGl *c){return c&&c->error?c->error:"";}
+DvrStreamGl *dvr_stream_gl_create(void *(*get_proc)(const char *),const DvrStreamGlOptions *o){
+    if(!get_proc||!o||!o->scale||o->scale>8||o->wide_rows<400||o->wide_rows>800||!o->max_resources||o->max_resources>32768||!o->max_surfaces||o->max_surfaces>4096||!o->max_resource_bytes||!isfinite(o->polyofs_scale)||o->polyofs_scale<=0||!isfinite(o->texture_lod_bias))return NULL;
+    DvrStreamGl *c=calloc(1,sizeof *c);if(!c)return NULL;c->opt=*o;
+#define LOAD(r,n,a) c->gl.p_##n=(r(GLPCS *)a)get_proc(#n);if(!c->gl.p_##n){free(c);return NULL;}
+    GL_FUNCS(LOAD) EXTRA(LOAD)
+#undef LOAD
+    c->interpreter=dvr_stream_interpreter_create(32768);c->res=calloc(o->max_resources,sizeof *c->res);c->textures=calloc(o->max_resources,sizeof *c->textures);c->targets=calloc(o->max_surfaces,sizeof *c->targets);
+    if(!c->interpreter||!c->res||!c->textures||!c->targets){dvr_stream_gl_destroy(c);return NULL;}
+    G(GenVertexArrays)(1,&c->vao);G(GenFramebuffers)(1,&c->combined);G(GenFramebuffers)(1,&c->scan_fbo);G(GenSamplers)(4,c->samplers);
+    c->scan=link_program(c,scan_vs,scan_fs);if(!c->vao||!c->combined||!c->scan_fbo||!c->scan||!c->samplers[0]||!c->samplers[1]||!c->samplers[2]||!c->samplers[3]||errors(c)){dvr_stream_gl_destroy(c);return NULL;}
+    G(UseProgram)(c->scan);G(Uniform1i)(loc(c,c->scan,"img"),0);c->scan_rot=loc(c,c->scan,"rot");return c;
+}
+void dvr_stream_gl_destroy(DvrStreamGl *c){
+    if(!c)return;
+    reset(c);dvr_stream_gl_output_release(c,&c->staged);
+    for(unsigned p=0;p<RPROG_COUNT;p++)for(unsigned v=0;v<RENDER_PROG_VARIANTS;v++)if(c->program[p][v].name)G(DeleteProgram)(c->program[p][v].name);
+    if(c->scan)G(DeleteProgram)(c->scan);
+    if(c->vao)G(DeleteVertexArrays)(1,&c->vao);
+    if(c->combined)G(DeleteFramebuffers)(1,&c->combined);
+    if(c->scan_fbo)G(DeleteFramebuffers)(1,&c->scan_fbo);
+    G(DeleteSamplers)(4,c->samplers);if(c->fog)G(DeleteTextures)(1,&c->fog);if(c->light)G(DeleteTextures)(1,&c->light);
+    dvr_stream_interpreter_destroy(c->interpreter);free(c->res);free(c->textures);free(c->targets);free(c);
+}
