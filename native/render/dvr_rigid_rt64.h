@@ -27,20 +27,29 @@ static inline int dvr_rt64_roundtrip(const float native[12],const DvrRt64Affine 
  * Math library can interpolate scale/skew, but this rigid admission does
  * not opt into those changing components or RT64 heuristic matching.
  */
-static inline DvrRigidAdmission dvr_rigid_prepare_rt64(const DvrRigidEndpoint *p,
+static inline DvrRigidAdmission dvr_rigid_validate_rt64(const DvrRigidEndpoint *p,
         const DvrRigidEndpoint *c,uint32_t cfg_now,uint32_t inval_now,int geometry_equal,
-        float max_turn_rad,DvrRt64RigidPair *out){
-    if(!out)return DVR_RIGID_FRAME;
-    memset(out,0,sizeof *out);
+        float max_turn_rad){
     DvrRigidAdmission reason=dvr_rigid_validate_endpoints(p,c,cfg_now,inval_now,geometry_equal);
     if(reason!=DVR_RIGID_OK)return reason;
     float delta[3];
     if(!dvr_temporal_delta(&p->tag,&c->tag,.5f,delta)||
        !isfinite(max_turn_rad)||max_turn_rad<0.f||max_turn_rad>3.14159265358979323846f)
         return DVR_RIGID_MOTION;
+    return DVR_RIGID_OK;
+}
+
+/* Pure numerical preparation. This is NOT endpoint admission: call the
+ * validator above for every draw, including math cache hits. */
+static inline DvrRigidAdmission dvr_rt64_prepare_matrix_pair(const float previous[12],
+        const float current[12],float max_turn_rad,DvrRt64RigidPair *out){
+    if(!out)return DVR_RIGID_FRAME;
+    memset(out,0,sizeof *out);
+    if(!previous||!current||!isfinite(max_turn_rad)||max_turn_rad<0.f||
+       max_turn_rad>3.14159265358979323846f)return DVR_RIGID_MOTION;
     DvrRt64RigidPair pair={0};
-    memcpy(pair.previous,p->vsf+25*4,sizeof pair.previous);
-    memcpy(pair.current,c->vsf+25*4,sizeof pair.current);
+    memcpy(pair.previous,previous,sizeof pair.previous);
+    memcpy(pair.current,current,sizeof pair.current);
     DvrRt64Affine *a=&pair.prev_decomp,*b=&pair.cur_decomp;
     if(!dvr_rt64_decompose(pair.previous,a)||!dvr_rt64_decompose(pair.current,b)||
        a->coordinate_flip||b->coordinate_flip||
@@ -58,6 +67,16 @@ static inline DvrRigidAdmission dvr_rigid_prepare_rt64(const DvrRigidEndpoint *p
     float angle=2.f*acosf(fminf(dot,1.f));
     if(!isfinite(angle)||angle>max_turn_rad)return DVR_RIGID_MOTION;
     pair.valid=1;*out=pair;return DVR_RIGID_OK;
+}
+
+static inline DvrRigidAdmission dvr_rigid_prepare_rt64(const DvrRigidEndpoint *p,
+        const DvrRigidEndpoint *c,uint32_t cfg_now,uint32_t inval_now,int geometry_equal,
+        float max_turn_rad,DvrRt64RigidPair *out){
+    if(!out)return DVR_RIGID_FRAME;
+    memset(out,0,sizeof *out);
+    DvrRigidAdmission reason=dvr_rigid_validate_rt64(p,c,cfg_now,inval_now,geometry_equal,max_turn_rad);
+    if(reason!=DVR_RIGID_OK)return reason;
+    return dvr_rt64_prepare_matrix_pair(p->vsf+25*4,c->vsf+25*4,max_turn_rad,out);
 }
 
 /* Exact endpoints preserve captured bits. Intermediate matrix replaces
