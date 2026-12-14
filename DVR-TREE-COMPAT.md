@@ -8,6 +8,20 @@ EU constructor 002C3B4C (translated USA 002C3B70) creates two elements per origi
 
 ## Ownership repair
 
+### Localized authored-camera acceptance cells (2026-12-14)
+
+The original seam selectors are unchanged. The new `seam16-close`, `seam23-close`, `roots9-close`, `crown9-south`, and `crown9-north` each have `-local`, `-resident`, and `-legacy` variants. Original unconditional entry is checked at frame 3541. One explicitly receipted debug placement at frame 3600 stays in that same native scene, with settled position at frames 3711 and 4197; any extra warp, unexpected native scene edge, failed placement, or camera/stereo override fails. The resident and legacy routes are identical. The separate native reference is not a same-camera comparison. All retain the native authored camera and original screen targets.
+
+| Case | Native reference entry and placement | Resident/legacy entry and placement | Target source mesh / restored faces |
+| --- | --- | --- | --- |
+| seam16-close | FL16 p18; (-117,0,29) | FL23 p10; (-117,0,38) | FL16 mesh13/mat1, 541; main canopy/trunk/root cluster at x=-120.0192..-114.9314, z=32.1818..36.4487 |
+| seam23-close | FL23 p10; (-100,0,45) | FL24 p0; (-91,0,45) | FL23 mesh0/mat0, 216; eastern roots at x=-96.5349..-93.9907, z=34.1408..54.3718 |
+| roots9-close | FL9 p2; (-67,0,-43) | FL10 p4; (-62,0,-40) | FL9 mesh0/mat0, 48; near root groups at x=-64.5349..-63.4509, z=-42.1610..-40.9642 |
+| crown9-south | same as roots9-close | same as roots9-close | FL9 mesh0/mat0, 224; group8873 at z=-45.0785..-42.0307 |
+| crown9-north | FL9 p2; (-67,0,-50) | FL10 p4; (-58,0,-48) | FL9 mesh0/mat0, 224; group8076 at z=-51.0785..-48.0307 |
+
+Original ROM audits 49626/48287/24951/86814 EXIT0 decoded all 87 meshes of the five original terrain assets. Selected positions have y=0 grass/ground support and no elevated intersected triangle at the centre and four .4-unit cardinal offsets. This is render geometry, not collision, line-of-sight or live actor clearance proof. Some native reference positions have nearby authored grass/object placements; settled runtime receipts remain necessary. Resident targets must have exact original world placement and original descriptor count (FL16 34, FL23 12, FL9 15), pair proof, matching submitted owner, no simultaneous target low, matching cold and cached asset policies, and exact selected and independent restoration controls. Host parser suite 62287 EXIT0 (9 tests) covers all selectors and wrong position/warp/count/owner/policy/restore negatives. Main must run each cell serially on the exact seal, then review the real target cluster in shot4200 and document actual pixel ROIs and differences. Coordinates and producer receipts do not certify a visible seam. These are diagnostic static placements, not natural crossing or optical acceptance. Prioritize the two owner examples (seam16-close and both crown9 positions); roots9-close shares the south default route, but no claim of independent repeated evidence without an actual independent run.
+
 Commit 928f8dd0 (Preserve complete tree components across terrain ownership seams) changes only tree mesh ownership. The position weld is used for classification, not rendering. Retained positions, normals, UVs, material state, and index order are preserved. Unsupported shapes remain intact. ALBW_DVR_TREE_LEGACY=1 selects the original algorithm for a controlled test.
 
 The independent ROM topology audit inspected 174 selected meshes, including 41 canonical overworld tree meshes. It measured 560 mixed-ownership groups and 3,022 new single-face edges with the original filter. The whole-welded-component rule reduces the latter to zero within the selected meshes: 365,915 nondegenerate triangles retained, 41,806 dropped; 15,678 restored and 7,943 removed compared with legacy. Seven BCH decode failures outside the selected decoded meshes remain. This is not cross-material or cross-archive object deduplication.

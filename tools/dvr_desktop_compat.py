@@ -70,6 +70,41 @@ for name, target, model, mesh, material, count, local, adjacent, rule in (
         c["resident"]=mode!="local"
         CASES[name+"-"+mode]=c
 
+# Close, stationary diagnostics for the original source components. Keep the
+# original unconditional entry, then one explicit debug placement within that
+# same scene. These are not natural crossings or replacement-camera tests.
+# Source-ground and nearby authored-object audits: 49626/48287/24951/86814.
+# Bounds are world-space geometry, never guessed screen-space rectangles.
+for name, base, local, adjacent, origin, cluster in (
+    ("seam16-close", "seam16", (16,18,(-99.5,0,26.5),(-117,0,29)),
+     (23,10,(-105,0,58),(-117,0,38)), (-96,0,0),
+     ((-120.0192,0,32.1818),(-114.9314,3.8164,36.4487))),
+    ("seam23-close", "seam23", (23,10,(-105,0,58),(-100,0,45)),
+     (24,0,(-86.8828,0,48.3672),(-91,0,45)), (-112,0,48),
+     ((-96.5349,0,34.1408),(-93.9907,.7277,54.3718))),
+    ("roots9-close", "roots9", (9,2,(-66.5,0,-40),(-67,0,-43)),
+     (10,4,(-61.5,3,-56),(-62,0,-40)), (-80,0,-48),
+     ((-64.5349,0,-42.1610),(-63.4509,.5983,-40.9642))),
+    ("crown9-south", "crown9", (9,2,(-66.5,0,-40),(-67,0,-43)),
+     (10,4,(-61.5,3,-56),(-62,0,-40)), (-80,0,-48),
+     ((-65.5136,2.4811,-45.0785),(-62.4130,3.8164,-42.0307))),
+    ("crown9-north", "crown9", (9,2,(-66.5,0,-40),(-67,0,-50)),
+     (10,4,(-61.5,3,-56),(-58,0,-48)), (-80,0,-48),
+     ((-65.5136,2.4811,-51.0785),(-62.4130,3.8164,-48.0307))),
+):
+    for mode in ("local","resident","legacy"):
+        room,point,entry,placed=local if mode=="local" else adjacent
+        prior=CASES[base+"-"+mode]
+        c=static_case("FieldLight"+str(room),0,room,point,
+                      **{k:prior[k] for k in ("kind","target","model","mesh","material","count","rule","legacy")},
+                      entry_position=entry, position_warp=placed,
+                      target_position=origin, cluster_bounds=cluster,
+                      target_mesh_count={"FieldLight16":34,"FieldLight23":12,"FieldLight9":15}[prior["target"]])
+        c["resident"]=mode!="local"
+        xyz=" ".join(map(str,placed))
+        c["route"]=f"at {BOOT};scene 0 {room} {point} 0;at 3540;log;at 3600;warp {xyz};at 3710;log;at 4196;log;actors;at {END};quit"
+        CASES[name+"-"+mode]=c
+
 # Native mono has no optical packet: these are authored column controls,
 # not tests of the optical recovery policy. Do not substitute synthetic eyes.
 for name,scene,course,room,point,model,mesh,material in (
@@ -207,7 +242,14 @@ def recognize(case, log, exit_code):
         if not observed or observed[-1]!=s:observed.append(s)
     # The route executes before the next presentation; 'at N' logs N+1.
     require(tuple(observed)==case["areas"] and bool(route) and route[0][0]==3541 and route[-1][0]==4197,"route_progression")
-    if "entry_position" in case:
+    if "position_warp" in case:
+        # Exact original entry first, then settled position at both later
+        # checkpoints. An unsuccessful/debug-no-player warp cannot pass.
+        require(tuple(f for f,_,_,_ in route)==(3541,3711,4197),"localized_checkpoints")
+        require(position_close(positions.get(3541),case["entry_position"],.75),"authored_entry_position")
+        require(all(position_close(positions.get(f),case["position_warp"],.25)
+                    for f in (3711,4197)),"localized_settled_position")
+    elif "entry_position" in case:
         # Settled, stationary entries: permit a small ground/contact
         # adjustment, not a different corridor or another gameplay route.
         require(all(position_close(positions.get(f),case["entry_position"],.75)
@@ -225,7 +267,10 @@ def recognize(case, log, exit_code):
         return area
     require(all(area_at(f)==s for f,c,s,r in route),"edge_checkpoint_mismatch")
     require(exit_code==0 and re.findall(r"(?m)^route: quit at f=(\d+)$",log)==[str(END+1)],"clean_exit")
-    require(not re.search(r"(?im)^.*(?:SIGSEGV|access violation|fatal error|route: (?:FAILED|blocked|warp to))",log),"runtime_or_steering_error")
+    require(not re.search(r"(?im)^.*(?:SIGSEGV|access violation|fatal error|route: (?:FAILED|blocked))",log),"runtime_or_steering_error")
+    warps=re.findall(r"(?m)^route: warp to.*$",log)
+    expected_warps=["route: warp to "+" ".join(f"{x:.2f}" for x in case["position_warp"])] if "position_warp" in case else []
+    require(warps==expected_warps,"position_warp_control")
     require(not re.search(r"(?m)^(?:DVR_NATIVE_STEREO:|DVR_SWEEP_CAMERA:|DVR_TIMING:|DVR_SWEEP_TARGET:)",log),"unexpected_stereo_or_vr_camera")
     require(not any(tag in log for tag in ("DVR_ROOMVIS_ADMISSION:","DVR_ROOMVIS_SPHERE_ADMISSION:","DVR_ROOMVIS_READ_REJECT:")),"roomvis_reject")
     residency=rows(log,"DVR_WORLD_RESIDENCY")
@@ -321,10 +366,17 @@ def recognize(case, log, exit_code):
                   number(d,"mesh")==case["mesh"] and number(d,"material")==case["material"]]
             ids={address(d,"instance") for d in hits}
             require(len(ids)==1 and all(i>0 for i in ids),f"target_mesh_{frame}")
+            if "target_position" in case:
+                require(bool(hits) and all(position_close(draw_position(d),case["target_position"],.05) for d in hits),
+                        f"target_authored_position_{frame}")
             if case["resident"]:
                 owners=[r for r in coverage if at(r,frame) and r.get("area")==case["target"] and
                         number(r,"complete")==1 and number(r,"added")>0 and number(r,"added")==number(r,"expected")]
                 require(len(ids)==1 and {address(r,"owner") for r in owners}==ids,f"resident_owner_{frame}")
+                if "position_warp" in case:
+                    require(bool(owners) and all(number(r,"pair_proof")==1 and number(r,"expected")==case["target_mesh_count"] and
+                            number(r,"slots")==2*case["target_mesh_count"] for r in owners),
+                            f"paired_coverage_{frame}")
                 require(not any(d.get("model")==case["model"]+"_low" for d in ds),f"duplicate_low_{frame}")
             selected.extend(hits)
     if case["kind"]=="sign" and case["resident"]:
@@ -336,6 +388,16 @@ def recognize(case, log, exit_code):
         require(not matched if case["legacy"] else bool(matched) and
                 all(r.get("model")==case["model"] and number(r,"mesh")==case["mesh"] and
                     number(r,"restored")==number(r,"expected")==case["count"] for r in matched),"restore_control")
+        if "position_warp" in case:
+            assets=[r for r in rows(log,"DVR_WORLD_ASSET") if r.get("area")==case["target"]]
+            policy=1025+(16 if case["rule"]=="SOURCE_ONLY" else 32)*int(case["legacy"])
+            require(bool(assets) and assets[0].get("source")=="rom" and
+                    all(r.get("source") in ("rom","resident") and number(r,"policy")==policy for r in assets),"target_asset_policy")
+            if case["target"]=="FieldLight9":
+                other,expected=("CROWN",224) if case["rule"]=="SOURCE_ONLY" else ("SOURCE_ONLY",48)
+                other_rows=[r for r in rows(log,"DVR_TREE_"+other+"_RESTORE") if r.get("area")==case["target"]]
+                require(bool(other_rows) and all(r.get("model")==case["model"] and number(r,"mesh")==case["mesh"] and
+                        number(r,"restored")==number(r,"expected")==expected for r in other_rows),"other_restore_unchanged")
     # Full raw receipts are separately archived. The structured result only
     # duplicates the rows relevant to this selected cell and frame set.
     return dict(failures=sorted(set(errors)), route=route, positions=positions,
@@ -400,7 +462,7 @@ def archive_logs(scratch, profile, private, evidence):
     label,log=candidates[0] if candidates else ("missing","")
     # A second complete but contradictory route must not be ignored.
     def lineage(text):
-        return [l for l in text.splitlines() if l.startswith(("route: scene:","route: f=","route: quit at f=","perf: area "))]
+        return [l for l in text.splitlines() if l.startswith(("route: scene:","route: warp to","route: f=","route: quit at f=","perf: area "))]
     errors=["conflicting_complete_logs"] if any("route: quit at f=" in s and lineage(s)!=lineage(log)
                    for _,s in candidates[1:]) else []
     (evidence/"trace.txt").write_text(log,encoding="utf-8")
@@ -445,6 +507,7 @@ def run(sweep, argv=None):
         markers.extend((b"DVR_WORLD_VISUAL_PLAYER_FRAME:",b"DVR_WORLD_VISUAL_PLAYER_SLOT:",
                         b"DVR_WORLD_VISUAL_PLAYER:",b"DVR_WORLD_VISUAL_QUEUE:"))
     if case["resident"]:markers.append(b"DVR_WORLD_COVERAGE:")
+    if case["resident"] and "position_warp" in case:markers.append(b"pair_proof=")
     binary=(stage/"albw").read_bytes()
     if not all(m in binary for m in markers):raise SystemExit("Required compiled desktop fixture probes are absent")
     del binary

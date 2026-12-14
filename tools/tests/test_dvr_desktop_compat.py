@@ -26,10 +26,13 @@ def route(case):
     c,r,p=case["course"],case["room"],case["point"]
     lines=[f"route: scene: course {c} (Course) scene {r} point {p} transition 0: requested"]
     crossing=len(case["areas"])>1
-    frames=(3541,3715,3886,4045,4197) if crossing else (3541,4197)
-    areas=(32,26,32,26,26) if crossing else (r-1,r-1)
-    pos=" ".join(map(str,case.get("entry_position",(1.5,0,2))))
+    localized="position_warp" in case
+    frames=(3541,3715,3886,4045,4197) if crossing else (3541,3711,4197) if localized else (3541,4197)
+    areas=(32,26,32,26,26) if crossing else (r-1,)*len(frames)
     for f,s in zip(frames,areas):
+        pos=" ".join(map(str,case["position_warp"] if localized and f!=3541 else case.get("entry_position",(1.5,0,2))))
+        if localized and f==3711:
+            lines.append("route: warp to "+" ".join(f"{x:.2f}" for x in case["position_warp"]))
         lines.extend((f"route: f={f} course {c} scene {s} (file {s+1})",
                       f"route: f={f} pos {pos}"))
     if crossing:
@@ -67,13 +70,21 @@ def positive(name):
                     f"DVR_WORLD_VISUAL_QUEUE: f={f} name=Link_model model=00000044 pass=0 before=20 after=26 cap=4096 primary=6 secondary=0 primary_only=6 secondary_only=0 shared=0 unknown=0 duplicate=0 primary_missing=0 secondary_missing=0 saturated=0",
                 ))
         else:
-            lines.append(draw(f,case["model"],case["mesh"],case["material"],"0x44"))
+            pos=",".join(map(str,case.get("target_position",(0,0,0))))
+            lines.append(draw(f,case["model"],case["mesh"],case["material"],"0x44",pos))
             if case["resident"]:
-                lines.append(f"DVR_WORLD_COVERAGE: f={f} area={case['target']} owner=00000044 added=12 expected=12 passes=7f flags=0000 complete=1")
+                count=case.get("target_mesh_count",12)
+                lines.append(f"DVR_WORLD_COVERAGE: f={f} area={case['target']} owner=00000044 added={count} expected={count} passes=7f flags=0000 complete=1 slots={2*count} pair_proof=1")
     if case["kind"]=="sign" and case["resident"]:
         lines.append("DVR_SIGN_RESOURCE: f=3590 model=Signboard_Upper profile=277 bytes=22564 owned=0x50 holder=0x51 bound=1")
     if case["kind"]=="foliage" and case["resident"] and not case["legacy"]:
         lines.append(f"DVR_TREE_{case['rule']}_RESTORE: area={case['target']} model={case['model']} mesh={case['mesh']} restored={case['count']} expected={case['count']}")
+    if case["kind"]=="foliage" and case["resident"] and "position_warp" in case:
+        policy=1025+(16 if case["rule"]=="SOURCE_ONLY" else 32)*int(case["legacy"])
+        lines.append(f"DVR_WORLD_ASSET: f=3400 area={case['target']} source=rom cached_mib=1 policy={policy}")
+        if case["target"]=="FieldLight9":
+            other,expected=("CROWN",224) if case["rule"]=="SOURCE_ONLY" else ("SOURCE_ONLY",48)
+            lines.append(f"DVR_TREE_{other}_RESTORE: area={case['target']} model={case['model']} mesh={case['mesh']} restored={expected} expected={expected}")
     return "\n".join(lines)+"\n"
 
 
@@ -163,6 +174,35 @@ class Receipts(unittest.TestCase):
                 if case["kind"]=="sign":
                     missing="\n".join(l for l in log.splitlines() if not (l.startswith("DVR_SWEEP_DRAW:") and "model=Signboard_Lower" in l))
                     self.assertIn("sign_draw_Signboard_Lower_4199",compat.recognize(case,missing,0)["failures"])
+
+    def test_localized_seams_fail_closed(self):
+        for base in ("seam16-close","seam23-close","roots9-close","crown9-south","crown9-north"):
+            with self.subTest(base=base):
+                name=base+"-resident";case=compat.CASES[name];log=positive(name)
+                legacy=compat.CASES[base+"-legacy"]
+                self.assertEqual(case["route"],legacy["route"])
+                self.assertEqual(case["cluster_bounds"],legacy["cluster_bounds"])
+                self.assertFalse(compat.recognize(case,log,0)["failures"])
+                warp="route: warp to "+" ".join(f"{x:.2f}" for x in case["position_warp"])
+                pos=" ".join(map(str,case["position_warp"]))
+                count=case["target_mesh_count"]
+                for a,b,want in ((warp,warp+" (no player)","position_warp_control"),
+                                 (warp,warp+"\n"+warp,"position_warp_control"),
+                                 ("f=3711 pos "+pos,"f=3711 pos 999 0 999","localized_settled_position"),
+                                 ("f=3711 course","f=3712 course","localized_checkpoints"),
+                                 ("pair_proof=1","pair_proof=0","paired_coverage_4199"),
+                                 (f"slots={2*count}",f"slots={2*count+1}","paired_coverage_4199"),
+                                 (f"added={count} expected={count}",f"added={count-1} expected={count-1}","paired_coverage_4199"),
+                                 ("policy=1025","policy=1041","target_asset_policy"),
+                                 ("source=rom","source=resident","target_asset_policy"),
+                                 ("pos="+",".join(map(str,case["target_position"])),"pos=1,0,1","target_authored_position_4199")):
+                    self.assertIn(want,compat.recognize(case,log.replace(a,b),0)["failures"])
+                if case["target"]=="FieldLight9":
+                    other="CROWN" if case["rule"]=="SOURCE_ONLY" else "SOURCE_ONLY"
+                    missing="\n".join(l for l in log.splitlines() if not l.startswith("DVR_TREE_"+other+"_RESTORE:"))
+                    self.assertIn("other_restore_unchanged",compat.recognize(case,missing,0)["failures"])
+        case=compat.CASES["house-p5-local"]
+        self.assertIn("position_warp_control",compat.recognize(case,positive("house-p5-local")+"route: warp to 1.00 0.00 2.00\n",0)["failures"])
 
     def test_downhill_body_and_native_owner(self):
         case=compat.CASES["downhill-p8-resident"];log=positive("downhill-p8-resident")
