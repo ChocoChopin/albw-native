@@ -7765,6 +7765,87 @@ int render_dvr_copy_native_pair(const unsigned src[2], const unsigned dst[2],
 }
 
 
+/* Capture the exact bottom source and exported panel in one GL-owner
+ * transaction. Both PAMs intentionally store raw GL row order: the source
+ * is portrait, the exported panel is already top-first (scan rot 4).
+ * Capture at most three distinct frames, within a bounded window, only
+ * when explicitly requested in an isolated diagnostic. */
+static int dvr_bottom_pair_pam(const char *path,unsigned w,unsigned h){
+    if(!w||!h||w>4096||h>4096)return 0;
+    size_t n=(size_t)w*h*4;
+    unsigned char *px=malloc(n);
+    if(!px)return 0;
+    /* Match the native save-state readback convention: client-memory
+     * reads must not inherit a pack buffer, stride, or skip from another
+     * GL user. Restore every pack setting before returning. */
+    GLint pbo=0,align=0,row=0,skip_rows=0,skip_pixels=0;
+    glGetIntegerv(0x88ED,&pbo); /* GL_PIXEL_PACK_BUFFER_BINDING */
+    glGetIntegerv(GL_PACK_ALIGNMENT,&align);
+    glGetIntegerv(0x0D02,&row); /* GL_PACK_ROW_LENGTH */
+    glGetIntegerv(0x0D03,&skip_rows);
+    glGetIntegerv(0x0D04,&skip_pixels);
+    glBindBuffer(0x88EB,0); /* GL_PIXEL_PACK_BUFFER */
+    glPixelStorei(GL_PACK_ALIGNMENT,1);
+    glPixelStorei(0x0D02,0);glPixelStorei(0x0D03,0);glPixelStorei(0x0D04,0);
+    glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,px);
+    glPixelStorei(GL_PACK_ALIGNMENT,align);
+    glPixelStorei(0x0D02,row);glPixelStorei(0x0D03,skip_rows);glPixelStorei(0x0D04,skip_pixels);
+    glBindBuffer(0x88EB,(GLuint)pbo);
+    int ok=gl_err_drain()==GL_NO_ERROR;
+    /* Do not hide a rejected panel draw by draining its GL error here. */
+    if(!ok)g_replay_violation=true;
+    FILE *out=ok?fopen(path,"wb"):NULL;
+    if(!out)ok=0;
+    else{
+        if(fprintf(out,"P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",w,h)<0 || fwrite(px,1,n,out)!=n)ok=0;
+        if(fclose(out))ok=0;
+    }
+    free(px);return ok;
+}
+static void dvr_bottom_pair_capture(GLuint fbo,unsigned src,unsigned dst,
+        unsigned w,unsigned h,unsigned width,float x,float y){
+    static int initialized;
+    static long start=-1,last=-1;
+    static unsigned attempts;
+    extern long g_plat_frames;
+    if(!initialized){
+        initialized=1;
+        const char *e=getenv("ALBW_DVR_BOTTOM_PAIR_AT");
+        if(e){char *end=NULL;long at=strtol(e,&end,10);if(end!=e&&!*end&&at>0)start=at;}
+    }
+    long frame=g_plat_frames;
+    if(start<0||frame<start||frame-start>180||frame==last||attempts>=3)return;
+    last=frame;++attempts;
+    const Display *display=NULL;
+    for(size_t i=0;i<R.ndisp;++i){
+        const Display *d=&R.disp[i];
+        if(d->valid&&d->img&&d->img->tex==src){
+            if(display){display=NULL;break;}
+            display=d;
+        }
+    }
+    if(!display||display->img->w!=240||display->img->h!=320||!display->img->fbo||src==dst){
+        fprintf(stderr,"DVR_BOTTOM_PAIR: f=%ld rejected=source src=%u dst=%u\n",frame,src,dst);
+        return;
+    }
+    unsigned sw=display->img->w*R.scale,sh=sph(display->img)*R.scale;
+    GLint min=0,mag=0,wrap_s=0,wrap_t=0;
+    rgl_get_tex_param_iv(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,&min);
+    rgl_get_tex_param_iv(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,&mag);
+    rgl_get_tex_param_iv(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,&wrap_s);
+    rgl_get_tex_param_iv(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,&wrap_t);
+    char path[96];
+    snprintf(path,sizeof path,"dvr-bottom-pair-%ld-panel.pam",frame);
+    int panel_ok=dvr_bottom_pair_pam(path,w,h);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,display->img->fbo);
+    snprintf(path,sizeof path,"dvr-bottom-pair-%ld-source.pam",frame);
+    int src_ok=glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE && dvr_bottom_pair_pam(path,sw,sh);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);
+    fprintf(stderr,"DVR_BOTTOM_PAIR: f=%ld mem=%08lx src=%u dst=%u raw=%ux%u panel=%ux%u crop=%u,%u cursor=%.6f,%.6f filter=%x/%x wrap=%x/%x written=%d/%d\n",
+        frame,(unsigned long)display->mem,src,dst,sw,sh,w,h,(w-width)/2,width,(double)x,(double)y,
+        (unsigned)min,(unsigned)mag,(unsigned)wrap_s,(unsigned)wrap_t,src_ok,panel_ok);
+}
+
 /* Third exchange plane: upright top-first RGBA. HUD uses premultiplied
  * coverage; the bottom screen is opaque and letterboxed to its 4:3
  * imageRect. Cursor is rendered in the same panel as the touch target. */
@@ -7800,6 +7881,7 @@ int render_dvr_copy_panel(unsigned dst, uint32_t w,uint32_t h,
             glBindTexture(GL_TEXTURE_2D,src);glBindVertexArray(R.vao);
             glDrawArrays(GL_TRIANGLE_STRIP,0,4);
             if(g_dvr_cursor_loc>=0)rglUniform4f(g_dvr_cursor_loc,0,0,0,0);
+            if(bottom)dvr_bottom_pair_capture(fbo,src,dst,w,h,width,x,y);
             /* Bottom export: sample actual opaque coverage and the visible
              * stylus pixel in the same top-first byte orientation as the
              * shared image. Only two readbacks in an explicit offline test. */
