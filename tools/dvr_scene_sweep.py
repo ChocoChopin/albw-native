@@ -30,7 +30,7 @@ import zlib
 from event_catalog import romfs_files, byaml
 from dvr_camera_receipt import camera_receipt
 from dvr_wall_receipt import CASES as WALL_SOURCE_CASES, recognize as wall_source_recognize
-from dvr_crossing_receipt import CASES as CROSSING_CASES, recognize as crossing_recognize
+from dvr_crossing_receipt import CASES as CROSSING_CASES, recognize as crossing_recognize, capacity_receipt
 from dvr_stall_receipt import analyze as stall_analyze
 
 REPO = Path(__file__).resolve().parents[1]
@@ -52,6 +52,9 @@ PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
 VISUAL_CASE = os.environ.get("DVR_SWEEP_VISUAL_CASE", "")
 CROSSING_CASE = os.environ.get("DVR_SWEEP_CROSSING_CASE", "")
 CROSSING_VISUAL = os.environ.get("DVR_SWEEP_CROSSING_VISUAL", "") == "1"
+ROOMVIS_CAPACITY = os.environ.get("DVR_SWEEP_ROOMVIS_CAPACITY", "")
+if ROOMVIS_CAPACITY not in ("", "512"):
+    raise SystemExit("Unknown paired room visibility capacity requirement")
 if CROSSING_VISUAL and (not CROSSING_CASE or not CROSSING_CASES.get(CROSSING_CASE,{}).get("visual_window")):
     raise SystemExit("Crossing visual capture requires the measured Sanctuary crossing case")
 if CROSSING_CASE:
@@ -560,6 +563,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     res["roomvis_read_reject"]=[l for l in log.splitlines() if l.startswith("DVR_ROOMVIS_READ_REJECT:")]
     if res["roomvis_admission"]:res["failures"].append("roomvis_admission_rejected")
     if res["roomvis_read_reject"]:res["failures"].append("roomvis_read_rejected")
+    if ROOMVIS_CAPACITY:
+        res["roomvis_capacity"]=capacity_receipt(log,int(ROOMVIS_CAPACITY))
+        res["failures"].extend(res["roomvis_capacity"]["failures"])
     if res["failures"]:res["status"]="fail"
     if CROSSING_CASE:
         res["crossing_case"]=CROSSING_CASE

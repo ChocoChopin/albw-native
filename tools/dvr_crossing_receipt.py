@@ -23,6 +23,14 @@ CASES = {
 }
 
 
+def capacity_receipt(log, required=512):
+    """Require real paired initialization, not merely absence of rejects."""
+    rows=re.findall(r"(?m)^DVR_ROOMVIS_CAPACITY:.*$",log)
+    matches=[re.fullmatch(r"DVR_ROOMVIS_CAPACITY: manager=([0-9a-fA-F]{8}) paired=(\d+) bytes=(\d+)",l) for l in rows]
+    valid=bool(rows) and all(m and int(m[1],16)!=0 and int(m[2])==required and int(m[3])==16+2*required*0x70 for m in matches)
+    return {"required":required,"lines":rows,"failures":[] if valid else ["roomvis_paired_capacity_unconfirmed"]}
+
+
 def recognize(log, name, stereo, exit_code):
     case=CASES[name]
     errors=[]
