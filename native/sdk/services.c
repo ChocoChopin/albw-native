@@ -878,6 +878,8 @@ uint32_t func_003D3800(PadReader *r, PadStatus *out) {
     out->release = r->prev_hold & ~out->hold;
     if (hid_input_blocked()) memset(out, 0, sizeof *out);
     r->prev_hold = out->hold;
+    extern void albw_gfx_dvr_input_sample(void) __attribute__((weak));
+    if(albw_gfx_dvr_input_sample)albw_gfx_dvr_input_sample();
     return 1;
 }
 

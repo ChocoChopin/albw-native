@@ -59,11 +59,10 @@ static inline int dvr_rigid_shader(int variant, uint32_t vsb) {
  * only for that proof, not for a hash/actor/model match. Current cfg/inval
  * generations are sampled under the existing capture/replay contract;
  * the caller must still recheck after replay before publishing the pair. */
-static inline DvrRigidAdmission dvr_rigid_admit(const DvrRigidEndpoint *p,
+static inline DvrRigidAdmission dvr_rigid_validate_endpoints(const DvrRigidEndpoint *p,
         const DvrRigidEndpoint *c, uint32_t cfg_now, uint32_t inval_now,
-        int geometry_equal, float alpha, float out[3]) {
-    if (out) memset(out,0,3*sizeof *out);
-    if (!p || !c || !out || !p->sealed || !c->sealed || !p->eligible || !c->eligible ||
+        int geometry_equal) {
+    if (!p || !c || !p->sealed || !c->sealed || !p->eligible || !c->eligible ||
         !cfg_now || !inval_now || p->cfg_gen != cfg_now || c->cfg_gen != cfg_now ||
         p->inval_gen != inval_now || c->inval_gen != inval_now ||
         !p->submission || !c->submission || c->submission-1 != p->submission ||
@@ -91,12 +90,27 @@ static inline DvrRigidAdmission dvr_rigid_admit(const DvrRigidEndpoint *p,
         for (unsigned col=0;col<4;col++)
             if (!isfinite(p->vsf[off+col]) || !isfinite(c->vsf[off+col]))
                 return DVR_RIGID_UNIFORM;
-        /* Same linear transform: no animated scale, rotation or shear.
-         * The captured translation must agree with producer provenance;
+        /* The captured translation must agree with producer provenance;
          * stale inherited/corrected uniforms must never be guessed. */
-        if (memcmp(p->vsf+off,c->vsf+off,3*sizeof(float)) ||
-            p->vsf[off+3] != p->tag.xyz[row] || c->vsf[off+3] != c->tag.xyz[row])
+        if (p->vsf[off+3] != p->tag.xyz[row] || c->vsf[off+3] != c->tag.xyz[row])
             return DVR_RIGID_TRANSFORM;
+    }
+    return DVR_RIGID_OK;
+}
+
+static inline DvrRigidAdmission dvr_rigid_admit(const DvrRigidEndpoint *p,
+        const DvrRigidEndpoint *c, uint32_t cfg_now, uint32_t inval_now,
+        int geometry_equal, float alpha, float out[3]) {
+    if (!out) return DVR_RIGID_FRAME;
+    memset(out,0,3*sizeof *out);
+    DvrRigidAdmission reason=dvr_rigid_validate_endpoints(p,c,cfg_now,inval_now,geometry_equal);
+    if (reason!=DVR_RIGID_OK)return reason;
+    /* Original translation-only diagnostic retains its stricter
+     * equal-linear-transform requirement. The RT64 adapter separately
+     * validates and interpolates the complete admitted affine basis. */
+    for(unsigned row=0;row<3;row++){
+        unsigned off=(25+row)*4;
+        if(memcmp(p->vsf+off,c->vsf+off,3*sizeof(float)))return DVR_RIGID_TRANSFORM;
     }
     return dvr_temporal_delta(&p->tag,&c->tag,alpha,out) ? DVR_RIGID_OK : DVR_RIGID_MOTION;
 }

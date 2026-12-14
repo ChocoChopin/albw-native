@@ -29,5 +29,9 @@ void albw_perf_ss_saved(void);            /* albw_ss_committed: the frame in pro
 /* Complete native stereo export lineage; no-op outside a traced platform session. */
 void albw_perf_dvr_pair(unsigned epoch, unsigned serial, unsigned time_lo, unsigned time_hi,
                         unsigned long long scene, unsigned flags, unsigned cameras, int finish_ok);
+void albw_perf_dvr_simulation(unsigned tick,int area,unsigned long long input_qpc,
+                             unsigned long long complete_qpc,unsigned long long qpc_hz);
+void albw_perf_dvr_sample(unsigned epoch,unsigned serial,unsigned prev_tick,unsigned curr_tick,
+                         unsigned alpha_q16,char mode,int area,unsigned pose_time_lo,unsigned pose_time_hi);
 
 #endif

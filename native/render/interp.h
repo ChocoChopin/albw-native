@@ -127,12 +127,19 @@ typedef struct {
     uint32_t previous, current;
     float max_offset;
     uint64_t candidate_visits,compare_requested,compare_actual,match_ns,replay_ns;
+    uint64_t index_proven,vertex_proven,index_compared,index_scanned;
     uint32_t moving_eye[2];
+    uint32_t rigid_ok,rigid_moving,rigid_rejected,shared_moving,unproven_command;
 } InterpTemporalReport;
 extern int interp_temporal_probe_frame;
 void interp_temporal_set_probe(int pair);
 void interp_temporal_record_begin(const DvrTemporalTag *tag);
 void interp_temporal_record_end(void);
+/* Native model registry ownership events, not visibility observations. */
+void interp_model_register(uint32_t node,uint32_t owner);
+void interp_model_retire(uint32_t node);
+uint64_t interp_model_lifetime(uint32_t node,uint32_t owner);
+void interp_model_reset(void);
 /* Caller owns the renderer lock. A sidecar tags existing markers, with no
    command-buffer expansion or pose floats in the native op pool. */
 void interp_temporal_record_marker(uintptr_t address,uint32_t token);
@@ -344,12 +351,20 @@ typedef struct {
     int32_t basevertex;
     uint32_t ioff;                       /* byte offset in the frame IBO */
     uint32_t instance_count, instance_offset; /* native DVR instancing, frame VBO */
+    uint64_t vertex_generation,index_generation;
+    uint32_t index_min,index_max;
+    uint32_t attr_source[RENDER_MAX_ATTRIBS],attr_extent[RENDER_MAX_ATTRIBS];
     uint8_t shadow_receiver;             /* actual scoped native shadow correction */
     DvrTemporalTag temporal;             /* optional copied producer provenance */
     InterpAttr attr[RENDER_MAX_ATTRIBS];
     InterpUnit unit[3];
 } InterpDraw;
 int render_replay_program_id(const InterpDraw *, const uint8_t *arena);
+/* Synchronous strict proof: copied register/state blocks only. */
+int render_temporal_rigid_admit(const InterpDraw *,const uint8_t *,
+                               const InterpDraw *,const uint8_t *,
+                               uint64_t pass,unsigned eye,uint32_t prev,uint32_t curr,
+                               int32_t area,uint32_t cfg,uint32_t inval,float alpha,float out[12],int *changed);
 
 typedef struct {
     int32_t src, dst;
@@ -403,6 +418,9 @@ uint32_t interp_cap_block(int kind, const void *p, size_t n);   /* deduplicated 
  * the arena offset (0: not capturing / overflow) */
 uint32_t interp_cap_keyed(uint64_t key, const void *p, size_t n);
 const uint8_t *interp_cap_arena(void);                          /* the building frame's arena (tests) */
+uint64_t interp_cap_arena_stamp(size_t *bytes);
+/* Observational receipts: never authorize suppressing a canonical observer. */
+void interp_temporal_observer(unsigned kind,uintptr_t src,uintptr_t dst,size_t bytes);
 int interp_cap_surface(const InterpSurfDesc *d);                /* graph surface index (-1: failed) */
 int interp_cap_first_touch(int surf, int how);                  /* 1: take a seed snapshot now */
 void interp_cap_seed(int surf, uintptr_t seed);
@@ -440,6 +458,7 @@ int render_replay_blit(const InterpBlit *b, const uintptr_t *twins);   /* the bl
 int render_replay_clear(uintptr_t twin, const InterpClear *c);
 int render_replay_draw(const InterpDraw *d, const uint8_t *arena, const uintptr_t *twins, unsigned vbo, unsigned ibo);
 int render_replay_temporal_draw(const InterpDraw *,const uint8_t *,const uintptr_t *,unsigned,unsigned,const float offset[3]);
+int render_replay_affine_draw(const InterpDraw *,const uint8_t *,const uintptr_t *,unsigned,unsigned,const float matrix[12]);
 void render_replay_set_output(int screen, uintptr_t twin);       /* R.replay_disp[screen] */
 int render_replay_scanout(int screen, int w, int h);            /* R.replay_disp[screen] -> replay_screen[screen] */
 unsigned render_replay_screen_tex(int screen);

@@ -182,6 +182,8 @@ static void dvr_trace_open(void) {
         "shader tex_decode tex_upload texpack_sync texpack_drain game gfx_wait wait_sync sleep sched swap0 romfs_main "
         "swap pace core_wait wait_other tex_n shader_c shader_b romfs_n romfs_kb romfs_ms texpack_worker_ms\n"
         "# P prior_present_frame publish_time epoch serial predicted_display_time scene flags cameras finish_ok\n"
+        "# S tick area tick_input_qpc tick_complete_qpc qpc_hz\n"
+        "# T epoch serial prev_tick curr_tick alpha_q16 mode area pose_epoch pose_serial pose_time_ns\n"
         "# G frame gpu_timestamp_span_ns (includes idle gaps, not GPU busy time)\n"
         "# M frame missing_gpu_reason (1=pool_busy, 2=unavailable/no_start)\n";
     dvr_trace = fopen(DVR_TRACE_PATH, "wb");
@@ -277,6 +279,17 @@ void albw_perf_dvr_pair(unsigned epoch, unsigned serial, unsigned lo, unsigned h
     dvr_trace_write("P\t%ld\t%llu\t%u\t%u\t%llu\t%llu\t%u\t%u\t%d\n",
         g_plat_frames, (unsigned long long)plat_ticks_ns(), epoch, serial,
         ((unsigned long long)hi << 32) | lo, scene, flags, cameras, ok);
+}
+void albw_perf_dvr_simulation(unsigned tick,int area,unsigned long long input_qpc,
+                             unsigned long long complete_qpc,unsigned long long qpc_hz){
+    if(!dvr_trace||!PERF_MAIN())return;
+    dvr_trace_write("S\t%u\t%d\t%llu\t%llu\t%llu\n",tick,area,input_qpc,complete_qpc,qpc_hz);
+}
+void albw_perf_dvr_sample(unsigned epoch,unsigned serial,unsigned prev_tick,unsigned curr_tick,
+                         unsigned alpha_q16,char mode,int area,unsigned lo,unsigned hi){
+    if(!dvr_trace||!PERF_MAIN())return;
+    dvr_trace_write("T\t%u\t%u\t%u\t%u\t%u\t%c\t%d\t%u\t%u\t%llu\n",
+        epoch,serial,prev_tick,curr_tick,alpha_q16,mode,area,epoch,serial,((unsigned long long)hi<<32)|lo);
 }
 static void dvr_trace_frame(const PsFrame *f) {
     if (!dvr_trace) return;
