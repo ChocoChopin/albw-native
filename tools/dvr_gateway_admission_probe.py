@@ -99,8 +99,8 @@ static int temporal_scope(uint32_t a,uint32_t b,uint32_t c,unsigned d,const floa
     (void)a;(void)b;(void)c;(void)d;(void)m;(void)e;(void)f;return 0;
 }
 static void interp_temporal_record_end(void){abort();}
-static void dvr_mesh_skin(uint32_t a,uint32_t *b,uint32_t c,uint32_t d,const float *e){
-    (void)a;(void)b;(void)c;(void)d;(void)e;abort();
+static void dvr_mesh_skin(uint32_t a,uint32_t *b,uint32_t c,uint32_t d,const float *e,const void *author){
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)author;abort();
 }
 '''
 SUFFIX = r'''

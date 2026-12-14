@@ -26,9 +26,26 @@ static uint32_t request_kind;
 static long window_first,window_last=119,platform_frame;
 static int window_configured,window_invalid,window_ended;
 static unsigned profile_every;
+static uint64_t author_epoch;
+static DvrCmdAuthoredCall author_call;
+static int author_armed;
 static uint64_t profile_ns,profile_hooks,init_ns;
 static DvrCmdStats profile_before;
 static int owner_thread(void) { return __atomic_load_n(&dvr_native_observer_enabled,__ATOMIC_ACQUIRE) && pthread_equal(pthread_self(),owner); }
+uint64_t dvr_native_author_epoch(void) {
+    return owner_thread()&&active&&!__atomic_load_n(&discontinuity,__ATOMIC_ACQUIRE)?author_epoch:0;
+}
+int dvr_native_author_arm(const DvrCmdAuthoredCall *call) {
+    if(!dvr_native_author_epoch()||!call||author_armed||!call->blob||!call->bytes||
+       !call->owner||!call->mesh||!call->node||!call->lifetime||!call->submesh||
+       call->palette_count>20||call->pass||call->camera)return 0;
+    author_call=*call; author_armed=1; return 1;
+}
+int dvr_native_author_take(uint32_t blob,uint32_t bytes,DvrCmdAuthoredCall *call) {
+    if(!call||!dvr_native_author_epoch()||!author_armed||author_call.blob!=blob||author_call.bytes!=bytes)return 0;
+    *call=author_call; author_armed=0; return 1;
+}
+void dvr_native_author_end(void) { if(owner_thread())author_armed=0; }
 uint64_t dvr_native_profile_clock(void) { return owner_thread()?plat_ticks_ns():0; }
 void dvr_native_profile_record(uint64_t t) {
     uint64_t now=plat_ticks_ns();
@@ -151,6 +168,7 @@ void dvr_native_tick_begin(uint64_t time_ns,int32_t area) {
     start_ns=time_ns;
     incomplete=registry_started=missing_recorded=0;
     request_occurrence=0; request_kind=0;
+    author_armed=0; ++author_epoch;
     profile_ns=profile_hooks=0;
     int sample=profile_every&&(tick%profile_every==0);
     __atomic_store_n(&dvr_native_profile_active,!!sample,__ATOMIC_RELAXED);
@@ -380,6 +398,7 @@ int dvr_native_test_begin(DvrCmdLimits limits,uint64_t t) {
     attempted=1; tick=t; scene=1;
     incomplete=registry_started=missing_recorded=0;
     request_occurrence=0;request_kind=0;
+    author_armed=0; ++author_epoch;
     active=dvr_cmd_source_begin(source,(DvrCmdTick){t,scene,cut,t*1000,0});
     return active;
 }

@@ -45,6 +45,7 @@
 #include <execinfo.h>
 
 #include "../render/render.h"
+#include "../render/dvr_command_native.h"
 #include "../render/texdecode.h"
 
 #define U8(p, o) (((const uint8_t *)(p))[o])
@@ -511,7 +512,10 @@ uint32_t *func_003CC230(uint32_t *p, uint32_t *size_slot, uint32_t target, uint3
     ROp op = op_new(ROP_CALL);
     op.u.call.addr = (uintptr_t)target;
     op.u.call.size = size;
-    uint32_t *q = render_rec(p, &op);
+    uint32_t *q;
+    DvrCmdAuthoredCall authored;
+    if(dvr_native_observing()&&dvr_native_author_take(target,size,&authored))q=render_rec_authored(p,&op,&authored);
+    else q=render_rec(p,&op);
     q[0] = 0; /* return-segment size, patched by the caller */
     q[1] = 0;
     /* the slot is a 32-bit field in the callers (003CC090 keeps it in an int): low-memory address */

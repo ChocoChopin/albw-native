@@ -14,9 +14,9 @@ for arch in ${DVR_TEST_ARCHES:-32 64}; do
     # gfx overlays 4-byte guest pointers. GCC's 64-bit ABI cannot express
     # ALBW_GP; the native low-4GB build uses clang -fms-extensions instead.
     if [[ "$arch" == 32 ]]; then
-        "$CC" -m32 -std=gnu11 -fsyntax-only -Inative/include -I"$TMP/sdl_stub" native/sdk/gfx.c
+        "$CC" -m32 -std=gnu11 -fsyntax-only -Inative/include -I"$TMP/sdl_stub" native/sdk/gfx.c native/sdk/h3d.c
     elif command -v clang >/dev/null; then
-        clang -m64 -std=gnu11 -fms-extensions -fsyntax-only -Inative/include -I"$TMP/sdl_stub" native/sdk/gfx.c
+        clang -m64 -std=gnu11 -fms-extensions -fsyntax-only -Inative/include -I"$TMP/sdl_stub" native/sdk/gfx.c native/sdk/h3d.c
     else
         echo 'gfx.c 64-bit syntax check unavailable: clang required (mock renderer still tested with GCC)' >&2
     fi
@@ -26,7 +26,7 @@ for arch in ${DVR_TEST_ARCHES:-32 64}; do
         native/render/render.c native/render/interp.c native/render/spec_key.c native/render/prog_cache.c \
         native/render/dvr_command_native.c native/render/dvr_command_source.c native/render/dvr_command_journal.c \
         native/render/fraglight.c native/render/prim.c native/render/effects.c native/render/font.c \
-        native/render/texdecode.c native/render/h3d.c native/render/test/interp_sandbox_test.c \
+        native/render/texdecode.c native/render/h3d.c native/sdk/gr.c native/render/test/interp_sandbox_test.c \
         -lm -lpthread -o "$TMP/interp_sandbox_test$arch"
     "$TMP/interp_sandbox_test$arch"
 done

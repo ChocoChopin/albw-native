@@ -188,7 +188,7 @@ void dvr_cmd_source_unbind(DvrCmdSource *s,const DvrCmdResourceBinding *b,uint64
 void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key) {
     if (!ready(s)) return;
     Invocation *i=top(s);
-    if (!o||o->kind<DVR_CMD_OBS_REGISTRY_BEGIN||o->kind>DVR_CMD_OBS_REQUEST_END||(i&&!i->at_valid)) {
+    if (!o||o->kind<DVR_CMD_OBS_REGISTRY_BEGIN||o->kind>DVR_CMD_OBS_AUTHORED_CALL||(i&&!i->at_valid)) {
         dvr_cmd_source_reject(s); return;
     }
     DvrCmdLocation l=i?i->loc:root(s,DVR_CMD_OBSERVATION,key);

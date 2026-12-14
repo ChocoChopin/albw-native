@@ -37,7 +37,7 @@ for m in 64 32; do
     clang -m$m -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing -fms-extensions -Iinclude -I"$OUT" -DALBW_TEST_HOOKS \
         $(PKG_CONFIG_PATH=$PC pkg-config --cflags sdl3) render/render.c render/interp.c render/spec_key.c render/prog_cache.c \
         "${DVR_SRC[@]}" \
-        render/fraglight.c render/prim.c render/effects.c render/font.c render/texdecode.c render/h3d.c render/test/interp_sandbox_test.c \
+        render/fraglight.c render/prim.c render/effects.c render/font.c render/texdecode.c render/h3d.c sdk/gr.c render/test/interp_sandbox_test.c \
         -lm -lpthread -o "$OUT/interp_sandbox_test$m"
 done
 echo "built $OUT/{render,font,prim,eft,spec_key,prog_cache,interp_sandbox}_test{64,32}"

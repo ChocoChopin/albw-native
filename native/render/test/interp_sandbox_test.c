@@ -1768,6 +1768,101 @@ static void test_native_missing_generation(void) {
     if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
 }
 
+/* A fractional wide source can have a post-clear height different from
+ * subtraction of its separately rounded blit endpoints. Compare the receipt
+ * to the actual native GL scissor, including this one-row difference. */
+static void test_native_fractional_post_clear(void) {
+    if(!g_h3d_on)return;
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid==0) {
+        int failures=g_failures;
+        interp_set_enabled(0);
+        render_set_widescreen(427);
+        uintptr_t a=0x35000000u,d=0x36000000u,display=0x37000000u;
+        render_set_target(a,RFMT_RGBA8,d,RDEPTH_D24S8,240,400);
+        render_display_register((void*)display,240*4,240,1,RFMT_RGBA8);
+        DvrCmdLimits limits={512,131072,256,1u<<20};
+        CHECK(dvr_native_test_begin(limits,1));
+        CHECK(render_transfer((void*)a,240,1,RFMT_RGBA8,(void*)display,240,1,RFMT_RGBA8,0,0));
+        CHECK(G.sc[0]==0&&G.sc[1]==425&&G.sc[2]==240&&G.sc[3]==1);
+        DvrCmdPresent p={0};dvr_native_present(&p,1100);
+        DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease l=DVR_CMD_LEASE_INIT;
+        if(!dvr_cmd_acquire_candidate(j,&l))_exit(1);
+        unsigned seen=0;
+        for(uint32_t i=0;i<l.current->event_count;i++) {
+            const DvrCmdEvent *e=&l.current->events[i];if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+            DvrCmdObservation o;memcpy(&o,l.current->bytes+e->offset,sizeof o);
+            if(o.kind!=DVR_CMD_OBS_TRANSFER)continue;
+            CHECK(o.flags&DVR_CMD_OBS_POST_CLEAR);
+            CHECK(o.u.surface.src_rect[3]-o.u.surface.src_rect[1]==2);
+            CHECK(!memcmp(o.u.surface.post_clear_rect,G.sc,sizeof G.sc));++seen;
+        }
+        CHECK(seen==1);dvr_cmd_release(j,&l);dvr_native_test_stop();
+        if(g_failures==failures)printf("native fractional post-clear: exact issued scissor differs from blit endpoints PASS\n");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
+/* Actual SDK CALL recorder -> native raw execution -> immutable candidate.
+ * The same pooled token at a different address, rewritten marker, known
+ * external write, or subsequent tick cannot inherit author evidence. */
+extern uint32_t *func_003CC230(uint32_t *,uint32_t *,uint32_t,uint32_t);
+static void test_native_authored_call(void) {
+    if(!g_h3d_on)return;
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid==0) {
+        int failures=g_failures;interp_set_enabled(0);
+        render_set_target((uintptr_t)g_main,RFMT_RGBA8,(uintptr_t)g_depth,RDEPTH_D24S8,TOP_W,TOP_H);
+        render_set_viewport(0,0,TOP_W,TOP_H);render_set_program_variant(RPROG_H3D_DEFAULT,0);render_set_texconfig(0,0);
+        DvrCmdLimits limits={512,131072,256,1u<<20};CHECK(dvr_native_test_begin(limits,1));
+        DvrCmdAuthoredCall a={.owner=0x1000,.node=0x2000,.mesh=0x3000,.material=0x4000,.kind=1,
+            .submesh=3,.submesh_key=0x5000,.flags=DVR_CMD_AUTHOR_SKINNED,.skeleton=0x6000,
+            .blob=g_h3d_blob,.bytes=64,.skin_mode=1,.palette_count=3,.first_register=25,.bone={8,1,9}};
+        interp_model_register(a.node,a.owner);a.lifetime=interp_model_lifetime(a.node,a.owner);CHECK(a.lifetime);
+        uint32_t *raw=(uint32_t*)(void*)(g_low+0x1800),*copy=raw+16,*rewrite=raw+32,*mutate=raw+48;
+        uint32_t slot=0;
+        CHECK(dvr_native_author_arm(&a));
+        CHECK(func_003CC230(raw,&slot,a.blob,a.bytes)==raw+4&&slot==(uint32_t)(uintptr_t)(raw+2));
+        dvr_native_author_end();
+        memcpy(copy,raw,16);
+        CHECK(dvr_native_author_arm(&a));func_003CC230(rewrite,&slot,a.blob,a.bytes);dvr_native_author_end();
+        func_003CC230(rewrite,&slot,a.blob,a.bytes); /* same token, untagged rewrite */
+        CHECK(raw[0]==copy[0]&&raw[0]==rewrite[0]);
+        CHECK(render_exec_cmds(raw,16)==1&&render_exec_cmds(copy,16)==1&&render_exec_cmds(rewrite,16)==1);
+        CHECK(dvr_native_author_arm(&a));func_003CC230(mutate,&slot,a.blob,a.bytes);dvr_native_author_end();
+        render_mem_written(mutate,16);CHECK(render_exec_cmds(mutate,16)==1);
+        DvrCmdPresent p={0};dvr_native_present(&p,1100);
+        DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease old=DVR_CMD_LEASE_INIT;
+        CHECK(!dvr_cmd_acquire(j,&old));if(!dvr_cmd_acquire_candidate(j,&old))_exit(1);
+        unsigned seen=0;
+        for(uint32_t i=0;i<old.current->event_count;i++) {
+            const DvrCmdEvent *e=&old.current->events[i];if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+            DvrCmdObservation o;memcpy(&o,old.current->bytes+e->offset,sizeof o);
+            if(o.kind!=DVR_CMD_OBS_AUTHORED_CALL)continue;
+            CHECK(e->location.source==(uintptr_t)raw&&e->location.at.kind==DVR_CMD_CURSOR_RAW&&e->location.at.offset==0);
+            CHECK(!memcmp(&o.u.authored,&a,sizeof a));++seen;
+        }
+        CHECK(seen==1);CHECK(dvr_native_test_begin(limits,2));
+        CHECK(render_exec_cmds(raw,16)==1);
+        uint64_t first=a.lifetime;interp_model_retire(a.node);interp_model_register(a.node,a.owner);
+        a.lifetime=interp_model_lifetime(a.node,a.owner);CHECK(a.lifetime&&a.lifetime!=first);
+        CHECK(dvr_native_author_arm(&a));func_003CC230(raw,&slot,a.blob,a.bytes);dvr_native_author_end();
+        CHECK(render_exec_cmds(raw,16)==1);dvr_native_present(&p,2100);
+        DvrCmdLease now=DVR_CMD_LEASE_INIT;if(!dvr_cmd_acquire_candidate(j,&now))_exit(1);
+        seen=0;
+        for(uint32_t i=0;i<now.current->event_count;i++) {
+            const DvrCmdEvent *e=&now.current->events[i];if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+            DvrCmdObservation o;memcpy(&o,now.current->bytes+e->offset,sizeof o);
+            if(o.kind==DVR_CMD_OBS_AUTHORED_CALL){CHECK(o.u.authored.lifetime==a.lifetime);++seen;}
+        }
+        CHECK(seen==1);dvr_cmd_release(j,&now);dvr_cmd_release(j,&old);dvr_native_test_stop();
+        if(g_failures==failures)printf("native authored CALL: exact cursor, palette, generation and rewrite/copy/tick negatives PASS\n");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
 /* Actual ordinary H3D extension, not a duplicate of the state-cache logic.
  * Model undefined array-backed generic values aggressively in this child. */
 static void test_h3d_constant_shadow(void) {
@@ -5244,6 +5339,8 @@ static int run_suite(void) {
     test_native_command_registry();
     test_native_surface_outcomes();
     test_native_missing_generation();
+    test_native_fractional_post_clear();
+    test_native_authored_call();
     test_h3d_constant_shadow();
     test_h3d_pair_shadow();
     test_pool_hot_lookup();

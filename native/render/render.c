@@ -318,6 +318,20 @@ static GLint g_dvr_cursor_loc=-1;
  * of that shape is drawn wide too */
 static int surf_wide_shape(const Surface *s) { return s->w >= 120 && s->w * 5 == s->h * 3; }
 static int sph(const Surface *s) { return s->ph > 0 ? s->ph : s->h; }
+/* Native author receipts are private, optional and guarded by the existing
+ * renderer lock. A known external write conservatively expires them all. */
+typedef struct {
+    uintptr_t address;
+    uint64_t epoch,mutation,revision;
+    uint32_t token;
+    DvrCmdAuthoredCall call;
+} DvrAuthoredEntry;
+enum { DVR_AUTHORED_SLOTS=8192 };
+static DvrAuthoredEntry *g_dvr_authored;
+static uint64_t g_dvr_authored_mutation;
+static DvrAuthoredEntry *dvr_authored_slot(uintptr_t a) {
+    return &g_dvr_authored[((a>>2)^(a>>15))&(DVR_AUTHORED_SLOTS-1)];
+}
 /* what each program last received (upload_uniforms skips unchanged uniforms: every GL call costs
  * a TLS lookup in the driver, which glibc makes expensive on i386 - BOOT_LOG 160ad). Not in
  * Program: R is part of save states, its layout must stay. Index: progs, then variants. */
@@ -3010,7 +3024,13 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
             static const float black[4] = {0, 0, 0, 0};
             bind_fbo(s->fbo);
             glEnable(GL_SCISSOR_TEST);
-            glScissor(0, (int)(sy0f * S), bw * S, (int)((sy1f - sy0f) * S));
+            const int clear_y=(int)(sy0f*S), clear_w=bw*S, clear_h=(int)((sy1f-sy0f)*S);
+            glScissor(0, clear_y, clear_w, clear_h);
+            if(observe) {
+                int32_t *cr=observation.u.surface.post_clear_rect;
+                cr[0]=0;cr[1]=clear_y;cr[2]=clear_w;cr[3]=clear_h;
+                observation.flags|=DVR_CMD_OBS_POST_CLEAR;
+            }
             glDepthMask(GL_TRUE);
             rglClearBufferfv(GL_COLOR, 0, black);
             rglClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
@@ -3040,7 +3060,6 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
             if(copied)observation.flags|=DVR_CMD_OBS_EXECUTED;
             if(y0<=0&&y1>=sph(t)*S&&dr[2]>=t->w*S)observation.flags|=DVR_CMD_OBS_FULL_DST;
             if(ax>1||ay>1)observation.flags|=DVR_CMD_OBS_LINEAR;
-            if(d&&copied&&!keep_scanout)observation.flags|=DVR_CMD_OBS_POST_CLEAR;
             if(d&&d->valid)observation.u.surface.dst.flags|=DVR_CMD_SURF_VALID;
         }
         R.st.transfers++;
@@ -3526,6 +3545,7 @@ void render_mem_written(const void *addr, size_t size) {
     uintptr_t a = (uintptr_t)addr;
     uint64_t e = span_end(a, size);
     lock();
+    if(g_dvr_authored&&dvr_native_observing())++g_dvr_authored_mutation;
     static int dbg = -1;
     if (dbg < 0) dbg = getenv("ALBW_SURF_WRITE_TRACE") != NULL;
     if (dbg && a >= 0x1F000000u && a < 0x1F600000u)
@@ -6362,10 +6382,28 @@ int dvr_tree_marker_texture_snapshot(uintptr_t addr, uint32_t words, unsigned un
     return count;
 }
 
-static uint32_t *rec(uint32_t *p, const ROp *op, int pinned) {
+static uint32_t *rec(uint32_t *p, const ROp *op, int pinned,const DvrCmdAuthoredCall *authored) {
     lock();
     uint32_t tok = pool_put(op, pinned);
     R.st.ops_recorded++;
+    if(p&&(g_dvr_authored||authored)&&dvr_native_observing()) {
+        uintptr_t a=(uintptr_t)p;
+        if(g_dvr_authored) {
+            /* Any observed overlapping marker write invalidates the old
+             * association, even when pooling returned the identical token. */
+            for(int i=-1;i<=1;i++) {
+                uintptr_t b=a+(uintptr_t)(i*4);
+                DvrAuthoredEntry *e=dvr_authored_slot(b);
+                if(e->address==b)e->address=0;
+            }
+        }
+        uint64_t epoch=authored?dvr_native_author_epoch():0;
+        if(epoch&&tok&&!pinned&&op->type==ROP_CALL&&op->u.call.addr==authored->blob&&op->u.call.size==authored->bytes) {
+            if(!g_dvr_authored)g_dvr_authored=calloc(DVR_AUTHORED_SLOTS,sizeof *g_dvr_authored);
+            uint64_t revision=dvr_pool_revision(tok);
+            if(g_dvr_authored&&revision)*dvr_authored_slot(a)=(DvrAuthoredEntry){a,epoch,g_dvr_authored_mutation,revision,tok,*authored};
+        }
+    }
     if(p && __atomic_load_n(&interp_temporal_probe_frame,__ATOMIC_RELAXED)>0)
         interp_temporal_record_marker((uintptr_t)p,tok);
     unlock();
@@ -6375,8 +6413,9 @@ static uint32_t *rec(uint32_t *p, const ROp *op, int pinned) {
     return p + RENDER_MARK_WORDS;
 }
 
-uint32_t *render_rec(uint32_t *p, const ROp *op) { return rec(p, op, 0); }
-uint32_t *render_rec_pinned(uint32_t *p, const ROp *op) { return rec(p, op, 1); }
+uint32_t *render_rec(uint32_t *p, const ROp *op) { return rec(p, op, 0,NULL); }
+uint32_t *render_rec_pinned(uint32_t *p, const ROp *op) { return rec(p, op, 1,NULL); }
+uint32_t *render_rec_authored(uint32_t *p,const ROp *op,const DvrCmdAuthoredCall *call) { return rec(p,op,0,call); }
 
 /* Called under the renderer lock; the frame-end high-water/cadence gate
  * remains unchanged. Keep the exact retirement order and generation wrap. */
@@ -6902,8 +6941,18 @@ int render_exec_cmds(const void *addr, uint32_t size) {
             if (source) {
                 uint64_t p=dvr_native_profile_begin();
                 dvr_cmd_source_raw_word(source,(uint32_t)(a-source_base),1,token);
-                dvr_cmd_source_marker(source,(uint32_t)(a-source_base),token,op?dvr_pool_revision(token):0,op);
+                uint64_t revision=op?dvr_pool_revision(token):0;
+                dvr_cmd_source_marker(source,(uint32_t)(a-source_base),token,revision,op);
                 dvr_native_profile_end(p);
+                if(g_dvr_authored&&op&&op->type==ROP_CALL) {
+                    const DvrAuthoredEntry *entry=dvr_authored_slot(a);
+                    uint64_t epoch=dvr_native_author_epoch();
+                    if(epoch&&entry->address==a&&entry->epoch==epoch&&entry->mutation==g_dvr_authored_mutation&&
+                       entry->token==token&&entry->revision==revision) {
+                        DvrCmdObservation o={.kind=DVR_CMD_OBS_AUTHORED_CALL,.u.authored=entry->call};
+                        dvr_native_observation(&o,a);
+                    }
+                }
             }
             if (!op) {
                 static int told;

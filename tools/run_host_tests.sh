@@ -491,7 +491,7 @@ suite_render_standalone() {
             native/render/render.c native/render/interp.c native/render/spec_key.c native/render/prog_cache.c \
             "${DVR_COMMAND_SRC[@]}" \
             native/render/fraglight.c native/render/prim.c native/render/effects.c native/render/font.c native/render/texdecode.c \
-            native/render/h3d.c native/render/test/interp_sandbox_test.c -lm -lpthread -o "$TMP/interp_sandbox_test$m" || return 1
+            native/render/h3d.c native/sdk/gr.c native/render/test/interp_sandbox_test.c -lm -lpthread -o "$TMP/interp_sandbox_test$m" || return 1
         "$TMP/interp_sandbox_test$m" || return 1
     done
 }

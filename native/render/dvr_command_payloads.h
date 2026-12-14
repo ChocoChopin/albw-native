@@ -5,6 +5,7 @@
 #ifndef DVR_COMMAND_PAYLOADS_H
 #define DVR_COMMAND_PAYLOADS_H
 #include "dvr_command_journal.h"
+#include "dvr_command_authored.h"
 #include "render.h"
 #include "h3d.h"
 #include "texdecode.h"
@@ -99,7 +100,8 @@ enum DvrCmdObservationKind {
     DVR_CMD_OBS_ALLOC,DVR_CMD_OBS_RETIRE,DVR_CMD_OBS_TARGET,DVR_CMD_OBS_CLEAR,
     DVR_CMD_OBS_FILL_PENDING,DVR_CMD_OBS_FILL_END,DVR_CMD_OBS_TRANSFER,DVR_CMD_OBS_COPY,
     DVR_CMD_OBS_DISPLAY_REGISTER,DVR_CMD_OBS_DISPLAY_UNREGISTER,DVR_CMD_OBS_SCANOUT,
-    DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END
+    DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END,
+    DVR_CMD_OBS_AUTHORED_CALL
 };
 enum {
     DVR_CMD_OBS_EXECUTED=1u,DVR_CMD_OBS_FULL_DST=2u,DVR_CMD_OBS_POST_CLEAR=4u,
@@ -122,8 +124,13 @@ typedef struct {
             /* Actual physical GL endpoint rectangles (x0,y0,x1,y1).
              * Transfer: source/dest; copy likewise. */
             int32_t src_rect[4],dst_rect[4];
+            /* Exact issued post-transfer GL scissor (x,y,width,height).
+             * Meaningful only with DVR_CMD_OBS_POST_CLEAR; fractional
+             * wide scaling rounds its height independently of endpoints. */
+            int32_t post_clear_rect[4];
         } surface;
         struct { uint32_t reason; DvrCmdResourceBinding binding; } missing;
+        DvrCmdAuthoredCall authored;
     } u;
 } DvrCmdObservation;
 /* DVR_CMD_UNBIND uses this same descriptor and no version. flags=0 means

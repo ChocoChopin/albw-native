@@ -29,6 +29,15 @@ int dvr_native_registry_begin(void);
 void dvr_native_observation(const DvrCmdObservation *o,uint64_t key);
 uint64_t dvr_native_request(const DvrCmdGraphicsRequest *request);
 void dvr_native_request_end(uint64_t request);
+/* Narrow GL-owner author scope around an existing SDK CALL helper. No TLS,
+ * guest words, render lock or source append during authoring. Unmatched or
+ * foreign-thread calls are not attributed. The actual marker is associated
+ * under render_rec's existing lock; the receipt is emitted only on execution. */
+uint64_t dvr_native_author_epoch(void);
+int dvr_native_author_arm(const DvrCmdAuthoredCall *call);
+int dvr_native_author_take(uint32_t blob,uint32_t bytes,DvrCmdAuthoredCall *call);
+void dvr_native_author_end(void);
+uint32_t *render_rec_authored(uint32_t *p,const ROp *op,const DvrCmdAuthoredCall *call);
 /* revision=0 is a one-off native dynamic translation. Registered blobs
  * have nonzero host-only revision assigned under their existing lock. */
 void dvr_native_blob_enter(uintptr_t address, const ROp *ops, uint32_t count, uint64_t revision);

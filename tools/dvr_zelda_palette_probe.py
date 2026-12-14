@@ -25,6 +25,7 @@ PREFIX = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "native/render/dvr_adapt.h"
+#include "native/render/dvr_command_authored.h"
 static unsigned char *buf;
 static size_t cap;
 long g_plat_frames=1234;
@@ -63,7 +64,17 @@ static void ctx_floats(uint32_t *ctx,int reg,const float *m,int n){
 }
 static void ctx_bools(uint32_t *ctx,uint16_t v){(void)ctx;(void)v;}
 static void ctx_draw(uint32_t *ctx,uint32_t index,uint32_t count){(void)ctx;assert(index==123&&count==6);++draws;}
-static void func_003CC090(uint32_t *ctx,uint32_t a,uint32_t n,uint32_t x){(void)ctx;(void)a;(void)n;(void)x;}
+static DvrCmdAuthoredCall author_receipts[20];
+static unsigned author_count,author_armed,author_consumed;
+static int dvr_native_author_arm(const DvrCmdAuthoredCall *a){
+    assert(!author_armed&&author_count<20);author_receipts[author_count]=*a;
+    author_armed=1;author_consumed=0;return 1;
+}
+static void func_003CC090(uint32_t *ctx,uint32_t a,uint32_t n,uint32_t x){
+    (void)ctx;(void)x;
+    if(author_armed){assert(!author_consumed&&author_receipts[author_count].blob==a&&author_receipts[author_count].bytes==n);author_consumed=1;}
+}
+static void dvr_native_author_end(void){assert(author_armed&&author_consumed);author_armed=0;++author_count;}
 '''
 
 SUFFIX = r'''
@@ -173,7 +184,22 @@ int main(int argc,char **argv){
         }
         for(unsigned i=0;i<nm;i++){
             unsigned mesh=first+i*0x38;uploads=draws=0;
-            dvr_mesh_skin(mesh,ctx,skel,loc,d);
+            DvrCmdAuthoredCall author={.lifetime=42,.owner=1,.node=2,.mesh=mesh,.material=3,.kind=1};
+            author_count=0;
+            dvr_mesh_skin(mesh,ctx,skel,loc,d,&author);
+            unsigned subs=G32(mesh,0x10),nsub=G32(mesh,0x14),receipt=0;
+            for(unsigned j=0;j<nsub;j++){
+                unsigned sm=subs+j*0x34,kind=G8(sm,0),nb=(kind&3)?G16(sm,2):1;
+                if(!G32(sm,0x2c))continue;
+                assert(receipt<author_count);
+                const DvrCmdAuthoredCall *a=&author_receipts[receipt++];
+                assert(a->lifetime==42&&a->owner==1&&a->node==2&&a->mesh==mesh&&a->material==3&&a->kind==1);
+                assert(!a->pass&&!a->camera&&a->submesh==j+1&&a->submesh_key==sm&&a->skeleton==skel);
+                assert(a->skin_mode==kind&&a->palette_count==nb&&a->first_register==25);
+                assert(a->flags==(DVR_CMD_AUTHOR_SKINNED|(d?DVR_CMD_AUTHOR_CORRECTED:0)));
+                for(unsigned k=0;k<nb;k++)assert(a->bone[k]==G16(sm,4+2*k));
+            }
+            assert(receipt==author_count&&!author_armed);
             palettes+=verify_raw(mesh,expected,bones);
             assert(!draws);
             /* Also exercise the production selected-list path with a

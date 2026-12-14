@@ -84,6 +84,7 @@ static void ss_free(void *p) { if (pmem_free) pmem_free(p); else free(p); }
 #include "../render/dvr_architecture.h"
 #include "../render/render.h"
 #include "../render/interp.h"
+#include "../render/dvr_command_native.h"
 #include "../render/texdecode.h"
 #include "dvr_roomvis_snapshot.h"
 
@@ -2206,7 +2207,7 @@ void func_00568798(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x) {
  * skeleton, 0x64 per bone, +0x2C) (00114E74), bit 1 (rigid): world[bone], none: world[palette[0]]
  * -> UnivReg (3 registers per bone), then CALL the sub-mesh blob (bools + draw); CALL disable
  * blob. Callers 00170558, 00387E58. High. */
-static void dvr_mesh_skin(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc,const float *delta) {
+static void dvr_mesh_skin(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc,const float *delta,const DvrCmdAuthoredCall *author) {
     func_003CC090(ctx, G32(mesh, 0x08), G32(mesh, 0x0C) << 2, loc);
     uint32_t subs = G32(mesh, 0x10), nsub = G32(mesh, 0x14);
     uint32_t world = G32(skel, 0x14), bones = G32(G32(mesh, 0x2C), 0x70);
@@ -2215,14 +2216,26 @@ static void dvr_mesh_skin(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc
         uint32_t sm = subs + s * 0x34;
         uint8_t kind = G8(sm, 0);
         uint32_t nb = G16(sm, 2);
+        DvrCmdAuthoredCall evidence;
+        if(author) {
+            evidence=*author;
+            evidence.submesh=s+1; evidence.submesh_key=sm;
+            evidence.skin_mode=kind; evidence.skeleton=skel; evidence.first_register=(uint32_t)reg;
+            evidence.flags|=DVR_CMD_AUTHOR_SKINNED;
+            if(delta)evidence.flags|=DVR_CMD_AUTHOR_CORRECTED;
+            if((kind&3)&&nb>20)evidence.flags|=DVR_CMD_AUTHOR_PALETTE_CLAMPED;
+        }
         float pal[20 * 12];
         if (!(kind & 3)) {
-            read_mtx(world + (uint32_t)G16(sm, 4) * 0x30, pal, 12);
+            uint16_t bone=G16(sm,4);
+            read_mtx(world + (uint32_t)bone * 0x30, pal, 12);
+            if(author)evidence.bone[0]=bone;
             nb = 1;
         } else {
             if (nb > 20) nb = 20;
             for (uint32_t i = 0; i < nb; i++) {
                 uint32_t bone = G16(sm, 4 + 2 * i);
+                if(author)evidence.bone[i]=(uint16_t)bone;
                 float w[12];
                 read_mtx(world + bone * 0x30, w, 12);
                 if (kind & 1) {
@@ -2237,13 +2250,22 @@ static void dvr_mesh_skin(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc
         if(delta)for(uint32_t i=0;i<nb;i++)dvr_correct_matrix(delta,pal+12*i);
         if (nb) ctx_floats(ctx, reg, pal, (int)nb * 3);
         uint32_t blob = G32(sm, 0x2C);
-        if (blob) func_003CC090(ctx, blob, G32(sm, 0x30) << 2, 0);
+        if (blob) {
+            uint32_t bytes=G32(sm,0x30)<<2;
+            int armed=0;
+            if(author) {
+                evidence.blob=blob;evidence.bytes=bytes;evidence.palette_count=nb;
+                armed=dvr_native_author_arm(&evidence);
+            }
+            func_003CC090(ctx,blob,bytes,0);
+            if(armed)dvr_native_author_end();
+        }
     }
     func_003CC090(ctx, G32(mesh, 0x18), G32(mesh, 0x1C) << 2, 0);
 }
 
 void func_005683D0(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc){
-    dvr_mesh_skin(mesh,ctx,skel,loc,NULL);
+    dvr_mesh_skin(mesh,ctx,skel,loc,NULL,NULL);
 }
 
 /* EU data addresses (USA and EU data layouts are identical, native/sdk/memory.c convention) */
@@ -2517,7 +2539,25 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
     }
     if (G8(model, 0x16B)) {
         if (lists) dvr_mesh_list_skin(mesh,ctx,G32(model,0x24),NULL,loc+0x18,correction,&snapshot);
-        else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
+        else {
+            DvrCmdAuthoredCall author={0};
+            const DvrCmdAuthoredCall *selected=NULL;
+            /* Lookup only inside the optional observer on its GL owner.
+             * Neither a visible model pointer nor its resource address
+             * proves registration lifetime or a stable authored pass. */
+            if(dvr_native_observing()&&dvr_native_author_epoch()&&G8(model,0x30)) {
+                uint32_t node=G32(model,0x4C);
+                if(node&&G32(node,0)==model&&!G8(node,4)) {
+                    uint64_t lifetime=interp_model_lifetime(node,model);
+                    if(lifetime) {
+                        author=(DvrCmdAuthoredCall){.lifetime=lifetime,.owner=model,.node=node,
+                            .mesh=mesh,.material=G32(elem,0x94),.kind=1};
+                        selected=&author;
+                    }
+                }
+            }
+            dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction,selected);
+        }
     } else {
         if(gateway)ctx_mtx34(ctx,G8(loc,0x1A),gate_world);
         uint32_t before=ctx[0];
@@ -2595,7 +2635,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
             func_005681C0(mesh, ctx, 0, 0);
             if(gateway){uint32_t after=ctx[0];ctx_mtx34(ctx,G8(loc,0x1A),m);
                 dvr_gateway_receipt(gateway,ratio,2,model,mesh,before,after,0,m,gate_world);}
-        } else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction);
+        } else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction,NULL);
         if(temporal)interp_temporal_record_end();
     }
 }
