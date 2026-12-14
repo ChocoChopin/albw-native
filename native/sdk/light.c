@@ -26,8 +26,8 @@
  *   00565904  spot / distance LUTs of the light set -> FL_LUT
  *   005655D0, 00564C14, 00565B8C  material bind with fragment lighting (raw 0x144-0x147 position
  *             words, cached environment block) -> the ops above, then the material's blobs
- *   003FC2F8  per-eye light position block of the light set -> nothing (the positions are
- *             recorded with the environment; the port renders one eye)
+ *   003FC2F8  per-eye light position block of the light set -> optional FL_EYE_POS
+ *             candidate; default retains the existing first-eye material vectors
  *   00567734, 00567AFC  light -> view-space position / spot direction (packed into the light
  *             object as before) + the float values kept in a native side table
  *   00567904  light -> enable / spot / attenuation flags, colours (as before) + distance
@@ -467,11 +467,27 @@ static const uint8_t *eye_light_read(void *unused,uint32_t addr,size_t bytes){
     return NULL;
 }
 
-static void eye_light_trace(uint16_t *state,uint32_t table){
+static void eye_light_selected(int32_t *cur,uint16_t *state,uint32_t table){
     extern int dvr_visual_trace_frame(long) __attribute__((weak));
-    if(!dvr_visual_trace_frame||!dvr_visual_trace_frame(g_plat_frames)||!state||!(state[0]&1))return;
+    static int exact=-1;
+    if(exact<0){const char *s=getenv("ALBW_DVR_EYE_LIGHT_EXACT");exact=s&&!strcmp(s,"1");}
+    int trace=dvr_visual_trace_frame&&dvr_visual_trace_frame(g_plat_frames);
+    if((!exact&&!trace)||!state||!(state[0]&1))return;
     unsigned set=state[0x10];DvrEyeLightBlock b;
     int valid=dvr_el_select(eye_light_read,NULL,table,set,&b);
+    int applied=0;
+    DvrEyeLightVectors v;
+    if(exact&&cur&&valid==1&&dvr_el_vectors(&b,&v)){
+        FLEyePos p={0};p.n=(uint8_t)v.n;
+        for(unsigned i=0;i<v.n;i++){
+            p.l[i].id=v.light[i].id;p.l[i].has_spot=v.light[i].has_spot;
+            memcpy(p.l[i].pos,v.light[i].pos,sizeof p.l[i].pos);
+            memcpy(p.l[i].spot,v.light[i].spot,sizeof p.l[i].spot);
+        }
+        _Static_assert(sizeof(FLEyePos)<=sizeof(((ROp *)0)->u.fl.data),"eye light command fits existing pool");
+        ctx_rec(cur,FL_EYE_POS,&p,sizeof p);applied=1;
+    }
+    if(!trace)return;
     unsigned match0=0,match1=0,different=0,seen=0,raw_known=0;uint32_t hash=2166136261u;
     if(valid==1)for(unsigned i=0;i<b.n;i++){
         const DvrEyeLightRecord *r=&b.light[i];
@@ -483,26 +499,26 @@ static void eye_light_trace(uint16_t *state,uint32_t table){
     }
     /* Bounded per-frame observations of each distinct selection, not one
      * line per material. Keep both eyes and both published banks distinct. */
-    typedef struct {uint32_t table,addr,hash,raw_status;unsigned set,active,eye;int valid;} Seen;
+    typedef struct {uint32_t table,addr,hash,raw_status;unsigned set,active,eye;int valid,applied;} Seen;
     static Seen keys[256];static unsigned n;static long frame=-1;static int overflow;
     if(frame!=g_plat_frames){frame=g_plat_frames;n=0;overflow=0;}
-    Seen key={table,b.addr,hash,raw_known|(match0<<8)|(match1<<16)|(different<<24),set,b.active,b.eye,valid};
+    Seen key={table,b.addr,hash,raw_known|(match0<<8)|(match1<<16)|(different<<24),set,b.active,b.eye,valid,applied};
     for(unsigned i=0;i<n;i++)if(keys[i].table==key.table&&keys[i].addr==key.addr&&
        keys[i].hash==key.hash&&keys[i].raw_status==key.raw_status&&keys[i].set==key.set&&keys[i].active==key.active&&
-       keys[i].eye==key.eye&&keys[i].valid==key.valid)return;
+       keys[i].eye==key.eye&&keys[i].valid==key.valid&&keys[i].applied==key.applied)return;
     if(n>=sizeof keys/sizeof keys[0]){
         if(!overflow++)fprintf(stderr,"DVR_VISUAL_LIGHT_OVERFLOW: f=%ld limit=256\n",frame);
         return;
     }
     keys[n++]=key;
-    fprintf(stderr,"DVR_VISUAL_LIGHT_SELECT: f=%ld table=%08x set=%u valid=%d bank=%u eye=%u block=%08x bytes=%u lights=%02x raw_known=%02x raw_match0=%02x raw_match1=%02x raw_pair_diff=%02x hash=%08x native_override=0\n",
-            frame,table,set,valid,(unsigned)b.active,(unsigned)b.eye,b.addr,(unsigned)b.bytes,seen,raw_known,match0,match1,different,hash);
+    fprintf(stderr,"DVR_VISUAL_LIGHT_SELECT: f=%ld table=%08x set=%u valid=%d bank=%u eye=%u block=%08x bytes=%u lights=%02x raw_known=%02x raw_match0=%02x raw_match1=%02x raw_pair_diff=%02x hash=%08x exact_requested=%d native_override=%d\n",
+            frame,table,set,valid,(unsigned)b.active,(unsigned)b.eye,b.addr,(unsigned)b.bytes,seen,raw_known,match0,match1,different,hash,exact,applied);
 }
 
 /* USA 003FC2F8: original calls the selected eye-position block. Native
  * currently records first-eye float vectors at the material bind instead.
- * Observe the original selection without changing the active GL state. */
-void func_003FC2F8(int32_t *cur, uint16_t *state, int32_t table) { (void)cur; eye_light_trace(state,(uint32_t)table); }
+ * Opt-in candidate replaces only the positions the original block writes. */
+void func_003FC2F8(int32_t *cur, uint16_t *state, int32_t table) { eye_light_selected(cur,state,(uint32_t)table); }
 
 /* ------------------------------------------------------------------ light updates */
 

@@ -32,6 +32,7 @@ enum {
     FL_LUTCFG,       /* FLLutCfg: LUT input abs flags / selectors / scales */
     FL_LUT,          /* FLLutBind: LUT id <- decoded LUT table */
     FL_POLYOFFSET,   /* FLPoly: depth offset of the material (polygon offset) */
+    FL_EYE_POS,      /* FLEyePos: selected original eye block; positions/optional spot only */
 };
 
 /* LUT order of FLLutCfg arrays and abs bits */
@@ -68,6 +69,13 @@ typedef struct {
     uint8_t n;
     struct { uint8_t id, directional, pad[2]; float pos[3], spot[3]; } l[8];
 } FLPos;
+
+/* Append-only command type: unlike FLPos this must not replace the
+ * directional/point configuration established by the material bind. */
+typedef struct {
+    uint8_t n;
+    struct { uint8_t id, has_spot, pad[2]; float pos[3], spot[3]; } l[8];
+} FLEyePos;
 
 typedef struct {
     uint8_t abs;             /* bit FLI_*: absolute input */

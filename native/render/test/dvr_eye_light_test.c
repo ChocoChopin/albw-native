@@ -27,6 +27,34 @@ static void fixture(void){
     }
     put(0x1400,0x3c003c00);put(0x1404,0x3c003c01);put(0x1408,0x40004000);byte(0x141c,1);
 }
+static void vectors(void){
+    /* Exhaust every normalized finite encoding against the original
+     * exponent/mantissa truncation, including both signs. */
+    unsigned count=0;
+    for(unsigned w=0;w<=65535;w++){
+        unsigned e=(w>>10)&31u,m=w&1023u;float f=123.0f;
+        int valid=dvr_el_pos16((uint16_t)w,&f);
+        assert(valid==(e!=31&&(e||!m)));
+        if(valid&&e){
+            uint32_t bits;memcpy(&bits,&f,4);
+            uint32_t packed=((bits>>31)<<15)|((((bits>>23)&255u)-112u)<<10)|((bits>>13)&1023u);
+            assert(packed==w);count++;
+        }
+    }
+    assert(count==61440);
+    for(unsigned w=0;w<8192;w++){
+        float f;assert(dvr_el_spot13(w,&f));
+        int packed=(int)(f*2048.0f);assert(((unsigned)packed&8191u)==w);
+    }
+    float f;assert(!dvr_el_spot13(8192,&f));
+    DvrEyeLightBlock b;DvrEyeLightVectors v;
+    fixture();assert(dvr_el_select(read_guest,NULL,0x1000,1,&b)==1);
+    assert(dvr_el_vectors(&b,&v)&&v.n==2);
+    assert(v.light[0].pos[0]==1.0f&&v.light[0].pos[1]==1.0f&&v.light[0].pos[2]==2.0f);
+    assert(!v.light[0].has_spot&&v.light[1].has_spot&&v.light[1].spot[2]==-1.0f/2048.0f);
+    DvrEyeLightVectors keep=v;b.light[1].z=1;
+    assert(!dvr_el_vectors(&b,&v)&&!memcmp(&keep,&v,sizeof v));
+}
 int main(void){
     DvrEyeLightBlock b;
     fixture();
@@ -53,6 +81,7 @@ int main(void){
     assert(dvr_el_select(read_guest,NULL,0x1000,1,&b)==-1);
     fixture();
     assert(dvr_el_select(read_guest,NULL,0x1000,2,&b)==-1);
-    puts("eye light selection: both banks, both eyes, scratch mismatch, malformed and bounds controls passed");
+    vectors();
+    puts("eye light selection: both banks/eyes, bounds, 61440 normalized position and 8192 signed spot encodings, whole-block rejection passed");
     return 0;
 }

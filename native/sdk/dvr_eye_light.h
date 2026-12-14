@@ -21,6 +21,8 @@ typedef struct {
     uint8_t active,eye,n;
     DvrEyeLightRecord light[8];
 } DvrEyeLightBlock;
+typedef struct {float pos[3],spot[3];uint8_t id,has_spot;} DvrEyeLightVector;
+typedef struct {unsigned n;DvrEyeLightVector light[8];} DvrEyeLightVectors;
 
 static inline uint32_t dvr_el_u32(const uint8_t *p){
     uint32_t v; memcpy(&v,p,4); return v;
@@ -92,5 +94,42 @@ static inline unsigned dvr_el_compare(const DvrEyeLightRecord *r,const uint8_t *
     }
     if(xy[0]!=xy[1]||z[0]!=z[1]||sx[0]!=sx[1]||sz[0]!=sz[1])flags|=4;
     return flags;
+}
+
+/* EU 003CBDB8 subtracts 112 from the f32 exponent and truncates the
+ * mantissa to ten bits. The ordinary finite normalized encodings have
+ * an exact inverse in f32. Do not guess hardware treatment of exponent
+ * zero with nonzero fraction or exponent 31: reject those blocks. */
+static inline int dvr_el_pos16(uint16_t w,float *out){
+    uint32_t e=(w>>10)&31u,m=w&1023u,bits=(uint32_t)(w&0x8000u)<<16;
+    if(!e){if(m)return 0;}
+    else {if(e==31)return 0;bits|=(e+112u)<<23|m<<13;}
+    memcpy(out,&bits,4);return 1;
+}
+
+/* EU 003CC11C literal pool 003CC1A8..BC: 0, 2, 2048, 4096,
+ * 4096, 8191. The packed spot direction is signed 13-bit /2048,
+ * not an unsigned color or position float. */
+static inline int dvr_el_spot13(uint32_t w,float *out){
+    if(w>8191u)return 0;
+    int v=(int)w;if(v&4096)v-=8192;
+    *out=(float)v*(1.0f/2048.0f);return 1;
+}
+
+/* Whole-block decode: caller retains the old native state if any
+ * selected component is outside the proven subset. No partial write. */
+static inline int dvr_el_vectors(const DvrEyeLightBlock *b,DvrEyeLightVectors *out){
+    DvrEyeLightVectors v={0};
+    if(!b->n||b->n>8)return 0;
+    v.n=b->n;
+    for(unsigned i=0;i<b->n;i++){
+        const DvrEyeLightRecord *r=&b->light[i];DvrEyeLightVector *l=&v.light[i];
+        l->id=r->id;l->has_spot=r->spot;
+        if(r->id>=8||r->spot>1||!dvr_el_pos16((uint16_t)r->xy,&l->pos[0])||
+           !dvr_el_pos16((uint16_t)(r->xy>>16),&l->pos[1])||!dvr_el_pos16(r->z,&l->pos[2]))return 0;
+        if(r->spot&&(!dvr_el_spot13(r->spot_xy&0xffffu,&l->spot[0])||
+           !dvr_el_spot13(r->spot_xy>>16,&l->spot[1])||!dvr_el_spot13(r->spot_z,&l->spot[2])))return 0;
+    }
+    *out=v;return 1;
 }
 #endif
