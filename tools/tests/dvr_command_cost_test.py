@@ -91,6 +91,18 @@ class CommandCostReceipt(unittest.TestCase):
         self.assertIn("command_bootstrap_start_unproved",parse(typed_receipt(True).replace("retained_bytes=1024","retained_bytes=3000"),"on",True,True)["failures"])
         self.assertIn("command_bootstrap_start_unproved",parse(typed_receipt(True).replace("startup_uploads=7","startup_uploads=8"),"on",True,True)["failures"])
 
+    def test_gap_receipt_is_diagnostic_and_preserves_hex_masks(self):
+        gap="\nDVR_COMMAND_GAP: kind=end frame=4440 checks=721 clean=700 blocked=21 mutations=10a0 last_mutations=0 previous=721 current=722 previous_seal_ns=12000 epoch=22 prior_structure=1 last_clean=1; diagnostic_only"
+        valid=typed_receipt(True)+gap
+        result=parse(valid,"on",True,True,True)
+        self.assertFalse(result["failures"])
+        self.assertEqual(result["gap_end"]["mutations"],0x10a0)
+        self.assertIn("command_observer_unexpected_when_off",parse(gap,"off")["failures"])
+        for broken in (typed_receipt(True),valid.replace("clean=700","clean=699"),
+                       valid.replace("diagnostic_only","complete"),valid.replace("last_mutations=0","last_mutations=1"),
+                       valid.replace("prior_structure=1","prior_structure=0")):
+            self.assertIn("command_gap_end_unproved",parse(broken,"on",True,True,True)["failures"])
+
     def test_three_cell_comparison(self):
         def cell(mode,boot,value):
             cost=parse("native output only" if mode=="off" else typed_receipt(boot),mode,boot,True)

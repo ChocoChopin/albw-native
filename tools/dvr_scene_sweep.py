@@ -397,16 +397,26 @@ def benchmark_metrics(log, scene):
         window_p95_median=statistics.median(w["p95"] for w in windows) if windows else None,
         phase_medians={k:statistics.median(p[k] for p in phases) for k in ("native","terrain","batch","detached","total")} if phases else {},frame_attribution=attribution)
 
-def command_cost_receipt(log, mode, bootstrap=False, require_typed=False):
+def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, require_gap=False):
     """An enabled observer, not merely a diagnostic message, is required."""
     receipts=[line for line in log.splitlines() if line.startswith(("DVR_COMMAND:","DVR_COMMAND_PROFILE:",
-              "DVR_COMMAND_RESOURCE:","DVR_COMMAND_BOOTSTRAP:"))]
+              "DVR_COMMAND_RESOURCE:","DVR_COMMAND_BOOTSTRAP:","DVR_COMMAND_GAP:"))]
     failures=[]
     def fields(line):
         return {key:int(value) for key,value in re.findall(r"\b(\w+)=(\d+)\b",line)}
     profiles=[fields(line) for line in receipts if line.startswith("DVR_COMMAND_PROFILE:")]
     ends=[fields(line) for line in receipts if line.startswith("DVR_COMMAND: kind=end ")]
     resource_ends=[fields(line) for line in receipts if line.startswith("DVR_COMMAND_RESOURCE: kind=end ")]
+    gap_ends=[]
+    for line in receipts:
+        if not line.startswith("DVR_COMMAND_GAP: kind=end "):continue
+        row=fields(line)
+        for key in ("mutations","last_mutations"):
+            row.pop(key,None)
+            m=re.search(r"\b"+key+r"=([0-9a-f]+)\b",line)
+            if m:row[key]=int(m[1],16)
+        row["diagnostic_only"]=line.endswith("; diagnostic_only")
+        gap_ends.append(row)
     starts=[fields(line) for line in receipts if line.startswith("DVR_COMMAND_BOOTSTRAP: window_start ")]
     init=[line for line in receipts if line.startswith("DVR_COMMAND_BOOTSTRAP: enabled ")]
     if mode=="off":
@@ -422,6 +432,16 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False):
             failures.append("command_observer_profile_incomplete")
         if len(ends)!=1 or ends[0].get("frame")!=4440 or not {"candidates","lost","incomplete","requests","markers","peak_bytes"}<=ends[0].keys():
             failures.append("command_observer_end_unproved")
+        if require_gap or gap_ends:
+            valid=len(gap_ends)==1
+            if valid:
+                g=gap_ends[0]
+                valid={"frame","checks","clean","blocked","mutations","last_mutations","previous","current",
+                       "previous_seal_ns","epoch","prior_structure","last_clean","diagnostic_only"}<=g.keys()
+                valid=valid and g["frame"]==4440 and g["diagnostic_only"] and g["checks"]==g["clean"]+g["blocked"]
+                valid=valid and g["prior_structure"] in (0,1) and g["last_clean"] in (0,1) and not (g["last_mutations"]&~g["mutations"])
+                if valid and g["last_clean"]:valid=bool(g["prior_structure"] and not g["last_mutations"] and g["clean"] and g["current"]==g["previous"]+1)
+            if not valid:failures.append("command_gap_end_unproved")
         if require_typed or bootstrap or resource_ends:
             types={"missing_"+k for k in ("other","layout","vertex","index","stream","instance","texture","program","fog","light")}
             valid=len(resource_ends)==1 and len(ends)==1
@@ -447,7 +467,8 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False):
     return {"mode":mode,"observer_receipts":receipts,"profiles":profiles,
             "end":ends[0] if len(ends)==1 else None,"failures":failures,
             "bootstrap":bootstrap,"bootstrap_start":starts[0] if len(starts)==1 else None,
-            "resource_end":resource_ends[0] if len(resource_ends)==1 else None}
+            "resource_end":resource_ends[0] if len(resource_ends)==1 else None,
+            "gap_end":gap_ends[0] if len(gap_ends)==1 else None}
 
 def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story, camera=None, benchmark_repeat=0):
     key=scene["scene"]+"-p"+str(point)+"-"+mode+"-"+view+("-"+story if story else "")
@@ -720,8 +741,9 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             if "DVR_NATIVE_STEREO" in candidate:log=candidate;break
     res=parse_log(log,scene,view,rc)
     if COMMAND_COST:
+        guest_bytes=(STAGE/"albw").read_bytes()
         cost=command_cost_receipt(log,COMMAND_COST,COMMAND_BOOTSTRAP,
-                                  b"DVR_COMMAND_RESOURCE:" in (STAGE/"albw").read_bytes())
+                                  b"DVR_COMMAND_RESOURCE:" in guest_bytes,b"DVR_COMMAND_GAP:" in guest_bytes)
         cost.update(input_env={n:env[n] for n in ("ALBW_PRESS","ALBW_ROUTE","ALBW_DVR_NATIVE_LATENCY_TRACE")},
                     observer_env={n:env.get(n) for n in ("ALBW_DVR_COMMAND_OBSERVE","ALBW_DVR_COMMAND_OBSERVE_RANGE","ALBW_DVR_COMMAND_OBSERVE_PROFILE")})
         res["command_cost"]=cost
