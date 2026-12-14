@@ -2,6 +2,10 @@
 
 Checkpoint: 2026-12-13. This is a regression harness, not a certification of all scenes.
 
+### Native wall gameplay volume exclusion
+
+`python -B tools/dvr_wall_area_state_audit.py` validates the original EU constructor, callback and player state effect for `AreaDisableWallIn` (profile 30). Actual 38258 EXIT0: 51 source records across 21 scenes, five generic stage flags and seven separate ARG4/ARG6 secondary predicates. The native callback checks the secondary predicate, actual Link position with y+0.1 against the actor's inclusive AABB, then only in the native state with float 1.0 calls a setter for player subobject byte +0x6c7. This is gameplay state and must remain independent of fourth-wall transparency and any scenery retention. In DungeonEast1, exact native slot course9/scene0 0, point23 CLP5 is inside the source UNQ297 box and point18 CLP5 is outside both source volumes. Neither entry nor live control behavior is certified. A future matched isolated case must observe actual actor identity, AABB, Link position, native predicate/state and +0x6c7 before/after, not infer from a smoke screenshot. Sidecar SHA256 174d233a07741ebe62efd30668d093bb285d75262f55c2fd70cc2a83aedde785. Queue85844 EXIT0 cross-checks exact source identities and geometry, separately reports 51 gameplay control records; 501 resource records and 46 exact historical runtime records are unchanged. Negative validation21268 EXIT0 rejects stale source, live promotion, missing record, wrong membership and altered bounds. Initial shell invocation87618 failed to parse due to quoting and was corrected; no failed audit was treated as success.
+
 ## Inputs and commands
 
 On Exarig, from B:\DioramaVR\albw-native:

@@ -12,12 +12,13 @@ import json
 from pathlib import Path
 
 from dvr_tree_authored_audit import ROOT
+from dvr_wall_area_state_audit import source_box, inside
 
 
 FILES=('coverage-ledger','map-texture-dependency-audit','course-texture-audit',
        'map-animation-audit','map-multimodel-audit','map-texture-pattern-audit',
        'wall-primitive-audit','interior-wall-audit','challenge-flow-audit',
-       'nonmap-condition-audit','painted-soldier-audit','painted-pickup-audit')
+       'nonmap-condition-audit','painted-soldier-audit','painted-pickup-audit','wall-area-state-audit')
 
 
 def require(ok,message):
@@ -78,8 +79,29 @@ def nonmap_queue(records,condition,soldier,pickup,hashes):
                 source_resource_pending=len(candidates)-len(owned),profiles=profiles,owned=owned)
 
 
+def wall_area_queue(records,area,hashes):
+    require(area['ledger_sha256']==hashes['coverage-ledger'] and area['condition_sha256']==hashes['nonmap-condition-audit'],'Wall area sidecar inputs differ')
+    expected={k for k,r in records.items() if r.get('factory_candidate',{}).get('profile')==30};owned={}
+    for r in area['rows']:
+        k=r['key'];o=records[k]['original']
+        require(k in expected and k not in owned and r['profile']==30,'Wall area profile mismatch')
+        require((r['unq'],r['clp'],r['srt'],r['flags'],r['args'])==(o['UNQ'],o['CLP'],o['SRT'],o['FLG'],o['ARG']),'Wall area source mismatch')
+        require(r['local_box']==source_box(o['SRT']) and r['secondary']==dict(category=o['ARG'][4],id=o['ARG'][6]),'Wall area geometry/predicate mismatch')
+        require(r['live_bounds']==r['live_callback']==r['live_store']=='unresolved','Wall area runtime promoted')
+        owned[k]=r
+    require(set(owned)==expected and len(owned)==51,'Wall area coverage mismatch')
+    candidate=area['candidate'];volumes=[owned[k] for k in owned if k.startswith(candidate['scene']+'/')]
+    require(candidate['scene']=='DungeonEast1' and candidate['runtime']=='unresolved' and candidate['volumes']==volumes,'Wall area candidate mismatch')
+    for e in candidate['entries']:
+        o=records[e['key']]['original']
+        require((e['point'],e['unq'],e['clp'],e['position'])==(o['ARG'][0],o['UNQ'],o['CLP'],o['SRT'][6:]) and o['ID']==7 and not any(o['FLG']),'Wall area candidate source entry mismatch')
+        require(e['source_membership']==[v['unq'] for v in volumes if inside(v['local_box'],e['position'])],'Wall area candidate geometry mismatch')
+    require([(e['point'],e['source_membership']) for e in candidate['entries']]==[(23,[297]),(18,[])],'Wall area candidate pair missing')
+    return dict(source_control_verified=len(owned),owned=owned,candidate=candidate,live_state='unresolved')
+
+
 def make_queue(data,hashes):
-    l,b,t,a,m,p,w,i,ch,condition,soldier,pickup=(data[x] for x in FILES)
+    l,b,t,a,m,p,w,i,ch,condition,soldier,pickup,area=(data[x] for x in FILES)
     for side,base,field in [('course-texture-audit','map-texture-dependency-audit','base_sha256'),
                             ('map-animation-audit','map-texture-dependency-audit','base_sha256'),
                             ('map-multimodel-audit','map-animation-audit','animation_sha256'),
@@ -95,6 +117,9 @@ def make_queue(data,hashes):
                 counts['source_status:'+r['source_audit']]+=1
     require(len(records)==l['summary']['stage_records'],'Record total mismatch')
     nonmap=nonmap_queue(records,condition,soldier,pickup,hashes)
+    controls=wall_area_queue(records,area,hashes)
+    nonmap['source_gameplay_control_verified']=controls['source_control_verified']
+    nonmap['gameplay_controls']=controls
     mapped={};ref_keys=set()
     for row in b['rows']:
         require(row['status']=='source_metadata_verified','Unverified base resource')
@@ -149,6 +174,7 @@ def make_queue(data,hashes):
                            stage_records=len(stage_keys),map_actor_records=len(stage_keys&mapped.keys()),
                            animated_map_actor_records=len(stage_keys&animated.keys()),exact_runtime_records=len(stage_keys&exact),
                            nonmap_source_resource_records=len(stage_keys&nonmap['owned'].keys()),
+                           nonmap_source_gameplay_control_records=len(stage_keys&controls['owned'].keys()),
                            historical_smoke_cases=len(stage_smoke),visual=s['visual']))
     require(len(entry_jobs)==l['summary']['native_source_sample_slots'],'Source sample denominator mismatch')
     # Priority: actual unresolved runtime checks, not generic scene smoke
@@ -162,12 +188,14 @@ def make_queue(data,hashes):
                              animated_map_placements=len(animated),constructor_resolved_multimodel_placements=len(constructor),
                              nonmap_candidates=nonmap['records'],nonmap_flagged=nonmap['flagged'],
                              nonmap_source_resource_verified=nonmap['source_resource_verified'],nonmap_source_resource_pending=nonmap['source_resource_pending'],
+                             nonmap_source_gameplay_control_verified=controls['source_control_verified'],
                              pattern_archives=p['counts']['archives'],wall_source_host_checks=w['host_checks'],wall_actual_runtime_receipts=w['actual_runtime_receipts']),
                 immediate_runtime_requirements=[
                     dict(task='Alternate house flag branch',route='isolated synthetic fixture',gate='Actual GPU ownership transfer and allowed runner; exact compiled seal; named rental creation/submission at frame4199; not primitive acceptance'),
                     dict(task='Apple flag902 branches',route='existing isolated tree runner',gate='Matched exact seal, frozen false and synthetic true fixture; stage identity, exact native TreeApple producer and texture receipts; live flag/fruit lifetime unresolved'),
                     dict(task='Painted soldier complementary branch',route='FieldLight18 point16',gate='Exact stage UNQ309/491, flag251 and secondary room42, live animator/visibility/collision and primitive; name and position alone ambiguous'),
                     dict(task='Painted pickup ownership',route='native actor/renderer evidence',gate='Original placement and model instance, actual named animator slot/texture and live state; retain separate gameplay ownership, no wall geometry admission'),
+                    dict(task='Wall gameplay volume control',route='DungeonEast1 point23 inside / point18 outside (CLP5)',gate='Actual actor UNQ297, live bounds and player state, secondary predicate and 6c7 store; gameplay preserved independently of render fade'),
                     dict(task='Fourth-wall live primitive proof',route='Visual/Main integration',gate='Actual producer index word/count/width, resource allocation and generation, source identity, mesh/material/pose, split submission and stereo raster comparison'),
                     dict(task='Challenge course entry',route='native script',gate='Authored scene request conditional execution; exact destination, source sample, isolated fixture, no ordinary debug warp'),
                     dict(task='Three unindexed assets',route='no native scene slot',gate='Prove alternate route or classify unreachable in the audited path; no synthetic debug index')],
