@@ -1,10 +1,14 @@
 """Verify observer-cost receipts without starting a game or touching saves."""
 import ast
+import hashlib
 from pathlib import Path
 import re
+import struct
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 source=Path(__file__).resolve().parents[1]/"dvr_scene_sweep.py"
 tree=ast.parse(source.read_text(encoding="utf-8"))
@@ -31,6 +35,27 @@ def typed_receipt(bootstrap=False):
     return log
 
 class CommandCostReceipt(unittest.TestCase):
+    def test_archived_pixels_are_independently_verified(self):
+        def chunk(tag,payload):
+            return struct.pack(">I",len(payload))+tag+payload+struct.pack(">I",zlib.crc32(tag+payload)&0xffffffff)
+        def png(scan):
+            return (b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">2I5B",1,2,8,2,0,0,0))+
+                    chunk(b"IDAT",zlib.compress(scan))+chunk(b"IEND",b""))
+        rgb=b"\x11\x22\x33\x44\x55\x66"
+        scan=b"\0"+rgb[:3]+b"\0"+rgb[3:]
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"lcd.png";meta={"width":1,"height":2}
+            path.write_bytes(png(scan))
+            self.assertEqual(analysis.archived_lcd_digest(path,meta),hashlib.sha256(rgb).hexdigest())
+            with self.assertRaisesRegex(ValueError,"shape mismatch"):
+                analysis.archived_lcd_digest(path,{"width":2,"height":1})
+            broken=bytearray(path.read_bytes());broken[-1]^=1;path.write_bytes(broken)
+            with self.assertRaisesRegex(ValueError,"CRC mismatch"):analysis.archived_lcd_digest(path,meta)
+            path.write_bytes(png(b"\1"+scan[1:]))
+            with self.assertRaisesRegex(ValueError,"scanline mismatch"):analysis.archived_lcd_digest(path,meta)
+            path.write_bytes(png(scan+b"extra"))
+            with self.assertRaisesRegex(ValueError,"scanline mismatch"):analysis.archived_lcd_digest(path,meta)
+
     def test_matched_off_and_on(self):
         self.assertFalse(parse("native output only","off")["failures"])
         result=parse(receipt(),"on")
@@ -86,8 +111,36 @@ class CommandCostReceipt(unittest.TestCase):
             self.assertEqual(result["matched_frames"],2)
             self.assertEqual(result["selected_misses"]["missing_texture"],{"plain":9,"bootstrap":0,"delta":-9})
             self.assertEqual(result["bootstrap_minus_plain_ms"]["busy"]["p50"],-.5)
+            self.assertEqual(result["bootstrap"]["tails"]["on"]["first_frame"]["frame_id"],3720)
             cells["boot"][1][3721]["identity"]=(26,0,0)
             with self.assertRaises(ValueError):analysis.compare_bootstrap("off","plain","boot")
+
+    def test_native_revision_and_causal_midpoint(self):
+        def cell(build,offset):
+            cost=parse("native output only","off")
+            cost.update(input_env={"fixture":"same"},observer_env={"ALBW_DVR_COMMAND_OBSERVE":None})
+            result={k:"same" for k in ("save_fixture","actual","expected","scene","point","mode","view","render_options")}
+            result.update(build=build,command_cost=cost,images={"top":{"sha256":"a"},"bottom":{"sha256":"b"}},
+                benchmark={"layout_sha256":"same","frames":[3720,4440],"repeat":1,"configuration_env":{},"fps":60})
+            rows={}
+            for i,f in enumerate((3720,3721)):
+                submit=10**18+i*16000000
+                rows[f]={"identity":(25,0,0),"values":{k:1.+offset for k in (*analysis.FIELDS,"pad_to_submit_ms","pad_to_swap_return_ms")},
+                    "lineage":{"pad_seq":i+1,"pad_ns":submit-1000000,"submit_ns":submit,"return_ns":submit+100000}}
+            return result,rows
+        cells={"old":cell("old hash",0.),"new":cell("new hash",.25)}
+        with patch.object(analysis,"read_cell",side_effect=lambda p:cells[p.name]):
+            r=analysis.compare_native_revision("old","new")
+            self.assertEqual(r["matched_frames"],2)
+            self.assertEqual(r["metrics"]["frame"]["paired_delta_ms"]["p50"],.25)
+            self.assertEqual(r["midpoint_causality"]["current"]["next_input_after_midpoint"],1)
+            self.assertEqual(r["midpoint_causality"]["current"]["next_input_minus_midpoint_ms"]["p50"],7.)
+            self.assertEqual(r["tails"]["current"]["worst_frames"][0]["frame_id"],3720)
+            cells["new"][0]["images"]["bottom"]["sha256"]="changed"
+            with self.assertRaisesRegex(ValueError,"LCD mismatch"):analysis.compare_native_revision("old","new")
+            cells["new"][0]["images"]["bottom"]["sha256"]="b"
+            cells["new"][0]["command_cost"]["bootstrap_env"]="1"
+            with self.assertRaisesRegex(ValueError,"native control"):analysis.compare_native_revision("old","new")
 
 if __name__=="__main__":
     unittest.main()
