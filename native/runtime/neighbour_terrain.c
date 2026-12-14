@@ -1418,9 +1418,10 @@ void albw_neighbour_terrain_frame(void) {
     const float *pp = albw_debug_player_pos();
     int course = sm ? RF(sm, SM_COURSE, int8_t) : -1;
     int full=vr&&env_int("ALBW_DVR_FULL_COURSE",1);
-    /* Opt-in matched runtime evaluation. One monotonic wall budget includes
-     * terrain construction, authored seeding and subsequent scenery work. */
-    int residency_us=full?env_int("ALBW_DVR_RESIDENCY_BUDGET_US",0):0;
+    /* Default VR maintenance budget. One monotonic wall budget includes
+     * terrain construction, authored seeding and subsequent scenery work.
+     * Zero remains the matched comparison control. */
+    int residency_us=full?env_int("ALBW_DVR_RESIDENCY_BUDGET_US",4000):0;
     double residency_limit=residency_us>0&&residency_us<=16000?residency_us/1000.0:0.0;
     double residency_start=residency_limit>0.0?now_ms():0.0;
     int parked=pp&&(!isfinite(pp[0])||!isfinite(pp[2])||fabsf(pp[0])>512.f||fabsf(pp[2])>512.f);
