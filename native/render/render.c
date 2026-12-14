@@ -3335,6 +3335,81 @@ static size_t level_bytes(int fmt, int w, int h, int levels) {
     return n;
 }
 
+/* A write notification is deliberately conservative (the texture's entire
+ * potential mip span). It can dirty unchanged textures, e.g. neighbouring
+ * resources in a packed allocation. Only skip a native upload when we own
+ * the exact bytes previously decoded into that very GL object. A hash is
+ * insufficient, particularly when only a lower mip changed. No guest
+ * pointer survives the synchronous upload. The cache is disposable and
+ * bounded; misses, pack replacements and unsupported layouts use the old path. */
+enum { TEX_PROOF_SLOTS = 512, TEX_PROOF_ITEM_MAX = 1 << 20, TEX_PROOF_MAX = 32 << 20 };
+typedef struct {
+    size_t owner, cap, n;
+    GLuint name;
+    int levels;
+    uint8_t *bytes;
+} TexUploadProof;
+static TexUploadProof g_tex_proof[TEX_PROOF_SLOTS];
+static size_t g_tex_proof_bytes;
+/* Optional aggregate receipt: actual native level uploads and the work
+ * avoided by a proof hit. No per-texture logging in the upload path. */
+typedef struct {
+    uint64_t native_new, native_dirty, native_levels, native_bytes;
+    uint64_t reuse, reuse_levels, reuse_bytes, replacement, replacement_bytes;
+} TexUploadTrace;
+static TexUploadTrace g_tex_upload_trace;
+static int tex_upload_trace_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("ALBW_DVR_TEX_UPLOAD_TRACE");
+        on = v && !strcmp(v, "1");
+    }
+    return on;
+}
+static int tex_proof_enabled(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("ALBW_NO_TEXUPLOAD_REUSE") == NULL && getenv("ALBW_TEX_DUMP_DIR") == NULL;
+    return on;
+}
+static TexUploadProof *tex_proof_slot(const TexEnt *t) {
+    return &g_tex_proof[(size_t)(t - R.tex) % TEX_PROOF_SLOTS];
+}
+static void tex_proof_forget(const TexEnt *t) {
+    TexUploadProof *p = tex_proof_slot(t);
+    if (p->owner == (size_t)(t - R.tex) + 1) p->owner = 0;
+}
+static size_t tex_proof_extent(const TexEnt *t, int *levels) {
+    size_t n = 0;
+    int bpp = texfmt_bpp(t->fmt);
+    *levels = 0;
+    if (!bpp || !t->addr || t->cube || t->w <= 0 || t->h <= 0) return 0;
+    for (int l = 0; l < t->levels; l++) {
+        int w = t->w >> l, h = t->h >> l;
+        if (w < 8 || h < 8) break;
+        if (w % 8 || h % 8) return 0;
+        uint64_t bytes = (uint64_t)w * h * bpp / 8;
+        if (bytes > TEX_PROOF_ITEM_MAX - n) return 0;
+        n += (size_t)bytes;
+        ++*levels;
+    }
+    return n;
+}
+static TexUploadProof *tex_proof_prepare(TexEnt *t, size_t n) {
+    if (!n) return NULL;
+    TexUploadProof *p = tex_proof_slot(t);
+    p->owner = 0;   /* do not publish until the exact copied bytes are uploaded successfully */
+    if (n > p->cap) {
+        if (n > TEX_PROOF_MAX - (g_tex_proof_bytes - p->cap)) return NULL;
+        uint8_t *bytes = realloc(p->bytes, n);
+        if (!bytes) return NULL;
+        g_tex_proof_bytes += n - p->cap;
+        p->cap = n;
+        p->bytes = bytes;
+    }
+    memcpy(p->bytes, (const void *)t->addr, n);
+    return p;
+}
+
 static void (GLPCS *tex_genmip_fn(void))(GLenum) {
     static void (GLPCS *genmip)(GLenum);
     if (!genmip) genmip = (void (GLPCS *)(GLenum))SDL_GL_GetProcAddress("glGenerateMipmap");
@@ -3369,6 +3444,11 @@ static int tex_put_replacement_body(TexEnt *t, GLenum target, uint8_t *cp, int c
         return 0;
     }
     (void)gl_err_drain();   /* bracket: earlier errors are not this upload's (the caller verified its bind) */
+    tex_proof_forget(t);
+    if (tex_upload_trace_on()) {
+        ++g_tex_upload_trace.replacement;
+        g_tex_upload_trace.replacement_bytes += (uint64_t)cw * ch * 4;
+    }
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, cw, ch, 0, GL_RGBA, GL_UNSIGNED_BYTE, cp);
     free(cp);
     int n = tex_pack_levels(t);
@@ -3410,6 +3490,22 @@ static void tex_upload_body(TexEnt *t) {
     static uint8_t *buf;
     static size_t cap;
     if (rrp_guard()) return;
+    int proof_levels = 0;
+    size_t proof_n = tex_proof_enabled() && glGetError && !t->cube && !texpack_active() ? tex_proof_extent(t, &proof_levels) : 0;
+    if (proof_n && t->tex && t->up_levels == proof_levels) {
+        const TexUploadProof *p = tex_proof_slot(t);
+        if (p->owner == (size_t)(t - R.tex) + 1 && p->name == t->tex && p->n == proof_n && p->levels == proof_levels &&
+            !memcmp(p->bytes, (const void *)t->addr, proof_n)) {
+            if (tex_upload_trace_on()) {
+                ++g_tex_upload_trace.reuse;
+                g_tex_upload_trace.reuse_levels += (unsigned)proof_levels;
+                g_tex_upload_trace.reuse_bytes += (uint64_t)proof_n * 32 / texfmt_bpp(t->fmt);
+            }
+            t->dirty = false;
+            return;
+        }
+    }
+    tex_proof_forget(t);
     if (!t->tex) glGenTextures(1, &t->tex);   /* tex_lookup got no name: never upload into whatever is bound */
     if (!t->tex) { WARN_ONCE("texture %#lx: no GL texture object (upload skipped)", (unsigned long)t->addr); t->dirty = true; return; }
     size_t need = (size_t)t->w * t->h * 4;
@@ -3499,8 +3595,14 @@ static void tex_upload_body(TexEnt *t) {
             if (cp && tex_put_replacement(t, target, cp, cw, ch, 0) > 0) return;
         }
     }
+    TexUploadProof *proof = tex_proof_prepare(t, proof_n);
+    const bool trace = tex_upload_trace_on();
+    if (trace) {
+        if (first) ++g_tex_upload_trace.native_new;
+        else ++g_tex_upload_trace.native_dirty;
+    }
     for (int f = 0; f < nfaces; f++) {
-        const uint8_t *src = (const uint8_t *)(t->cube ? t->faces[f] : t->addr);
+        const uint8_t *src = proof ? proof->bytes : (const uint8_t *)(t->cube ? t->faces[f] : t->addr);
         if (!src) continue;
         int l = 0;
         for (; l < t->levels; l++) {
@@ -3554,6 +3656,10 @@ static void tex_upload_body(TexEnt *t) {
                         for (int x = 0; x < lw * 4; x++) { uint8_t tmp = r0[x]; r0[x] = r1[x]; r1[x] = tmp; }
                     }
             }
+            if (trace) {
+                ++g_tex_upload_trace.native_levels;
+                g_tex_upload_trace.native_bytes += (uint64_t)lw * lh * 4;
+            }
             glTexImage2D(t->cube ? (GLenum)(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f) : GL_TEXTURE_2D, l, GL_RGBA8, lw, lh, 0,
                          GL_RGBA, GL_UNSIGNED_BYTE, buf);
             src += texfmt_size(t->fmt, lw, lh);
@@ -3573,6 +3679,12 @@ static void tex_upload_body(TexEnt *t) {
         }
     }
     t->dirty = false;
+    if (proof && levels == proof_levels && gl_err_drain() == GL_NO_ERROR) {
+        proof->name = t->tex;
+        proof->n = proof_n;
+        proof->levels = levels;
+        proof->owner = (size_t)(t - R.tex) + 1;
+    }
     R.st.tex_uploads++;
 }
 /* perf metrics: tex_upload's self time (glTexImage2D and the rest), texdecode and a synchronous texpack load
@@ -6037,6 +6149,11 @@ void render_frame_end(void) {
     R.st.ops_pooled = g_live;
     END_MARK(9);
     uint32_t pool_live = g_live, pool_slots = g_npool;
+    TexUploadTrace tex_trace = {0};
+    if (tex_upload_trace_on()) {
+        tex_trace = g_tex_upload_trace;
+        memset(&g_tex_upload_trace, 0, sizeof g_tex_upload_trace);
+    }
     unlock();
     END_MARK(10);
 #undef END_MARK
@@ -6053,6 +6170,16 @@ void render_frame_end(void) {
             (unsigned long long)ns[9], (unsigned long long)ns[10], dead, gc_freed, pool_live, pool_slots);
         if (n > 0 && (size_t)n < sizeof line) fwrite(line, 1, (size_t)n, stderr);
         end_reports++;
+    }
+    if (tex_trace.native_new || tex_trace.native_dirty || tex_trace.reuse || tex_trace.replacement) {
+        extern long g_plat_frames __attribute__((weak));
+        fprintf(stderr, "DVR_TEX_UPLOAD: prior=%ld native_new=%llu native_dirty=%llu native_levels=%llu native_bytes=%llu reuse=%llu reuse_levels=%llu reuse_bytes=%llu replacement=%llu replacement_bytes=%llu\n",
+            &g_plat_frames ? g_plat_frames : -1,
+            (unsigned long long)tex_trace.native_new, (unsigned long long)tex_trace.native_dirty,
+            (unsigned long long)tex_trace.native_levels, (unsigned long long)tex_trace.native_bytes,
+            (unsigned long long)tex_trace.reuse, (unsigned long long)tex_trace.reuse_levels,
+            (unsigned long long)tex_trace.reuse_bytes, (unsigned long long)tex_trace.replacement,
+            (unsigned long long)tex_trace.replacement_bytes);
     }
 }
 
@@ -6471,6 +6598,7 @@ RStats render_stats(void) { return R.st; }
  * needs nothing: markers of pinned ops (model data) stay valid, per-frame ops are re-recorded. */
 void render_ss_loaded(void) {
     for (size_t i = 0; i < R.ntex; i++) { R.tex[i].dirty = true; R.tex[i].hash = 0; }
+    for (size_t i = 0; i < TEX_PROOF_SLOTS; i++) g_tex_proof[i].owner = 0;
     for (size_t i = 0; i < g_tex_lodbias_cap; i++) g_tex_lodbias[i] = -1e9f;
     /* T2-1 / T2-2: forget backoff streaks and cached index ranges, rebuild the write index. The async texpack
        state stays: a shown replacement is matched by the bytes' hash, a pending one is dropped by tp_drain. */
