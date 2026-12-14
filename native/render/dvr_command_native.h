@@ -5,16 +5,23 @@
 #include "dvr_command_source.h"
 
 extern unsigned dvr_native_observer_enabled;
+extern unsigned dvr_native_resource_enabled;
 static inline int dvr_native_observing(void) {
     return __atomic_load_n(&dvr_native_observer_enabled,__ATOMIC_RELAXED)!=0;
 }
+/* Only persistent upload/storage mutation boundaries may use this flag.
+ * Explicit startup tracking never enables command/draw observation early. */
+static inline int dvr_native_resource_observing(void) {
+    return __atomic_load_n(&dvr_native_resource_enabled,__ATOMIC_RELAXED)!=0;
+}
+void dvr_native_resource_bootstrap(void); /* once on original renderer GL init */
 /* GL owner only. The returned pointer is NULL outside the source window. */
 DvrCmdSource *dvr_native_source(void);
 /* For private closure diagnostics only; only acquire_candidate can read
  * native unproved observations. No consumer/presentation is started here. */
 DvrCmdJournal *dvr_native_candidate_journal(void);
 /* Inclusive platform-frame window, checked before clocks/area queries or
- * allocating observer state. Called on the actual game GL owner. */
+ * allocating observer state unless startup tracking was explicitly enabled. */
 int dvr_native_window(long platform_frame);
 void dvr_native_tick_begin(uint64_t time_ns, int32_t area);
 void dvr_native_tick_end(void);

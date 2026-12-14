@@ -2414,6 +2414,7 @@ int render_ready(void) {
     g_spec_cache_gen++;
     reset_state();
     R.ready = true;
+    dvr_native_resource_bootstrap();
     rlog("OpenGL renderer ready (internal scale %d, polyofs scale %.3f)", R.scale, (double)g_polyofs_unit_scale);
     unlock();
     return 1;
@@ -3692,9 +3693,9 @@ static int tex_put_replacement_body(TexEnt *t, GLenum target, uint8_t *cp, int c
         return 0;
     }
     (void)gl_err_drain();   /* bracket: earlier errors are not this upload's (the caller verified its bind) */
-    if (dvr_native_observing()) {
+    if (dvr_native_resource_observing()) {
         dvr_native_texture_invalidate(t->tex);
-        dvr_native_unproven(); /* replacement/generated mip chain is not yet represented */
+        if(dvr_native_observing())dvr_native_unproven(); /* replacement/generated mip chain is not represented */
     }
     tex_proof_forget(t);
     if (tex_upload_trace_on()) {
@@ -3788,7 +3789,7 @@ static void tex_upload_body(TexEnt *t) {
         }
     }
     tex_proof_forget(t);
-    if (dvr_native_observing() && t->tex) dvr_native_texture_invalidate(t->tex);
+    if (dvr_native_resource_observing() && t->tex) dvr_native_texture_invalidate(t->tex);
     if (!t->tex) glGenTextures(1, &t->tex);   /* tex_lookup got no name: never upload into whatever is bound */
     if (!t->tex) { WARN_ONCE("texture %#lx: no GL texture object (upload skipped)", (unsigned long)t->addr); t->dirty = true; return; }
     size_t need = (size_t)t->w * t->h * 4;
@@ -3946,7 +3947,7 @@ static void tex_upload_body(TexEnt *t) {
                 g_tex_upload_trace.native_bytes += (uint64_t)lw * lh * 4;
             }
             const void *upload_bytes=buf;
-            if(dvr_native_observing()) {
+            if(dvr_native_resource_observing()) {
                 DvrCmdResourceBinding b=dvr_texture_level(t,f,l,dvr_offset);
                 upload_bytes=dvr_native_cache_upload(&b,buf,t->tex,t->tex,0);
             }
@@ -3954,7 +3955,7 @@ static void tex_upload_body(TexEnt *t) {
                          GL_RGBA, GL_UNSIGNED_BYTE, upload_bytes);
             size_t level_n=texfmt_size(t->fmt,lw,lh);
             src += level_n;
-            if(dvr_native_observing()) dvr_offset+=level_n;
+            if(dvr_native_resource_observing()) dvr_offset+=level_n;
         }
         levels = l;
     }
@@ -3968,7 +3969,7 @@ static void tex_upload_body(TexEnt *t) {
             static void (GLPCS *genmip)(GLenum);
             if (!genmip) genmip = (void (GLPCS *)(GLenum))SDL_GL_GetProcAddress("glGenerateMipmap");
             if (genmip) {
-                if(dvr_native_observing()) { dvr_native_texture_invalidate(t->tex); dvr_native_unproven(); }
+                if(dvr_native_resource_observing()) { dvr_native_texture_invalidate(t->tex); if(dvr_native_observing())dvr_native_unproven(); }
                 genmip(target);
             }
         }
@@ -4536,7 +4537,7 @@ void render_set_scale(int scale) {
     lock();
     int old = R.scale;
     if (scale != old) {
-        if(dvr_native_observing())dvr_native_discontinuity();
+        if(dvr_native_resource_observing())dvr_native_discontinuity();
         R.scale = scale;
         for (size_t i = 0; i < R.nfbo; i++) rglDeleteFramebuffers(1, &R.fbos[i].fbo);
         R.nfbo = 0;
@@ -4563,7 +4564,7 @@ void render_set_widescreen(int rows) {
     if (!render_ready()) { if (rows != g_ws_rows) interp_notify_cfg_change(); g_ws_rows = rows; return; }
     lock();
     if (rows != g_ws_rows) {
-        if(dvr_native_observing())dvr_native_discontinuity();
+        if(dvr_native_resource_observing())dvr_native_discontinuity();
         g_ws_rows = rows;
         for (size_t i = 0; i < R.nfbo; i++) rglDeleteFramebuffers(1, &R.fbos[i].fbo);
         R.nfbo = 0;
@@ -5144,7 +5145,7 @@ static int fog_bind(void) {
             if (g_fog_luts[i].key == R.fog.key) {
                 set_active_tex(FOG_LUT_UNIT);
                 const void *bytes=g_fog_luts[i].lut;
-                if(dvr_native_observing()) {
+                if(dvr_native_resource_observing()) {
                     DvrCmdResourceBinding b={.kind=DVR_CMD_RES_FOG_LUT,.source=R.fog.key,.bytes=sizeof g_fog_luts[i].lut};
                     bytes=dvr_native_cache_upload(&b,bytes,R.fog.key,R.fog.tex,1);
                 }
@@ -6493,7 +6494,7 @@ void render_frame_end(void) {
     for (size_t i = 0; i < R.ndead; i++) {   /* canonical objects unregistered since the last frame end */
         GLuint n = R.dead[i].name;
         if (R.dead[i].fbo) rglDeleteFramebuffers(1, &n);
-        else { if(dvr_native_observing()) dvr_native_texture_invalidate(n); invalidate_tex_id(n); glDeleteTextures(1, &n); }
+        else { if(dvr_native_resource_observing()) dvr_native_texture_invalidate(n); invalidate_tex_id(n); glDeleteTextures(1, &n); }
     }
     R.ndead = 0;
     END_MARK(7);
@@ -6585,7 +6586,7 @@ int render_pool_import(const void *in, size_t n) {
     if (np > POOL_MAX) return -1;
     lock();
     if (g_dvr_pool_revision) memset(g_dvr_pool_revision,0,POOL_MAX*sizeof *g_dvr_pool_revision);
-    if (dvr_native_observing()) dvr_native_discontinuity();
+    if (dvr_native_resource_observing()) dvr_native_discontinuity();
     if (np > g_cappool) { g_cappool = np; g_pool = xrealloc(g_pool, g_cappool * sizeof *g_pool); }
     g_npool = np;
     g_nfree = 0;
@@ -6651,7 +6652,7 @@ int render_pool_repair_texaddrs(const RTexAddrRepair *repairs, int nrepairs) {
         }
     }
     if (fixed > 0) {
-        if (dvr_native_observing()) dvr_native_discontinuity();
+        if (dvr_native_resource_observing()) dvr_native_discontinuity();
         uint32_t cap = g_hcap ? g_hcap : 8192;
         while (g_live * 2 >= cap) cap *= 2;
         htab_rebuild(cap);
@@ -7009,7 +7010,7 @@ RStats render_stats(void) { return R.st; }
  * (large ones are otherwise re-uploaded only when announced by render_mem_written). The op pool
  * needs nothing: markers of pinned ops (model data) stay valid, per-frame ops are re-recorded. */
 void render_ss_loaded(void) {
-    if (dvr_native_observing()) dvr_native_discontinuity();
+    if (dvr_native_resource_observing()) dvr_native_discontinuity();
     for (size_t i = 0; i < R.ntex; i++) { R.tex[i].dirty = true; R.tex[i].hash = 0; }
     for (size_t i = 0; i < TEX_PROOF_SLOTS; i++) g_tex_proof[i].owner = 0;
     for (size_t i = 0; i < g_tex_lodbias_cap; i++) g_tex_lodbias[i] = -1e9f;

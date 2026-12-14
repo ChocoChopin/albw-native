@@ -697,7 +697,7 @@ size_t h3d_ss_state(void *buf, size_t n, int restore) {
     } else {
         g_blob = x->blob; g_nblob = x->nblob; g_capblob = x->capblob;
         if (g_dvr_blob_stamps) memset(g_dvr_blob_stamps,0,DVR_BLOB_STAMPS*sizeof *g_dvr_blob_stamps);
-        if (dvr_native_observing()) dvr_native_discontinuity();
+        if (dvr_native_resource_observing()) dvr_native_discontinuity();
         blob_region_rebuild(); /* pmem bytes were restored before this call */
         g_vtx = x->vtx; g_nvtx = x->nvtx; g_capvtx = x->capvtx;
         g_mat_variant = x->mat_variant;
@@ -1084,7 +1084,7 @@ static void ibuf_upload(Ibuf *b) {
         memcpy(b->shadow, src, n);
         src = b->shadow;
     }
-    if (dvr_native_observing()) {
+    if (dvr_native_resource_observing()) {
         DvrCmdResourceBinding binding=dvr_index_binding(b,0);
         /* Ibuf is a stable host object, not a PMEM or GL name. State
          * restore withdraws all resource ownership before reuse. Both
@@ -1177,13 +1177,13 @@ static int vtx_upload(H3dVtx *v, uint32_t verts) {
         }
     }
     if (sh) {
-        if (dvr_native_observing()) for (int k=0;k<nb;k++)
+        if (dvr_native_resource_observing()) for (int k=0;k<nb;k++)
             (void)dvr_vertex_upload(v,nb,k,verts,off[k],sh->bytes+off[k]);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)total, sh->bytes, dyn ? GL_STREAM_DRAW : GL_STATIC_DRAW);
         sh->generation=dvr_replay_range_next_generation(&g_upload_generation);
     } else if (nb == 1) {
         const void *src=(const void *)(uintptr_t)v->addr;
-        if (dvr_native_observing()) src=dvr_vertex_upload(v,nb,0,verts,0,src);
+        if (dvr_native_resource_observing()) src=dvr_vertex_upload(v,nb,0,verts,0,src);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)total, src,
                      dyn ? GL_STREAM_DRAW : GL_STATIC_DRAW);
     } else {
@@ -1191,7 +1191,7 @@ static int vtx_upload(H3dVtx *v, uint32_t verts) {
         for (int k = 0; k < nb; k++)
             if (v->baddr[k] && v->bstride[k]) {
                 const void *src=(const void *)(uintptr_t)v->baddr[k];
-                if (dvr_native_observing()) src=dvr_vertex_upload(v,nb,k,verts,off[k],src);
+                if (dvr_native_resource_observing()) src=dvr_vertex_upload(v,nb,k,verts,off[k],src);
                 glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)off[k], (GLsizeiptr)verts * v->bstride[k],
                                 src);
             } else if (dvr_native_observing()) dvr_native_unproven();

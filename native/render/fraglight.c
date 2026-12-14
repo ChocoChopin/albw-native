@@ -625,7 +625,7 @@ static void upload_rows(void) {
         if (!all && S.tex_bound[i] == h) continue;
         const float(*src)[2] = h && h <= g_nlut ? (const float(*)[2])g_lut[h - 1].e : (const float(*)[2])g_zero_row;
         const void *bytes=src;
-        if(dvr_native_observing() && h) {
+        if(dvr_native_resource_observing() && h) {
             /* Actual registry row selected under its existing lock, even
              * an out-of-range handle whose native row is explicitly zero. */
             DvrCmdResourceBinding b={.kind=DVR_CMD_RES_LIGHT_LUT,.source=h,.bytes=sizeof g_zero_row};
