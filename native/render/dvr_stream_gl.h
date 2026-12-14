@@ -6,6 +6,7 @@
 #include "dvr_stream_transforms.h"
 
 typedef struct DvrStreamGl DvrStreamGl;
+typedef struct DvrStreamSemanticSet DvrStreamSemanticSet;
 typedef struct {
     unsigned scale, wide_rows, max_resources, max_surfaces;
     size_t max_resource_bytes;
@@ -40,6 +41,8 @@ DvrStreamGl *dvr_stream_gl_create(void *(*get_proc)(const char *),const DvrStrea
 void dvr_stream_gl_destroy(DvrStreamGl *);
 DvrStreamFrameResult dvr_stream_gl_endpoint(DvrStreamGl *,const DvrCmdJournal *,
     const DvrCmdFrame *,DvrStreamGlOutput *,size_t op_budget,DvrStreamWalkStats *);
+DvrStreamFrameResult dvr_stream_gl_endpoint_collect(DvrStreamGl *,const DvrCmdJournal *,
+    const DvrCmdFrame *,DvrStreamGlOutput *,size_t op_budget,DvrStreamWalkStats *,DvrStreamSemanticSet *);
 /* Scratch executor only, with no applied endpoint state. The current frame
  * must declare independent completeness (base_tick=0); never reapply a
  * delta onto an already mutated state. Both endpoints remain leased during

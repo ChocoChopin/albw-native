@@ -1,6 +1,7 @@
 /* Retained native command journal -> independent actual GL -> LCD compositor.
  * Software EGL only; no game, headset, native window or native GL context. */
 #include "../dvr_stream_gl.h"
+#include "../dvr_stream_semantics.h"
 #include "../dvr_command_payloads.h"
 #include "../../platform/dvr_desktop_composite.h"
 #include "../../platform/gl.h"
@@ -36,10 +37,25 @@ static void check(GLuint tex,int x,int y,unsigned r,unsigned g,unsigned b){
 static void event(DvrCmdJournal *j,unsigned kind,unsigned occ,const void *data,size_t n){
     assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=kind,.occurrence=occ},data,n,DVR_CMD_NO_REF));
 }
+/* This fixture explicitly owns immutable resource identity across ticks.
+ * A new version, even with the same source address, is not interchangeable. */
+static int retain_versions;
+static struct {unsigned kind;uint64_t source;DvrCmdRef ref;size_t n;unsigned char data[sizeof(DvrCmdH3dLayout)];} retained[8];
+static void release_versions(DvrCmdJournal *j){
+    for(unsigned k=0;k<8;k++)if(retained[k].ref.generation)assert(dvr_cmd_version_release(j,retained[k].ref));
+    memset(retained,0,sizeof retained);retain_versions=0;
+}
 static void resource(DvrCmdJournal *j,unsigned occ,unsigned offset,DvrCmdResourceBinding b,const void *data,size_t n){
-    b.bytes=n;DvrCmdRef ref=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,b.source,data,n);assert(ref.generation);
+    b.bytes=n;DvrCmdRef ref=DVR_CMD_NO_REF;
+    if(retain_versions){
+        unsigned k=0;while(k<8&&retained[k].ref.generation&&(retained[k].kind!=b.kind||retained[k].source!=b.source))++k;
+        assert(k<8&&n<=sizeof retained[k].data);
+        if(retained[k].ref.generation){assert(retained[k].n==n&&!memcmp(retained[k].data,data,n));ref=retained[k].ref;}
+        else{ref=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,b.source,data,n);retained[k].kind=b.kind;retained[k].source=b.source;retained[k].ref=ref;retained[k].n=n;memcpy(retained[k].data,data,n);}
+    }else ref=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,b.source,data,n);
+    assert(ref.generation);
     assert(dvr_cmd_append(j,(DvrCmdLocation){.kind=DVR_CMD_RESOURCE,.occurrence=occ,.source=b.source,.at={DVR_CMD_CURSOR_RAW,0,offset}},&b,sizeof b,ref));
-    assert(dvr_cmd_version_release(j,ref));
+    if(!retain_versions)assert(dvr_cmd_version_release(j,ref));
 }
 static void rows(ROp *o,unsigned start,unsigned count,const float *v){
     *o=(ROp){.type=ROP_VS_FLOAT,.unit=count,.u.vsf.reg=start};memcpy(o->u.vsf.v,v,count*4*sizeof(float));
@@ -69,6 +85,7 @@ static void frame(DvrCmdJournal *j,unsigned tick,int h3d,int independent,float t
     ops[n++]=(ROp){.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}};
     ops[n++]=(ROp){.type=ROP_FRAG,.u.frag={.depth_test=1,.depth_write=1,.depth_func=4,.color_mask=15,.depth_far=1}};
     static const float xyz[]={-.5f,-.5f,-.5f, .5f,-.5f,-.5f, 0,.5f,-.5f};
+    static const float skinned[]={-.5f,-.5f,-.5f,0,1,.5f,.5f, .5f,-.5f,-.5f,0,1,.5f,.5f, 0,.5f,-.5f,0,1,.5f,.5f};
     if(h3d){
         unsigned variant=h3d==2?H3D_VARIANT(H3D_SKIN_S2,H3D_LIGHT_NL,2):H3D_VARIANT(H3D_SKIN_RS,H3D_LIGHT_NL,3);
         ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_PROGRAM,.a=variant}};
@@ -100,17 +117,17 @@ static void frame(DvrCmdJournal *j,unsigned tick,int h3d,int independent,float t
         if(h3d&&ops[i].type==ROP_EXT&&ops[i].u.ext.kind==H3D_VTX){
             DvrCmdH3dLayout layout={.addr=0x500000,.stride=12,.nattr=1,.nbuffers=1,.attr={{.reg=0,.type=RATTR_FLOAT,.comps=3}}};
             if(h3d==2){
-                layout.nattr=4;
+                layout.nattr=4;layout.stride=28;
                 layout.attr[1]=(H3dAttr){.reg=4,.fixed=1,.comps=2};
-                layout.attr[2]=(H3dAttr){.reg=7,.fixed=1,.comps=2,.value={0,1,0,0}};
-                layout.attr[3]=(H3dAttr){.reg=8,.fixed=1,.comps=2,.value={.5f,.5f,0,0}};
+                layout.attr[2]=(H3dAttr){.reg=7,.type=RATTR_FLOAT,.comps=2,.offset=12};
+                layout.attr[3]=(H3dAttr){.reg=8,.type=RATTR_FLOAT,.comps=2,.offset=20};
             }
             resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_H3D_LAYOUT,.source=0x600000},&layout,sizeof layout);
         }
         if(i==n-1&&!missing){
             if(h3d){
                 static const unsigned char ix[]={0,1,2};
-                resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_VERTEX,.source=0x500000,.u.buffer={.layout=0x600000,.element_count=3,.stride=12}},xyz,sizeof xyz);
+                resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_VERTEX,.source=0x500000,.u.buffer={.layout=0x600000,.element_count=3,.stride=h3d==2?28:12}},h3d==2?skinned:xyz,h3d==2?sizeof skinned:sizeof xyz);
                 resource(j,3,i*8,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_INDEX,.source=0x700000,.u.buffer={.layout=0x600000,.element_count=3,.stride=1}},ix,sizeof ix);
                 if(h3d==2){
                     const unsigned char rgba[]={255,0,0,255,0,255,0,255,0,0,255,255,255,255,0,255};
@@ -129,10 +146,16 @@ static void frame(DvrCmdJournal *j,unsigned tick,int h3d,int independent,float t
     DvrCmdPresent p={.display={0x300000,0},.valid_mask=1,.clear={{0,0,0,1},{0,0,1,1}}};
     event(j,DVR_CMD_PRESENT,5,&p,sizeof p);assert(dvr_cmd_commit(j,tick*100+1));
 }
-static DvrStreamGlOutput output(DvrStreamGl *c,DvrCmdJournal *j){
+static int scope(void *ctx,const DvrCmdLocation *loc,DvrStreamSemanticScope *out){
+    (void)ctx;
+    if(loc->occurrence!=3||loc->source!=0x400000||loc->at.kind!=DVR_CMD_CURSOR_RAW)return 0;
+    *out=(DvrStreamSemanticScope){.id={.lifetime=1,.pass=1,.submesh=1,.owner=1,.mesh=1,.kind=1},.palette_layout=1,.world_eligible=1};
+    return 1;
+}
+static DvrStreamGlOutput output_collect(DvrStreamGl *c,DvrCmdJournal *j,DvrStreamSemanticSet *set){
     DvrCmdLease lease=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&lease));
     DvrStreamGlOutput o={0};DvrStreamWalkStats st={0};
-    DvrStreamFrameResult r=dvr_stream_gl_endpoint(c,j,lease.current,&o,100,&st);
+    DvrStreamFrameResult r=set?dvr_stream_gl_endpoint_collect(c,j,lease.current,&o,100,&st,set):dvr_stream_gl_endpoint(c,j,lease.current,&o,100,&st);
     if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"stream result=%d: %s ops=%zu\n",r,dvr_stream_gl_error(c),st.ops);
     assert(r==DVR_STREAM_FRAME_OK);dvr_cmd_release(j,&lease);
     finish(); /* fixture readback only; production readiness is nonblocking */
@@ -140,6 +163,7 @@ static DvrStreamGlOutput output(DvrStreamGl *c,DvrCmdJournal *j){
     assert(o.width[0]==400&&o.height[0]==240&&o.width[1]==320&&o.height[1]==240);
     return o;
 }
+static DvrStreamGlOutput output(DvrStreamGl *c,DvrCmdJournal *j){return output_collect(c,j,NULL);}
 int main(void){
     EGLDisplay d=eglGetDisplay(EGL_DEFAULT_DISPLAY);assert(d!=EGL_NO_DISPLAY&&eglInitialize(d,NULL,NULL)&&eglBindAPI(EGL_OPENGL_API));
     EGLint ca[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_BIT,EGL_NONE};EGLConfig cfg;EGLint n;
@@ -169,49 +193,52 @@ int main(void){
     /* The fixture owns exact semantic object identity and identical layout,
      * index and vertex bytes. Two independent endpoint recordings make this
      * fractional draw repeatable without applying a delta twice. */
-    frame(j,3,1,1,-.6f,0);DvrStreamGlOutput left=output(c,j);
-    frame(j,4,1,1,.6f,0);DvrStreamGlOutput right=output(c,j);
+    DvrStreamSemanticSet *p=dvr_stream_semantic_create(8,scope,NULL),*q=dvr_stream_semantic_create(8,scope,NULL);assert(p&&q);
+    retain_versions=1;
+    frame(j,3,1,1,-.6f,0);DvrStreamGlOutput left=output_collect(c,j,p);
+    frame(j,4,1,1,.6f,0);DvrStreamGlOutput right=output_collect(c,j,q);
     check(left.texture[0],200,120,0,0,0);check(right.texture[0],200,120,0,0,0);
     check(left.texture[0],200,48,0,255,0);check(right.texture[0],200,192,0,255,0);
-    float pv[96*4],cv[96*4];h3d_regs(pv,-.6f,1);h3d_regs(cv,.6f,1);
-    DvrStreamTransformEndpoint pe={.id={.lifetime=1,.pass=1,.submesh=1,.owner=1,.mesh=1,.kind=1},
-        .geometry=1,.program=RPROG_H3D_DEFAULT,.variant=H3D_VARIANT(H3D_SKIN_RS,H3D_LIGHT_NL,3),
-        .eligible=1,.known_rows={(7u<<6)|(1u<<21)|(7u<<25),0,127u<<22},.vsf=pv};
-    DvrStreamTransformEndpoint ce=pe;ce.vsf=cv;
-    DvrCmdLocation where={.source=0x400000,.occurrence=3,.kind=DVR_CMD_RANGE,.at={DVR_CMD_CURSOR_RAW,0,72}};
-    DvrStreamGlMatches matches={.previous=&pe,.current=&ce,.current_locations=&where,.np=1,.nc=1,.max_turn_rad=1,.max_translation=2};
+    DvrStreamSemanticMatches matches={0};
     DvrStreamGl *scratch=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=128,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(scratch);
     DvrCmdLease lease=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&lease)&&lease.previous&&lease.current);
+    assert(dvr_stream_semantic_matches(p,q,j,&lease,1,2,&matches));
+    assert(matches.view.nc==1&&matches.current[0].geometry&&matches.current[0].palette_mask==1);
     DvrStreamGlOutput middle={0};DvrStreamWalkStats st={0};
-    DvrStreamFrameResult sr=dvr_stream_gl_sample(scratch,j,&lease,&matches,.5f,&middle,100,&st);
+    DvrStreamFrameResult sr=dvr_stream_gl_sample(scratch,j,&lease,&matches.view,.5f,&middle,100,&st);
     if(sr!=DVR_STREAM_FRAME_OK)fprintf(stderr,"sample result=%d: %s\n",sr,dvr_stream_gl_error(scratch));
     assert(sr==DVR_STREAM_FRAME_OK&&middle.previous_tick==3&&middle.tick==4&&middle.alpha==.5f);
-    dvr_cmd_release(j,&lease);finish();assert(dvr_stream_gl_output_ready(scratch,&middle)==1);
+    dvr_stream_semantic_matches_release(&matches);dvr_cmd_release(j,&lease);release_versions(j);finish();assert(dvr_stream_gl_output_ready(scratch,&middle)==1);
     check(middle.texture[0],200,120,0,255,0);check(middle.texture[0],200,48,0,0,0);check(middle.texture[0],200,192,0,0,0);
     check(left.texture[0],200,48,0,255,0);check(right.texture[0],200,192,0,255,0);
     dvr_stream_gl_output_release(scratch,&middle);
     /* Two actual weighted bone slots plus direct texture-coordinate
      * translation. Neither endpoint covers the midpoint pixel, and the
      * midpoint texture color is a different texel from both endpoints. */
-    frame(j,5,2,1,-.6f,0);DvrStreamGlOutput skin_a=output(c,j);
-    frame(j,6,2,1,.6f,0);DvrStreamGlOutput skin_b=output(c,j);
+    retain_versions=1;
+    frame(j,5,2,1,-.6f,0);DvrStreamGlOutput skin_a=output_collect(c,j,p);
+    frame(j,6,2,1,.6f,0);DvrStreamGlOutput skin_b=output_collect(c,j,q);
     check(skin_a.texture[0],200,48,255,0,0);check(skin_b.texture[0],200,192,0,0,255);
     check(skin_a.texture[0],200,120,0,0,0);check(skin_b.texture[0],200,120,0,0,0);
-    h3d_regs(pv,-.6f,2);h3d_regs(cv,.6f,2);
-    pe.variant=H3D_VARIANT(H3D_SKIN_S2,H3D_LIGHT_NL,2);pe.bools=1u<<9;
-    pe.palette_mask=3;pe.palette_layout=1;pe.uv_binding[0]=1;
-    pe.known_rows[0]|=(7u<<10)|(7u<<28);
-    ce=pe;ce.vsf=cv;where.at.offset=112;
     assert(dvr_cmd_acquire(j,&lease)&&lease.previous&&lease.current);
-    sr=dvr_stream_gl_sample(scratch,j,&lease,&matches,.5f,&middle,100,&st);
+    assert(dvr_stream_semantic_matches(p,q,j,&lease,1,2,&matches));
+    assert(matches.view.nc==1&&matches.current[0].geometry&&matches.current[0].palette_mask==3&&matches.current[0].uv_binding[0]);
+    sr=dvr_stream_gl_sample(scratch,j,&lease,&matches.view,.5f,&middle,100,&st);
     if(sr!=DVR_STREAM_FRAME_OK)fprintf(stderr,"skinned sample result=%d: %s\n",sr,dvr_stream_gl_error(scratch));
     assert(sr==DVR_STREAM_FRAME_OK&&middle.previous_tick==5&&middle.tick==6&&middle.alpha==.5f);
-    dvr_cmd_release(j,&lease);finish();assert(dvr_stream_gl_output_ready(scratch,&middle)==1);
+    dvr_stream_semantic_matches_release(&matches);dvr_cmd_release(j,&lease);release_versions(j);finish();assert(dvr_stream_gl_output_ready(scratch,&middle)==1);
     check(middle.texture[0],200,120,0,255,0);check(middle.texture[0],200,48,0,0,0);check(middle.texture[0],200,192,0,0,0);
     dvr_stream_gl_output_release(scratch,&middle);dvr_stream_gl_destroy(scratch);
     /* Ordered exact retirement prevents the old index buffer from becoming
      * an accidental substitute for a missing current upload. */
-    frame(j,7,2,0,.6f,1);assert(dvr_cmd_acquire(j,&lease));
+    /* Same bytes/address but a new immutable generation do not prove
+     * correspondence. Nor may an old collected endpoint be relabeled. */
+    frame(j,7,2,1,-.6f,0);DvrStreamGlOutput replaced=output_collect(c,j,p);
+    assert(dvr_cmd_acquire(j,&lease));
+    assert(!dvr_stream_semantic_matches(q,p,j,&lease,1,2,&matches));
+    assert(!dvr_stream_semantic_matches(p,q,j,&lease,1,2,&matches));
+    dvr_cmd_release(j,&lease);dvr_stream_gl_output_release(c,&replaced);
+    frame(j,8,2,0,.6f,1);assert(dvr_cmd_acquire(j,&lease));
     DvrStreamGlOutput rejected={0};
     assert(dvr_stream_gl_endpoint(c,j,lease.current,&rejected,100,&st)!=DVR_STREAM_FRAME_OK&&!rejected.fence&&!rejected.texture[0]);
     dvr_cmd_release(j,&lease);
@@ -220,8 +247,8 @@ int main(void){
     dvr_stream_gl_output_release(c,&left);dvr_stream_gl_output_release(c,&right);
     dvr_desktop_composite_destroy(comp);delfbo(1,&cfbo);deltex(1,&target);
     dvr_stream_gl_output_release(c,&second);dvr_stream_gl_output_release(c,&first);
-    dvr_stream_gl_destroy(c);assert(dvr_cmd_destroy(j));delfbo(1,&fbo);
+    dvr_stream_semantic_destroy(p);dvr_stream_semantic_destroy(q);dvr_stream_gl_destroy(c);assert(dvr_cmd_destroy(j));delfbo(1,&fbo);
     eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);eglDestroyContext(d,ctx);eglDestroySurface(d,s);eglTerminate(d);
-    puts("native journal -> private GL clip/H3D indexed geometry -> immutable LCD/composed desktop -> explicit rigid and weighted bone/UV fractional geometry; exact unbind rejection PASS");
+    puts("native journal -> private GL clip/H3D indexed geometry -> immutable LCD/composed desktop -> consumer-proven rigid and weighted bone/UV fractional geometry; exact unbind rejection PASS");
     return 0;
 }
