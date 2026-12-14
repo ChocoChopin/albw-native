@@ -8,7 +8,7 @@
 #define NT_PIECE_MAX 8.0f
 #include "dvr_tree_runtime_helper.inc"
 static unsigned runtime_checks;
-static unsigned orphan_checks,gap_checks,gap_faces;
+static unsigned orphan_checks,gap_checks,gap_faces,source_only_checks,source_only_faces;
 
 
 typedef struct { long long x,y,z; unsigned i; } Key;
@@ -134,8 +134,10 @@ static void topology(const char *path,unsigned hash,const BchModel *md,const Bch
         runtime_checks++;
         const NtOrphanRule *orphan=nt_orphan_rule(raw,raw_n,area);
         const NtOrphanRule *gap=nt_gap_rule(raw,raw_n,area);
-        if(orphan&&gap)exit(3);
+        const NtOrphanRule *source_only=nt_find_recovery_rule(raw,raw_n,area,nt_source_only_rules,sizeof nt_source_only_rules/sizeof *nt_source_only_rules);
+        if((orphan!=NULL)+(gap!=NULL)+(source_only!=NULL)>1)exit(3);
         if(gap)orphan=gap;
+        if(source_only)orphan=source_only;
         if(orphan&&(unsigned)mi==orphan->mesh&&!strcmp(md->name,orphan->model)){
             /* Base clipping was independently verified above. Verify the
              * production restoration changes only its specified triplets. */
@@ -165,8 +167,9 @@ static void topology(const char *path,unsigned hash,const BchModel *md,const Bch
                 fprintf(stderr,"FAIL orphan restore %s mesh %d\n",path,mi);
                 exit(3);
             }
-            if(gap){gap_checks++;gap_faces+=restored;}else orphan_checks++;
-            fprintf(stderr,"EXACT_%s_BYTE_CHECK: %s mesh %d restored=%u\n",gap?"GAP":"ORPHAN",path,mi,restored);
+            if(source_only){source_only_checks++;source_only_faces+=restored;}
+            else if(gap){gap_checks++;gap_faces+=restored;}else orphan_checks++;
+            fprintf(stderr,"EXACT_%s_BYTE_CHECK: %s mesh %d restored=%u\n",source_only?"SOURCE_ONLY":gap?"GAP":"ORPHAN",path,mi,restored);
         }
         free(actual);free(expected);
     }
@@ -275,6 +278,7 @@ int main(int argc,char **argv){
     printf("EXACT_RUNTIME_BYTE_CHECKS=%u\n",runtime_checks);
     printf("EXACT_ORPHAN_BYTE_CHECKS=%u\n",orphan_checks);
     printf("EXACT_GAP_BYTE_CHECKS=%u faces=%u\n",gap_checks,gap_faces);
-    if(runtime_checks!=41||candidate_cuts!=0||orphan_checks!=2||gap_checks!=6||gap_faces!=2201)return 3;
+    printf("EXACT_SOURCE_ONLY_BYTE_CHECKS=%u faces=%u\n",source_only_checks,source_only_faces);
+    if(runtime_checks!=41||candidate_cuts!=0||orphan_checks!=2||gap_checks!=6||gap_faces!=2201||source_only_checks!=3||source_only_faces!=805)return 3;
     return 0;
 }
