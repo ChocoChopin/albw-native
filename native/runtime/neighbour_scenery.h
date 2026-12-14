@@ -418,6 +418,27 @@ static void sc_trace_wall(const ScRecord *s,const char *event,int added,uint32_t
         g_plat_frames,event,w->unq,w->profile,w->bit,broken,s->source,s->copy,model,s->enabled,s->observed,s->submitted,
         m?(int)RF(m,0x30,uint8_t):-1,s->mask[0],mask?(int)*mask:-1,added);
 }
+/* A live sign half can lose its original placement or resource identity.
+ * Both variants use the same model name: searching only the newly reported
+ * variant would leave the old snapshot enabled. Retire only the continuously
+ * observed source in its own active area, never a pointer recycled after
+ * leaving that area. A fresh valid observation can re-enable the half. */
+static void sc_sign_retire_source(uint32_t model,int base_kind,unsigned keep_key,int keep_kind){
+    if((unsigned)g_sc_current>=NT_SLOTS)return;
+    int kinds[2]={base_kind,base_kind==SC_SIGN_UPPER?SC_RENTAL_UPPER:SC_RENTAL_LOWER};
+    sc_identity_sync();
+    for(unsigned k=0;k<2;k++){
+        int kind=kinds[k];
+        for(unsigned entry=g_sc_area_kind_list[g_sc_current][kind].first;entry;entry=g_sc_area_kind_next[entry-1]){
+            ScRecord *s=g_sc_record+entry-1;
+            if(s->sign_key&&s->source==model&&(s->seen==g_sc_epoch||s->seen+1==g_sc_epoch)&&
+               (s->sign_key!=keep_key||kind!=keep_kind)){
+                s->enabled=0;
+                sc_trace_sign(s,"source_reject",0);
+            }
+        }
+    }
+}
 static void sc_note(uint32_t model,int added,int optical_rejected){
     if(!g_sc_enabled||g_sc_current<0||!model)return;
     char *m=GPTR_TO(char,model);
@@ -444,22 +465,18 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
     if(fabsf(w[0])+fabsf(w[1])+fabsf(w[2])<.001f)return;
     int area=sc_area(w[3],w[11]);
     unsigned sign_key=0;
-    int course_sign=0;
+    int course_sign=0,base_sign_kind=-1;
     if(sc_sign_profile(kind)){
+        base_sign_kind=kind;
         kind=sc_live_sign_kind(m,kind);
-        if(kind<0)return;
+        if(kind<0){sc_sign_retire_source(model,base_sign_kind,0,-1);return;}
         sign_key=dvr_sign_match(g_full_course,sc_sign_profile(kind),w);
         const DvrSignPlacement *p=dvr_sign_placement(sign_key);
         if(!p){
             /* A moving/broken half observed in its active stage invalidates
              * its original snapshot. Don't mistake a later pointer reuse
              * in another stage for a state change of the old sign. */
-            sc_identity_sync();
-            for(unsigned entry=g_sc_area_kind_list[g_sc_current][kind].first;entry;entry=g_sc_area_kind_next[entry-1]){
-                ScRecord *s=g_sc_record+entry-1;
-                if(s->sign_key&&s->source==model&&
-                   (s->seen==g_sc_epoch||s->seen+1==g_sc_epoch))s->enabled=0;
-            }
+            sc_sign_retire_source(model,base_sign_kind,0,-1);
             return;
         }
         area=-1;
@@ -473,6 +490,8 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
     /* First use a continuously observed live identity. Never dereference
      * a saved source pointer: allocator reuse after teardown is normal. */
     unsigned i=sc_find_native(model,kind,&area,sign_key,tree_compat,w);
+    if(sign_key&&(i==g_sc_count||g_sc_record[i].source!=model))
+        sc_sign_retire_source(model,base_sign_kind,sign_key,kind);
     if(!sign_key&&i==g_sc_count)i=sc_find_home(area,kind,w,0);
     int enabled=RF(m,0x30,uint8_t)!=0&&!(RF(m,M_FLAGS,uint32_t)&M_FLAG_HIDDEN);
     if(i==g_sc_count){
@@ -864,6 +883,53 @@ static int sc_wall_bound_asset(unsigned key,uint32_t res,uint32_t mres){
     }
     return bound==(w->nodes==2?9u:2u);
 }
+/* An original BCH fingerprint before relocation is not proof of the
+ * model/texture selected by the native resource lookup afterwards. Signs
+ * share both model names, so authenticate the holder and the texture
+ * against the exact independently owned file, once at admission. */
+static const uint8_t *sc_sign_payload(uint32_t data,uint32_t size,uint32_t p,size_t n){
+    if(p<data||p-data>size||n>size-(p-data))return NULL;
+    return sc_owned_span(p,n);
+}
+static int sc_sign_payload_name(uint32_t data,uint32_t size,uint32_t p,const char *want){
+    size_t n=strlen(want)+1;
+    const uint8_t *s=sc_sign_payload(data,size,p,n);
+    return s&&!memcmp(s,want,n);
+}
+static int sc_sign_bound_asset(int kind,uint32_t res,uint32_t mres){
+    int profile=sc_sign_profile(kind);
+    if(!profile)return 0;
+    const uint8_t *r=sc_owned_span(res,0xc8),*holder=sc_owned_span(mres,12);
+    if(!r||!holder)return 0;
+    uint32_t data=RF(r,R_DATA,uint32_t),size=RF(r,R_SIZE,uint32_t);
+    if(size!=(profile==DVR_SIGN_NORMAL?22564u:24960u))return 0;
+    const uint8_t *raw=sc_owned_span(data,size);
+    const uint8_t *file=sc_owned_span(RF(r,0xc4,uint32_t),0x34);
+    if(!raw||memcmp(raw,"BCH",4)||raw[4]!=0x21||!file||RF(file,0x2c,uint32_t)!=data)return 0;
+    uint32_t c=RF(file,0x30,uint32_t),off=RF(raw,8,uint32_t);
+    if(c<data||c-data!=off)return 0;
+    const uint8_t *contents=sc_sign_payload(data,size,c,0x30);
+    if(!contents||RF(contents,4,uint32_t)!=2||RF(contents,0x28,uint32_t)!=1)return 0;
+    const uint8_t *models=sc_sign_payload(data,size,RF(contents,0,uint32_t),8);
+    const uint8_t *textures=sc_sign_payload(data,size,RF(contents,0x24,uint32_t),4);
+    uint32_t model=RF(holder,8,uint32_t);
+    if(!models||!textures||RF(models,0,uint32_t)==RF(models,4,uint32_t)||
+       (model!=RF(models,0,uint32_t)&&model!=RF(models,4,uint32_t)))return 0;
+    const uint8_t *m=sc_sign_payload(data,size,model,0x98);
+    const char *want=profile==DVR_SIGN_NORMAL?"Signboard":"SignboardRental";
+    if(!m||RF(m,0x38,uint32_t)!=1||RF(m,0x44,uint32_t)!=1||RF(m,0x74,uint32_t)||
+       RF(m,0x80,uint32_t)!=1||!sc_sign_payload_name(data,size,RF(m,0x84,uint32_t),sc_names[kind]))return 0;
+    const uint8_t *mat=sc_sign_payload(data,size,RF(m,0x34,uint32_t),0x2c);
+    const uint8_t *mesh=sc_sign_payload(data,size,RF(m,0x40,uint32_t),0x38);
+    uint32_t tex=RF(textures,0,uint32_t);
+    const uint8_t *t=sc_sign_payload(data,size,tex,0x20);
+    return mat&&mesh&&t&&!RF(mesh,0,uint16_t)&&RF(mesh,0x2c,uint32_t)==model&&
+        sc_sign_payload_name(data,size,RF(mat,0x28,uint32_t),"mtSignboard")&&
+        sc_sign_payload_name(data,size,RF(mat,0x1c,uint32_t),want)&&
+        !RF(mat,0x20,uint32_t)&&!RF(mat,0x24,uint32_t)&&
+        RF(mat,4,uint32_t)==tex&&!RF(mat,8,uint32_t)&&!RF(mat,12,uint32_t)&&
+        sc_sign_payload_name(data,size,RF(t,0x1c,uint32_t),want);
+}
 /* Both exact sign BCH variants contain two independent named model holders.
  * The owner entry is kept until every copy is destroyed by sc_clear. An
  * alias owns no Res object; its holder lives in that same course heap. */
@@ -877,7 +943,7 @@ static uint32_t sc_sign_resource_alias(ScRecord *s){
         if(!res||!sc_owned_span(r->mres,12))continue;
         route_safestr key=route_safestr_make(sc_names[s->kind]);
         uint32_t mr=func_00533400(res,&key);
-        if(!mr||mr==r->mres||!sc_owned_span(mr,12))continue;
+        if(!mr||mr==r->mres||!sc_sign_bound_asset(s->kind,r->res,mr))continue;
         s->batch_ok=0;
         g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,-2,0,mr,0};
         return mr;
@@ -958,6 +1024,12 @@ static uint32_t sc_resource(ScRecord *s,ScCreateProfile *profile){
     double lookup_started=profile?now_ms():0.;
     route_safestr key=route_safestr_make(name);
     uint32_t mr=func_00533400(res,&key);
+    if(sign_profile){
+        int bound=mr&&sc_sign_bound_asset(s->kind,GPTR_OF(res),mr);
+        fprintf(stderr,"DVR_SIGN_RESOURCE: f=%ld model=%s profile=%d bytes=%zu owned=%#x holder=%#x bound=%d\n",
+                g_plat_frames,name,sign_profile,n,GPTR_OF(res),mr,bound);
+        if(!bound)mr=0;
+    }
     if(wall_key){
         int bound=mr&&sc_wall_bound_asset(wall_key,GPTR_OF(res),mr);
         fprintf(stderr,"DVR_BREAKWALL_RESOURCE: f=%ld unq=%d model=%s bytes=%zu owned=%#x common=%#x bound=%d\n",g_plat_frames,dvr_breakwall(wall_key)->unq,name,n,GPTR_OF(res),wall_common,bound);

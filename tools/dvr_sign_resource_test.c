@@ -6,6 +6,8 @@
 
 static struct {
     _Alignas(4) char res[2][0xd4],holder[4][12],models[4][0x190];
+    _Alignas(128) uint8_t payload[2][24960];
+    _Alignas(4) uint8_t file[2][0x34],foreign_texture[0x20];
     uint32_t resource_vt[4],model_vt[1];
 } owned;
 uint32_t data_006F5988[1],data_00715210[1];
@@ -38,6 +40,79 @@ uint32_t func_00533400(void *res,route_safestr *key){
 }
 static void destroy_model(void *m){assert(!destroyed_resources);assert(m>= (void *)owned.models[0]&&m< (void *)(owned.models+4));++destroyed_models;}
 static void destroy_resource(void *r){assert(destroyed_models==4);unsigned p=r==owned.res[0]?0:1;assert(r==owned.res[p]&&!(seen_resources&(1u<<p)));seen_resources|=1u<<p;++destroyed_resources;}
+#ifdef DVR_TEST_NATIVE_BINDER
+extern uint32_t func_003FC460(int,int,uint32_t,uint32_t);
+uint32_t DAT_00564b60=0xffff;
+int DAT_00564b64=0x2aaaaaab;
+int func_00103CBC(char *s){return (int)strlen(s);}
+int func_0010FBAC(uint32_t *a,uint32_t *b){return strcmp((char *)a,(char *)b);}
+int func_003CD3DC(uint32_t *s){memset(s,0,0x84);return 0;}
+static unsigned sampler_writes;
+int func_003FC354(int model,uint32_t *cmd,uint32_t *state,uint32_t a3,uint32_t s0,uint32_t s1,uint32_t base,uint32_t built_for){
+    (void)model;(void)cmd;(void)state;assert(s0==a3+0x10&&s1==a3+0x20&&!base&&!built_for);++sampler_writes;return 0;
+}
+int dvr_tree_texture_payload(uintptr_t a,uint32_t n,unsigned u,uint32_t out[3],int *kind){(void)a;(void)n;(void)u;(void)out;(void)kind;assert(0);return 0;}
+#endif
+/* Independently decode each actual original file, then rebase its content
+ * relocations into the fixture's owned guest-address buffer. Only the
+ * native loader's file/holder boundaries are simulated. */
+static void sign_graph(unsigned p){
+    int profile=p?DVR_SIGN_RENTAL:DVR_SIGN_NORMAL;
+    size_t n=0;
+    uint8_t *raw=sc_read_archive_kind(p?"FieldLight10":"FieldLight27","Signboard_Upper",profile,&n);
+    assert(dvr_sign_asset_guard(profile,raw,n)&&n<=sizeof owned.payload[p]);
+    BchFile b;assert(!bch_load(&b,raw,n)&&b.version==0x21);
+    uint8_t *data=owned.payload[p],*file=owned.file[p];
+    memcpy(data,b.data,n);
+    uint32_t cont=RF(data,8,uint32_t),rel=RF(data,28,uint32_t),len=RF(data,52,uint32_t);
+    assert(rel<=n&&len<=n-rel&&!(len&3));
+    for(unsigned o=0;o<len;o+=4){
+        uint32_t v=RF(raw,rel+o,uint32_t),src=v>>29,tgt=(v>>25)&15;
+        if(src!=0||tgt>2)continue;
+        uint32_t off=cont+((v&0x1ffffff)*(tgt==1?1:4));
+        assert(off<=n-4);uint32_t q=RF(data,off,uint32_t);assert(q<n);
+        RF(data,off,uint32_t)=GPTR_OF(data+q);
+    }
+    bch_free(&b);free(raw);
+    RSETP(owned.res[p],R_DATA,data);RF(owned.res[p],R_SIZE,uint32_t)=n;
+    RSETP(owned.res[p],0xc4,file);RSETP(file,0x2c,data);RSETP(file,0x30,data+cont);
+    uint8_t *c=data+cont,*models=RP(c,0),*textures=RP(c,0x24);
+    assert(RF(c,4,uint32_t)==2&&RF(c,0x28,uint32_t)==1);
+    const char *want=p?"SignboardRental":"Signboard";
+    int kinds[2][2]={{SC_SIGN_LOWER,SC_SIGN_UPPER},{SC_RENTAL_LOWER,SC_RENTAL_UPPER}};
+    for(unsigned i=0;i<2;i++){
+        uint8_t *m=RP(models,i*4),*mat=RP(m,0x34);
+        const char *name=RP(m,0x84);
+        unsigned upper=!strcmp(name,"Signboard_Upper");assert(upper||!strcmp(name,"Signboard_Lower"));
+        uint8_t *holder=(uint8_t *)owned.holder[2*p+upper];
+        RSETP(holder,8,m);
+        uint32_t res=GPTR_OF(owned.res[p]),mr=GPTR_OF(holder),tex=RF(textures,0,uint32_t);
+        assert(!sc_sign_bound_asset(kinds[p][upper],res,mr)); /* unbound */
+#ifdef DVR_TEST_NATIVE_BINDER
+        unsigned before=sampler_writes;uint32_t params=RF(mat,0,uint32_t);
+        RF(mat,0,uint32_t)=0; /* isolate original texture dictionary branch */
+        assert(!func_003FC460((int)GPTR_OF(m),(int)GPTR_OF(file),0,0));
+        RF(mat,0,uint32_t)=params;assert(sampler_writes==before+1);
+#else
+        RF(mat,4,uint32_t)=tex;
+#endif
+        assert(RF(mat,4,uint32_t)==tex&&sc_sign_bound_asset(kinds[p][upper],res,mr));
+        assert(!sc_sign_bound_asset(kinds[p][!upper],res,mr));
+        assert(!sc_sign_bound_asset(kinds[!p][upper],res,mr));
+        RSETP(owned.foreign_texture,0x1c,RP(mat,0x1c));
+        assert(!strcmp(RP(owned.foreign_texture,0x1c),want));
+        RSETP(mat,4,owned.foreign_texture);
+        assert(!sc_sign_bound_asset(kinds[p][upper],res,mr)); /* same name, foreign texture */
+        RF(mat,4,uint32_t)=tex;
+        uint32_t nameptr=RF(mat,0x1c,uint32_t);
+        RSETP(mat,0x1c,owned.foreign_texture);
+        assert(!sc_sign_bound_asset(kinds[p][upper],res,mr));
+        RF(mat,0x1c,uint32_t)=nameptr;RF(mat,8,uint32_t)=tex;
+        assert(!sc_sign_bound_asset(kinds[p][upper],res,mr));
+        RF(mat,8,uint32_t)=0;
+        assert(sc_sign_bound_asset(kinds[p][upper],res,mr));
+    }
+}
 static void archive_parity(void){
     const struct { const char *owner; int course,profile; } cases[]={
         {"FieldLight21",0,277},{"FieldLight10",0,277},{"FieldLight15",0,277},
@@ -194,6 +269,10 @@ static void lifetime(int upper_first){
     g_sc_heap=g_sc_block=GPTR_OF(&owned);current_heap=NULL;
     lookup_calls=destroyed_models=destroyed_resources=freed=seen_resources=0;
     lookup_mode=0;
+    sign_graph(0);sign_graph(1);
+    /* A same-heap model holder belonging to the other source file is not
+     * valid merely because both files export the same model names. */
+    assert(!sc_sign_bound_asset(SC_SIGN_UPPER,GPTR_OF(owned.res[0]),GPTR_OF(owned.holder[3])));
     int kinds[2][2]={{SC_SIGN_LOWER,SC_SIGN_UPPER},{SC_RENTAL_LOWER,SC_RENTAL_UPPER}};
     for(unsigned p=0;p<2;p++){
         unsigned first=(unsigned)upper_first^(p&1),other=!first;

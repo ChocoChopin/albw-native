@@ -153,6 +153,21 @@ int main(int argc,char **argv){
     assert(g_sc_drawn==2&&g_sc_elements==2);
     g_nt_coverage_probe=0;
     g_sc_current=find_area(0,26);sc_note(new_upper,1,0);sc_note(lower,1,0);
+    /* Same continuously observed upper half, but a resource rebind to
+     * the other profile. The old ordinary copy must not survive exit. */
+    ++g_sc_epoch;strcpy(fixture.signs[3].texture,"SignboardRental");
+    sc_note(new_upper,1,0);assert(g_sc_count==2&&!g_sc_record[0].enabled&&g_sc_record[1].enabled);
+    g_sc_current=find_area(0,25);++g_sc_epoch;
+    assert(!sc_candidate(g_sc_record[0].copy,NULL)&&sc_candidate(g_sc_record[1].copy,NULL)==1);
+    g_sc_current=find_area(0,26);strcpy(fixture.signs[3].texture,"Signboard");
+    sc_note(new_upper,1,0);sc_note(lower,1,0);assert(g_sc_record[0].enabled);
+    /* Unrecognized material and pointer reuse have different meanings.
+     * Reuse in another area cannot retire a previous area's snapshot. */
+    g_sc_current=find_area(0,25);++g_sc_epoch;strcpy(fixture.signs[3].texture,"unknown");
+    sc_note(new_upper,1,0);assert(g_sc_record[0].enabled);
+    g_sc_current=find_area(0,26);sc_note(new_upper,1,0);assert(!g_sc_record[0].enabled);
+    strcpy(fixture.signs[3].texture,"Signboard");sc_note(new_upper,1,0);sc_note(lower,1,0);
+    assert(g_sc_record[0].enabled);
     ++g_sc_epoch;RF(fixture.signs[3].model,M_WORLD+7*4,float)+=1;
     sc_note(new_upper,1,0);assert(g_sc_count==2&&!g_sc_record[0].enabled);
     g_sc_current=find_area(0,25);++g_sc_epoch;

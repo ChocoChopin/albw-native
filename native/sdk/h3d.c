@@ -1994,12 +1994,15 @@ static int dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const fl
     ++n;
     fprintf(stderr,"DVR_SWEEP_DRAW: f=%ld model=%s mesh=%u material=%u instance=%#x pos=%.4f,%.4f,%.4f up=%.5f,%.5f,%.5f\n",
       g_plat_frames,np?(const char*)GA(np):"?",idx,G16(mesh,0),instance,m[3],m[7],m[11],m[1],m[5],m[9]);
-    static int tree_bind_trace=-1;
+    static int tree_bind_trace=-1,sign_bind_trace=-1;
     if(tree_bind_trace<0){const char *e=getenv("ALBW_DVR_TREE_BIND_TRACE");tree_bind_trace=e&&!strcmp(e,"1");}
+    if(sign_bind_trace<0){const char *e=getenv("ALBW_DVR_SIGN_BIND_TRACE");sign_bind_trace=e&&!strcmp(e,"1");}
     const char *name=np?(const char*)GA(np):"";
     unsigned mi=G16(mesh,0);
-    if(tree_bind_trace && mi<G32(res,0x38) &&
-       (!strcmp(name,"TreeLight")||!strcmp(name,"TreeDark")||!strcmp(name,"TreeApple"))){
+    int sign_trace=sign_bind_trace&&idx==0&&mi==0&&G32(res,0x38)==1&&G32(res,0x44)==1&&
+        !G32(res,0x74)&&(!strcmp(name,"Signboard_Upper")||!strcmp(name,"Signboard_Lower"));
+    if(sign_trace||(tree_bind_trace && mi<G32(res,0x38) &&
+       (!strcmp(name,"TreeLight")||!strcmp(name,"TreeDark")||!strcmp(name,"TreeApple")))){
         /* These audited v0x21 standalone models use 0x2c-byte materials.
          * Do not dereference a texture pointer here: its lifetime is what
          * the receipt must establish. Capture the actual decoded cache,
@@ -2029,8 +2032,8 @@ static int dvr_sweep_trace(uint32_t res,uint32_t mesh,uint32_t instance,const fl
                 if(n<0){unit_blob=b;ukind=pk;un=n;break;}
                 if(n){unit_blob=b;ukind=pk;un=n;memcpy(udata,p,sizeof udata);}
             }
-            fprintf(stderr,"DVR_TREE_TEX_DRAW: f=%ld model=%s res=%#x mesh=%u material=%u instance=%#x unit=%u wanted=%s tex=%#x mat=%#x canonical=%#x state=%#x blob=%#x payload=%d ops=%d addr=%#x size=%#x fmt=%#x unit_blob=%#x unit_payload=%d unit_ops=%d unit_addr=%#x unit_size=%#x unit_fmt=%#x\n",
-                g_plat_frames,name,res,idx,mi,instance,u,(const char*)GA(wanted),G32(mat,4+4*u),draw_mat,canonical,state,blob,kind,count,data[0],data[1],data[2],
+            fprintf(stderr,"%s: f=%ld model=%s res=%#x mesh=%u material=%u instance=%#x unit=%u wanted=%s tex=%#x mat=%#x canonical=%#x state=%#x blob=%#x payload=%d ops=%d addr=%#x size=%#x fmt=%#x unit_blob=%#x unit_payload=%d unit_ops=%d unit_addr=%#x unit_size=%#x unit_fmt=%#x\n",
+                sign_trace?"DVR_SIGN_TEX_DRAW":"DVR_TREE_TEX_DRAW",g_plat_frames,name,res,idx,mi,instance,u,(const char*)GA(wanted),G32(mat,4+4*u),draw_mat,canonical,state,blob,kind,count,data[0],data[1],data[2],
                 unit_blob,ukind,un,udata[0],udata[1],udata[2]);
         }
     }

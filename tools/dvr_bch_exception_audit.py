@@ -34,6 +34,8 @@ def inspect(raw):
     require(len(raw) >= 0x38 and raw[:4] == b'BCH\0', 'not a legacy BCH')
     ver = raw[4]
     require(ver in (6, 8), 'unexpected backward compatibility byte')
+    forward = raw[5]
+    require(forward == ver, 'unexpected forward compatibility byte')
     offsets = struct.unpack_from('<5I', raw, 8)
     sizes = struct.unpack_from('<5I', raw, 28)
     contents, strings, commands, data, relocations = offsets
@@ -68,11 +70,14 @@ def inspect(raw):
                 f'{name} item pointer outside contents')
         if count:
             counts[name] = count
-    return dict(version=ver, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+    return dict(version=ver, forward_compatibility=forward,
+                bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
                 sections=counts, nominal_header_spans={name: [start, end] for start, end, name in spans},
                 nominal_span_overlaps=overlaps,
                 source_audit='legacy_header_content_tables_verified',
-                payload_parse='unsupported', native_load='unresolved', visual='unresolved')
+                payload_parse='unsupported',
+                native_resfile_setup='rejected_if_called: forward byte < 0x21 (003FCCF8, 0x80000004)',
+                native_load='unresolved', visual='unresolved')
 
 
 def audit(files):
