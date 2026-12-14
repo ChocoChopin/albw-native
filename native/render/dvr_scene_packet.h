@@ -11,7 +11,8 @@ extern "C" {
 
 enum { DVR_SCENE_ABI_VERSION=1, DVR_SCENE_NO_RESOURCE=UINT32_MAX };
 enum { DVR_SCENE_COMPLETE=1u, DVR_SCENE_ELIGIBLE=2u, DVR_SCENE_DISCONTINUITY=4u,
-       DVR_SCENE_CAMERA_VALID=8u, DVR_SCENE_BOTTOM_VALID=16u };
+       DVR_SCENE_CAMERA_VALID=8u, DVR_SCENE_BOTTOM_VALID=16u,
+       DVR_SCENE_PANEL_VALID=32u };
 /* Matches the existing capture arena record kinds. */
 enum { DVR_SCENE_REC_DRAW=6, DVR_SCENE_REC_FILL=7, DVR_SCENE_REC_BLIT=8, DVR_SCENE_REC_CLEAR=9 };
 enum { DVR_SCENE_EYE_LEFT=1, DVR_SCENE_EYE_RIGHT=2, DVR_SCENE_EYE_BOTTOM=4 };
@@ -38,6 +39,12 @@ typedef struct {
     int32_t left_output,right_output,bottom_output;
     uint32_t rejection;
     DvrSceneCamera camera;
+    /* Panel is a coherent tick snapshot. The ordinary HUD is reconstructed
+       from layout draws flagged below, preserving native desktop color.
+       A bottom image that did not update this tick is retained via an
+       immutable raw display texture (resource index or NO_RESOURCE). */
+    uint32_t bottom_resource,panel_bottom,panel_enabled;
+    float panel_cursor_x,panel_cursor_y;
 } DvrScenePacketInfo;
 typedef struct { int32_t surf; uint32_t ver; uint8_t load; } DvrSceneNodeWrite;
 typedef struct { int32_t surf; uint32_t ver; } DvrSceneNodeRead;
@@ -82,6 +89,8 @@ typedef struct {
      * Sampling state is captured per draw in InterpUnit; consumer must use
      * private sampler objects, never change shared texture parameters. */
     uint32_t gl_name;
+    uint32_t swizzle[4],min_filter,mag_filter,wrap_s,wrap_t,wrap_r;
+    float min_lod,max_lod,lod_bias,border_color[4];
 } DvrSceneTextureDesc;
 typedef struct {
     uint32_t type;
@@ -94,6 +103,11 @@ typedef struct {
     uint32_t program,texture[3],paired_texture[3];
     uint32_t fog_offset; /* 128x2 float, arena offset; 0 if no resolved LUT */
     uint32_t flags;
+    uint32_t optical_eye; /* 1=left, 2=right; independent of closure eye_mask */
+    /* Paired 2D binding has no InterpUnit sampler of its own. Its exact
+       object state at this draw is captured here, independently of the
+       immutable texture content resource. */
+    DvrSceneTextureDesc paired_state[3];
 } DvrSceneDrawResources;
 typedef struct {
     const uint8_t *arena,*vertices,*indices;
