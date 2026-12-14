@@ -11,20 +11,29 @@ static unsigned char *manager=arena+0x20000;
 static unsigned char *pair=arena+0x3000,*pair2=arena+0x3010,*holder=arena+0x3020;
 static unsigned char *shadow=arena+0x3200;
 static unsigned char *volume=arena+0x3700,*shadow_manager=arena+0x3900;
+static unsigned char *render_manager=arena+0x60000,*node=arena+0x65000,*node2=arena+0x65010;
 uint32_t data_0070C8E0,data_00709DF8[1],data_00706E20[1],data_0070BCD0;
-char data_00727C28[2000];
+char data_00727C28[2000],data_0070B960[4];
 long g_plat_frames=100;
 static int native_visible,room_ok=1,full,registrations,shadow_updates,live_actor=1,shadow_legacy;
+int func_004BC7BC(uint32_t actor);
+void func_004BCAD8(int actor);
+int func_004CF478(uint32_t model,int enabled);
 
 int albw_mem_ss_region(int i,uint8_t **base,uint32_t *committed){
     if(i)return -1;
     *base=arena;*committed=sizeof arena;return 0;
 }
 int func_00324A1C(int actor){assert((uint32_t)actor==GPTR_OF(a));RF(a,0x471,uint8_t)=native_visible;return native_visible;}
-int func_004CF478(int model,int enabled){
-    assert((uint32_t)model==GPTR_OF(m)||(uint32_t)model==GPTR_OF(second));
-    RF(GPTR_TO(char,model),0x30,uint8_t)=enabled;++registrations;return enabled;
+void func_0010C0B8(void *cs){assert(cs==render_manager+0x2bc8);++registrations;}
+int func_0010EEE0(void *cs){assert(cs==render_manager+0x2bc8);return 0;}
+int func_001300D4(int mgr,uint32_t model){
+    assert((uint32_t)mgr==GPTR_OF(render_manager));
+    assert(model==GPTR_OF(m)||model==GPTR_OF(second));
+    return (int)GPTR_OF(model==GPTR_OF(m)?node:node2);
 }
+void interp_model_register(uint32_t n,uint32_t owner){assert((n==GPTR_OF(node)&&owner==GPTR_OF(m))||(n==GPTR_OF(node2)&&owner==GPTR_OF(second)));}
+void interp_model_retire(uint32_t n){assert(n==GPTR_OF(node)||n==GPTR_OF(node2));}
 int func_002C34A4(int object,int listed){
     assert((uint32_t)object==GPTR_OF(volume)||(uint32_t)object==GPTR_OF(arena+0x3b00));
     RF(GPTR_TO(char,object),0xa1,uint8_t)=listed;++shadow_updates;return 0;
@@ -58,6 +67,10 @@ int main(void){
     RF(pair,0,uint32_t)=1;RF(pair,4,uint32_t)=77;RF(pair2,0,uint32_t)=1;RF(pair2,4,uint32_t)=77;
     RF(m,0x54,uint32_t)=GPTR_OF(pair);RF(second,0x54,uint32_t)=GPTR_OF(pair2);
     RF(m,0x50,uint32_t)=RF(second,0x50,uint32_t)=GPTR_OF(holder);RF(holder,8,uint32_t)=GPTR_OF(arena+0x3500);
+    RF(data_0070B960,0,uint32_t)=GPTR_OF(render_manager);
+    RF(m,0x30,uint8_t)=RF(second,0x30,uint8_t)=1;
+    RF(m,0x4c,uint32_t)=GPTR_OF(node);RF(second,0x4c,uint32_t)=GPTR_OF(node2);
+    RF(m,0x164,uint32_t)=RF(second,0x164,uint32_t)=0x3e;
     /* Native range rejection alone, before any actual optical packet. */
     gate();assert(!enabled(m)&&!enabled(second)&&registrations==2&&shadow_updates==1);
     assert(!draw(m,0));
@@ -201,5 +214,48 @@ int main(void){
     full=1;native_visible=1;gate();data_0070BCD0=0;native_visible=0;gate();
     assert(!RF(volume,0xa1,uint8_t)&&!albw_dvr_shadow_hold_count);
     data_0070BCD0=GPTR_OF(shadow_manager);
+    /* Actual original hide/show callbacks can change draw registration
+     * without changing actor+0x915. Room loss in that unchanged state
+     * must not overwrite the authored show of an unowned model. */
+    full=0;native_visible=1;gate();native_visible=0;gate();
+    assert(!enabled(m)&&!enabled(second));
+    func_004BC7BC(GPTR_OF(a));func_004BCAD8((int)GPTR_OF(a));
+    assert(enabled(m)&&enabled(second)&&RF(a,0x915,uint8_t)==1);
+    full=1;room_ok=0;gate();assert(enabled(m)&&enabled(second));
+    /* A genuine changed native state still has its original authority. */
+    native_visible=1;gate();native_visible=0;gate();
+    assert(!enabled(m)&&!enabled(second));
+    /* Even when the compatibility gate previously owned the enabled
+     * registration, an authored hide/show supersedes that obligation. */
+    room_ok=1;native_visible=1;gate();native_visible=0;gate();
+    assert(enabled(m)&&enabled(second)&&albw_dvr_model_override_count==2);
+    func_004BC7BC(GPTR_OF(a));func_004BCAD8((int)GPTR_OF(a));
+    assert(!albw_dvr_model_override_count);
+    room_ok=0;gate();assert(enabled(m)&&enabled(second));
+    full=0;gate();assert(enabled(m)&&enabled(second));
+    /* An idempotent native write also reclaims just its own model. */
+    full=1;room_ok=1;native_visible=1;gate();native_visible=0;gate();
+    assert(albw_dvr_model_override_count==2);
+    assert(indoor_owned_buckets[indoor_hash(GPTR_OF(m))]==1);
+    assert(indoor_owned_buckets[indoor_hash(GPTR_OF(second))]==1);
+    int before=registrations;assert(func_004CF478(GPTR_OF(m),1)==1);
+    assert(registrations==before&&albw_dvr_model_override_count==1);
+    room_ok=0;gate();assert(enabled(m)&&!enabled(second)&&!albw_dvr_model_override_count);
+    for(unsigned i=0;i<INDOOR_MODEL_SLOTS;i++)assert(!indoor_owned_buckets[i]);
+    /* The fast rejection filter is a count, not a one-bit collision
+     * marker: removing one exact owner cannot hide a colliding owner. */
+    uint32_t one=GPTR_OF(m),two=one+16u*INDOOR_MODEL_SLOTS;
+    assert(indoor_hash(one)==indoor_hash(two));
+    DvrIndoorModel *p=indoor_find(one,1);
+    assert(p);indoor_store(p,(DvrIndoorModel){.key.model=one,.recovered=1});
+    p=indoor_find(two,1);
+    assert(p);indoor_store(p,(DvrIndoorModel){.key.model=two,.recovered=1});
+    assert(indoor_owned_buckets[indoor_hash(one)]==2&&albw_dvr_model_override_count==2);
+    albw_dvr_model_draw_state_write(one+16);
+    assert(albw_dvr_model_override_count==2);
+    albw_dvr_model_draw_state_write(two);
+    assert(indoor_owned_buckets[indoor_hash(one)]==1&&albw_dvr_model_override_count==1);
+    albw_dvr_model_draw_state_write(one);
+    assert(!indoor_owned_buckets[indoor_hash(one)]&&!albw_dvr_model_override_count);
     puts("indoor and full-course native actor gate: pass");return 0;
 }

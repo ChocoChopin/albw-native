@@ -23,8 +23,12 @@ int func_0010EEE0(void *cs);
 int func_001300D4(int mgr, uint32_t obj);
 void interp_model_register(uint32_t node,uint32_t owner);
 void interp_model_retire(uint32_t node);
+extern unsigned albw_dvr_model_override_count;
+void albw_dvr_model_draw_state_write(uint32_t model);
 
-int func_004CF478(uint32_t self_w, int32_t state)
+/* The common range gate owns only its own registration changes. The shared
+ * native implementation and command observer hooks are otherwise identical. */
+int albw_dvr_range_set_model_draw_state(uint32_t self_w, int32_t state)
 {
     char *self = P(self_w);
     int32_t cur = FLD(self, 0x30, int8_t);
@@ -46,4 +50,11 @@ int func_004CF478(uint32_t self_w, int32_t state)
     if (state == 0 && node) interp_model_retire(node);
     FLD(self, 0x30, uint8_t) = (uint8_t)state;
     return func_0010EEE0(cs);
+}
+
+int func_004CF478(uint32_t self_w, int32_t state)
+{
+    if (__atomic_load_n(&albw_dvr_model_override_count,__ATOMIC_RELAXED))
+        albw_dvr_model_draw_state_write(self_w);
+    return albw_dvr_range_set_model_draw_state(self_w,state);
 }

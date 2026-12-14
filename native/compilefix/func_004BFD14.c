@@ -19,7 +19,7 @@
 #include <pthread.h>
 
 int func_00324A1C(int actor);
-int func_004CF478(int model,int enabled);
+int albw_dvr_range_set_model_draw_state(uint32_t model,int enabled);
 int func_00151148(uint32_t object,int enabled);
 int func_00581C9C(int manager,int room);
 int albw_neighbour_full_course_active(void);
@@ -50,6 +50,11 @@ enum { INDOOR_MODEL_SLOTS=2048, INDOOR_MODEL_PROBES=8 };
 static pthread_mutex_t indoor_lock=PTHREAD_MUTEX_INITIALIZER;
 static DvrIndoorPacket indoor_packet;
 static DvrIndoorModel indoor_models[INDOOR_MODEL_SLOTS];
+unsigned albw_dvr_model_override_count;
+/* A native setter for an unrelated model must not acquire the compatibility
+ * mutex merely because some other actor has a live range override. Each
+ * bucket admits at most INDOOR_MODEL_PROBES records. */
+static uint8_t indoor_owned_buckets[INDOOR_MODEL_SLOTS];
 /* Also set by a real full-course registration recovery. The same native
  * model/actor registration identity must be revoked on leaving that mode,
  * even if an indoor optical packet has never existed in this process. */
@@ -183,8 +188,24 @@ static int shadow_hold_consume(uint32_t actor,const uint8_t *a,uint32_t shadow){
 
 /* The fixed table only holds observations, never borrowed resources. A
  * collision cannot evict an override still owned by a live actor. */
+static unsigned indoor_hash(uint32_t model){
+    return ((model>>4)*2654435761u)&(INDOOR_MODEL_SLOTS-1);
+}
+static void indoor_store(DvrIndoorModel *p,DvrIndoorModel value){
+    uint32_t old=p->recovered?p->key.model:0;
+    uint32_t next=value.recovered?value.key.model:0;
+    if(old!=next){
+        if(next&&(!old||indoor_hash(old)!=indoor_hash(next)))
+            __atomic_add_fetch(&indoor_owned_buckets[indoor_hash(next)],1,__ATOMIC_RELAXED);
+        if(old&&(!next||indoor_hash(old)!=indoor_hash(next)))
+            __atomic_sub_fetch(&indoor_owned_buckets[indoor_hash(old)],1,__ATOMIC_RELAXED);
+        if(!old)__atomic_add_fetch(&albw_dvr_model_override_count,1,__ATOMIC_RELAXED);
+        else if(!next)__atomic_sub_fetch(&albw_dvr_model_override_count,1,__ATOMIC_RELAXED);
+    }
+    *p=value;
+}
 static DvrIndoorModel *indoor_find(uint32_t model,int allocate){
-    unsigned first=((model>>4)*2654435761u)&(INDOOR_MODEL_SLOTS-1);
+    unsigned first=indoor_hash(model);
     DvrIndoorModel *spare=NULL;
     for(unsigned i=0;i<INDOOR_MODEL_PROBES;i++){
         DvrIndoorModel *p=&indoor_models[(first+i)&(INDOOR_MODEL_SLOTS-1)];
@@ -196,8 +217,19 @@ static DvrIndoorModel *indoor_find(uint32_t model,int allocate){
         DvrIndoorModel *p=&indoor_models[(first+i)&(INDOOR_MODEL_SLOTS-1)];
         if(g_plat_frames-p->frame>1&&indoor_actor_lookup(p->key.handle)!=p->key.actor){spare=p;break;}
     }
-    if(spare)memset(spare,0,sizeof *spare);
+    if(spare)indoor_store(spare,(DvrIndoorModel){0});
     return spare;
+}
+
+/* Original model setters own their registration writes, even if idempotent.
+ * Range-gate calls use the distinct internal entry and retain our obligation.
+ * Never hold indoor_lock across the native render manager lock. */
+void albw_dvr_model_draw_state_write(uint32_t model){
+    if(!model||!__atomic_load_n(&indoor_owned_buckets[indoor_hash(model)],__ATOMIC_RELAXED))return;
+    pthread_mutex_lock(&indoor_lock);
+    DvrIndoorModel *p=indoor_find(model,0);
+    if(p&&p->recovered)indoor_store(p,(DvrIndoorModel){0});
+    pthread_mutex_unlock(&indoor_lock);
 }
 
 static int indoor_slot(uint32_t actor,const uint8_t *a,uint32_t model,DvrIndoorScope scope,
@@ -207,10 +239,10 @@ static int indoor_slot(uint32_t actor,const uint8_t *a,uint32_t model,DvrIndoorS
         pthread_mutex_lock(&indoor_lock);
         int known=indoor_find(model,0)!=NULL;
         pthread_mutex_unlock(&indoor_lock);
-        if(!known){if(native_changed&&!hidden)func_004CF478((int)model,native_visible);return native_visible;}
+        if(!known){if(native_changed&&!hidden)albw_dvr_range_set_model_draw_state(model,native_visible);return native_visible;}
     }
     int valid=indoor_model_key(actor,a,model,&key);
-    if(!valid){if(native_changed&&!hidden)func_004CF478((int)model,native_visible);return native_visible;}
+    if(!valid){if(native_changed&&!hidden)albw_dvr_range_set_model_draw_state(model,native_visible);return native_visible;}
     eligible=eligible&&key.holder&&key.resource;
     pthread_mutex_lock(&indoor_lock);
     DvrIndoorModel *p=indoor_find(model,eligible&&!hidden);
@@ -223,15 +255,17 @@ static int indoor_slot(uint32_t actor,const uint8_t *a,uint32_t model,DvrIndoorS
     int remove_recovery=p&&recovered&&!hidden&&!want&&change;
     if(p){
         if(hidden){if(dvr_indoor_registration_same(p->key,key))p->admitted=0;}
-        else *p=(DvrIndoorModel){key,scope,g_plat_frames,(unsigned)optical,
-            (unsigned)(remove_recovery||(!native_visible&&optical&&(recovered||native_changed||!was)))};
+        else indoor_store(p,(DvrIndoorModel){key,scope,g_plat_frames,(unsigned)optical,
+            (unsigned)(remove_recovery||(!native_visible&&optical&&(recovered||native_changed||!was)))});
     }
     pthread_mutex_unlock(&indoor_lock);
-    if(change&&(native_changed||was!=want))func_004CF478((int)model,want);
+    if(change&&(native_changed||was!=want))albw_dvr_range_set_model_draw_state(model,want);
     if(remove_recovery){
         pthread_mutex_lock(&indoor_lock);
         p=indoor_find(model,0);
-        if(p&&dvr_indoor_registration_same(p->key,key)&&!p->admitted)p->recovered=0;
+        if(p&&dvr_indoor_registration_same(p->key,key)&&!p->admitted){
+            DvrIndoorModel next=*p;next.recovered=0;indoor_store(p,next);
+        }
         pthread_mutex_unlock(&indoor_lock);
     }
     if(change&&want&&!native_visible&&!was)
@@ -261,7 +295,7 @@ static int full_model_slot(uint32_t actor,const uint8_t *a,uint32_t model,
             pthread_mutex_lock(&indoor_lock);
             DvrIndoorModel *p=indoor_find(model,1);
             if(p){
-                *p=(DvrIndoorModel){.key=key,.frame=g_plat_frames,.recovered=1};
+                indoor_store(p,(DvrIndoorModel){.key=key,.frame=g_plat_frames,.recovered=1});
                 __atomic_store_n(&indoor_seen,1,__ATOMIC_RELAXED);
             }else valid=0;
             pthread_mutex_unlock(&indoor_lock);
@@ -270,14 +304,20 @@ static int full_model_slot(uint32_t actor,const uint8_t *a,uint32_t model,
          * original native result when exact recovery ownership is absent. */
         if(!valid)render_visible=0;
     }
-    if(native_changed||was!=render_visible)func_004CF478((int)model,render_visible);
+    int revoke=0;
     if((native_visible||!render_visible)&&__atomic_load_n(&indoor_seen,__ATOMIC_RELAXED)&&
        indoor_model_key(actor,a,model,&key)){
         pthread_mutex_lock(&indoor_lock);
         DvrIndoorModel *p=indoor_find(model,0);
-        if(p&&dvr_indoor_registration_same(p->key,key))memset(p,0,sizeof *p);
+        if(p&&dvr_indoor_registration_same(p->key,key)){
+            revoke=p->recovered;indoor_store(p,(DvrIndoorModel){0});
+        }
         pthread_mutex_unlock(&indoor_lock);
     }
+    /* On unchanged native cull, only a registration actually recovered by
+     * us may be disabled. Authored show can leave it enabled independently. */
+    if(native_changed||(was!=render_visible&&(render_visible||revoke)))
+        albw_dvr_range_set_model_draw_state(model,render_visible);
     return render_visible;
 }
 
@@ -386,7 +426,7 @@ int func_004BFD14(int actor)
             int was=RF(m,0x30,uint8_t)!=0;
             if(vr)render_visible=full_model_slot((uint32_t)actor,(const uint8_t *)a,primary,native_visible,desired,native_changed);
             else if(native_changed||was!=render_visible)
-                func_004CF478((int)primary,render_visible);
+                albw_dvr_range_set_model_draw_state(primary,render_visible);
             if(vr&&render_visible&&!native_visible&&(native_changed||!was))
                 fprintf(stderr,"DVR_ACTOR_GATE: f=%ld actor=%08x model=%08x room=%d native=0 render=1\n",
                         g_plat_frames,(unsigned)actor,primary,(int)RF(a,0x54,int16_t));
@@ -395,7 +435,7 @@ int func_004BFD14(int actor)
             char *m=GPTR_TO(char,secondary);
             if(vr)full_model_slot((uint32_t)actor,(const uint8_t *)a,secondary,native_visible,desired,native_changed);
             else if(native_changed||(RF(m,0x30,uint8_t)!=0)!=render_visible)
-                func_004CF478((int)secondary,render_visible);
+                albw_dvr_range_set_model_draw_state(secondary,render_visible);
         }
     }
     /* 00151148 -> 002C34A4 links/unlinks the volume at shadow+0x1c;
