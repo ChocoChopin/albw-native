@@ -468,6 +468,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             env.update(ALBW_SPEED="100",ALBW_PROFILE=str(evidence/"profile-current.txt"),
                        ALBW_PROFILE_HZ="100",ALBW_PROFILE_THREADS="main",ALBW_PROFILE_WALL="1",
                        ALBW_PROFILE_FRAME_TRACE="1")
+            if CROSSING_CASES[CROSSING_CASE].get("profile_edges"):
+                env["ALBW_DVR_TRANSITION_PROFILE"]="1"
             for name in ("ALBW_H3D_MODELS","ALBW_H3D_MODELS_BT","ALBW_DVR_HUD_TRACE","ALBW_DVR_FOG_PROBE","ALBW_DVR_FOG_COLOR_AT","ALBW_DVR_SHADOW_PROBE_AT"):
                 env.pop(name,None)
     if story=="gulley-lead":
@@ -802,7 +804,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             else:
                 raw_frames=(l for src in (trace.with_suffix(".tsv.1"),trace) if src.is_file()
                             for l in src.read_text(encoding="ascii",errors="replace").splitlines())
-                res["frame_profile"]=stall_analyze(raw_frames,samples.read_text(encoding="utf-8",errors="replace").splitlines(),capture=CAPTURE)
+                edges=res["crossing_receipt"]["native_edges"] if CROSSING_CASES[CROSSING_CASE].get("profile_edges") else None
+                res["frame_profile"]=stall_analyze(raw_frames,samples.read_text(encoding="utf-8",errors="replace").splitlines(),capture=CAPTURE,edges=edges)
                 res["failures"].extend(res["frame_profile"]["failures"])
             if res["failures"]:res["status"]="fail"
     atomic_json(evidence/"result.json",res)

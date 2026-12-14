@@ -1385,6 +1385,20 @@ static SpecProg *spec_find_entry(const SpecKey *key, SpecProg ***out_head) {
 
 static void spec_record_key(const SpecKey *k);
 
+/* A parallel-compile extension does not guarantee that the compile/link entry
+ * points themselves return promptly. Keep already-warmed specializations, but
+ * execute unseen combinations with their exact general base program and learn
+ * the canonical key for the next startup. Opt-in until native VR A/B measures
+ * the steady GPU cost of the base path. */
+static int spec_startup_only(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("ALBW_DVR_SPEC_STARTUP_ONLY");
+        on = v && !strcmp(v, "1");
+    }
+    return on;
+}
+
 static void spec_finalize_pending(SpecProg *e) {
     GLuint prog = e->pending_prog;
     GLuint fs_obj = e->pending_fs;
@@ -1498,6 +1512,33 @@ static __attribute__((noinline)) Program *spec_program(Program *base) {
         m->run_key = run_key;
         m->key_valid = true;
         return res;
+    }
+
+    if (spec_startup_only()) {
+        /* A null program entry memoizes the exact fallback for this run. No
+         * glProgramBinary, compile, link or pending-queue work on a new key.
+         * Preserve the lossless disk key, not the desktop-collapsed run key. */
+        e = calloc(1, sizeof *e);
+        if (!e) abort();
+        e->base = base;
+        e->key = run_key;
+        e->disk_key = disk_key;
+        e->next = *head;
+        *head = e;
+        spec_record_key(&disk_key);
+        static unsigned reports;
+        if (reports < 256) {
+            reports++;
+            rlog("DVR_SPEC_DEFER: base=%d run=%016llx disk=%016llx", base_id,
+                 (unsigned long long)spec_key_hash(&run_key), (unsigned long long)spec_key_hash(&disk_key));
+        }
+        m->state_gen = g_spec_state_gen;
+        m->cache_gen = g_spec_cache_gen;
+        m->tc2 = tc2;
+        m->resolved = base;
+        m->run_key = run_key;
+        m->key_valid = true;
+        return base;
     }
 
     uint8_t bkey[1 + sizeof(SpecKey)];
@@ -1627,7 +1668,7 @@ static __attribute__((noinline)) Program *spec_program(Program *base) {
  * startup_prewarm() loads binaries from programs.bin and batch-compiles any misses with a
  * progress bar, then frees binary payload RAM while keeping the append handle open.
  * Env overrides: ALBW_NO_SPEC, ALBW_NO_PROGRAM_CACHE, ALBW_NO_PROGRAM_BIN, ALBW_NO_PREWARM,
- * ALBW_NO_STARTUP_PREWARM, ALBW_NO_ASYNC_SPEC, ALBW_SPEC_FULL_FL, ALBW_PROGRAM_CACHE,
+ * ALBW_NO_STARTUP_PREWARM, ALBW_NO_ASYNC_SPEC, ALBW_SPEC_FULL_FL, ALBW_DVR_SPEC_STARTUP_ONLY, ALBW_PROGRAM_CACHE,
  * ALBW_PROGRAM_BIN. */
 static FILE *g_spec_file;   /* open for appending (NULL: off or not writable) */
 static int g_spec_file_state;   /* 0 not opened yet, 1 opened / tried */
@@ -2019,7 +2060,7 @@ static void startup_prewarm(int *bin_hits, int *bin_fails) {
 static __attribute__((noinline)) void spec_prewarm(void) {
     static int no_prewarm = -1;
     if (no_prewarm < 0) no_prewarm = getenv("ALBW_NO_PREWARM") != NULL;
-    if (no_prewarm) return;
+    if (no_prewarm || spec_startup_only()) return;
     spec_cache_open();
     if (g_spec_next >= g_spec_npre) return;
     uint64_t t0 = plat_ticks_ns();
@@ -5844,12 +5885,28 @@ static void raw_flush(void);
 void albw_view_refresh(void) __attribute__((weak));      /* gameplay/view_projection.c */
 void plat_frame_end_hook(void) __attribute__((weak));    /* platform.c: deferred widescreen toggle */
 void render_frame_end(void) {
+    /* The platform hook includes terrain/scenery construction, before the
+     * renderer mutex. Attribute its wall time separately from lock waits and
+     * GL-thread maintenance. F rows charge this call to the next present. */
+    static int end_trace = -1;
+    static unsigned end_reports;
+    if (end_trace < 0) {
+        const char *v = getenv("ALBW_DVR_FRAME_END_TRACE");
+        end_trace = v && !strcmp(v, "1");
+    }
+    const bool timing = end_trace && end_reports < 4096;
+    uint64_t t0 = timing ? plat_ticks_ns() : 0, last = t0;
+    uint64_t ns[11] = {0};
+#define END_MARK(i) do { if (timing) { uint64_t now = plat_ticks_ns(); ns[i] = now - last; last = now; } } while (0)
     g_glprog_bound = 0;   /* scan-out and the platform's composite bound their own programs */
     /* between frames (the frame was presented, the next one not begun): settings that change the
      * top screen's shape, then projections built for the other shape are marked for a rebuild */
     if (plat_frame_end_hook) plat_frame_end_hook();
+    END_MARK(0);
     if (albw_view_refresh) albw_view_refresh();
+    END_MARK(1);
     lock();
+    END_MARK(2);
     gl_shadow_invalidate_all();
     g_gl_rvao_enabled_valid = false;
     raw_flush();
@@ -5861,28 +5918,36 @@ void render_frame_end(void) {
     if (dumping()) rlog("dump: ==== end of render frame %lu", (unsigned long)R.frame);
     R.frame++;
     R.frag_dirty = R.tev_dirty = R.vsf_dirty = true; /* plat_end_frame changed GL state */
+    END_MARK(3);
     if (R.ready) {
         spec_poll_pending();      /* finalize any ready async runtime specs */
         variant_prewarm_step();   /* pre-build remaining h3d program variants */
         spec_prewarm();           /* fallback incremental prewarm when ALBW_NO_STARTUP_PREWARM=1 */
     }
+    END_MARK(4);
     albw_perf_scope_begin(PS_TEXPACK_DRAIN);
     tp_drain();       /* finished texture-pack replacements (T2-4) */
     albw_perf_scope_end(PS_TEXPACK_DRAIN);
+    END_MARK(5);
     tex_prewarm();    /* textures of models just loaded */
+    END_MARK(6);
+    size_t dead = R.ndead;
     for (size_t i = 0; i < R.ndead; i++) {   /* canonical objects unregistered since the last frame end */
         GLuint n = R.dead[i].name;
         if (R.dead[i].fbo) rglDeleteFramebuffers(1, &n);
         else { invalidate_tex_id(n); glDeleteTextures(1, &n); }
     }
     R.ndead = 0;
+    END_MARK(7);
     rrp_seed_defer_flush();
     interp_frame_maintenance();   /* deferred retirement of replay-owned objects retained frames no longer use */
     gl_shadow_invalidate_all();
     g_gl_rvao_enabled_valid = false;
+    END_MARK(8);
     /* at most once every POOL_GC_EVERY frames: above the high-water mark the scan of the whole pool and the
        table rebuild (>200,000 entries) ran at EVERY frame end while a scene kept making new ops faster than
        they aged out (Lost Woods ghosts' dialogue: ~6 fps for 40 s, BOOT_LOG 208) */
+    uint32_t gc_freed = 0;
     static uint32_t gc_last;   /* frame of the last collection (a save state may bring back a later one: reset) */
     if (gc_last > R.frame) gc_last = 0;
     if (g_live > POOL_GC_HIGH && (gc_last == 0 || R.frame - gc_last >= POOL_GC_EVERY)) {
@@ -5906,10 +5971,29 @@ void render_frame_end(void) {
             }
         }
         if (freed) htab_rebuild(g_hcap);   /* only removals need the rebuild (open addressing) */
+        gc_freed = freed;
         if (g_trace) rlog("op pool: freed %u, %u live", freed, g_live);
     }
     R.st.ops_pooled = g_live;
+    END_MARK(9);
+    uint32_t pool_live = g_live, pool_slots = g_npool;
     unlock();
+    END_MARK(10);
+#undef END_MARK
+    if (timing && last - t0 >= 8000000ull) {
+        extern long g_plat_frames __attribute__((weak));
+        long prior = &g_plat_frames ? g_plat_frames : -1;
+        char line[512];
+        int n = snprintf(line, sizeof line,
+            "DVR_FRAME_END: prior=%ld total_ns=%llu hook=%llu view=%llu lock=%llu setup=%llu shader=%llu pack=%llu prewarm=%llu dead=%llu retire=%llu gc=%llu unlock=%llu deleted=%zu freed=%u pool_live=%u pool_slots=%u\n",
+            prior, (unsigned long long)(last - t0),
+            (unsigned long long)ns[0], (unsigned long long)ns[1], (unsigned long long)ns[2],
+            (unsigned long long)ns[3], (unsigned long long)ns[4], (unsigned long long)ns[5],
+            (unsigned long long)ns[6], (unsigned long long)ns[7], (unsigned long long)ns[8],
+            (unsigned long long)ns[9], (unsigned long long)ns[10], dead, gc_freed, pool_live, pool_slots);
+        if (n > 0 && (size_t)n < sizeof line) fwrite(line, 1, (size_t)n, stderr);
+        end_reports++;
+    }
 }
 
 /* save states (native/runtime/savestate.c): the op pool by value. The markers in game memory (model

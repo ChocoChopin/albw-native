@@ -1,4 +1,5 @@
 #include "../dvr_camera.h"
+#include "../dvr_world_scale.h"
 #include "../../runtime/dvr_camera_context.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -201,8 +202,38 @@ static void test_context(void){
     half(ACTION+0x42,0x91);word(CTRL+0x1c8,0xffffffffu);
     check(!context(&c),"invalid native stack pointer refused");
 }
+static void test_world_scale(void){
+    check(dvr_world_scale_wheel(1.f,8.f)==2.f,"eight wheel ticks double size");
+    check(dvr_world_scale_wheel(1.f,-8.f)==.5f,"eight reverse ticks halve size");
+    check(dvr_world_scale_wheel(1.f,1000.f)==4.f,"upper scale bound");
+    check(dvr_world_scale_wheel(1.f,-1000.f)==.25f,"lower scale bound");
+    check(dvr_world_scale_wheel(1.f,NAN)==1.f,"invalid wheel ignored");
+    check(dvr_world_scale_wheel(NAN,0.f)==1.f,"invalid state recovered");
+    check(fabsf(dvr_world_scale_wheel(dvr_world_scale_wheel(1.f,.5f),-.5f)-1.f)<1e-6f,"fractional detents reversible");
+    check(dvr_world_metres_per_unit(0.f,1.f)==0.f,"invalid convergence rejected");
+    check(dvr_world_metres_per_unit(12.f,NAN)==0.f,"invalid factor rejected");
+    const float base[12]={1,0,0,0,0,1,0,0,0,0,1,0};
+    const float p0[3]={0,0,0},p1[3]={2,0,0};
+    const float factors[]={.25f,.5f,1.f,2.f,4.f};
+    for(unsigned i=0;i<sizeof factors/sizeof factors[0];++i){
+        float factor=factors[i],conv=15.f,scale=dvr_world_metres_per_unit(conv,factor);
+        float stage[12],eye_view[2][12];
+        if(factor==1.f)check(scale==1.35f/conv,"accepted default physical scale");
+        check(dvr_camera_stage(base,0.f,scale,p0,stage),"physical stage valid");
+        stage[3]+=.07f;stage[7]-=.15f;stage[11]-=1.35f;
+        for(int eye=0;eye<2;++eye){
+            const float pose[16]={1,0,0,0,0,1,0,0,0,0,1,0,eye?-.032f:.032f,0,0,1};
+            dvr_camera_eye(stage,pose,scale,eye_view[eye]);
+            double a[3],b[3];point(eye_view[eye],p0,a);point(eye_view[eye],p1,b);
+            check(fabs((b[0]-a[0])*scale-2.*(1.35/conv)*factor)<1e-6,"physical geometry scales");
+            check(fabs(a[2]*scale+1.35)<1e-6,"physical distance unchanged");
+            check(fabs(a[1]*scale+.15)<1e-6,"physical pan unchanged");
+        }
+        check(fabs((eye_view[0][3]-eye_view[1][3])*scale-.064)<1e-6,"physical eye separation unchanged");
+    }
+}
 int main(void){
-    test_pivot();test_dialogue();test_context();
+    test_pivot();test_dialogue();test_context();test_world_scale();
     printf("DVR camera: %u checks passed (default identity, player-height pivot, stereo, dialogue and native stack)\n",checks);
     return 0;
 }

@@ -16,6 +16,10 @@
  * Verified EU 004BC8B0-004BC99C. Confidence: high (flow), medium (names). */
 #include "hot.h"
 
+/* Optional diagnostic only; the standalone hot tests need not link the
+ * actor gate or host trace configuration. */
+extern void albw_dvr_npc_trace(uint32_t,const char *,int,int) __attribute__((weak));
+
 int func_004D7EB0(float *m, uint32_t scale, uint32_t rot, float *pos);
 float func_004D8AEC(float *m, uint32_t rot, float *pos);
 int func_00169A80(int *self, uint32_t a, uint32_t b, int *c);
@@ -46,5 +50,6 @@ int func_004BC8D8(uint32_t self_w)
     func_004BF874((int)self_w, (float *)pos, 0);
     func_004BDBAC((int)self_w, 0);
     FLD(self, 0x913, uint8_t) = 2;
+    if(albw_dvr_npc_trace)albw_dvr_npc_trace(self_w,"update",-1,-1);
     return 2;
 }
