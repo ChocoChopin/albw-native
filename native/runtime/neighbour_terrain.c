@@ -772,6 +772,40 @@ static const uint8_t *nt_trace_guest(uint32_t va,size_t bytes){
     }
     return NULL;
 }
+/* Independent identity at frame entry. A missing per-model submission
+ * cannot distinguish a culled player from a model absent in TaskRender's
+ * registration list without these live player slots. 004BFD14 uses the
+ * common actor's +7a0/+7a4 primary/secondary models; +4c is the model's
+ * TaskRender registration node. Report unknown mappings explicitly. */
+static void nt_visual_player_frame(void){
+    extern char data_0070FB60[];
+    uint32_t root=0,player=0,handle=0,slots[2]={0};
+    memcpy(&root,data_0070FB60,4);
+    const uint8_t *rp=nt_trace_guest(root,0x14);
+    if(rp)memcpy(&player,rp+0x10,4);
+    const uint8_t *ap=nt_trace_guest(player,0x7a8);
+    if(ap){memcpy(&handle,ap+0x2cc,4);memcpy(slots,ap+0x7a0,sizeof slots);}
+    fprintf(stderr,"DVR_WORLD_VISUAL_PLAYER_FRAME: f=%ld data=%08x data_valid=%d actor=%08x actor_valid=%d handle=%08x primary=%08x secondary=%08x\n",
+        g_plat_frames,root,rp!=NULL,player,ap!=NULL,handle,slots[0],slots[1]);
+    if(!ap)return;
+    for(int slot=0;slot<2;slot++){
+        uint32_t model=slots[slot],owner=0,pair[2]={0},node=0,node_model=0,flags=0;
+        unsigned enabled=0,passes=0,dead=0;
+        const uint8_t *mp=nt_trace_guest(model,0x16c),*op=NULL,*np=NULL;
+        if(mp){
+            memcpy(&owner,mp+0x54,4);memcpy(&node,mp+0x4c,4);memcpy(&flags,mp+0x164,4);
+            enabled=mp[0x30];passes=mp[0x168];
+            op=nt_trace_guest(owner,sizeof pair);np=nt_trace_guest(node,5);
+            if(op)memcpy(pair,op,sizeof pair);
+            if(np){memcpy(&node_model,np,4);dead=np[4];}
+        }
+        int owner_match=op&&dvr_terrain_player_owner(player,handle,pair[0],pair[1]);
+        int registered=!mp?-1:!node?0:!np?-1:node_model==model&&!dead;
+        fprintf(stderr,"DVR_WORLD_VISUAL_PLAYER_SLOT: f=%ld slot=%d model=%08x model_valid=%d owner=%08x owner_valid=%d pair0=%08x pair1=%08x handle_match=%d node=%08x node_valid=%d node_model=%08x dead=%u registered=%d enabled=%u flags=%08x previous_passes=%02x\n",
+            g_plat_frames,slot,model,mp!=NULL,owner,op!=NULL,pair[0],pair[1],owner_match,
+            node,np!=NULL,node_model,dead,registered,enabled,flags,passes);
+    }
+}
 void albw_neighbour_trace_draw_submission(uint32_t model,const void *sb,int before,int pass,const DvrTerrainSubmitDecision *decision){
     if(!dvr_visual_trace_frame(g_plat_frames)||!model||!sb||!decision)return;
     char *m=GPTR_TO(char,model);
@@ -969,6 +1003,7 @@ void albw_neighbour_begin_submission(const void *packet,int count,int cap){
         fprintf(stderr,"DVR_WORLD_VISUAL_FRAME: f=%ld course=%d scene=%d pending=%d env=%d pos=%g,%g,%g count=%d cap=%d\n",
             g_plat_frames,g_full_course,sm?RF(sm,SM_SCENE,int32_t):-1,sm?(int)RF(sm,SM_PENDING,int8_t):-1,g_nt_light_id,
             p?(double)p[0]:0.,p?(double)p[1]:0.,p?(double)p[2]:0.,count,cap);
+        nt_visual_player_frame();
     }
     /* Reuse the existing bounded sweep frame list. No per-mesh parsing
      * and no retained host env pointer in save-state statics. */
