@@ -1385,6 +1385,20 @@ static SpecProg *spec_find_entry(const SpecKey *key, SpecProg ***out_head) {
 
 static void spec_record_key(const SpecKey *k);
 
+/* A parallel-compile extension does not guarantee that the compile/link entry
+ * points themselves return promptly. Keep already-warmed specializations, but
+ * execute unseen combinations with their exact general base program and learn
+ * the canonical key for the next startup. Opt-in until native VR A/B measures
+ * the steady GPU cost of the base path. */
+static int spec_startup_only(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("ALBW_DVR_SPEC_STARTUP_ONLY");
+        on = v && !strcmp(v, "1");
+    }
+    return on;
+}
+
 static void spec_finalize_pending(SpecProg *e) {
     GLuint prog = e->pending_prog;
     GLuint fs_obj = e->pending_fs;
@@ -1498,6 +1512,33 @@ static __attribute__((noinline)) Program *spec_program(Program *base) {
         m->run_key = run_key;
         m->key_valid = true;
         return res;
+    }
+
+    if (spec_startup_only()) {
+        /* A null program entry memoizes the exact fallback for this run. No
+         * glProgramBinary, compile, link or pending-queue work on a new key.
+         * Preserve the lossless disk key, not the desktop-collapsed run key. */
+        e = calloc(1, sizeof *e);
+        if (!e) abort();
+        e->base = base;
+        e->key = run_key;
+        e->disk_key = disk_key;
+        e->next = *head;
+        *head = e;
+        spec_record_key(&disk_key);
+        static unsigned reports;
+        if (reports < 256) {
+            reports++;
+            rlog("DVR_SPEC_DEFER: base=%d run=%016llx disk=%016llx", base_id,
+                 (unsigned long long)spec_key_hash(&run_key), (unsigned long long)spec_key_hash(&disk_key));
+        }
+        m->state_gen = g_spec_state_gen;
+        m->cache_gen = g_spec_cache_gen;
+        m->tc2 = tc2;
+        m->resolved = base;
+        m->run_key = run_key;
+        m->key_valid = true;
+        return base;
     }
 
     uint8_t bkey[1 + sizeof(SpecKey)];
@@ -1627,7 +1668,7 @@ static __attribute__((noinline)) Program *spec_program(Program *base) {
  * startup_prewarm() loads binaries from programs.bin and batch-compiles any misses with a
  * progress bar, then frees binary payload RAM while keeping the append handle open.
  * Env overrides: ALBW_NO_SPEC, ALBW_NO_PROGRAM_CACHE, ALBW_NO_PROGRAM_BIN, ALBW_NO_PREWARM,
- * ALBW_NO_STARTUP_PREWARM, ALBW_NO_ASYNC_SPEC, ALBW_SPEC_FULL_FL, ALBW_PROGRAM_CACHE,
+ * ALBW_NO_STARTUP_PREWARM, ALBW_NO_ASYNC_SPEC, ALBW_SPEC_FULL_FL, ALBW_DVR_SPEC_STARTUP_ONLY, ALBW_PROGRAM_CACHE,
  * ALBW_PROGRAM_BIN. */
 static FILE *g_spec_file;   /* open for appending (NULL: off or not writable) */
 static int g_spec_file_state;   /* 0 not opened yet, 1 opened / tried */
@@ -2019,7 +2060,7 @@ static void startup_prewarm(int *bin_hits, int *bin_fails) {
 static __attribute__((noinline)) void spec_prewarm(void) {
     static int no_prewarm = -1;
     if (no_prewarm < 0) no_prewarm = getenv("ALBW_NO_PREWARM") != NULL;
-    if (no_prewarm) return;
+    if (no_prewarm || spec_startup_only()) return;
     spec_cache_open();
     if (g_spec_next >= g_spec_npre) return;
     uint64_t t0 = plat_ticks_ns();

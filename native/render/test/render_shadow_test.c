@@ -787,6 +787,76 @@ static void test_eft_stencil_and_env_cache(void) {
     render_frag_dirty();
 }
 
+/* Two isolated sessions using the production key recorder and startup
+ * prewarmer. A new state must draw without any GL compile/link call, persist
+ * exactly one lossless key, and resolve to the warmed specialization on the
+ * next process. Repeated and alternating keys exercise both memo tiers. */
+static int run_spec_startup_only_child(const char *path, int warm) {
+    setenv("ALBW_DVR_SPEC_STARTUP_ONLY", "1", 1);
+    setenv("ALBW_PROGRAM_CACHE", path, 1);
+    setenv("ALBW_NO_PROGRAM_BIN", "1", 1);
+    unsetenv("ALBW_NO_PROGRAM_CACHE");
+    unsetenv("ALBW_NO_PREWARM");
+    unsetenv("ALBW_NO_STARTUP_PREWARM");
+    unsetenv("ALBW_NO_SPEC");
+    init_mock_gl();
+    CHECK(render_ready() == 1);
+    g_gl.parallel_compile = 1;
+    g_gl.poll_ready = 1;
+    render_set_target((uintptr_t)g_color1, RFMT_RGBA8, (uintptr_t)g_depth1, RDEPTH_D24S8, 240, 400);
+    render_set_viewport(0, 0, 240, 400);
+    render_set_program(RPROG_GR_DEFAULT);
+    render_set_texconfig(1, 0);
+    RTexUnit u0 = make_tex_unit(g_tex2, 16, 16);
+    render_set_texunit(0, &u0);
+    render_disable_attribs();
+    render_set_attrib(0, g_vtx_pos, RATTR_FLOAT, 3, 12);
+    RTev tev = {0};
+    for (int i = 0; i < 6; i++) tev.stage[i].src_rgb[0] = tev.stage[i].src_a[0] = i ? 15 : 3;
+    GLuint resolved[2] = {0};
+    for (int i = 0; i < 8; i++) {
+        int k = i & 1;
+        render_set_tev(&tev);
+        render_texunit(0)->type = k ? 3 : 0;
+        counts_reset();
+        render_draw(RPRIM_TRIANGLES, 0, 3);
+        CHECK(g_cnt.draw_arrays == 1);
+        CHECK(g_cnt.shader_start == 0 && g_cnt.prog_start == 0);
+        CHECK(g_gl.cur_prog != 0);
+        if (i < 2) resolved[k] = g_gl.cur_prog;
+        else CHECK(g_gl.cur_prog == resolved[k]);
+        counts_reset();
+        render_frame_end();
+        CHECK(g_cnt.shader_start == 0 && g_cnt.prog_start == 0);
+    }
+    if (warm) CHECK(resolved[0] != resolved[1]);
+    else CHECK(resolved[0] == resolved[1]);
+    SpecKey *keys = NULL;
+    size_t n = 0;
+    CHECK(spec_cache_load(path, RPROG_COUNT, RENDER_PROG_VARIANTS, 1, 0, &keys, &n, NULL) == 1);
+    CHECK(n == 2);
+    free(keys);
+    return g_failures ? 1 : 0;
+}
+
+static void test_spec_startup_only(void) {
+    char path[] = "/tmp/dvr-spec-startup-only-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    for (int warm = 0; warm < 2; warm++) {
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) _exit(run_spec_startup_only_child(path, warm));
+        if (pid < 0) break;
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    unlink(path);
+}
+
 static void test_spec_memo_and_async_activation(void) {
     /* Enable parallel compile with poll_ready=0 so first draw queues async spec */
     g_gl.parallel_compile = 1;
@@ -1737,6 +1807,7 @@ int main(void) {
     /* Run ALBW_NO_GLSHADOW=1 kill-switch suite in an isolated forked child BEFORE init */
     test_no_glshadow_kill_switch();
     test_no_w2opt_kill_switches();
+    test_spec_startup_only();
 
     /* Ensure clean env (no disk cache I/O, specialization enabled) */
     setenv("ALBW_NO_PROGRAM_CACHE", "1", 1);
@@ -1744,6 +1815,7 @@ int main(void) {
     setenv("ALBW_NO_PREWARM", "1", 1);
     unsetenv("ALBW_NO_SPEC");
     unsetenv("ALBW_NO_ASYNC_SPEC");
+    unsetenv("ALBW_DVR_SPEC_STARTUP_ONLY");
     unsetenv("ALBW_NO_GLSHADOW");
 
     init_mock_gl();
