@@ -333,6 +333,17 @@ static struct {
     bool warned_thread;
 } G = {.next_list_id = 1, .next_dbuf_id = 1, .shown = {{0, 0, 0, 1}, {0, 0, 0, 1}}};
 
+/* Host-side provenance, never part of the saved GFX1 layout. Stamp only
+ * actual transfer serials, then look up the serial selected for scanout. */
+typedef struct {
+    uint64_t serial,scene;
+    const void *mem;
+    unsigned mode,pose_epoch,pose_serial;
+} DvrDesktopProvenance;
+static DvrDesktopProvenance g_desktop_provenance[64];
+extern void albw_perf_dvr_desktop(unsigned long long,unsigned long long,unsigned,
+    unsigned,unsigned,unsigned long long) __attribute__((weak));
+
 static uint8_t *g_vram;              /* VRAM_SIZE bytes */
 static uint64_t g_t0;                /* ALBW_PACING_LEGACY=1: the legacy vblank grid's start (now_ns) */
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
@@ -407,11 +418,13 @@ static void pump(bool force) {
 }
 
 /* GL thread, lock NOT held (plat_end_frame sleeps for the 60 Hz pacing) */
-static void present_now(float shown[2][4], const void *const shown_mem[2]) {
+static void present_now(float shown[2][4], const void *const shown_mem[2],
+                        const uint64_t shown_serial[2],DvrDesktopProvenance provenance) {
     albw_perf_scope_begin(PS_SCANOUT);
     for (int s = 0; s < 2; s++) {
         plat_begin_screen(s);
         if (render_scanout(s, shown_mem[s])) continue; /* the GL image of the display buffer */
+        if(!s)provenance=(DvrDesktopProvenance){.mode=4};
         glDisable(GL_SCISSOR_TEST);
         glDepthMask(GL_TRUE);
         glClearColor(shown[s][0], shown[s][1], shown[s][2], 1.0f);
@@ -433,6 +446,8 @@ static void present_now(float shown[2][4], const void *const shown_mem[2]) {
             interp_replay_output_tex(), interp_fallback_name(why));
         dvr_spatial_probe(G.presents);
     }
+    if(albw_perf_dvr_desktop)albw_perf_dvr_desktop(shown_serial[0],shown_serial[1],
+        provenance.mode,provenance.pose_epoch,provenance.pose_serial,provenance.scene);
     plat_end_frame();
     albw_perf_scope_begin(PS_FRAME_END);   /* runs after the swap and pacing: part of the next frame */
     render_frame_end();
@@ -485,15 +500,20 @@ static void present_maybe(void) {
     }
     float shown[2][4];
     const void *shown_mem[2];
+    uint64_t shown_serial[2]={0};
+    DvrDesktopProvenance provenance={0};
     lock();
     bool go = G.dirty || now_ns() - G.last_present >= KEEPALIVE_NS;
     if (go) {
         memcpy(shown, G.shown, sizeof shown);
         memcpy(shown_mem, G.shown_mem, sizeof shown_mem);
+        memcpy(shown_serial,G.shown_serial,sizeof shown_serial);
+        DvrDesktopProvenance p=g_desktop_provenance[shown_serial[0]%64];
+        if(p.serial==shown_serial[0]&&p.mem==shown_mem[0])provenance=p;
         G.dirty = false;
     }
     unlock();
-    if (go) present_now(shown, shown_mem);
+    if (go) present_now(shown,shown_mem,shown_serial,provenance);
 }
 
 /* a screen now shows display buffer `b` (SwapBuffers / GSP framebuffer info) */
@@ -1855,6 +1875,7 @@ void albw_gfx_ss_load(SsBuf *b) {
     const void *g = ss_get_section(b, 0x31584647u, &n);
     lock();
     memcpy(&G, g, sizeof G);
+    memset(g_desktop_provenance,0,sizeof g_desktop_provenance);
     G.dirty = true;
     early_reset_window(G.presents);
     for (size_t i = 0; i < G.ndbufs; i++) {
@@ -2056,6 +2077,8 @@ static int g_dvr_live_temporal;
 static int (*g_dvr_poll)(DvrGlRing*);
 static int (*g_dvr_controls)(DvrGlRing*,uint32_t,uint32_t);
 void plat_dvr_controls_snapshot(uint32_t*,uint32_t*);
+extern int dvr_scene_worker_start(const char*,uint32_t,uint32_t) __attribute__((weak));
+extern void dvr_scene_worker_controls(uint32_t,uint32_t) __attribute__((weak));
 static SDL_SharedObject *g_dvr_module;
 static void dvr_direct_attach(void) {
     if (g_dvr_attempted || !on_gl_thread()) return;
@@ -2075,7 +2098,9 @@ static void dvr_direct_attach(void) {
     if(dvr_scene_producer_enabled()){
         /* The independent renderer is the single transport owner.
            The native tick only borrows the DLL's shared clock function. */
-        fprintf(stderr,"DVR_SCENE_CLOCK: qpc=%d\n",g_dvr_qpc!=NULL);
+        int worker=g_dvr_qpc&&dvr_scene_worker_start&&dvr_scene_worker_start(dll,
+            (uint32_t)strtoul(p,NULL,10),(uint32_t)strtoul(h,NULL,10));
+        fprintf(stderr,"DVR_SCENE_CLOCK: qpc=%d worker=%d\n",g_dvr_qpc!=NULL,worker);
         return;
     }
     g_dvr_poll=(void*)SDL_LoadFunction(g_dvr_module,"dvr_gl_ring_poll");
@@ -2087,6 +2112,32 @@ static void dvr_direct_attach(void) {
     g_dvr_ring=attach((uint32_t)strtoul(p,NULL,10),(uint32_t)strtoul(h,NULL,10));
     fprintf(stderr,"DVR_DIRECT: native GL ring %s\n",g_dvr_ring?"attached":"failed");
 }
+/* Explicit acceptance fixture only. A single bounded game-thread stall
+ * is injected between ticks, before input and native simulation for that
+ * tick. Receipt times come from the same QPC clock as scene endpoints. */
+static void dvr_scene_fixture_game_stall(uint32_t tick) {
+    static int checked;
+    static uint32_t at,ms;
+    if(!checked){
+        checked=1;
+        const char *fixture=getenv("ALBW_DVR_XR_TEST_FIXTURE");
+        if(fixture&&!strcmp(fixture,"1")){
+            const char *s=getenv("ALBW_DVR_XR_TEST_GAME_STALL_AT");
+            const char *d=getenv("ALBW_DVR_XR_TEST_GAME_STALL_MS");
+            unsigned long a=s?strtoul(s,NULL,10):0;
+            unsigned long m=d?strtoul(d,NULL,10):250;
+            if(a>0&&a<UINT32_MAX&&m>=100&&m<=2000){at=(uint32_t)a;ms=(uint32_t)m;}
+        }
+    }
+    if(at!=tick||!ms||!g_dvr_qpc)return;
+    at=0;
+    uint64_t q0=0,q1=0,h0=0,h1=0;
+    if(g_dvr_qpc(&q0,&h0)<=0||!h0)return;
+    SDL_Delay(ms);
+    if(g_dvr_qpc(&q1,&h1)>0&&h0==h1&&q1>=q0)
+        fprintf(stderr,"DVR_XR_GAME_STALL: tick=%u start=%llu end=%llu hz=%llu requested_ms=%u\n",
+            tick,(unsigned long long)q0,(unsigned long long)q1,(unsigned long long)h0,ms);
+}
 void albw_gfx_dvr_tick_begin(void){
     if(!on_gl_thread())return;
     dvr_direct_attach();
@@ -2095,6 +2146,12 @@ void albw_gfx_dvr_tick_begin(void){
         if(g_dvr_tick!=UINT32_MAX)g_dvr_tick++;
         g_dvr_tick_finished=0;g_dvr_tick_input=0;g_dvr_tick_complete=0;g_dvr_tick_hz=0;g_dvr_tick_area=-1;
         memset(&g_dvr_scene_camera,0,sizeof g_dvr_scene_camera);
+        if(dvr_scene_producer_enabled()){
+            uint32_t control,reset;
+            plat_dvr_controls_snapshot(&control,&reset);
+            if(dvr_scene_worker_controls)dvr_scene_worker_controls(control,reset);
+            dvr_scene_fixture_game_stall(g_dvr_tick);
+        }
     }
 }
 void albw_gfx_dvr_tick_end(void){
@@ -2449,6 +2506,14 @@ static int dvr_scene_tick_info(DvrScenePacketInfo *i){
     i->panel_bottom=bottom;i->panel_cursor_x=x;i->panel_cursor_y=y;
     return 1;
 }
+static DvrDesktopProvenance dvr_desktop_provenance(uint64_t serial,const void *mem,uint64_t scene){
+    DvrDesktopProvenance p={.serial=serial,.mem=mem,.scene=scene,.mode=1};
+    if(dvr_scene_producer_enabled())p.mode=3;
+    else if(g_dvr_camera_count&&g_dvr_scene_pose_valid){
+        p.mode=2;p.pose_epoch=g_dvr_frame.request.ticket.epoch;p.pose_serial=g_dvr_frame.request.ticket.serial;
+    }
+    return p;
+}
 static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_tex){
     if (!g_dvr_ring || g_dvr_ring_fault) return;
     if (g_dvr_active) {
@@ -2505,6 +2570,9 @@ int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,v
 }
 static int dvr_direct_panel_enabled(void){return 0;}
 static int dvr_scene_tick_info(DvrScenePacketInfo *i){(void)i;return 0;}
+static DvrDesktopProvenance dvr_desktop_provenance(uint64_t serial,const void *mem,uint64_t scene){
+    return (DvrDesktopProvenance){.serial=serial,.mem=mem,.scene=scene,.mode=1};
+}
 static void dvr_direct_publish(int valid,const unsigned tex[2],unsigned bottom_tex) {(void)valid;(void)tex;(void)bottom_tex;}
 #endif
 void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id, uint32_t bottom_dbuf_id) {
@@ -2578,12 +2646,19 @@ void albw_gfx_run_early_submission(uint32_t top_dbuf_id, uint32_t right_dbuf_id,
             render_dvr_display_image(mem[1], &tex[1], &w[1], &h[1]) &&
             tex[0] != tex[1] && w[0] == w[1] && h[0] == h[1];
         if (ok) ++paired; else ++missing;
+        uint64_t published_scene=0;
         if(scene_capture){
             DvrScenePacketInfo info;
-            if(ok&&dvr_scene_tick_info(&info))
-                dvr_scene_capture_seal((uintptr_t)mem[0],(uintptr_t)mem[1],(uintptr_t)bottom_mem,&info);
+            if(ok&&dvr_scene_tick_info(&info)){
+                if(dvr_scene_capture_seal((uintptr_t)mem[0],(uintptr_t)mem[1],(uintptr_t)bottom_mem,&info))
+                    published_scene=dvr_scene_last_published_sequence();
+            }
             else interp_submission_abort();
         }
+        lock();
+        for(unsigned eye=0;eye<2;eye++)if(serial[eye]&&mem[eye])
+            g_desktop_provenance[serial[eye]%64]=dvr_desktop_provenance(serial[eye],mem[eye],published_scene);
+        unlock();
         {
             extern long g_plat_frames;
             dvr_visual_capture_pair(g_plat_frames,frames,ok,top_dbuf_id,right_dbuf_id,serial,tex,w,h,render_dvr_dump_rgba);

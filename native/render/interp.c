@@ -200,6 +200,7 @@ struct DvrScenePacket {
     DvrSceneResource *scene_resources;
     uint32_t *scene_registry;
     uint32_t scene_resource_count,scene_resource_cap;
+    size_t scene_seed_bytes;
     DvrRt64RigidPair *scene_pairs;
     uint32_t scene_pair_cap;
     uint64_t scene_pair_previous;
@@ -220,6 +221,7 @@ enum { SCENE_CACHE_SLOTS=8192, SCENE_CACHE_PROBES=48,
        SCENE_SURFACE_LIMIT=512, SCENE_TEXTURE_VARIANTS=16 };
 #define SCENE_RESOURCE_BUDGET ((size_t)160<<20)
 #define SCENE_PACKET_BUDGET ((size_t)48<<20)
+#define SCENE_SEED_BUDGET ((size_t)64<<20)
 typedef struct {
     DvrSceneResource resource;
     uint32_t source,variant,active,refs;
@@ -237,6 +239,7 @@ int dvr_scene_producer_enabled(void) {
     uint32_t v=__atomic_load_n(&g_scene_enabled,__ATOMIC_ACQUIRE);
     if(!v){
         const char *e=getenv("ALBW_DVR_SCENE_PRODUCER");
+        if(!e)e=getenv("ALBW_DVR_INDEPENDENT_XR");
         v=e && !strcmp(e,"1") ? 2u : 1u;
         __atomic_store_n(&g_scene_enabled,v,__ATOMIC_RELEASE);
     }
@@ -487,6 +490,13 @@ static bool ip_tref_has(const Frame *f, uint32_t tex) {
 }
 
 static Frame *ip_building(void) { return g_cap_on && g_build >= 0 ? &g_fr[g_build] : NULL; }
+int dvr_scene_seed_budget(size_t width,size_t height) {
+    Frame *f=ip_building();
+    if(!f||!f->scene)return 1;
+    if(!height||width>(SCENE_SEED_BUDGET-f->scene_seed_bytes)/4/height)return 0;
+    f->scene_seed_bytes+=width*height*4;
+    return 1;
+}
 uint64_t interp_cap_arena_stamp(size_t *bytes) {
     Frame *f=ip_building();
     if(bytes)*bytes=f&&!f->failed?f->alen:0;
@@ -786,6 +796,7 @@ static void scene_frame_resources_clear(Frame *f) {
         if(id<SCENE_CACHE_SLOTS)g_scene_cache[id].refs--;
     }
     f->scene_resource_count=0;
+    f->scene_seed_bytes=0;
     if(f->scene_fence && SDL_GL_GetCurrentContext() && igl_delete_sync)
         igl_delete_sync(f->scene_fence);
     f->scene_fence=NULL;
@@ -1516,6 +1527,7 @@ int dvr_scene_capture_seal(uintptr_t left,uintptr_t right,uintptr_t bottom,const
     if(!left||!right||left==right){interp_submission_abort();return 0;}
     return ip_submission_seal(left,right,bottom,info);
 }
+uint64_t dvr_scene_last_published_sequence(void) {return g_scene_sequence;}
 
 int dvr_scene_try_acquire(DvrSceneLease *out) {
     if(!out||out->current||out->previous)return 0;
