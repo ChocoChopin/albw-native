@@ -16,15 +16,70 @@ from dvr_tree_authored_audit import ROOT
 
 FILES=('coverage-ledger','map-texture-dependency-audit','course-texture-audit',
        'map-animation-audit','map-multimodel-audit','map-texture-pattern-audit',
-       'wall-primitive-audit','interior-wall-audit','challenge-flow-audit')
+       'wall-primitive-audit','interior-wall-audit','challenge-flow-audit',
+       'nonmap-condition-audit','painted-soldier-audit','painted-pickup-audit')
 
 
 def require(ok,message):
     if not ok:raise ValueError(message)
 
 
+def nonmap_queue(records,condition,soldier,pickup,hashes):
+    """Separate exact source coverage from the unresolved live actor state."""
+    for side in (condition,soldier,pickup):
+        require(side['ledger_sha256']==hashes['coverage-ledger'],'Nonmap sidecar ledger mismatch')
+    for side in (soldier,pickup):
+        require(side['condition_sha256']==hashes['nonmap-condition-audit'],'Nonmap sidecar condition mismatch')
+    candidates={k:r for k,r in records.items() if '/Objs/' in k and 'map_actor_resource' not in r and r.get('factory_candidate')}
+    require(len(candidates)==condition['summary']['records']==9076,'Nonmap candidate denominator mismatch')
+    flagged={}
+    for r in condition['flagged_rows']:
+        k=r['key'];o=candidates[k]['original']
+        require(k not in flagged and (r['unq'],r['flags'],r['type'],r['profile'],r['local'])==
+                (o['UNQ'],o['FLG'],o['TYP'],candidates[k]['factory_candidate'],o['SRT'][6:]),'Nonmap condition record mismatch')
+        require(any(o['FLG']) and r['live_eligibility']=='unresolved','Unexpected condition promotion')
+        flagged[k]=r
+    require(set(flagged)=={k for k,r in candidates.items() if any(r['original']['FLG'])},'Incomplete nonmap flag coverage')
+    owned={};families=defaultdict(lambda:dict(records=0,flagged=0,source_resource_verified=0,scenes=set()))
+    pickup_archives={(x['scene'],x['profile']):x for x in pickup['archives']}
+    require(len(pickup_archives)==len(pickup['archives'])==71,'Pickup archive binding mismatch')
+    for profile,rows in ((298,soldier['rows']),(307,soldier['hyrule']['rows']),
+                         (299,[r for r in pickup['rows'] if r['profile']==299]),
+                         (300,[r for r in pickup['rows'] if r['profile']==300])):
+        keys=set()
+        for r in rows:
+            k=r['key'];scene=k.split('/')[0];o=candidates[k]['original']
+            require(k not in owned and candidates[k]['factory_candidate']['profile']==profile,'Nonmap resource record profile mismatch')
+            require((r['unq'],r['srt'],r['flags'],r['args'])==(o['UNQ'],o['SRT'],o['FLG'],o['ARG']),'Nonmap resource original fields mismatch')
+            if profile==298:
+                binding=soldier['archives'][scene]
+                require(r['source_resource']==binding and binding['sha256'] in soldier['payloads'],'Soldier source binding mismatch')
+            elif profile==307:
+                binding=soldier['hyrule']['archives'][scene]
+                require([m['name'] for m in soldier['hyrule']['payload']['declaration']['models']]==['SoliderPaintHyrule'],'Hyrule payload name mismatch')
+            else:
+                binding=pickup_archives[(scene,profile)]
+                require(r['source']==binding and binding['sha256'] in pickup['payloads'],'Pickup source binding mismatch')
+                require(r['active_state']==r['live_draw']==r['live_collision']=='unresolved','Pickup runtime promoted')
+            require(len(binding['sha256'])==64 and binding['bytes']>0,'Invalid source identity')
+            if profile in (298,307):require(r['runtime']=='unresolved','Soldier runtime promoted')
+            owned[k]=dict(profile=profile,source_sha256=binding['sha256'],source_member=binding['member'],live_state='unresolved')
+            keys.add(k)
+        require(keys=={k for k,r in candidates.items() if r['factory_candidate']['profile']==profile},'Incomplete exact profile coverage')
+    require(len(owned)==501,'Nonmap resource ownership denominator mismatch')
+    for k,r in candidates.items():
+        p=r['factory_candidate'];f=families[(p['profile'],p['name'])];f['records']+=1;f['flagged']+=k in flagged
+        f['source_resource_verified']+=k in owned;f['scenes'].add(k.split('/')[0])
+    profiles=[dict(profile=p,name=n,records=f['records'],flagged=f['flagged'],source_resource_verified=f['source_resource_verified'],
+                   source_resource_pending=f['records']-f['source_resource_verified'],scenes=sorted(f['scenes']),live_state='unresolved')
+              for (p,n),f in families.items()]
+    profiles.sort(key=lambda x:(-x['source_resource_pending'],x['profile']))
+    return dict(records=len(candidates),flagged=len(flagged),source_resource_verified=len(owned),
+                source_resource_pending=len(candidates)-len(owned),profiles=profiles,owned=owned)
+
+
 def make_queue(data,hashes):
-    l,b,t,a,m,p,w,i,ch=(data[x] for x in FILES)
+    l,b,t,a,m,p,w,i,ch,condition,soldier,pickup=(data[x] for x in FILES)
     for side,base,field in [('course-texture-audit','map-texture-dependency-audit','base_sha256'),
                             ('map-animation-audit','map-texture-dependency-audit','base_sha256'),
                             ('map-multimodel-audit','map-animation-audit','animation_sha256'),
@@ -39,6 +94,7 @@ def make_queue(data,hashes):
                 require(r['key'] not in records,'Duplicate ledger key');records[r['key']]=r
                 counts['source_status:'+r['source_audit']]+=1
     require(len(records)==l['summary']['stage_records'],'Record total mismatch')
+    nonmap=nonmap_queue(records,condition,soldier,pickup,hashes)
     mapped={};ref_keys=set()
     for row in b['rows']:
         require(row['status']=='source_metadata_verified','Unverified base resource')
@@ -92,6 +148,7 @@ def make_queue(data,hashes):
         stages.append(dict(scene=scene,route=route,native_slot=n,source_entries=entry_count,
                            stage_records=len(stage_keys),map_actor_records=len(stage_keys&mapped.keys()),
                            animated_map_actor_records=len(stage_keys&animated.keys()),exact_runtime_records=len(stage_keys&exact),
+                           nonmap_source_resource_records=len(stage_keys&nonmap['owned'].keys()),
                            historical_smoke_cases=len(stage_smoke),visual=s['visual']))
     require(len(entry_jobs)==l['summary']['native_source_sample_slots'],'Source sample denominator mismatch')
     # Priority: actual unresolved runtime checks, not generic scene smoke
@@ -103,13 +160,18 @@ def make_queue(data,hashes):
                              exact_runtime_records=len(exact),visual_certified_records=l['summary']['records_visual_certified'],source_status=dict(counts),
                              map_actor_placements=len(mapped),map_actor_texture_references=len(ref_keys),default_texture_sources=dict(default_counts),
                              animated_map_placements=len(animated),constructor_resolved_multimodel_placements=len(constructor),
+                             nonmap_candidates=nonmap['records'],nonmap_flagged=nonmap['flagged'],
+                             nonmap_source_resource_verified=nonmap['source_resource_verified'],nonmap_source_resource_pending=nonmap['source_resource_pending'],
                              pattern_archives=p['counts']['archives'],wall_source_host_checks=w['host_checks'],wall_actual_runtime_receipts=w['actual_runtime_receipts']),
                 immediate_runtime_requirements=[
                     dict(task='Alternate house flag branch',route='isolated synthetic fixture',gate='Actual GPU ownership transfer and allowed runner; exact compiled seal; named rental creation/submission at frame4199; not primitive acceptance'),
+                    dict(task='Apple flag902 branches',route='existing isolated tree runner',gate='Matched exact seal, frozen false and synthetic true fixture; stage identity, exact native TreeApple producer and texture receipts; live flag/fruit lifetime unresolved'),
+                    dict(task='Painted soldier complementary branch',route='FieldLight18 point16',gate='Exact stage UNQ309/491, flag251 and secondary room42, live animator/visibility/collision and primitive; name and position alone ambiguous'),
+                    dict(task='Painted pickup ownership',route='native actor/renderer evidence',gate='Original placement and model instance, actual named animator slot/texture and live state; retain separate gameplay ownership, no wall geometry admission'),
                     dict(task='Fourth-wall live primitive proof',route='Visual/Main integration',gate='Actual producer index word/count/width, resource allocation and generation, source identity, mesh/material/pose, split submission and stereo raster comparison'),
                     dict(task='Challenge course entry',route='native script',gate='Authored scene request conditional execution; exact destination, source sample, isolated fixture, no ordinary debug warp'),
                     dict(task='Three unindexed assets',route='no native scene slot',gate='Prove alternate route or classify unreachable in the audited path; no synthetic debug index')],
-                stages=stages,entry_jobs=entry_jobs)
+                stages=stages,entry_jobs=entry_jobs,nonmap=nonmap)
 
 
 def main():
