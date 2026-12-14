@@ -10,7 +10,17 @@ static void sc_frame(double residency_start,double residency_limit){
     int budgeted=residency_limit>0.0&&g_sc_authored;
     unsigned budget=g_sc_authored?12:4;
     const DvrVisibility *v=g_sc_have_view?&g_sc_view:NULL;
-    for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy)sc_apply(g_sc_record+i);
+    int timed=env_int("ALBW_DVR_TRANSITION_PROFILE",0)>0;
+    DvrScApplyProfile apply={0};
+    double apply_start=timed?now_ms():0.;
+    for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy)
+        sc_apply(g_sc_record+i,timed?&apply:NULL);
+    if(timed){
+        double elapsed=now_ms()-apply_start;
+        if(apply.light_calls||elapsed>=1.||g_plat_frames%600==0)
+            fprintf(stderr,"DVR_TRANSITION_SCENERY_APPLY: f=%ld visited=%u dirty_only=%u light_only=%u both=%u light_calls=%u ms=%.3f\n",
+                g_plat_frames,apply.visited,apply.dirty_only,apply.light_only,apply.both,apply.light_calls,elapsed);
+    }
     /* Warm active scenery before the transition, then retain previously
      * observed scenery. No player distance test; registry headroom is a
      * safety constraint, not a visibility criterion. */
@@ -56,11 +66,15 @@ static void sc_frame(double residency_start,double residency_limit){
         if(n>0&&(size_t)n<sizeof receipt)fwrite(receipt,1,(size_t)n,stderr);
     }
     if(g_plat_frames%600==0){
-        unsigned visible=0;
-        for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy&&sc_candidate(g_sc_record[i].copy,v)>0)visible++;
-        fprintf(stderr,"DVR_SCENERY: f=%ld scene=%d records=%u copies=%u visible_candidates=%u drawn=%u elements=%u authored=%u areas=%u\n",
-            g_plat_frames,field_areas[g_sc_current].scene,g_sc_count,g_sc_copy_count,visible,g_sc_drawn,g_sc_elements,
-            g_sc_authored_count,g_sc_authored_areas);
+        if(nt_periodic_detail()){
+            unsigned visible=0;
+            for(unsigned i=0;i<g_sc_count;i++)if(g_sc_record[i].copy&&sc_candidate(g_sc_record[i].copy,v)>0)visible++;
+            fprintf(stderr,"DVR_SCENERY: f=%ld scene=%d records=%u copies=%u visible_candidates=%u drawn=%u elements=%u authored=%u areas=%u\n",
+                g_plat_frames,field_areas[g_sc_current].scene,g_sc_count,g_sc_copy_count,visible,g_sc_drawn,g_sc_elements,
+                g_sc_authored_count,g_sc_authored_areas);
+        }else fprintf(stderr,"DVR_SCENERY_HEALTH: f=%ld scene=%d records=%u copies=%u drawn=%u elements=%u authored=%u areas=%u\n",
+                g_plat_frames,field_areas[g_sc_current].scene,g_sc_count,g_sc_copy_count,g_sc_drawn,g_sc_elements,
+                g_sc_authored_count,g_sc_authored_areas);
         if(g_sc_tree_compat)
             fprintf(stderr,"DVR_SCENERY_TREE: f=%ld course=%d scene=%d area_offscreen_records=%u total_offscreen_records=%u boundary_reuses=%u\n",
                     g_plat_frames,g_full_course,field_areas[g_sc_current].scene,g_sc_tree_area_offscreen[g_sc_current],

@@ -52,6 +52,7 @@ PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
 VISUAL_CASE = os.environ.get("DVR_SWEEP_VISUAL_CASE", "")
 CROSSING_CASE = os.environ.get("DVR_SWEEP_CROSSING_CASE", "")
 CROSSING_VISUAL = os.environ.get("DVR_SWEEP_CROSSING_VISUAL", "") == "1"
+CROSSING_TIMING = os.environ.get("DVR_SWEEP_CROSSING_TIMING", "")
 BREAKWALL_MODE = os.environ.get("DVR_SWEEP_BREAKWALL_MODE", "")
 ACCEPTED_BASELINE = os.environ.get("DVR_SWEEP_ACCEPTED_BASELINE", "")
 ZELDA_FIXTURE = os.environ.get("DVR_SWEEP_ZELDA_FIXTURE", "")
@@ -71,6 +72,8 @@ if BREAKWALL_MODE not in ("", "0", "1") or (BREAKWALL_MODE and (CROSSING_CASE!="
     raise SystemExit("Breakwall mode requires the fixed crash-north isolated route")
 if ROOMVIS_CAPACITY not in ("", "512"):
     raise SystemExit("Unknown paired room visibility capacity requirement")
+if CROSSING_TIMING and (CROSSING_TIMING not in ("1","detail","texture-off","frame-end") or CROSSING_CASE != "castle-transition" or CROSSING_VISUAL or BREAKWALL_MODE or ROOMVIS_CAPACITY != "512" or (ACCEPTED_BASELINE and CROSSING_TIMING!="1")):
+    raise SystemExit("Timing-only control requires the exact castle route and paired512 gate")
 if CROSSING_VISUAL and (not CROSSING_CASE or not CROSSING_CASES.get(CROSSING_CASE,{}).get("visual_window")):
     raise SystemExit("Crossing visual capture requires the measured Sanctuary crossing case")
 if CROSSING_CASE:
@@ -117,6 +120,9 @@ BOOT = 3300
 CAMERA_START = 3500 if BENCHMARK else 3900
 CAPTURE = 4560 if BENCHMARK else 4200
 if CROSSING_CASE:CAPTURE=CROSSING_CASES[CROSSING_CASE].get("capture",4200)
+# Keep all frames through the original 4800 endpoint. Move only the
+# diagnostic readbacks and final actor inventory outside that window.
+if CROSSING_TIMING:CAPTURE=4840
 END = CAPTURE+60
 VISUAL_WINDOW = (3635,3714) if VISUAL_CASE=="flash-light" else (3599,3601)
 if CROSSING_VISUAL:VISUAL_WINDOW=CROSSING_CASES[CROSSING_CASE]["visual_window"]
@@ -401,6 +407,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if CROSSING_CASE:
         key+="-crossing-"+CROSSING_CASE+"-"+build["albw"][:12]
         if CROSSING_VISUAL:key+="-visual"
+        if CROSSING_TIMING:key+="-timing-"+("only" if CROSSING_TIMING=="1" else CROSSING_TIMING)
         if BREAKWALL_MODE:key+="-breakwall-"+BREAKWALL_MODE
         if (WORK/"evidence"/key).exists():raise SystemExit("Crossing evidence already exists; archive it explicitly before rerun")
     # Replace only artifacts owned by this harness under this case key.
@@ -435,6 +442,13 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         ALBW_DVR_SHADOW_PROBE_AT=str(CAPTURE-1),
         ALBW_DVR_NATIVE_DUMP_AT=str(CAPTURE),ALBW_SHOT=str(CAPTURE),
         ALBW_SHOT_DIR=str(scratch),ALBW_PERF="2",ALBW_PERF_INTERVAL="2")
+    # Ordinary visual/compatibility runs retain the full periodic evidence.
+    # Timing-only and benchmark runs use the production default; the same
+    # guest can explicitly restore detailed reports for a causal control.
+    if (not CROSSING_TIMING and not benchmark_repeat) or CROSSING_TIMING=="detail":
+        env["ALBW_DVR_PERIODIC_DETAIL"]="1"
+    if CROSSING_TIMING=="texture-off":env["ALBW_NO_TEXUPLOAD_REUSE"]="1"
+    if CROSSING_TIMING=="frame-end":env["ALBW_DVR_FRAME_END_TRACE"]="1"
     if ZELDA_FIXTURE:
         env.update(ALBW_ROUTE="at 3300;scene 2 12 8 0;at 3479;log;at 3599;log;at 3899;log;at 4196;log;actors;at 4260;quit",
                    ALBW_DVR_SWEEP_DRAW_AT="3480,3600,3900,4199",ALBW_DVR_ACTOR_PROBE="1")
@@ -512,6 +526,14 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                 env["ALBW_DVR_TRANSITION_PROFILE"]="1"
             for name in ("ALBW_H3D_MODELS","ALBW_H3D_MODELS_BT","ALBW_DVR_HUD_TRACE","ALBW_DVR_FOG_PROBE","ALBW_DVR_FOG_COLOR_AT","ALBW_DVR_SHADOW_PROBE_AT"):
                 env.pop(name,None)
+        if CROSSING_TIMING:
+            old="at 4796;log;actors;at 4860;quit"
+            if env["ALBW_ROUTE"].count(old)!=1:raise RuntimeError("Castle terminal route changed")
+            env["ALBW_ROUTE"]=env["ALBW_ROUTE"].replace(old,"at 4796;log;at 4820;actors;at 4860;quit")
+            # Offline panel probes and slow-frame text are diagnostic work.
+            # Native stereo, raw F rows and all prior edge samples remain.
+            env.pop("ALBW_DVR_HUD_OFFLINE_PROBE",None)
+            env.pop("ALBW_FRAME_MS",None)
     if story=="gulley-lead":
         event="FieldLight_2B_BlackSmithKid_Lead_00"
         env["ALBW_ROUTE"]=f"at {BOOT};scene {scene['course_id']} {scene['room']} {point} 0;at {CAMERA_START-60};log;event {event};at {CAPTURE-4};log;actors;at {END};quit"
@@ -623,6 +645,11 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         res["crossing_case"]=CROSSING_CASE
         if ACCEPTED_BASELINE:res["accepted_baseline_receipt"]=ACCEPTED_RECEIPT
         res["crossing_route"]=env["ALBW_ROUTE"]
+        if CROSSING_TIMING:
+            res["timing_control"]={"version":1,"capture_frame":CAPTURE,
+                "actor_dump_frame":4820,"measure_end_inclusive":4800,
+                "offline_hud_probe":False,"slow_frame_text":False,
+                "periodic_detail":"explicit_on" if CROSSING_TIMING=="detail" else "guest_default"}
         if BREAKWALL_MODE:
             res["breakwall_mode"]=BREAKWALL_MODE
             res["breakwall_receipts"]=[l for l in log.splitlines() if l.startswith(("DVR_BREAKWALL:","DVR_BREAKWALL_COMMON:","DVR_BREAKWALL_RESOURCE:"))]
@@ -667,6 +694,12 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     for name in ("ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_SWEEP_FROM","ALBW_DVR_SWEEP_TARGET","ALBW_DVR_SWEEP_PLAYER_CAMERA",
                  "ALBW_DVR_KEEP_PREVIOUS","ALBW_DVR_SCENERY","ALBW_DVR_ACTOR_VIEW","ALBW_DVR_TREE_SCENERY_LEGACY",
                  "ALBW_DVR_AUTHORED_SCENERY","ALBW_DVR_SCENERY_BATCH","ALBW_DVR_TREE_BIND_TRACE"):
+        if name in env:res["render_options"][name]=env[name]
+    if CROSSING_TIMING:
+        res["render_options"].update(ALBW_DVR_HUD_OFFLINE_PROBE="absent",ALBW_FRAME_MS="absent",
+            ALBW_DVR_NATIVE_DUMP_AT=env["ALBW_DVR_NATIVE_DUMP_AT"],ALBW_SHOT=env["ALBW_SHOT"],
+            ALBW_DVR_SWEEP_DRAW_AT=env["ALBW_DVR_SWEEP_DRAW_AT"])
+    for name in ("ALBW_DVR_PERIODIC_DETAIL","ALBW_NO_TEXUPLOAD_REUSE","ALBW_DVR_FRAME_END_TRACE"):
         if name in env:res["render_options"][name]=env[name]
     res["tree_ownership"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_OWNERSHIP:")]
     res["tree_orphan_restore"]=[l for l in log.splitlines() if l.startswith("DVR_TREE_ORPHAN_RESTORE:")]
@@ -831,6 +864,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                     else:bad+=1
                 except (ValueError,IndexError):bad+=1
         lo,hi=(MEASURE_START,MEASURE_END) if benchmark_repeat else (CAMERA_START,CAPTURE)
+        if CROSSING_TIMING:lo,hi=3541,4801
         chosen=[v for f,(flags,v) in frames.items() if lo<=f<hi and not flags&1]
         gpu_ms=[v for f,v in gpu.items() if lo<=f<hi]
         def stats(v):
@@ -958,6 +992,12 @@ def run_main():
         expected_guest=os.environ.get("DVR_SWEEP_CROSSING_GUEST","")
         if not re.fullmatch(r"[0-9a-f]{64}",expected_guest) or build["albw"]!=expected_guest:
             raise SystemExit("Crossing diagnostic requires the exact approved sealed guest SHA256")
+        if CROSSING_TIMING=="detail" and b"ALBW_DVR_PERIODIC_DETAIL" not in (STAGE/"albw").read_bytes():
+            raise SystemExit("Periodic detail control requires the compiled diagnostic switch")
+        if CROSSING_TIMING=="texture-off" and b"ALBW_NO_TEXUPLOAD_REUSE" not in (STAGE/"albw").read_bytes():
+            raise SystemExit("Texture opt-out requires the compiled reuse switch")
+        if CROSSING_TIMING=="frame-end" and b"ALBW_DVR_FRAME_END_TRACE" not in (STAGE/"albw").read_bytes():
+            raise SystemExit("Frame-end diagnosis requires the compiled trace switch")
     if VISUAL_CASE:
         expected_guest=os.environ.get("DVR_SWEEP_VISUAL_GUEST","")
         if not re.fullmatch(r"[0-9a-f]{64}",expected_guest) or build["albw"]!=expected_guest:
