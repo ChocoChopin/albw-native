@@ -1861,16 +1861,37 @@ static void mtx34_mul(const float *a, const float *b, float *o) {
 /* Compute once per drawn model instance. The original game matrices,
  * including collision, animation, actor position and skeleton state,
  * remain untouched. Only copied GPU uniform palettes are corrected. */
-extern float albw_dvr_incline_factor(void);
+extern uint32_t albw_dvr_incline_state(void);
+extern void albw_x87_guard(const char *,void *);
+static int dvr_zelda_layout(uint32_t res,int ordinary_only){
+    if(!res||G32(res,0)!=0x102||G32(res,0x74)!=28||G32(res,0x44)!=4)return 0;
+    uint32_t np=G32(res,0x84),bones=G32(res,0x70);
+    if(!np||!bones)return 0;
+    const char *name=(const char*)GA(np);
+    if(strcmp(name,"Zelda")&&(ordinary_only||strcmp(name,"ZeldaDemo")))return 0;
+    uint32_t root_name=G32(bones,0x5c),spine_name=G32(bones+0x64,0x5c);
+    return G16(bones,4)==0xffff&&G16(bones+0x64,4)==0&&root_name&&spine_name&&
+        !strcmp((const char*)GA(root_name),"skl_root")&&!strcmp((const char*)GA(spine_name),"Spine");
+}
+static uint32_t dvr_model_incline_bits(uint32_t res){
+    uint32_t state=albw_dvr_incline_state();
+    return dvr_incline_selected_bits(state,(state&DVR_INCLINE_ZELDA_ONLY)&&dvr_zelda_layout(res,1));
+}
 static int dvr_model_incline(uint32_t res,const float m[12],float delta[12]){
-    float ratio=albw_dvr_incline_factor(),a=0,b=0;
-    if(fabsf(ratio-1.f)<1e-5f)return 0;
+    uint32_t bits=dvr_model_incline_bits(res);
+    if(bits==DVR_INCLINE_NEUTRAL||bits>UINT32_C(0x40000000))return 0;
+    /* No floating-point operations before the x87 boundary, even for an
+     * upright model. Both signed zeros describe the exact same up axis. */
+    uint32_t up_x,up_z;memcpy(&up_x,m+1,4);memcpy(&up_z,m+9,4);
+    if(!((up_x|up_z)&UINT32_C(0x7fffffff)))return 0;
     const uint32_t np=res?G32(res,0x84):0;
     const char *name=np?(const char*)GA(np):"";
     /* Screen overlays have their own screen-space adaptation. Do not
      * change their authored transform based on world elevation. */
     if(!strncmp(name,"PE",2)||!strncmp(name,"StoryIllust",11)||
        !strcmp(name,"BlackFilter")||!strcmp(name,"GlassFilter"))return 0;
+    albw_x87_guard("diorama model inclination",__builtin_return_address(0));
+    float ratio,a=0,b=0;memcpy(&ratio,&bits,sizeof ratio);
     int corrected=dvr_incline_delta(m,ratio,delta,&a,&b);
     if(corrected&&render_env(RENV_DVR_ACTOR_PROBE)){
         static uint32_t seen[128];static unsigned n;
@@ -1892,14 +1913,9 @@ static int dvr_model_incline(uint32_t res,const float m[12],float delta[12]){
 typedef struct { float native[3][12],uploaded[3][12]; } DvrZeldaPose;
 static int dvr_zelda_pose_sample(uint32_t res,uint32_t skel,const float m[12],
                                  const float *delta,DvrZeldaPose *out){
-    if(!res||!skel||G32(res,0)!=0x102||G32(res,0x74)!=28||G32(res,0x44)!=4)return 0;
-    uint32_t np=G32(res,0x84),bones=G32(res,0x70),world=G32(skel,0x14);
-    if(!np||!bones||!world)return 0;
-    const char *name=(const char*)GA(np);
-    if(strcmp(name,"Zelda")&&strcmp(name,"ZeldaDemo"))return 0;
-    uint32_t root_name=G32(bones,0x5c),spine_name=G32(bones+0x64,0x5c);
-    if(G16(bones,4)!=0xffff||G16(bones+0x64,4)!=0||!root_name||!spine_name||
-       strcmp((const char*)GA(root_name),"skl_root")||strcmp((const char*)GA(spine_name),"Spine"))return 0;
+    if(!skel||!dvr_zelda_layout(res,0))return 0;
+    uint32_t world=G32(skel,0x14);
+    if(!world)return 0;
     DvrZeldaPose sample;
     memcpy(sample.native[0],m,12*sizeof(float));
     read_mtx(world,sample.native[1],12);read_mtx(world+0x30,sample.native[2],12);
@@ -1917,6 +1933,7 @@ static void dvr_zelda_pose_receipt(uint32_t res,uint32_t mesh,uint32_t instance,
     if(!dvr_zelda_pose_sample(res,skel,m,delta,&pose))return;
     const char *name=(const char*)GA(G32(res,0x84));
     unsigned idx=(mesh-G32(res,0x40))/0x38;
+    uint32_t bits=dvr_model_incline_bits(res);float ratio;memcpy(&ratio,&bits,sizeof ratio);
     static const char *part[3]={"instance","root","spine"};
     /* List/raw/alternate identify the actual selected producer. Root/spine
      * are before inverse bind; the palette fixture checks the subsequent
@@ -1924,7 +1941,7 @@ static void dvr_zelda_pose_receipt(uint32_t res,uint32_t mesh,uint32_t instance,
     for(unsigned k=0;k<3;k++){
         const float *a=pose.native[k],*b=pose.uploaded[k];
         fprintf(stderr,"DVR_ZELDA_POSE: f=%ld name=%s instance=%08x skel=%08x mesh=%u route=%u part=%s ratio=%.7f corrected=%d native_up=%.7f,%.7f,%.7f native_pos=%.7f,%.7f,%.7f gpu_up=%.7f,%.7f,%.7f gpu_pos=%.7f,%.7f,%.7f\n",
-            g_plat_frames,name,instance,skel,idx,route,part[k],albw_dvr_incline_factor(),delta!=NULL,
+            g_plat_frames,name,instance,skel,idx,route,part[k],ratio,delta!=NULL,
             a[1],a[5],a[9],a[3],a[7],a[11],b[1],b[5],b[9],b[3],b[7],b[11]);
     }
 }
@@ -2027,7 +2044,8 @@ static const DvrGatewaySpec *dvr_gateway_local(uint32_t model,uint32_t res,uint3
     uint32_t mn=G32(mats+mat*0x2c,0x28);
     if(!mn||strcmp((const char*)GA(mn),"m_sp_arch"))return NULL;
     const char *mode=render_env(RENV_DVR_GATEWAY_MODE);
-    float ratio=albw_dvr_incline_factor();
+    uint32_t bits=dvr_incline_selected_bits(albw_dvr_incline_state(),0);
+    float ratio;memcpy(&ratio,&bits,sizeof ratio);
     if(spec!=&dvr_gateway_specs[DVR_GATEWAY_PRIMARY]){
         /* The matched high/low source geometry is proven, but actual
          * live placement and raster continuity are still unverified.

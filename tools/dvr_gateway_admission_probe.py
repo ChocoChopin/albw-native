@@ -22,6 +22,7 @@ PREFIX = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "native/render/dvr_architecture.h"
+#include "native/render/dvr_adapt.h"
 static unsigned char *buf;
 static size_t cap;
 static void *GA(uint32_t p){assert(p<cap);return buf+p;}
@@ -32,11 +33,12 @@ static void read_mtx(uint32_t p,float *m,int n){memcpy(m,GA(p),(size_t)n*4);}
 static const char *mode;
 static int full=1;
 static float factor=1;
+static int zelda_only;
 enum { RENV_DVR_GATEWAY_MODE };
 static const char *render_env(int e){assert(e==RENV_DVR_GATEWAY_MODE);return mode;}
 static int full_active(void){return full;}
 static int (*albw_neighbour_full_course_active)(void)=full_active;
-static float albw_dvr_incline_factor(void){return factor;}
+static uint32_t albw_dvr_incline_state(void){return dvr_incline_state(factor,zelda_only);}
 '''
 SUFFIX = r'''
 int main(int argc,char **argv){
@@ -63,6 +65,7 @@ int main(int argc,char **argv){
     if(id!=DVR_GATEWAY_PRIMARY){
         mode="upright";assert(!dvr_gateway_local(model,res,mesh,d,&ratio));
         mode="paired-dynamic";assert(!dvr_gateway_local(model,res,mesh,d,&ratio));
+        factor=.5f;zelda_only=1;assert(!dvr_gateway_local(model,res,mesh,d,&ratio));zelda_only=0;
         factor=.5f;assert(dvr_gateway_local(model,res,mesh,d,&ratio)==s&&ratio==.5f);
         world[3]+=.01f;memcpy(GA(model+0x104),world,sizeof world);
         assert(!dvr_gateway_local(model,res,mesh,d,&ratio));
