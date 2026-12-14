@@ -42,6 +42,69 @@ static inline DvrTerrainPlayerModels dvr_terrain_player_models(const uint8_t *ac
     return m;
 }
 
+/* EU 002C3B4C (USA 002C3B70) creates two DrawElements per resource
+ * descriptor, in original descriptor order. Their +ac fields link each
+ * other; +8c names the model and +90 the exact same mesh. They are two
+ * representations of one mesh, not two independent pieces of terrain.
+ * 004D033C appends a subsequence of the primary list followed by a
+ * subsequence of the secondary list. Require one actual eligible element
+ * per original descriptor, never a count-only or mask-only substitute.
+ * Unknown class/layout, incomplete, forced, masked, saturated or duplicate
+ * submission leaves the resident backing/fallback authoritative. */
+enum { DVR_TERRAIN_PAIR_MAX=128 };
+static inline int dvr_terrain_pair_opaque(int complete,float alpha){
+    return complete&&alpha>=1.f;
+}
+static inline uint32_t dvr_terrain_word(const uint8_t *p,size_t off){
+    uint32_t v;memcpy(&v,p+off,4);return v;
+}
+static inline uint16_t dvr_terrain_half(const uint8_t *p,size_t off){
+    uint16_t v;memcpy(&v,p+off,2);return v;
+}
+static inline int dvr_terrain_paired_coverage(uint32_t model,
+        uint32_t primary_vtable,uint32_t secondary_vtable,
+        const uint32_t *q,int count,DvrTerrainRead read){
+    if(!model||!q||count<1||count>DVR_TERRAIN_PAIR_MAX||
+       !primary_vtable||!secondary_vtable||primary_vtable==secondary_vtable)return 0;
+    const uint8_t *m=read(model,0x16c);
+    if(!m||!(dvr_terrain_word(m,0x164)&0x20000000u)||
+       dvr_terrain_word(m,0x5c)!=(unsigned)count||
+       dvr_terrain_word(m,0x68)!=(unsigned)count)return 0;
+    const uint8_t *r=read(dvr_terrain_word(m,0x50),0xc);
+    const uint8_t *h=r?read(dvr_terrain_word(r,8),0x8c):NULL;
+    if(!h||dvr_terrain_word(h,0x44)!=(unsigned)count)return 0;
+    uint32_t base=dvr_terrain_word(h,0x40),nodes=dvr_terrain_word(h,0x88);
+    if(!base||base>UINT32_MAX-(unsigned)count*0x38||!nodes||nodes>65536)return 0;
+    const uint8_t *meshes=read(base,(size_t)count*0x38);
+    const uint8_t *mask=read(dvr_terrain_word(m,0x28),(nodes+7u)/8u);
+    const uint8_t *p=read(dvr_terrain_word(m,0x64),(size_t)count*4);
+    const uint8_t *s=read(dvr_terrain_word(m,0x70),(size_t)count*4);
+    if(!meshes||!mask||!p||!s)return 0;
+    unsigned char secondary[DVR_TERRAIN_PAIR_MAX];
+    int at=0;
+    for(int i=0;i<count;i++){
+        uint32_t a=dvr_terrain_word(p,4*i),b=dvr_terrain_word(s,4*i);
+        const uint8_t *x=read(a,0xb0),*y=read(b,0xb0);
+        uint32_t mesh=base+(unsigned)i*0x38;
+        unsigned node=dvr_terrain_half(meshes,0x38*i+4);
+        if(!x||!y||a==b||dvr_terrain_word(x,0)!=primary_vtable||
+           dvr_terrain_word(y,0)!=secondary_vtable||
+           dvr_terrain_word(x,0x8c)!=model||dvr_terrain_word(y,0x8c)!=model||
+           dvr_terrain_word(x,0x90)!=mesh||dvr_terrain_word(y,0x90)!=mesh||
+           dvr_terrain_word(x,0xac)!=b||dvr_terrain_word(y,0xac)!=a||
+           node>=nodes||!(mask[node/8]&(1u<<(node%8))))return 0;
+        int first=at<count&&q[at]==a;
+        const uint8_t *selected=first?x:y;
+        if(selected[0x9c]!=1||selected[0x9d])return 0;
+        secondary[i]=!first;
+        if(first)at++;
+    }
+    for(int i=0;i<count;i++)if(secondary[i]){
+        if(at>=count||q[at++]!=dvr_terrain_word(s,4*i))return 0;
+    }
+    return at==count;
+}
+
 static inline int dvr_terrain_trace_valid(const uint32_t *p,int n){
     return n>=0&&n<=DVR_TERRAIN_TRACE_MAX&&(!n||p);
 }

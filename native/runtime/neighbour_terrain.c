@@ -193,6 +193,10 @@ static uint32_t g_native_submit_owner[NT_SLOTS],g_native_previous_owner[NT_SLOTS
  * so a freed or newly allocated slot cannot inherit coverage. */
 static uint32_t g_resident_complete[NT_SLOTS];
 static int g_nt_coverage_probe;
+/* Ephemeral receipt from the existing post-004D033C callback. It is
+ * consumed by the immediately following native/resident note. No queue
+ * pointers or borrowed model state survive that call. */
+static struct {uint32_t model;long frame;int pass,added;} g_nt_pair_receipt;
 static int g_nt_light_course=-1,g_nt_light_id=-1;
 static DvrTerrainLight g_nt_submit_light={-1,-1,-1,0};
 
@@ -909,7 +913,48 @@ static void nt_visual_player_frame(void){
             node,np!=NULL,node_model,dead,registered,enabled,flags,passes);
     }
 }
+static int nt_pair_complete(uint32_t model,const void *sb,int before,int pass,const DvrTerrainSubmitDecision *decision){
+    if(g_full_course<0||!model||!sb||!decision||!decision->native_ok||decision->optical_rejected)return 0;
+    if((pass==0&&decision->resident>=0)||(pass==1&&decision->resident<=0)||
+       (pass!=0&&pass!=1))return 0;
+    char *m=GPTR_TO(char,model);
+    uint32_t flags=RF(m,M_FLAGS,uint32_t);
+    if(!(flags&M_FLAG_LISTDRAW)||(flags&M_FLAG_HIDDEN)||
+       (flags&M_FLAG_MAPFIELD)!=M_FLAG_MAPFIELD||!(flags&0x20000000u)||
+       !RF(m,0x30,uint8_t)||!RF(m,0x168,uint8_t))return 0;
+    int after=RF(sb,0x1870,int32_t),cap=RF(sb,0x1874,int32_t);
+    if(before<0||after<=before||after>=cap||cap>4096)return 0;
+    int added=after-before;
+    if(added>DVR_TERRAIN_PAIR_MAX||added!=RF(m,0x5c,int32_t)||added!=RF(m,0x68,int32_t))return 0;
+    const char *name=nt_model_name(m);
+    if(!name||strncmp(name,"fld_",4))return 0;
+    int area=nt_area_lookup(g_full_course,name,strlen(name));
+    if(area<0||!nt_same_centre(m,field_areas+area))return 0;
+    int si=g_area_slot[area];
+    if(si>=NT_SLOTS)return 0;
+    if(pass==1){if(si<0||g_slot[si].model!=model)return 0;}
+    else if(pass!=0||(si>=0&&g_slot[si].model==model))return 0;
+    const uint32_t *queue=GPTR_TO(uint32_t,RF(sb,0x1878,uint32_t));
+    if(!queue)return 0;
+    /* These are the same relocated vtable literals read by 00330D98
+     * and 002C3B70. Never compare a build-specific numeric address. */
+    extern uint32_t DAT_00330f48,DAT_002c3d74;
+    return dvr_terrain_paired_coverage(model,DAT_00330f48,DAT_002c3d74,queue+before,added,nt_trace_guest);
+}
+
+static int nt_consume_pair(uint32_t model,int pass,int added){
+    int complete=model&&g_nt_pair_receipt.model==model&&g_nt_pair_receipt.frame==g_plat_frames&&
+                 g_nt_pair_receipt.pass==pass&&g_nt_pair_receipt.added==added;
+    g_nt_pair_receipt.model=0;
+    return complete;
+}
+
 void albw_neighbour_trace_draw_submission(uint32_t model,const void *sb,int before,int pass,const DvrTerrainSubmitDecision *decision){
+    g_nt_pair_receipt.model=0;
+    if(nt_pair_complete(model,sb,before,pass,decision)){
+        g_nt_pair_receipt.model=model;g_nt_pair_receipt.frame=g_plat_frames;
+        g_nt_pair_receipt.pass=pass;g_nt_pair_receipt.added=RF(sb,0x1870,int32_t)-before;
+    }
     if(!dvr_visual_trace_frame(g_plat_frames)||!model||!sb||!decision)return;
     char *m=GPTR_TO(char,model);
     const char *name=nt_model_name(m);
@@ -1136,6 +1181,7 @@ int albw_neighbour_local_bounds(float box[6]){
 
 void albw_neighbour_begin_submission(const void *packet,int count,int cap){
     if(g_full_course<0)return;
+    g_nt_pair_receipt.model=0;
     char *sm=GPTR_TO(char,*(uint32_t *)data_00709DF8);
     int course=sm?RF(sm,SM_COURSE,int8_t):-1;
     int scene=sm?RF(sm,SM_SCENE,int32_t):-1;
@@ -1156,6 +1202,7 @@ void albw_neighbour_begin_submission(const void *packet,int count,int cap){
 
 void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int optical_rejected){
     if(g_full_course<0||!model)return;
+    int complete=nt_consume_pair(model,0,added);
     sc_note(model,added,optical_rejected);
     if(dvr_visual_trace_frame(g_plat_frames)){
         char *m=GPTR_TO(char,model);
@@ -1167,9 +1214,8 @@ void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int 
     uint32_t flags=RF(m,M_FLAGS,uint32_t);
     if(!(flags&M_FLAG_LISTDRAW)||(flags&M_FLAG_HIDDEN)||!RF(m,0x168,uint8_t))return;
     int n0=RF(m,0x5c,int32_t),n1=RF(m,0x68,int32_t);
-    /* 004D033C appends one element for each eligible entry in these two
-     * arrays. Partial submission is not proof of full terrain coverage. */
-    int complete=dvr_terrain_coverage_complete(added,n0,n1);
+    /* Only the exact per-descriptor queue proof can establish complete
+     * coverage for paired terrain; partial/masked/unknown stays incomplete. */
     const char *name=nt_model_name(m);
     if(!name||strncmp(name,"fld_",4))return;
     for(int a=nt_area_lookup(g_full_course,name,strlen(name));a>=0;a=-1){
@@ -1187,11 +1233,12 @@ void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int 
             (flags&M_FLAG_LISTDRAW)!=0,(flags&M_FLAG_HIDDEN)!=0,
             RF(m,0x168,uint8_t),added,optical_rejected);
         if(dvr_visual_trace_frame(g_plat_frames))
-            fprintf(stderr,"DVR_WORLD_LIGHT_SOURCE: f=%ld area=%s model=%08x current=%d centre=%d pos=%g,%g expected_pos=%g,%g added=%d expected=%d complete=%d enabled=%u env=%d accepted=%d\n",
+            fprintf(stderr,"DVR_WORLD_LIGHT_SOURCE: f=%ld area=%s model=%08x current=%d centre=%d pos=%g,%g expected_pos=%g,%g added=%d expected=%d complete=%d enabled=%u env=%d accepted=%d slots=%d pair_proof=%d\n",
                 g_plat_frames,fa->archive,model,g_nt_submit_light.scene,centre,
                 (double)RF(m,M_WORLD+0x0c,float),(double)RF(m,M_WORLD+0x2c,float),
-                (double)fa->x,(double)fa->z,added,n0>=0&&n0<=4096&&n1>=0&&n1<=4096?n0+n1:-1,
-                complete,(unsigned)RF(m,0x30,uint8_t),RF(m,0x15c,int32_t),accepted);
+                (double)fa->x,(double)fa->z,added,complete?added:-1,
+                complete,(unsigned)RF(m,0x30,uint8_t),RF(m,0x15c,int32_t),accepted,
+                n0>=0&&n0<=4096&&n1>=0&&n1<=4096?n0+n1:-1,complete);
         if(!centre)continue;
         /* Retain the full original coverage/opacity rule unchanged.
          * Light authority never suppresses a resident backing tile. */
@@ -1203,7 +1250,7 @@ void albw_neighbour_note_native_submission_optical(uint32_t model,int added,int 
          * backing through the fade; the original native materials and
          * depth ordering still determine the foreground. */
         float alpha=RF(m,0x154,float);
-        if(!(alpha>=1.f)){
+        if(!dvr_terrain_pair_opaque(complete,alpha)){
             if(g_plat_frames%120==0||g_native_covered[a])
                 fprintf(stderr,"DVR_WORLD_FADE_HOLD: f=%ld area=%s owner=%08x alpha=%g\n",
                         g_plat_frames,fa->archive,model,(double)alpha);
@@ -1275,6 +1322,7 @@ void albw_neighbour_finish_native_submission(void){
 }
 
 void albw_neighbour_note_resident_submission(uint32_t model,int added){
+    int pair=nt_consume_pair(model,1,added);
     int proxy=sc_proxy_index(model);
     if(proxy>=0){
         sc_trace_wall(g_sc_record+proxy,"resident",added,model,1);
@@ -1292,15 +1340,14 @@ void albw_neighbour_note_resident_submission(uint32_t model,int added){
         if(s->area<0||s->model!=model)continue;
         char *m=GPTR_TO(char,model);
         int n0=RF(m,0x5c,int32_t),n1=RF(m,0x68,int32_t);
-        int complete=added>0&&n0>=0&&n1>=0&&n0<=4096&&n1<=4096&&
-            added==n0+n1&&RF(m,0x154,float)>=1.f;
+        int complete=dvr_terrain_pair_opaque(pair,RF(m,0x154,float));
         g_resident_complete[s->area]=complete?model:0;
         if(dvr_visual_trace_frame(g_plat_frames))nt_visual_model("resident_submit",field_areas[s->area].archive,m,added,0,complete);
         if(g_nt_coverage_probe)
-            fprintf(stderr,"DVR_WORLD_COVERAGE: f=%ld area=%s owner=%08x added=%d expected=%d passes=%02x flags=%08x complete=%d\n",
+            fprintf(stderr,"DVR_WORLD_COVERAGE: f=%ld area=%s owner=%08x added=%d expected=%d passes=%02x flags=%08x complete=%d slots=%d pair_proof=%d\n",
                 g_plat_frames,field_areas[s->area].archive,model,added,
-                n0>=0&&n0<=4096&&n1>=0&&n1<=4096?n0+n1:-1,
-                (unsigned)RF(m,0x168,uint8_t),RF(m,M_FLAGS,uint32_t),complete);
+                pair?added:-1,(unsigned)RF(m,0x168,uint8_t),RF(m,M_FLAGS,uint32_t),complete,
+                n0>=0&&n0<=4096&&n1>=0&&n1<=4096?n0+n1:-1,pair);
         return;
     }
 }
