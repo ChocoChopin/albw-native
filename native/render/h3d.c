@@ -1512,13 +1512,22 @@ static unsigned dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVt
     GLint program=0;glGetIntegerv(0x8B8D,&program);
     GLint loc=getuniform&&uniform1i?getuniform((GLuint)program,"dvr_batch_active"):-1;
     if(loc<0){
+        if(dvr_native_observing())dvr_native_unproven();
         fprintf(stderr,"DVR_H3D_BATCH_REJECT: shader=%d count=%u\n",program,g_dvr_batch_count);
         glDrawElements(prim,count,type,0);return 0;
     }
     uniform1i(loc,1);
+    DvrNativeUpload u={.bytes=g_dvr_batch_offsets};
+    const int observe=dvr_native_observing();
+    if(observe) {
+        DvrCmdResourceBinding b={.kind=DVR_CMD_RES_INSTANCE,.source=(uintptr_t)g_dvr_batch_offsets,
+            .bytes=(uint64_t)g_dvr_batch_count*3*sizeof(float),
+            .u.buffer={.element_count=g_dvr_batch_count,.stride=3*sizeof(float)}};
+        u=dvr_native_upload(&b,g_dvr_batch_offsets);
+    }
     if(drawi&&divisor){
         glBindBuffer(GL_ARRAY_BUFFER,buffer);
-        glBufferData(GL_ARRAY_BUFFER,(GLsizeiptr)(g_dvr_batch_count*3*sizeof(float)),g_dvr_batch_offsets,GL_STREAM_DRAW);
+        glBufferData(GL_ARRAY_BUFFER,(GLsizeiptr)(g_dvr_batch_count*3*sizeof(float)),u.bytes,GL_STREAM_DRAW);
         glEnableVertexAttribArray(12);
         glVertexAttribPointer(12,3,GL_FLOAT,GL_FALSE,3*sizeof(float),(void *)0);
         divisor(12,1);
@@ -1528,11 +1537,12 @@ static unsigned dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVt
     }else{
         pDisableVertexAttribArray(12);
         for(unsigned i=0;i<g_dvr_batch_count;i++){
-            const float *d=g_dvr_batch_offsets+i*3;
+            const float *d=(const float *)u.bytes+i*3;
             pVertexAttrib4f(12,d[0],d[1],d[2],1);
             glDrawElements(prim,count,type,0);
         }
     }
+    if(observe)dvr_native_upload_done(&u);
     pVertexAttrib4f(12,0,0,0,1);
     uniform1i(loc,0);
     if(g_plat_frames%600==0)fprintf(stderr,"DVR_H3D_BATCH: f=%ld instances=%u indices=%d hardware=%d\n",g_plat_frames,g_dvr_batch_count,count,drawi&&divisor);

@@ -4925,14 +4925,23 @@ static int fog_bind(void) {
         for (size_t i = 0; i < g_nfog; i++)
             if (g_fog_luts[i].key == R.fog.key) {
                 set_active_tex(FOG_LUT_UNIT);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RG32F, 128, 1, 0, GL_RG, GL_FLOAT, g_fog_luts[i].lut);
+                const void *bytes=g_fog_luts[i].lut;
+                if(dvr_native_observing()) {
+                    DvrCmdResourceBinding b={.kind=DVR_CMD_RES_FOG_LUT,.source=R.fog.key,.bytes=sizeof g_fog_luts[i].lut};
+                    bytes=dvr_native_cache_upload(&b,bytes,R.fog.key,R.fog.tex,1);
+                }
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RG32F, 128, 1, 0, GL_RG, GL_FLOAT, bytes);
                 found = 1;
                 break;
             }
         pthread_mutex_unlock(&g_fog_mx);
-        if (!found) return 0;
+        if (!found) { if(dvr_native_observing())dvr_native_unproven(); return 0; }
         R.fog.tex_key = R.fog.key;
         R.fog.tex_ver = fver;
+    }
+    if(dvr_native_observing()) {
+        DvrCmdResourceBinding b={.kind=DVR_CMD_RES_FOG_LUT,.source=R.fog.tex_key,.bytes=sizeof g_fog_luts[0].lut};
+        dvr_native_select_resource(&b,R.fog.tex_key,R.fog.tex);
     }
     return 1;
 }
@@ -6506,6 +6515,15 @@ void render_exec_op(const ROp *op) {
     case ROP_PROGRAM: {
         int prog = (int)op->u.program.id, variant = 0;
         alias_get(op->u.program.key, &prog, &variant);
+        if (dvr_native_observing() && op->u.program.key) {
+            /* The actual result of this lookup, including the original
+             * command's fallback for an absent alias. No program GL name. */
+            uintptr_t key=op->u.program.key;
+            DvrCmdProgramAlias a={(uint32_t)(prog<0||prog>=RPROG_COUNT?RPROG_CLIP:prog),(uint32_t)variant};
+            DvrCmdResourceBinding b={.kind=DVR_CMD_RES_PROGRAM_ALIAS,.source=key,.bytes=sizeof a};
+            (void)dvr_native_cache_upload(&b,&a,key,0,1);
+            dvr_native_select_resource(&b,key,0);
+        }
         render_set_program_variant(prog, variant);
         break;
     }

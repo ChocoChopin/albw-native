@@ -33,6 +33,7 @@
  */
 #define _GNU_SOURCE
 #include "fraglight.h"
+#include "dvr_command_native.h"
 #include "dvr_lut_row_memo.h"
 
 #include <pthread.h>
@@ -605,7 +606,10 @@ static int rows_tex_make(GLuint *tex) {
    (changed) rows and still record the new generation - stale rows marked current */
 static void upload_rows(void) {
     if (!S.tex) {
-        if (!rows_tex_make(&S.tex)) return;   /* rows_dirty stays: made and uploaded at the next use */
+        if (!rows_tex_make(&S.tex)) {
+            if(dvr_native_observing())dvr_native_unproven();
+            return;   /* rows_dirty stays: made and uploaded at the next use */
+        }
         for (int i = 0; i < 24; i++) S.tex_bound[i] = 0xFFFFFFFFu;
     } else {
         glBindTexture(GL_TEXTURE_2D, S.tex);
@@ -620,7 +624,14 @@ static void upload_rows(void) {
         uint32_t h = S.bound[i];
         if (!all && S.tex_bound[i] == h) continue;
         const float(*src)[2] = h && h <= g_nlut ? (const float(*)[2])g_lut[h - 1].e : (const float(*)[2])g_zero_row;
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, i, 256, 1, GL_RG_, GL_FLOAT, src);
+        const void *bytes=src;
+        if(dvr_native_observing() && h) {
+            /* Actual registry row selected under its existing lock, even
+             * an out-of-range handle whose native row is explicitly zero. */
+            DvrCmdResourceBinding b={.kind=DVR_CMD_RES_LIGHT_LUT,.source=h,.bytes=sizeof g_zero_row};
+            bytes=dvr_native_cache_upload(&b,bytes,h,S.tex,1);
+        }
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, i, 256, 1, GL_RG_, GL_FLOAT, bytes);
         S.tex_bound[i] = h;
     }
     S.lut_gen_up = gen;
@@ -675,6 +686,16 @@ void fraglight_upload(FLLoc *loc, int unit) {
         upload_rows();
     } else {
         glBindTexture(GL_TEXTURE_2D, S.tex);
+    }
+    if(!S.replaying && dvr_native_observing()) {
+        /* Use the selected uploaded version, not a later registry lookup.
+         * No new mutex or full lighting-state snapshot on a draw. */
+        for(int i=0;i<24;i++) if(S.bound[i]) {
+            uint32_t h=S.bound[i];
+            if(!S.tex || S.tex_bound[i]!=h) { dvr_native_unproven(); continue; }
+            DvrCmdResourceBinding b={.kind=DVR_CMD_RES_LIGHT_LUT,.source=h,.bytes=sizeof g_zero_row};
+            dvr_native_select_resource(&b,h,S.tex);
+        }
     }
     glActiveTexture(GL_TEXTURE0);
     if (loc->gen == S.gen && loc->gen) return;

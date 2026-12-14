@@ -722,8 +722,10 @@ static void mk_glLinkProgram(GLuint p) { U(p); }
 static void mk_glGetProgramiv(GLuint p, GLenum pn, GLint *v) { U(p); U(pn); if (v) *v = 1; }
 static void mk_glGetProgramInfoLog(GLuint p, GLsizei m, GLsizei *l, GLchar *b) { U(p); if (l) *l = 0; if (b && m > 0) b[0] = 0; }
 static void mk_glUseProgram(GLuint p) { G.prog = p; }
+static int g_native_instance_test;
 static GLint mk_glGetUniformLocation(GLuint p, const GLchar *name) {
     U(p);
+    if(g_native_instance_test && !strcmp(name,"dvr_batch_active"))return 28;
     static const char *names[] = {"c", "b", "tev_src", "tev_cmb", "tev_const", "tev_buf", "tev_bufcol", "alpha_test",
                                   "texcfg", "tex0", "tex1", "tex2", "texcube0", "res_scale", "u_ws", "fog", "fog_color",
                                   "fog_lut", "fl_cfg", "fl_in", "fl_scale", "fl_amb", "fl_l", "fl_lut", "scan_rot", "rot", "dvr_temporal_offset"};
@@ -1184,6 +1186,7 @@ VoidFn SDL_GL_GetProcAddress(const char *name) {
     PROC(GetVertexAttribfv) PROC(GetStringi) PROC(BufferStorageEXT)
 #undef PROC
 #define PROC2(n) if (!strcmp(name, #n)) return (VoidFn)mk_##n;
+    if (g_native_instance_test) { PROC2(glGetUniformLocation) PROC2(glUniform1i) }
     PROC2(glUniform1iv) PROC2(glUniform4iv) PROC2(glUniform2i) PROC2(glUniform3f) PROC2(glUniform4f)
     PROC2(glVertexAttrib4f) PROC2(glDisableVertexAttribArray) PROC2(glTexParameterfv) PROC2(glTexParameterf)
 #undef PROC2
@@ -1523,6 +1526,83 @@ static void test_native_command_observer(void) {
         fflush(stdout); fflush(stderr); _exit(g_failures!=failures);
     }
     if(pid>0) { int st=0; waitpid(pid,&st,0); CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0); }
+}
+
+static void test_native_command_registry(void) {
+    if (!g_h3d_on) return;
+    pid_t pid=fork(); CHECK(pid>=0);
+    if(pid==0) {
+        int failures=g_failures;
+        interp_set_enabled(0); g_native_instance_test=1;
+        render_set_target((uintptr_t)g_main,RFMT_RGBA8,(uintptr_t)g_depth,RDEPTH_D24S8,TOP_W,TOP_H);
+        render_set_viewport(0,0,TOP_W,TOP_H); render_set_texconfig(0,0);
+        const uint32_t key=0x12345, fogkey=0x33445566, lightkey=0x778899;
+        render_program_alias(key,RPROG_H3D_DEFAULT,0);
+        g_fog_lut[3][0]=.375f; g_fl_lut[5][0]=.625f;
+        render_fog_lut_set(fogkey,g_fog_lut); fraglight_lut_set(lightkey,g_fl_lut);
+        unsigned lh=fraglight_lut_find(lightkey);
+        ROp program={.type=ROP_PROGRAM,.u.program={.id=RPROG_CLIP,.key=key}};
+        ROp fog={.type=ROP_FOG,.u.fog={.mode=5,.key=fogkey}};
+        FLEnv env={.enable=1,.nlights=1}; FLLutBind lb={0,{0},lh};
+        ROp fl=fraglight_op(FL_ENV,&env,sizeof env), bind=fraglight_op(FL_LUT,&lb,sizeof lb);
+        float offsets[3][3]={{0,0,0},{1,2,3},{4,5,6}};
+        ROp batch={.type=ROP_EXT,.u.ext={.kind=H3D_DVR_BATCH,.ptr=(uintptr_t)offsets,.a=3}};
+        ROp call={.type=ROP_CALL,.u.call={.addr=g_h3d_blob,.size=64}};
+        uint32_t *raw=(uint32_t *)(void *)(g_low+0x1200);
+        render_rec(raw,&program);render_rec(raw+2,&fog);render_rec(raw+4,&fl);render_rec(raw+6,&bind);
+        render_rec(raw+8,&batch);render_rec(raw+10,&call);raw[12]=raw[13]=0;
+        DvrCmdLimits limits={256,65536,256,1u<<20};
+        CHECK(dvr_native_test_begin(limits,1));
+        unsigned before=g_draws;
+        CHECK(render_exec_cmds(raw,48)==6 && g_draws==before+3);
+        CHECK(dvr_native_test_finish(1100,1));
+        DvrCmdJournal *j=dvr_native_test_journal(); DvrCmdLease old=DVR_CMD_LEASE_INIT;
+        if(!dvr_cmd_acquire(j,&old))_exit(1);
+        const DvrCmdVersion *prior[4]={0};
+        for(uint32_t i=0;i<old.current->event_count;i++) {
+            const DvrCmdEvent *e=&old.current->events[i];
+            if(e->location.kind!=DVR_CMD_RESOURCE)continue;
+            DvrCmdResourceBinding b; memcpy(&b,old.current->bytes+e->offset,sizeof b);
+            const DvrCmdVersion *v=dvr_cmd_event_version(j,e);
+            CHECK(v&&dvr_cmd_resource_size_valid(&b,v));
+            if(!v)continue;
+            if(b.kind==DVR_CMD_RES_PROGRAM_ALIAS) {
+                DvrCmdProgramAlias a; memcpy(&a,v->data,sizeof a);
+                CHECK(b.source==key&&a.program==RPROG_H3D_DEFAULT&&!a.variant); prior[0]=v;
+            } else if(b.kind==DVR_CMD_RES_FOG_LUT) {
+                CHECK(b.source==fogkey&&!memcmp(v->data,g_fog_lut,sizeof g_fog_lut)); prior[1]=v;
+            } else if(b.kind==DVR_CMD_RES_LIGHT_LUT) {
+                CHECK(b.source==lh&&!memcmp(v->data,g_fl_lut,sizeof g_fl_lut)); prior[2]=v;
+            } else if(b.kind==DVR_CMD_RES_INSTANCE) {
+                CHECK(b.source==(uintptr_t)offsets&&!memcmp(v->data,offsets,sizeof offsets)); prior[3]=v;
+            }
+        }
+        CHECK(prior[0]&&prior[1]&&prior[2]&&prior[3]);
+        if(!(prior[0]&&prior[1]&&prior[2]&&prior[3]))_exit(1);
+        /* A registry replacement at the same key and reused offset storage
+         * must produce new versions without mutating any leased payload. */
+        g_fog_lut[3][0]=.25f;g_fl_lut[5][0]=.5f;offsets[1][0]=9;
+        render_fog_lut_set(fogkey,g_fog_lut);fraglight_lut_set(lightkey,g_fl_lut);
+        CHECK(dvr_native_test_begin(limits,2));
+        CHECK(render_exec_cmds(raw,48)==6 && g_draws==before+6);
+        CHECK(dvr_native_test_finish(2100,1));
+        DvrCmdLease newer=DVR_CMD_LEASE_INIT;if(!dvr_cmd_acquire(j,&newer))_exit(1);
+        unsigned seen=0;
+        for(uint32_t i=0;i<newer.current->event_count;i++) {
+            const DvrCmdEvent *e=&newer.current->events[i];if(e->location.kind!=DVR_CMD_RESOURCE)continue;
+            DvrCmdResourceBinding b;memcpy(&b,newer.current->bytes+e->offset,sizeof b);
+            const DvrCmdVersion *v=dvr_cmd_event_version(j,e);if(!v)continue;
+            if(b.kind==DVR_CMD_RES_PROGRAM_ALIAS) {CHECK(v->generation==prior[0]->generation);seen|=1;}
+            if(b.kind==DVR_CMD_RES_FOG_LUT) {CHECK(v->generation!=prior[1]->generation&&!memcmp(v->data,g_fog_lut,sizeof g_fog_lut));seen|=2;}
+            if(b.kind==DVR_CMD_RES_LIGHT_LUT) {CHECK(v->generation!=prior[2]->generation&&!memcmp(v->data,g_fl_lut,sizeof g_fl_lut));seen|=4;}
+            if(b.kind==DVR_CMD_RES_INSTANCE) {CHECK(v->generation!=prior[3]->generation&&!memcmp(v->data,offsets,sizeof offsets));seen|=8;}
+        }
+        CHECK(seen==15&&((const float*)prior[1]->data)[6]==.375f&&((const float*)prior[2]->data)[10]==.625f&&((const float*)prior[3]->data)[3]==1.f);
+        dvr_cmd_release(j,&newer);dvr_cmd_release(j,&old);dvr_native_test_stop();
+        if(g_failures==failures)printf("native command registry: selected program alias, actual fog/light LUT upload generations, scalar instance spans, leased mutation isolation PASS\n");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
 }
 
 /* Actual ordinary H3D extension, not a duplicate of the state-cache logic.
@@ -4998,6 +5078,7 @@ static int run_suite(void) {
     h3d_init();   /* the real render/h3d.c extension: model blob CALLs, H3D_VTX / H3D_DRAW */
     h3d_fixture_init();
     test_native_command_observer();
+    test_native_command_registry();
     test_h3d_constant_shadow();
     test_h3d_pair_shadow();
     test_pool_hot_lookup();

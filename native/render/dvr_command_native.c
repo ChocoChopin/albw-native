@@ -239,7 +239,8 @@ static ResourceCache *resource_slot(const DvrCmdResourceBinding *b,uintptr_t own
 }
 static int same_buffer(const DvrCmdResourceBinding *a,const DvrCmdResourceBinding *b) {
     if (a->kind!=b->kind || a->source!=b->source || a->bytes!=b->bytes || a->flags!=b->flags) return 0;
-    if (a->kind==DVR_CMD_RES_H3D_LAYOUT) return 1;
+    if (a->kind==DVR_CMD_RES_H3D_LAYOUT || a->kind==DVR_CMD_RES_PROGRAM_ALIAS ||
+        a->kind==DVR_CMD_RES_FOG_LUT || a->kind==DVR_CMD_RES_LIGHT_LUT) return 1;
     if (a->kind==DVR_CMD_RES_TEXTURE_LEVEL) {
         return a->u.texture.base==b->u.texture.base &&
             !memcmp(a->u.texture.faces,b->u.texture.faces,sizeof a->u.texture.faces) &&
@@ -293,7 +294,9 @@ static void select_resource(const DvrCmdResourceBinding *b,uintptr_t owner_id,ui
     /* A texture level is keyed by the complete original descriptor. Once
      * defined in this independently rooted candidate, repeated sampling of
      * the same immutable level does not need another definition event. */
-    if (b->kind!=DVR_CMD_RES_TEXTURE_LEVEL || c->emitted_tick!=tick) {
+    int persistent_definition=b->kind==DVR_CMD_RES_TEXTURE_LEVEL || b->kind==DVR_CMD_RES_PROGRAM_ALIAS ||
+        b->kind==DVR_CMD_RES_FOG_LUT || b->kind==DVR_CMD_RES_LIGHT_LUT;
+    if (!persistent_definition || c->emitted_tick!=tick) {
         dvr_cmd_source_resource(s,b,b->source,c->ref);
         c->emitted_tick=tick;
     }
