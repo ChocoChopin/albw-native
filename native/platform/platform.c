@@ -2737,11 +2737,27 @@ static void plat_ss_reset_ui(void) {
 }
 
 #include "../../windows/diorama/spatial.h"
+#include "../render/dvr_world_scale.h"
 
 static DvrGlSpatial g_dvr_spatial = {
     DVR_GL_ABI, sizeof(DvrGlSpatial), 1.35f, 0.0f,
     {0.0f, .16f, -1.20f}, {0, 0, 0, 1}, .72f, 5.0f/3.0f
 };
+/* Session-local, not part of the persistent HUD or save settings. */
+static float g_dvr_world_scale=1.f;
+static int g_dvr_world_scale_initialized;
+float plat_dvr_world_scale_snapshot(void){
+    if(!g_dvr_world_scale_initialized){
+        g_dvr_world_scale_initialized=1;
+        const char *e=getenv("ALBW_DVR_WORLD_SCALE");
+        if(e&&*e){
+            char *end=NULL;float v=strtof(e,&end);
+            if(end&&end!=e&&!*end&&dvr_world_scale_valid(v))g_dvr_world_scale=v;
+            else fprintf(stderr,"DVR_WORLD_SCALE_INPUT: invalid initial multiplier; default=1\n");
+        }
+    }
+    return g_dvr_world_scale;
+}
 static uint64_t g_dvr_input_last,g_dvr_panel_dirty_ns;
 static int g_dvr_bottom,g_dvr_panel_held,g_dvr_mouse_relative;
 static int g_dvr_mouse_needs_release;
@@ -2929,6 +2945,7 @@ static void plat_dvr_camera_input(int field,DvrPadControl *p,int have_pad){
             g_dvr_panel_dirty=1;g_dvr_panel_dirty_ns=now;
         }else{
             g_dvr_spatial.world_distance_m=1.35f;g_dvr_spatial.world_pitch_rad=0;
+            g_dvr_world_scale=1.f;g_dvr_world_scale_initialized=1;
             g_dvr_pan_x=g_dvr_pan_y=0.f;
             g_dvr_cursor_x=160.f;g_dvr_cursor_y=120.f;g_dvr_pointer_active=0;
             if(!++g_dvr_recenter_serial)++g_dvr_recenter_serial;
@@ -2967,6 +2984,19 @@ int plat_poll(void) {
             plat_rumble_focus_sync();
         plat_qol_event(&e);   /* focus / background: pause, mute, toggles; controller light on hotplug */
         if(e.type==SDL_EVENT_WINDOW_FOCUS_LOST&&SDL_GetKeyboardFocus()!=win)dvr_mouse_release();
+        /* Preserve Ctrl-wheel layout zoom, menu/editor input and stylus capture. */
+        if(e.type==SDL_EVENT_MOUSE_WHEEL&&getenv("ALBW_DVR_RING_PID")&&
+           e.wheel.which!=SDL_TOUCH_MOUSEID&&e.wheel.y!=0.f&&
+           !(SDL_GetModState()&(SDL_KMOD_CTRL|SDL_KMOD_SHIFT|SDL_KMOD_ALT|SDL_KMOD_GUI))&&
+           !g_menu_open&&!g_zoom_preview_active&&!g_layout_editing&&
+           g_layout_edit.mode==LAYOUT_EDIT_NONE&&!g_dvr_mouse_relative&&
+           (SDL_GetKeyboardFocus()==win||(win_bottom&&SDL_GetKeyboardFocus()==win_bottom))){
+            float old=plat_dvr_world_scale_snapshot();
+            float ticks=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED?-e.wheel.y:e.wheel.y;
+            g_dvr_world_scale=dvr_world_scale_wheel(old,ticks);
+            if(old!=g_dvr_world_scale)fprintf(stderr,"DVR_WORLD_SCALE_INPUT: f=%ld multiplier=%.6f\n",g_plat_frames,g_dvr_world_scale);
+            continue;
+        }
         if(g_dvr_mouse_relative&&g_dvr_bottom&&!g_menu_open){
             if(e.type==SDL_EVENT_MOUSE_MOTION){
                 if(e.motion.xrel||e.motion.yrel)g_dvr_pointer_active=1;
