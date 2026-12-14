@@ -1723,9 +1723,14 @@ uint32_t func_003FCCF8(uint32_t *out, uint32_t *hdr, uint32_t *sec) {
     if (render_env(RENV_H3D_TRACE))
         fprintf(stderr, "h3d: setup hdr %#x sec %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", GPTR_OF(hdr), sec[0], sec[1], sec[2],
                 sec[3], sec[4], sec[5], sec[6], sec[7], sec[8], sec[9]);
+    /* Opt-in original BCH recognition before native relocation mutates it.
+     * Source registration alone is not authorization to change any draw. */
+    extern void *dvr_wall_source_prepare(uint32_t *,const uint32_t *,const uint32_t *);
+    extern int dvr_wall_source_finish(void *,int);
+    void *wall_source=dvr_wall_source_prepare(out,hdr,sec);
     idx_reloc_scan(sec, sec[5], hdr[0xD] >> 2);
     func_003FCE5C(res, GPTR_OF(out), sec[5], hdr[0xD] >> 2, GPTR_OF(sec), GPTR_OF(hdr), b0);
-    if ((int32_t)res[1] < 0) return res[1] | r;
+    if ((int32_t)res[1] < 0) {dvr_wall_source_finish(wall_source,0);return res[1] | r;}
     for (int i = 0; i < 10; i++) out[i] = sec[i];
     out[10] = res[0];
     out[11] = GPTR_OF(hdr);
@@ -1733,6 +1738,7 @@ uint32_t func_003FCCF8(uint32_t *out, uint32_t *hdr, uint32_t *sec) {
     func_003FC8DC(GPTR_OF(out), b0, b1, sec[9], sec[7]);
     ((uint8_t *)hdr)[0x40] |= 2;
     h3d_register_file(GPTR_OF(out));
+    dvr_wall_source_finish(wall_source,1);
     return r;
 }
 

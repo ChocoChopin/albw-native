@@ -29,6 +29,7 @@ import zlib
 
 from event_catalog import romfs_files, byaml
 from dvr_camera_receipt import camera_receipt
+from dvr_wall_receipt import CASES as WALL_SOURCE_CASES, recognize as wall_source_recognize
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO.parent
@@ -47,7 +48,8 @@ REPLAY_PAIR = os.environ.get("DVR_SWEEP_REPLAY_PAIR")=="1"
 TEMPORAL_PAIR = os.environ.get("DVR_SWEEP_TEMPORAL_PAIR")=="1"
 PLAYER_CAMERA = os.environ.get("DVR_SWEEP_PLAYER_CAMERA")=="1"
 VISUAL_CASE = os.environ.get("DVR_SWEEP_VISUAL_CASE", "")
-VISUAL_CASES = ("shadow-candidate", "shadow-legacy", "flash-light")
+VISUAL_CASES = ("shadow-candidate", "shadow-legacy", "flash-light", *WALL_SOURCE_CASES)
+WALL_SOURCE_CASE = VISUAL_CASE in WALL_SOURCE_CASES
 if VISUAL_CASE and (VISUAL_CASE not in VISUAL_CASES or BENCHMARK or PLAYER_CAMERA or FRAME_TRACE or REPLAY_PAIR or TEMPORAL_PAIR):
     raise SystemExit("Visual evidence is a separate bounded diagnostic case")
 if VISUAL_CASE and os.environ.get("DVR_SWEEP_ACCEPTANCE")!="1":
@@ -83,7 +85,9 @@ CAMERA_START = 3500 if BENCHMARK else 3900
 CAPTURE = 4560 if BENCHMARK else 4200
 END = CAPTURE+60
 VISUAL_WINDOW = (3635,3714) if VISUAL_CASE=="flash-light" else (3599,3601)
-if VISUAL_CASE:
+if WALL_SOURCE_CASE:
+    VISUAL_WINDOW=(CAPTURE-2,CAPTURE)
+elif VISUAL_CASE:
     CAMERA_START=3500
     CAPTURE=3900 if VISUAL_CASE=="flash-light" else 3601
     END=3950 if VISUAL_CASE=="flash-light" else 3660
@@ -446,6 +450,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if VISUAL_CASE:
         env["ALBW_DVR_VISUAL_FRAMES"]="%d:%d"%VISUAL_WINDOW
         env["ALBW_DVR_SHADOW_RANGE_LEGACY"]="1" if VISUAL_CASE=="shadow-legacy" else "0"
+        if WALL_SOURCE_CASE:env["ALBW_DVR_WALL_SOURCE"]="1"
         if VISUAL_CASE=="flash-light":
             # Previously observed natural crossing, not a second debug warp.
             env["ALBW_ROUTE"]="at 3300;scene 0 11 1 0;at 3600;log;at 3640;goto -36 -47;at 3800;log;at 3850;log;at 3896;log;actors;at 3950;quit"
@@ -623,7 +628,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         res["visual_review"]={"actual_raster":"pending manual review"}
         res["fixture_layout_sha256"]=digest(fixture_source/"config/albw-port/layout.cfg")
         res["visual_options"]={k:env[k] for k in ("ALBW_ROUTE","ALBW_DVR_VISUAL_FRAMES","ALBW_DVR_SHADOW_RANGE_LEGACY")}
-        visual_lines=[l for l in log.splitlines() if l.startswith(("DVR_VISUAL_","DVR_WORLD_VISUAL_","DVR_WORLD_LIGHT","DVR_WORLD_HANDOFF","DVR_SHADOW_","DVR_SWEEP_DRAW:","DVR_ACTOR_GATE:","route:","actor ","neighbours:"))]
+        visual_lines=[l for l in log.splitlines() if l.startswith(("DVR_VISUAL_","DVR_WORLD_VISUAL_","DVR_WORLD_LIGHT","DVR_WORLD_HANDOFF","DVR_SHADOW_","DVR_WALL_","DVR_SWEEP_DRAW:","DVR_ACTOR_GATE:","route:","actor ","neighbours:"))]
         (evidence/"visual-trace.txt").write_text("\n".join(visual_lines),encoding="utf-8")
         for eye in ("left","right"):
             src=scratch/f"dvr-native-{eye}.pam"
@@ -644,6 +649,12 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
             res["visual_room_frames"]=rooms
             if not rooms or rooms[0][1:]!=(0,10) or rooms[-1][1:]!=(0,9):res["failures"].append("visual_window_does_not_bracket_crossing")
             if "DVR_VISUAL_OVERLAY_OVERFLOW:" in log:res["failures"].append("visual_overlay_trace_overflow")
+        if WALL_SOURCE_CASE:
+            res["visual_options"]["ALBW_DVR_WALL_SOURCE"]="1"
+            res["wall_source_receipt"]=wall_source_recognize(log,VISUAL_CASE,CAPTURE-1)
+            res["failures"].extend(res["wall_source_receipt"]["failures"])
+            if not res["stereo"] or res["stereo"][0]!=res["stereo"][1]:
+                res["failures"].append("wall_stereo_incomplete")
         if res["failures"]:res["status"]="fail"
     if REPLAY_PAIR:
         res["replay_pair"]={"receipt":[l for l in log.splitlines() if l.startswith("DVR_REPLAY_PAIR:")],"eyes":{}}
@@ -796,8 +807,8 @@ def main():
     if VISUAL_CASE:
         if args.catalog or args.report or args.story or args.all or args.all_entries or args.offset:
             raise SystemExit("Visual diagnostic uses exactly one fixed route")
-        args.scenes=["FieldLight10" if VISUAL_CASE=="flash-light" else "FieldLight11"]
-        args.views=["authored" if VISUAL_CASE=="flash-light" else "wide"]
+        args.scenes=[WALL_SOURCE_CASES[VISUAL_CASE]["scene"] if WALL_SOURCE_CASE else "FieldLight10" if VISUAL_CASE=="flash-light" else "FieldLight11"]
+        args.views=["authored" if WALL_SOURCE_CASE or VISUAL_CASE=="flash-light" else "wide"]
         args.modes=["neighbours"];args.limit=1
     WORK.mkdir(exist_ok=True)
     inventory=catalog(args.rom);atomic_json(WORK/"catalog.json",inventory)
@@ -812,6 +823,10 @@ def main():
             raise SystemExit("Visual diagnostic requires the exact approved sealed guest SHA256")
         if VISUAL_CASE=="flash-light" and b"DVR_VISUAL_PAIR:" not in (STAGE/"albw").read_bytes():
             raise SystemExit("Flash diagnostic requires compiled consecutive native-pair capture hook")
+        if WALL_SOURCE_CASE:
+            guest=(STAGE/"albw").read_bytes()
+            if any(marker not in guest for marker in (b"DVR_WALL_SOURCE",b"DVR_WALL_ARCHIVE",b"DVR_WALL_MEMBER",b"DVR_SWEEP_DRAW:")):
+                raise SystemExit("Wall diagnostic requires compiled source/archive/member and native draw hooks")
     # Capture the identity of the actual input save archive for reproducibility.
     save=args.fixture_source/"share/albw-port/save"
     fixture_id={str(p.relative_to(save)):digest(p) for p in sorted(save.rglob("*")) if p.is_file()}
@@ -833,7 +848,7 @@ def main():
     for scene in chosen:
         points=list(dict.fromkeys(x["point"] for x in scene["entries"])) or [0]
         if not args.all_entries:points=points[:1]
-        if VISUAL_CASE:points=[1]
+        if VISUAL_CASE:points=[0 if WALL_SOURCE_CASE else 1]
         for point,mode,view in itertools.product(points,args.modes,args.views):cases.append((scene,point,mode,view))
     print("Selected",len(cases),"cases, batch",args.offset,"to",min(len(cases),args.offset+args.limit),flush=True)
     results=[]

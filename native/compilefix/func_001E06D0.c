@@ -1,6 +1,7 @@
 /* compilefix: USA 001E06D0, the linked Ghidra text (ghidra_analyzed5_v4) plus one check: when the resource loader
  * 001E1228 returns NULL the original reads [NULL+0x58] (crash report in issue 13). It now stops with the archive name. */
 #include "ghidra_types.h"
+#include "../runtime/dvr_wall_registry.h"
 extern void runtime_fatal(const char *fmt, ...) __attribute__((noreturn));
 
 extern int func_0010B954(int param_1,int param_2,int *param_3,int param_4,int param_5);
@@ -179,6 +180,9 @@ LAB_001e09bc:
   *(char *)(puVar2 + 0x38) = (char)*puVar8;
   *(char *)((int)puVar2 + 0xe1) = (char)param_2;
   *(undefined4 **)(param_1 + 0x1fd4 + param_2 * 4) = puVar2;
+  /* The actual successful native archive mount, with its original load path.
+   * This is independent of the later BCH digest and room selection. */
+  dvr_wall_archive_mount((uint32_t)(uintptr_t)puVar2,(const char *)local_184);
   if ((int *)*puVar7 != piVar6) {
     (**(code **)(*piVar6 + 0x14))(piVar6);
     local_144 = &DAT_001e0ae0;
