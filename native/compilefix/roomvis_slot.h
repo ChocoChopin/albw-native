@@ -33,6 +33,16 @@ static inline char *rv_slot(char *buf, unsigned i)
 static inline uint32_t rv_count(char *buf)
 { return RF(buf, 0x80, uint32_t); }
 
+/* The mesh admission and index consumer must select the same buffer. */
+static inline char *rv_read_buffer(char *mgr)
+{
+    if (!mgr) return NULL;
+    unsigned sel = RF(mgr, 0xb848, uint8_t);
+    if (sel > 1) return NULL;
+    char *buf = rv_buffer(mgr, sel);
+    return RF(buf, 0x7c, uint8_t) ? buf : rv_buffer(mgr, 1 - sel);
+}
+
 static inline int rv_live(char *e)
 { return RF(e, 0x6c, uint8_t) && !RF(e, 0x6d, uint8_t); }
 
@@ -55,7 +65,7 @@ static inline int rv_owner_matches(char *e, uint32_t model)
  * pointer, alias entry zero, or acquire the manager lock while rendering. */
 static inline int rv_cached_hidden(char *buf, uint32_t model, uint32_t idx, uint32_t shape)
 {
-    if (idx >= rv_count(buf)) return 0;
+    if (!buf || idx >= rv_count(buf) || idx >= RF(buf,0x84,uint32_t) || !RF(buf,0x88,uint32_t)) return 0;
     char *e = rv_slot(buf, idx);
     func_0010C0B8(e + RV_SLOT_CS);
     int hidden = rv_owner_matches(e, model) && shape < RF(e, 0x10, uint32_t) &&
@@ -81,11 +91,15 @@ static inline int rv_bind_locked(char *e, uint32_t model, unsigned idx)
 
 /* Call with the slot lock held, and with the worker's manager lock where
  * applicable. No pre-lock model/descriptor snapshots survive retirement. */
-static inline void rv_update_locked(char *buf, char *e, uint32_t model)
+static inline void rv_update_view_locked(char *e,uint32_t model,float *matrix,float *view)
 {
     func_004CFA28((int)model, (int *)(e + 8), (int *)e,
-                  (float *)(e + 0x1c), (float *)buf);
+                  matrix, view);
     for (int32_t i = 0; i < RF(e, 0x10, int32_t); ++i)
         RF(RP(e, 0x18), i, uint8_t) = RF(RP(e, 0), 12 * i + 8, uint8_t) == 0;
+}
+static inline void rv_update_locked(char *buf, char *e, uint32_t model)
+{
+    rv_update_view_locked(e,model,(float *)(e + 0x1c),(float *)buf);
 }
 #endif

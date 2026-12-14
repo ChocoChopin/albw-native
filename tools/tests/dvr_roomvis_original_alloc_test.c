@@ -4,6 +4,8 @@
  * Resource objects have the original 32-bit layout; only heap/CS/vec ctor
  * and Mtx34 application are host fixtures. No ROM/state/stage is modified. */
 #include "../../native/compilefix/roomvis_slot.h"
+#include "../../native/compilefix/dvr_indoor_world_ranges.h"
+#include "../../native/sdk/dvr_roomvis_snapshot.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,15 @@ uint32_t data_00715210[1];
 static void *current_heap=&data_ignored;
 static _Alignas(8) char manager[0xb940];
 static int retire_at_manager_lock;
+static DvrWorldRangeTicket world_ticket;
+static int manager_word;
+int *DAT_001712a8=&manager_word;
+long g_plat_frames;
+int albw_dvr_actor_mesh_optical(uint32_t model){(void)model;return 0;}
+DvrWorldRangeTicket albw_dvr_indoor_world_mesh_ticket(uint32_t model){
+    return dvr_world_take_ticket(&world_ticket,model);
+}
+uint32_t func_001710CC(int *element,int changed);
 
 /* Exact EU literals from eu_code.bin SHA1 2aeee593a695f2ce1196b844026567f227472f0b. */
 uint32_t DAT_00566dfc=UINT32_C(0xaaaaaaab), DAT_00566f44=UINT32_C(0xaaaaaaab);
@@ -199,6 +210,90 @@ static void check_retirement_negative_control(void)
     puts("original pre-lock admission writes 0xc0400000 after controlled retirement; repaired worker skips retired descriptor PASS");
 }
 
+/* Two separated eye frusta intersect different authored shapes. Run the
+ * original native list producer, the actual 001710CC mesh gate, and the
+ * actual H3D range snapshot on one allocated model. The game assets below
+ * are synthetic; the original allocator/traversal and admission are real. */
+static int mesh_vcall(int *element){assert(element);return 0x1234;}
+static int mesh_gate(Model *m,unsigned shape){
+    static uint32_t vt[6];
+    static _Alignas(8) char material[0x154],element[0xa4],mask[4];
+    static uint32_t material_holder;
+    vt[5]=GPTR_OF(mesh_vcall);
+    material_holder=GPTR_OF(material);
+    memset(element,0,sizeof element);
+    RSETP(element,0,vt);RSETP(element,0x8c,m->model);
+    RSETP(element,0x90,m->meshes[shape]);RF(element,0xa0,uint32_t)=shape;
+    RF(m->meshes[shape],4,uint16_t)=shape;
+    RSETP(m->model,0x20,&material_holder);
+    RSETP(m->model,0x28,mask);
+    memset(mask,0xff,sizeof mask);mask[0]&=~1u; /* authored hidden node 0 */
+    assert(func_001710CC((int *)element,0)==0x1234 && !depth);
+    return RF(element,0x9c,uint8_t)!=0;
+}
+
+static void check_world_optical(void){
+    Model *m=&models[0];uint32_t model=GPTR_OF(m->model);
+    char *front=rv_buffer(manager,0),*back=rv_buffer(manager,1),*e=rv_slot(front,0);
+    manager_word=(int)GPTR_OF(manager);RF(manager,0xb848,uint8_t)=0;
+    RF(m->model,0x164,uint32_t)=DVR_WORLD_RANGE;
+    RF(front,0x7c,uint8_t)=1;RF(front,0x7d,uint8_t)=0;
+    DvrVisibility stale={.box={1000,-5,64,1001,-1,70},.box_enabled=1},current;
+    const float eyes[2][12]={{1,0,0,-15.5f,0,1,0,3,0,0,1,-72},
+                            {1,0,0,-19.5f,0,1,0,3,0,0,1,-72}};
+    const float tangents[2][4]={{-.02f,.02f,-.02f,.02f},{-.02f,.02f,-.02f,.02f}};
+    assert(dvr_visibility_build(&current,eyes,tangents,.1f,15.f,.01f));
+    memcpy(front,&stale,0x7a);
+    func_001B7D64(front,(int)model,0);
+    assert(rv_cached_hidden(front,model,0,3));
+    assert(!mesh_gate(m,3)); /* old camera rejects the right-only shape */
+    uint8_t back_before[SHAPES];memcpy(back_before,RP(rv_slot(back,0),0x18),m->count);
+    world_ticket=(DvrWorldRangeTicket){model,&current,0,0};
+    assert(!dvr_world_take_ticket(&world_ticket,model+4).view);
+    assert(mesh_gate(m,3)); /* actual mesh gate recovers right-only shape */
+    assert(!world_ticket.view);
+    assert(mesh_gate(m,1)); /* left eye / union remains admitted */
+    assert(!mesh_gate(m,0)); /* authored hidden node remains hidden */
+    assert(!mesh_gate(m,5)); /* outside both eyes remains culled */
+    DvrRoomvisSnapshot list;
+    assert(dvr_roomvis_snapshot(manager_word,model,GPTR_OF(m->meshes[3]),3,&list));
+    assert(list.count==1&&list.ranges[0].index==m->source_ranges[3][0]&&list.ranges[0].count==6);
+    assert(dvr_roomvis_snapshot(manager_word,model,GPTR_OF(m->meshes[5]),5,&list)&&!list.count);
+    assert(!memcmp(back_before,RP(rv_slot(back,0),0x18),m->count));
+    assert(!memcmp(front,&stale,0x7a)); /* original view/worker stamp unchanged */
+    memcpy(front,&current,0x7a);
+    func_001B7D64(front,(int)model,0);
+    assert(dvr_world_refresh_ranges(front,model,0,&current,1,NULL)==2);
+    RF(front,0x7d,uint8_t)=1;
+    assert(!dvr_world_refresh_ranges(front,model,0,&stale,0,NULL));
+    RF(front,0x7d,uint8_t)=0;
+    RF(e,0x6d,uint8_t)=1;
+    assert(!dvr_world_refresh_ranges(front,model,0,&stale,0,NULL));
+    RF(e,0x6d,uint8_t)=0;
+    RF(RP(e,0),4,uint32_t)=0;
+    assert(!dvr_world_refresh_ranges(front,model,0,&stale,0,NULL));
+    RF(RP(e,0),4,uint32_t)=1;
+    assert(!rv_cached_hidden(front,model,0,3));
+    assert(!dvr_world_refresh_ranges(front,GPTR_OF(models[1].model),0,&stale,0,NULL));
+    assert(dvr_world_cull_kind(1,1,0,0,DVR_WORLD_RANGE)==DVR_WORLD_RANGE);
+    assert(!dvr_world_cull_kind(1,0,0,0,DVR_WORLD_RANGE));
+    assert(!dvr_world_cull_kind(1,1,-1,0,DVR_WORLD_RANGE));
+    assert(!dvr_world_cull_kind(1,1,1,0,DVR_WORLD_RANGE));
+    assert(!dvr_world_cull_kind(0,1,0,0,DVR_WORLD_RANGE));
+    assert(!dvr_world_cull_kind(1,1,0,-1,DVR_WORLD_RANGE));
+    assert(!dvr_world_cull_kind(1,1,0,0,DVR_WORLD_RANGE|0x1000u));
+    RF(m->model,0x164,uint32_t)=DVR_WORLD_SPHERE|0x20000u|2u;
+    RF(m->model,0x14c,float)=1.f;
+    assert(dvr_world_apply_sphere(m->model,&current));
+    assert(RF(m->model,0x168,uint8_t)==0x7d && !(RF(m->model,0x164,uint32_t)&0x20000u));
+    assert(!dvr_world_apply_sphere(m->model,&stale));
+    assert(!RF(m->model,0x168,uint8_t) && (RF(m->model,0x164,uint32_t)&0x20000u));
+    RF(m->model,0x164,uint32_t)|=0x40000000u;
+    assert(dvr_world_apply_sphere(m->model,&stale)); /* uncertain transform fails open */
+    check_guards();
+    puts("indoor world optical: current binocular native ranges, authored node, outside-eye cull, exact snapshot, busy/retired/foreign/capacity rejection, synchronous reuse and sphere passes PASS");
+}
+
 int main(void)
 {
     vtable[6]=GPTR_OF(heap_alloc);
@@ -228,6 +323,7 @@ int main(void)
     func_001B7E40((float *)rv_buffer(manager,1),(int)GPTR_OF(manager+RV_MANAGER_CS));
     check_model(&models[48],47,1,1);
     check_retirement_negative_control();
+    check_world_optical();
     check_guards();
     for(unsigned i=0;i<nalloc;++i) free(allocations[i].ptr);
     puts("original 00522FA4/00566D08/00566E28/005688C0/00567198/004CFA28: full48, 24->27 reuse, exact native range/box writes, owner heap and guard bytes PASS");
