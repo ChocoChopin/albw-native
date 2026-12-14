@@ -1341,7 +1341,7 @@ void h3d_blob_check(uintptr_t a) {
     g_stage_lo = slo; g_stage_hi = shi; g_stage_src = ssrc;
 }
 
-static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int nprefix, uint32_t mapper) {
+static void convert_blob_m_reuse(Dec **scratch, uint32_t addr, uint32_t words, const ROp *prefix, int nprefix, uint32_t mapper) {
     if (!addr || !words) return;
     {   /* A source holding native markers is not this model's GPU commands: the game's resource
          * cache handed back an already-loaded file whose temporary (staging) command buffer was
@@ -1364,8 +1364,21 @@ static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int
         }
     }
     bargs_put(addr, words, prefix, nprefix, mapper);
-    Dec *d = calloc(1, sizeof *d);
-    if (!d) abort();
+    /* The caller owns scratch for one synchronous file registration (or
+     * one standalone redecode). h3d_blob_set copies the completed ops
+     * before returning. Retain only capacity, never state or published
+     * storage, across blobs; an invalid preceding blob resets identically. */
+    Dec *d = *scratch;
+    if (!d) {
+        d = calloc(1, sizeof *d);
+        if (!d) abort();
+        *scratch = d;
+    } else {
+        OpList ops = d->ops;
+        memset(d, 0, sizeof *d);
+        d->ops.v = ops.v;
+        d->ops.cap = ops.cap;
+    }
     unsigned draw_tags=0;
     for (int i = 0; i < nprefix; i++){
         if(prefix[i].type==ROP_EXT && prefix[i].u.ext.kind==H3D_DVR_FOG_TAG)
@@ -1390,11 +1403,17 @@ static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int
         h3d_blob_set(GA(addr), words * 4, d->ops.v, d->ops.n);
         g_blobs++;
     }
-    free(d->ops.v);
-    free(d);
 }
-static void convert_blob(uint32_t addr, uint32_t words, const ROp *prefix, int nprefix) {
-    convert_blob_m(addr, words, prefix, nprefix, 0);
+static void convert_blob_scratch_free(Dec *d) {
+    if (d) { free(d->ops.v); free(d); }
+}
+static void convert_blob_m(uint32_t addr, uint32_t words, const ROp *prefix, int nprefix, uint32_t mapper) {
+    Dec *scratch = NULL;
+    convert_blob_m_reuse(&scratch, addr, words, prefix, nprefix, mapper);
+    convert_blob_scratch_free(scratch);
+}
+static void convert_blob(Dec **scratch, uint32_t addr, uint32_t words, const ROp *prefix, int nprefix) {
+    convert_blob_m_reuse(scratch, addr, words, prefix, nprefix, 0);
 }
 
 /* per-material prefix: the material's DefaultShader variant */
@@ -1547,6 +1566,7 @@ static void h3d_register_file_body(uint32_t resfile) {
         g_stage_src = stage;
     }
     int blobs0 = g_blobs;
+    Dec *scratch = NULL;
     uint32_t mtbl = G32(cont, 0), mcnt = G32(cont, 4);
     uint32_t msz = version >= 0x21 ? 0x2C : 0x58;
     for (uint32_t i = 0; i < mcnt && i < 4096; i++) {
@@ -1568,7 +1588,7 @@ static void h3d_register_file_body(uint32_t resfile) {
                 }
             }
             /* texture mapper: v0x21 pointer at +0x18, v0x20 inline at +0x18 */
-            convert_blob_m(G32(mat, 0x10), G32(mat, 0x14), NULL, 0, version >= 0x21 ? G32(mat, 0x18) : mat + 0x18);
+            convert_blob_m_reuse(&scratch, G32(mat, 0x10), G32(mat, 0x14), NULL, 0, version >= 0x21 ? G32(mat, 0x18) : mat + 0x18);
             { /* debug: ALBW_H3D_BLOBWORDS=1: each material texture blob's source words at decode */
                 static int bw = -1;
                 if (bw < 0) bw = getenv("ALBW_H3D_BLOBWORDS") != NULL;
@@ -1584,7 +1604,7 @@ static void h3d_register_file_body(uint32_t resfile) {
                 ROp pre[1];
                 int npre;
                 material_prefix(params, pre, &npre);
-                convert_blob(G32(params, 0xC8), G32(params, 0xCC), pre, npre);
+                convert_blob(&scratch, G32(params, 0xC8), G32(params, 0xCC), pre, npre);
                 material_luts(params);
             }
         }
@@ -1639,8 +1659,8 @@ static void h3d_register_file_body(uint32_t resfile) {
             ROp tree_prefix=op_new(ROP_EXT);
             tree_prefix.u.ext.kind=H3D_DVR_FOG_TAG;
             tree_prefix.u.ext.a=tree_tag;
-            convert_blob(G32(me, 0x08), G32(me, 0x0C), tree_tag?&tree_prefix:NULL,tree_tag?1:0);
-            convert_blob(G32(me, 0x18), G32(me, 0x1C), NULL, 0);
+            convert_blob(&scratch, G32(me, 0x08), G32(me, 0x0C), tree_tag?&tree_prefix:NULL,tree_tag?1:0);
+            convert_blob(&scratch, G32(me, 0x18), G32(me, 0x1C), NULL, 0);
             /* ActorCommon 7ccbad96: one unskinned unit quad with a
              * textureless multiplicative stencil-clear material. Verify
              * the native command signature, not just the generic name
@@ -1662,7 +1682,7 @@ static void h3d_register_file_body(uint32_t resfile) {
             }
             fog_tag.u.ext.a=draw_flags;
             for (uint32_t s = 0; s < nsub && s < 4096; s++)
-                convert_blob(G32(subs + s * 0x34, 0x2C), G32(subs + s * 0x34, 0x30), draw_flags?&fog_tag:NULL, draw_flags?1:0);
+                convert_blob(&scratch, G32(subs + s * 0x34, 0x2C), G32(subs + s * 0x34, 0x30), draw_flags?&fog_tag:NULL, draw_flags?1:0);
         }
     }
     uint32_t stbl = G32(cont, 2 * 12), scnt = G32(cont, 2 * 12 + 4);
@@ -1678,8 +1698,9 @@ static void h3d_register_file_body(uint32_t resfile) {
             fprintf(stderr, "h3d-map: file %#x texture %u addr %#x %.48s\n", (unsigned)hdr, (unsigned)i,
                     blob_reg(G32(t, 0), G32(t, 4), 0x85) << 3, nm);
         }
-        for (int u = 0; u < 3; u++) convert_blob(G32(t, 8 * u), G32(t, 8 * u + 4), NULL, 0);
+        for (int u = 0; u < 3; u++) convert_blob(&scratch, G32(t, 8 * u), G32(t, 8 * u + 4), NULL, 0);
     }
+    convert_blob_scratch_free(scratch);
     int nluts = register_luts(cont);
     g_stage_src = 0;
     if (render_env(RENV_H3D_MODELS))
