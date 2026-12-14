@@ -96,7 +96,32 @@ def compare(off,on,bootstrap=False):
         out["metrics"][name]={"off":stats(p),"on":stats(q),"paired_delta_ms":stats([j-i for i,j in zip(p,q)])}
     return out
 
+def compare_bootstrap(off,plain,boot):
+    """All three cells must independently match the same native control.
+
+    Report the direct per-frame bootstrap-minus-plain difference as well as
+    each enabled mode's cost relative to native. A zero miss count is not a
+    proof of full interpreter or surface closure.
+    """
+    ordinary=compare(off,plain)
+    bootstrap=compare(off,boot,True)
+    a,x=read_cell(Path(plain));b,y=read_cell(Path(boot))
+    require(set(x)==set(y) and all(x[f]["identity"]==y[f]["identity"] for f in x),"unmatched enabled controls")
+    ar=a["command_cost"].get("resource_end");br=b["command_cost"].get("resource_end")
+    require(ar and br and ar.get("bootstrap")==0 and br.get("bootstrap")==1,"three-cell typed resource receipts required")
+    kinds={"missing_"+k for k in ("other","layout","vertex","index","stream","instance","texture","program","fog","light")}
+    require(kinds<=ar.keys() and kinds<=br.keys(),"incomplete resource classification")
+    require(sum(ar[k] for k in kinds)==ordinary["observer"]["end_counters"]["selected_missing"] and
+            sum(br[k] for k in kinds)==bootstrap["observer"]["end_counters"]["selected_missing"],"typed miss totals disagree")
+    return {"scope":ordinary["scope"],"matched_frames":len(x),"ordinary":ordinary,"bootstrap":bootstrap,
+            "bootstrap_minus_plain_ms":{name:stats([y[f]["values"][name]-x[f]["values"][name] for f in x]) for name in ordinary["metrics"]},
+            "selected_misses":{kind:{"plain":ar[kind],"bootstrap":br[kind],"delta":br[kind]-ar[kind]} for kind in sorted(kinds)}}
+
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("off",type=Path);p.add_argument("on",type=Path)
     p.add_argument("--bootstrap",action="store_true",help="explicitly compare an observer-on startup-resource cell with the off control")
-    a=p.parse_args();print(json.dumps(compare(a.off,a.on,a.bootstrap),indent=2))
+    p.add_argument("--plain",type=Path,help="include the matched ordinary observer-on cell when --bootstrap is set")
+    a=p.parse_args()
+    if a.plain and not a.bootstrap:p.error("--plain requires --bootstrap")
+    result=compare_bootstrap(a.off,a.plain,a.on) if a.plain else compare(a.off,a.on,a.bootstrap)
+    print(json.dumps(result,indent=2))

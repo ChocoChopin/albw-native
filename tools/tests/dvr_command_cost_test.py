@@ -2,7 +2,9 @@
 import ast
 from pathlib import Path
 import re
+import sys
 import unittest
+from unittest.mock import patch
 
 source=Path(__file__).resolve().parents[1]/"dvr_scene_sweep.py"
 tree=ast.parse(source.read_text(encoding="utf-8"))
@@ -10,6 +12,8 @@ fn=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.
 ns={"re":re,"MEASURE_START":3720,"MEASURE_END":4440}
 exec(compile(ast.Module(body=[fn],type_ignores=[]),str(source),"exec"),ns)
 parse=ns["command_cost_receipt"]
+sys.path.insert(0,str(source.parent))
+import dvr_command_cost as analysis
 
 def receipt():
     lines=["DVR_COMMAND: source observer enabled range=3719-4440 profile_every=120 init_ns=100; candidates only"]
@@ -61,6 +65,29 @@ class CommandCostReceipt(unittest.TestCase):
         self.assertIn("command_resource_end_unproved",parse(receipt(),"on",False,True)["failures"])
         self.assertIn("command_bootstrap_start_unproved",parse(typed_receipt(True).replace("retained_bytes=1024","retained_bytes=3000"),"on",True,True)["failures"])
         self.assertIn("command_bootstrap_start_unproved",parse(typed_receipt(True).replace("startup_uploads=7","startup_uploads=8"),"on",True,True)["failures"])
+
+    def test_three_cell_comparison(self):
+        def cell(mode,boot,value):
+            cost=parse("native output only" if mode=="off" else typed_receipt(boot),mode,boot,True)
+            cost.update(input_env={"fixture":"same"},bootstrap_env="1" if boot else None,
+                        observer_env={"ALBW_DVR_COMMAND_OBSERVE":None if mode=="off" else "1",
+                                      "ALBW_DVR_COMMAND_OBSERVE_RANGE":None if mode=="off" else "3719-4440",
+                                      "ALBW_DVR_COMMAND_OBSERVE_PROFILE":None if mode=="off" else "120"})
+            if boot:
+                cost["end"]["selected_missing"]=3
+                cost["resource_end"]["missing_texture"]=0
+            result={k:"same" for k in ("build","save_fixture","actual","expected","scene","point","mode","view","render_options")}
+            result.update(command_cost=cost,images={},benchmark={"layout_sha256":"same","frames":[3720,4440],"repeat":1,"configuration_env":{},"fps":60})
+            rows={f:{"identity":(25,0,0),"values":{k:value for k in (*analysis.FIELDS,"pad_to_submit_ms","pad_to_swap_return_ms")}} for f in (3720,3721)}
+            return result,rows
+        cells={"off":cell("off",False,1.),"plain":cell("on",False,2.),"boot":cell("on",True,1.5)}
+        with patch.object(analysis,"read_cell",side_effect=lambda p:cells[p.name]):
+            result=analysis.compare_bootstrap("off","plain","boot")
+            self.assertEqual(result["matched_frames"],2)
+            self.assertEqual(result["selected_misses"]["missing_texture"],{"plain":9,"bootstrap":0,"delta":-9})
+            self.assertEqual(result["bootstrap_minus_plain_ms"]["busy"]["p50"],-.5)
+            cells["boot"][1][3721]["identity"]=(26,0,0)
+            with self.assertRaises(ValueError):analysis.compare_bootstrap("off","plain","boot")
 
 if __name__=="__main__":
     unittest.main()
