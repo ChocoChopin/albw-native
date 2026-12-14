@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include "../runtime/dvr_visual_trace.h"
+#include "../runtime/dvr_npc_trace.h"
 
 int func_00324A1C(int actor);
 int func_004CF478(int model,int enabled);
@@ -23,6 +24,35 @@ int albw_neighbour_full_course_active(void);
 int albw_neighbour_local_bounds(float box[6]);
 extern uint32_t data_0070C8E0;
 extern long g_plat_frames;
+
+static const uint8_t *dvr_npc_read(uint32_t va,size_t bytes){
+    extern int albw_mem_ss_region(int,uint8_t **,uint32_t *) __attribute__((weak));
+    if(!va||!albw_mem_ss_region)return NULL;
+    for(int i=0;i<2;i++){
+        uint8_t *base=NULL;uint32_t committed=0;
+        if(albw_mem_ss_region(i,&base,&committed)!=0||!base)continue;
+        uint64_t start=(uintptr_t)base;
+        if(va>=start&&(uint64_t)va-start<=committed&&bytes<=committed-((uint64_t)va-start))return base+((uint64_t)va-start);
+    }
+    return NULL;
+}
+
+void albw_dvr_npc_trace(uint32_t actor,const char *phase,int native_visible,int render_visible){
+    if(!dvr_visual_trace_frame(g_plat_frames))return;
+    extern char data_00727C28[],data_00709DF8[];
+    uint32_t profiles[3],mgr=0;memcpy(&profiles[0],data_00727C28+442*4,4);
+    memcpy(&profiles[1],data_00727C28+443*4,4);memcpy(&profiles[2],data_00727C28+403*4,4);
+    DvrNpcTrace t;if(!dvr_npc_trace_capture(dvr_npc_read,actor,profiles,&t))return;
+    memcpy(&mgr,data_00709DF8,4);const uint8_t *sc=dvr_npc_read(mgr,0x20);
+    int course=sc?sc[0x18]:-1,scene=sc?(int)dvr_npc_u32(sc,0x1c):-1;
+    fprintf(stderr,"DVR_NPC_STATE: f=%ld phase=%s course=%d scene=%d profile=%u unq=%u ser=%u room=%d actor=%08x handle=%08x gen_selector=%u retiring=%u native=%d render=%d cull=%u hidden=%u secondary_hidden=%u second_active=%u pos_bits=%08x,%08x,%08x primary=%08x secondary=%08x model_mapped=%u owner=%08x owner_mapped=%u pair0=%08x pair1=%08x node=%08x node_mapped=%u registered=%u enabled=%u previous_passes=%02x res=%08x res_mapped=%u skel=%08x bone_count=%u world=%08x pose_mapped=%u pose_hash=%08x model_world_hash=%08x materials=%08x material_table_mapped=%u material_count=%u\n",
+        g_plat_frames,phase,course,scene,t.profile,t.unq,t.ser,t.room,t.actor,t.handle,t.generation,t.retiring,native_visible,render_visible,t.native_cull,t.hidden,t.secondary_hidden,t.second_active,t.position[0],t.position[1],t.position[2],t.primary,t.secondary,t.model_mapped,t.owner,t.owner_mapped,t.owner_pair[0],t.owner_pair[1],t.node,t.node_mapped,t.registered,t.enabled,t.passes,t.res,t.res_mapped,t.skeleton,t.bone_count,t.world,t.pose_mapped,t.pose_hash,t.model_world_hash,t.materials,t.material_table_mapped,t.material_count);
+    for(unsigned i=0;i<2;i++){
+        const DvrNpcAnimTrace *a=&t.anim[i];
+        fprintf(stderr,"DVR_NPC_ANIM: f=%ld phase=%s actor=%08x handle=%08x animator=%u ptr=%08x mapped=%u current=%u previous=%u pending=%u blend_bits=%08x listener=%08x bind_count=%u slot=%08x slot_mapped=%u holder=%08x object=%08x object_mapped=%u kind=%u name=%08x name_known=%u wait=%u resource=%08x frame_bits=%08x prev_bits=%08x rate_bits=%08x end_bits=%08x weight_bits=%08x loop=%u bind=%d restarted=%u changed=%u\n",
+            g_plat_frames,phase,t.actor,t.handle,i,a->pointer,a->mapped,a->current,a->previous,a->pending,a->blend,a->listener,a->bind_count,a->slot,a->slot_mapped,a->holder,a->object,a->object_mapped,a->kind,a->name,a->name_known,a->wait,a->resource,a->frame,a->prev_frame,a->rate,a->end,a->weight,a->loop,a->bind,a->restarted,a->changed);
+    }
+}
 
 static void dvr_shadow_gate_trace(char *a,int native_visible,int render_visible,int native_changed,int held){
     if(!dvr_visual_trace_frame(g_plat_frames))return;
@@ -43,6 +73,7 @@ int func_004BFD14(int actor)
     if(RF(a,0x860,uint8_t)||RF(a,0x85e,uint8_t)){
         if(actor!=-0x410)RF(a,0x471,uint8_t)=0;
         if(actor!=-0x410)dvr_shadow_gate_trace(a,result!=0,0,0,0);
+        if(actor!=-0x410)albw_dvr_npc_trace((uint32_t)actor,"gate",result!=0,0);
         return result;
     }
 
@@ -116,5 +147,6 @@ int func_004BFD14(int actor)
         }
     }
     dvr_shadow_gate_trace(a,native_visible,render_visible,native_changed,held);
+    albw_dvr_npc_trace((uint32_t)actor,"gate",native_visible,render_visible);
     return result;
 }
