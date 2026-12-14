@@ -1,0 +1,95 @@
+/* Exercise the actual common actor gate and render admission with native
+ * layout memory, a controlled native room predicate and model registration.
+ * No game, stage or GPU is needed. */
+#include <assert.h>
+#include "../native/compilefix/func_004BFD14.c"
+
+static unsigned char arena[0x90000];
+static unsigned char *a=arena+0x1000,*m=arena+0x2000,*second=arena+0x2200;
+static unsigned char *sm=arena+0x4000,*map=arena+0x4100,*rooms=arena+0x5000;
+static unsigned char *manager=arena+0x20000;
+static unsigned char *pair=arena+0x3000,*pair2=arena+0x3010,*holder=arena+0x3020;
+static unsigned char *shadow=arena+0x3200;
+uint32_t data_0070C8E0,data_00709DF8[1],data_00706E20[1];
+char data_00727C28[2000];
+long g_plat_frames=100;
+static int native_visible,room_ok=1,full,registrations,shadow_updates,live_actor=1;
+
+int albw_mem_ss_region(int i,uint8_t **base,uint32_t *committed){
+    if(i)return -1;
+    *base=arena;*committed=sizeof arena;return 0;
+}
+int func_00324A1C(int actor){assert((uint32_t)actor==GPTR_OF(a));RF(a,0x471,uint8_t)=native_visible;return native_visible;}
+int func_004CF478(int model,int enabled){
+    assert((uint32_t)model==GPTR_OF(m)||(uint32_t)model==GPTR_OF(second));
+    RF(GPTR_TO(char,model),0x30,uint8_t)=enabled;++registrations;return enabled;
+}
+int func_00151148(uint32_t object,int enabled){assert(object==GPTR_OF(shadow));++shadow_updates;return enabled;}
+int func_00581C9C(int mgr,int room){assert((uint32_t)mgr==data_0070C8E0);assert(room==3);return room_ok;}
+int func_0052FBA0(int list,uint32_t handle){
+    assert((uint32_t)list==GPTR_OF(manager)+0x3dbbc);
+    return live_actor&&handle==RF(a,0x2cc,uint32_t)?(int)GPTR_OF(a):0;
+}
+int albw_neighbour_full_course_active(void){return full;}
+int albw_neighbour_local_bounds(float box[6]){(void)box;return full;}
+int albw_dvr_shadow_range_legacy(void){return 0;}
+int dvr_visual_trace_frame(long frame){(void)frame;return 0;}
+
+static int draw(unsigned char *model,int optical){return albw_dvr_indoor_actor_draw(GPTR_OF(model),optical);}
+static int enabled(unsigned char *model){return RF(model,0x30,uint8_t);}
+static void gate(void){assert(func_004BFD14((int)GPTR_OF(a))==native_visible);assert(RF(a,0x915,uint8_t)==!native_visible);}
+static void tick(void){++g_plat_frames;assert(albw_dvr_indoor_actor_packet(1));}
+
+int main(void){
+    assert((uintptr_t)arena<=UINT32_MAX);
+    data_0070C8E0=GPTR_OF(map);data_00709DF8[0]=GPTR_OF(sm);data_00706E20[0]=GPTR_OF(manager);
+    RF(sm,0x18,int8_t)=3;RF(sm,0x1c,int32_t)=0;RF(sm,0x48,int8_t)=-1;
+    RF(map,0x38,uint32_t)=GPTR_OF(rooms);
+    RF(a,0x2d6,uint8_t)=1;RF(a,0x2cc,uint32_t)=77;RF(a,0x54,int16_t)=3;
+    RF(a,0x3ac,float)=10;RF(a,0x7a0,uint32_t)=GPTR_OF(m);RF(a,0x7a4,uint32_t)=GPTR_OF(second);
+    RF(a,0x78c,uint32_t)=GPTR_OF(shadow);
+    RF(pair,0,uint32_t)=1;RF(pair,4,uint32_t)=77;RF(pair2,0,uint32_t)=1;RF(pair2,4,uint32_t)=77;
+    RF(m,0x54,uint32_t)=GPTR_OF(pair);RF(second,0x54,uint32_t)=GPTR_OF(pair2);
+    RF(m,0x50,uint32_t)=RF(second,0x50,uint32_t)=GPTR_OF(holder);RF(holder,8,uint32_t)=GPTR_OF(arena+0x3500);
+    /* Native range rejection alone, before any actual optical packet. */
+    gate();assert(!enabled(m)&&!enabled(second)&&registrations==2&&shadow_updates==1);
+    assert(!draw(m,0));
+    assert(albw_dvr_indoor_actor_packet(1));gate();
+    assert(enabled(m)&&enabled(second)&&draw(m,1)==1&&draw(second,1)==1);
+    assert(RF(a,0x471,uint8_t)==0&&RF(a,0x915,uint8_t)==1&&shadow_updates==1);
+    assert(!draw(arena+0x2600,1));
+    /* Rejection must immediately suppress a recovered model before the
+     * next registration update, then remove just that override. */
+    room_ok=0;assert(draw(m,1)==-1);gate();assert(!enabled(m)&&!enabled(second)&&!draw(m,1));
+    room_ok=1;tick();gate();assert(enabled(m)&&draw(m,1)==1);
+    RF(a,0x919,uint8_t)=1;assert(draw(second,1)==-1);gate();assert(draw(second,1)==-1);
+    RF(a,0x919,uint8_t)=0;gate();assert(draw(second,1)==1);
+    RF(a,0x860,uint8_t)=1;assert(draw(m,1)==-1);gate();assert(RF(a,0x471,uint8_t)==0);
+    RF(a,0x860,uint8_t)=0;gate();assert(draw(m,1)==1);
+    RF(a,0x2d7,uint8_t)=1;assert(draw(m,1)==-1);RF(a,0x2d7,uint8_t)=0;
+    live_actor=0;assert(!draw(m,1));live_actor=1;
+    /* A rebinding changes optical identity, but the old registration is
+     * still ours. Missing binding must remove the recovery, and a fresh
+     * valid binding may be observed only through the normal actor gate. */
+    RF(holder,8,uint32_t)=GPTR_OF(arena+0x3600);assert(draw(m,1)==-1);
+    gate();assert(enabled(m)&&draw(m,1)==1);
+    RF(holder,8,uint32_t)=0;assert(draw(m,1)==-1);gate();assert(!enabled(m)&&!enabled(second));
+    RF(holder,8,uint32_t)=GPTR_OF(arena+0x3500);gate();assert(enabled(m)&&draw(m,1)==1);
+    RF(pair,4,uint32_t)=99;assert(!draw(m,1));RF(pair,4,uint32_t)=77;
+    /* Same pointer but new room generation cannot reuse admission. */
+    RF(sm,0x6a,uint8_t)=1;tick();assert(draw(m,1)==-1);gate();assert(!enabled(m));
+    RF(a,0x2d4,uint8_t)=1;gate();assert(enabled(m)&&draw(m,1)==1);
+    RF(sm,0x48,int8_t)=0;assert(!albw_dvr_indoor_actor_packet(1));assert(draw(m,0)==-1);gate();assert(!enabled(m));
+    RF(sm,0x48,int8_t)=-1;tick();gate();assert(enabled(m));
+    ++g_plat_frames;assert(!albw_dvr_indoor_actor_packet(0));assert(draw(m,0)==-1);gate();assert(!enabled(m));
+    tick();gate();assert(enabled(m));g_plat_frames+=2;gate();assert(!enabled(m));
+    tick();gate();assert(enabled(m));
+    /* Native visibility and its shadow transitions remain independent. */
+    native_visible=1;gate();assert(enabled(m)&&RF(a,0x471,uint8_t)==1&&shadow_updates==2);
+    assert(!albw_dvr_indoor_actor_packet(0));assert(!draw(m,0));gate();assert(enabled(m));
+    native_visible=0;gate();assert(!enabled(m)&&shadow_updates==3);
+    RF(sm,0x18,int8_t)=0;assert(!albw_dvr_indoor_actor_packet(1));gate();assert(!enabled(m));
+    RF(sm,0x18,int8_t)=3;RF(sm,0x1c,int32_t)=16;assert(!albw_dvr_indoor_actor_packet(1));
+    RF(sm,0x1c,int32_t)=0;RF(sm,0x6a,uint8_t)=2;assert(!albw_dvr_indoor_actor_packet(1));
+    puts("indoor native actor gate: pass");return 0;
+}

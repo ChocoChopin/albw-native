@@ -35,6 +35,7 @@ float albw_ws_factor(void);   /* render.c: widescreen factor (1 = off) */
 float albw_view_zoom(void);   /* platform.c: zoom out (1 = off) */
 #include "../render/dvr_visibility.h"
 #include "../runtime/dvr_terrain_draw_trace.h"
+#include "../runtime/dvr_indoor_actor_view.h"
 int albw_dvr_draw_visibility(void *packet,const float *left,const float *right,void *optical);
 extern int albw_neighbour_draw_candidate(uint32_t,const void*) __attribute__((weak));
 extern void albw_neighbour_begin_submission(const void *,int,int) __attribute__((weak));
@@ -242,6 +243,7 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     unsigned resident_queued=0,resident_elements=0;
     static int vt = -1; int n_tot = 0, n_ok = 0;
     if (vt < 0) vt = getenv("ALBW_VIS_TRACE") != NULL;
+    int indoor_view=albw_dvr_indoor_actor_packet(packet!=NULL);
     if (RF(sb, 0x5C, int32_t) <= 0)
         return;
     /* A resident tile must be selected after its native counterpart has
@@ -254,7 +256,7 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     int sample=full&&g_plat_frames%120==0;
     double start=sample?dvr_submit_clock_ms():-1.,native_done=-1.;
     if(full)albw_neighbour_begin_submission(packet,RF(sb,0x5c,int32_t),RF(sb,0x60,int32_t));
-    int actor_view=full&&dvr_actor_view_enabled();
+    int actor_view=(full||indoor_view)&&dvr_actor_view_enabled();
     unsigned actor_tested=0,actor_recovered=0,actor_culled=0,actor_ineligible=0;
     for(int pass=0;pass<(full?2:1);pass++){
     r5=0;
@@ -290,7 +292,9 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
                 static_culled++;r5++;continue;
             }
             if(resident>0)static_drawn++;else native_models++;
-            if (visible && ok && RF(m, 0x13C, int32_t) >= 0 && (RF(m, 0x164, uint32_t) & 0x1000) == 0) {
+            int indoor_decision=(!full&&pass==0&&resident<0&&ok&&dvr_actor_owned(m))?
+                albw_dvr_indoor_actor_draw(GPTR_OF(m),indoor_view):0;
+            if (visible && ok && indoor_decision>=0 && RF(m, 0x13C, int32_t) >= 0 && (RF(m, 0x164, uint32_t) & 0x1000) == 0) {
                 uint32_t fl = RF(m, 0x164, uint32_t), a = RF(m, 0x13C, uint32_t);
                 if (fl & 0x2000000) {
                     if (shadow) func_002330A4(mgr, (int)GPTR_OF(m), a);
@@ -306,7 +310,11 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
              * pose fails open, rather than reverting to the 3DS view. */
             dvr_actor_mesh_model=0;
             int optical_rejected=0;
-            if(actor_view&&pass==0&&resident<0&&dvr_actor_owned(m)){
+            if(indoor_decision<0){
+                RF(m,0x168,uint8_t)=0;
+                RF(m,0x164,uint32_t)|=0x20000u;
+                optical_rejected=1;
+            }else if(actor_view&&pass==0&&resident<0&&dvr_actor_owned(m)&&(full||indoor_decision>0)){
                 uint32_t flags=RF(m,0x164,uint32_t);
                 if(ok&&!(flags&0x1000u)){
                     ++actor_tested;
@@ -382,8 +390,8 @@ static void submit_models(char *sb, int visible, int shadow, float *mtx, float *
     if (vt) { extern long g_plat_frames __attribute__((weak));
               fprintf(stderr, "vis: f=%ld visible=%d models %d ok %d\n", &g_plat_frames ? g_plat_frames : 0L, visible, n_tot, n_ok); }
     if(actor_view&&g_plat_frames%120==0)
-        fprintf(stderr,"DVR_ACTOR_VIS: f=%ld optical=%d tested=%u recovered=%u culled=%u ineligible=%u\n",
-            g_plat_frames,packet!=NULL,actor_tested,actor_recovered,actor_culled,actor_ineligible);
+        fprintf(stderr,"DVR_ACTOR_VIS: f=%ld optical=%d tested=%u recovered=%u culled=%u ineligible=%u indoor=%d\n",
+            g_plat_frames,packet!=NULL,actor_tested,actor_recovered,actor_culled,actor_ineligible,indoor_view);
     if((static_drawn||static_culled)&&g_plat_frames%600==0)
         fprintf(stderr,"DVR_WORLD_SUBMIT: f=%ld resident_drawn=%u resident_culled=%u native_models=%u resident_queued=%u resident_elements=%u\n",
             g_plat_frames,static_drawn,static_culled,native_models,resident_queued,resident_elements);
