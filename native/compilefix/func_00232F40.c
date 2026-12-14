@@ -1,87 +1,36 @@
-/* compilefix: USA 00232F40 (EU 00232F40), Ghidra-derived (build/ghidra_analyzed4).
- * Failed to compile: operand of type 'float' cannot be cast to a pointer type
- * Fixed (each an exact C form of the ARM operation; the rest is the converted Ghidra text):
- *  - (T *)<float expr> -> (T *)CF_FBITS(expr): 32-bit copy of the float (vmov/vstr), never a conversion [1]
- * Confidence: high for the fixes (each class checked against the EU disassembly on sample sites);
- * the function body otherwise has the fidelity of the Ghidra output (bare `return;` exits of
- * functions retyped non-void return 0, as the converter does). */
-#include "ghidra_types.h"
-#include "compilefix.h"
+/* USA/EU 00232F40 mapRoomVis_Update. Preserve original double-buffer
+ * selection, ready flags, range worker and completion stamp. Resolve
+ * each sphere owner while holding the same lock as registration/retire. */
+#include "roomvis_sphere.h"
 
-extern int func_0010C0B8(int param_1);
-extern int func_0010EEE0(int param_1);
-extern int func_001B7E40(float *param_1,int param_2);
-extern int func_004CF600(int param_1,float *param_2,int param_3);
-extern int DAT_00233094;
-extern undefined4 DAT_00233098;
-extern int DAT_0023309c;
-extern int DAT_002330a0;
+void func_001B7E40(float *view,int manager_cs);
 
-// USA 00232F40 <- EU 00232F40 (Ghidra, non-matching)
-// GLOBAL DAT_00233094 int
-// GLOBAL DAT_00233098 undefined4
-// GLOBAL DAT_0023309c int
-// GLOBAL DAT_002330a0 int
-
-/* mapRoomVis_Update: worker thread updates per-model room-visibility (+0x35 hidden) via model_InFrustum (004CF600). */
-undefined4 func_00232F40(int vis_mgr)
-
+uint32_t func_00232F40(int manager)
 {
-  byte front_buf_idx;
-  float model_bits;
-  int in_frustum;
-  int swap_cs;
-  float entry_idx_bits;
-  float *room_entry;
-  int model_cs;
-  float entry_count_bits;
-  float *back_buf;
-  
-  swap_cs = vis_mgr + 0xb8e8;
-  func_0010C0B8(swap_cs);
-  front_buf_idx = *(byte *)(DAT_00233094 + vis_mgr);
-  func_0010EEE0(swap_cs);
-  back_buf = (float *)(vis_mgr + 0x10 + (int)(short)(1 - (ushort)front_buf_idx) * (int)(short)DAT_00233098 * 4
-                    );
-  if ((*(char *)((int)back_buf + 0x7d) != '\0') && (*(char *)(DAT_0023309c + (int)back_buf) != '\0')) {
-    model_cs = vis_mgr + 0xb8cc;
-    entry_count_bits = back_buf[0x583];
-    entry_idx_bits = 0.0;
-    if (0 < (int)ALBW_AS_U32(entry_count_bits)) {
-      do {
-        if ((uint)ALBW_AS_U32(entry_idx_bits) < (uint)ALBW_AS_U32(back_buf[0x583])) {
-          room_entry = (float *)((int)ALBW_AS_U32(back_buf[0x585]) + (int)ALBW_AS_U32(entry_idx_bits) * 0x38);
-        }
-        else {
-          room_entry = (float *)CF_FBITS(back_buf[0x585]);
-        }
-        model_bits = 0.0;
-        if (*(char *)(room_entry + 0xd) != '\0') {
-          model_bits = room_entry[0xc];
-        }
-        if ((*(char *)(room_entry + 0xd) != '\0' && model_bits != 0.0) &&
-           (*(char *)((int)room_entry + 0x36) == '\0')) {
-          if (model_cs != 0) {
-            func_0010C0B8(model_cs);
-          }
-          in_frustum = func_004CF600((int)ALBW_AS_U32(room_entry[0xc]),room_entry,(int)(back_buf + 0x563));
-          *(byte *)((int)room_entry + 0x35) = (byte)in_frustum ^ 1;
-          if (model_cs != 0) {
-            func_0010EEE0(model_cs);
-          }
-        }
-        entry_idx_bits = ALBW_AS_F32(((int)ALBW_AS_U32(entry_idx_bits) + 1));
-      } while ((int)ALBW_AS_U32(entry_idx_bits) < (int)ALBW_AS_U32(entry_count_bits));
+    char *mgr=GPTR_TO(char,manager);
+    void *swap_cs=mgr+0xb8e8,*model_cs=mgr+RV_MANAGER_CS;
+    func_0010C0B8(swap_cs);
+    unsigned front=RF(mgr,0xb848,uint8_t);
+    func_0010EEE0(swap_cs);
+    char *back=rv_buffer(mgr,1-front);
+    if(!RF(back,0x7d,uint8_t)||!RF(back,0x1609,uint8_t)) return 0;
+    for(uint32_t i=0;;) {
+        func_0010C0B8(model_cs);
+        uint32_t n=rv_sphere_count(back);
+        /* Skip holes and unbound reservations under one acquisition;
+         * release after each actual sphere test, as on the ARM. */
+        while(i<n&&RF(rv_sphere_entry(back,i),0x34,uint8_t)!=RV_SPHERE_BOUND) ++i;
+        if(i>=n) { func_0010EEE0(model_cs); break; }
+        rv_sphere_update_locked(back,i++);
+        func_0010EEE0(model_cs);
     }
-    *(undefined1 *)((int)back_buf + 0x1609) = 0;
-    *(undefined1 *)(back_buf + 0x582) = 1;
-    func_001B7E40(back_buf,model_cs);
-    if (*(char *)(DAT_002330a0 + vis_mgr) != '\0') {
-      func_0010C0B8(swap_cs);
-      back_buf[0x1706] = *(float *)(vis_mgr + 0xb8c8);
-      return func_0010EEE0(swap_cs);
+    RF(back,0x1609,uint8_t)=0;
+    RF(back,0x1608,uint8_t)=1;
+    func_001B7E40((float *)back,(int)GPTR_OF(model_cs));
+    if(RF(mgr,0xb904,uint8_t)) {
+        func_0010C0B8(swap_cs);
+        RF(back,0x5c18,uint32_t)=RF(mgr,0xb8c8,uint32_t);
+        return (uint32_t)func_0010EEE0(swap_cs);
     }
-  }
-  return 0;
+    return 0;
 }
-

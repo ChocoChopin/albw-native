@@ -3,11 +3,17 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from dvr_crossing_receipt import CASES, recognize
+from dvr_crossing_receipt import CASES, recognize, capacity_receipt
 from dvr_stall_receipt import analyze
 
 
 class CrossingReceipt(unittest.TestCase):
+    def test_paired_capacity_is_positive_evidence(self):
+        good="DVR_ROOMVIS_CAPACITY: manager=46001234 paired=512 bytes=114704"
+        self.assertEqual(capacity_receipt(good)["failures"],[])
+        for bad in ("",good.replace("512","48"),good.replace("114704","114688"),good.replace("46001234","00000000"),good+"\nDVR_ROOMVIS_CAPACITY: manager=46001234 inline=48 allocation_failed"):
+            self.assertEqual(capacity_receipt(bad)["failures"],["roomvis_paired_capacity_unconfirmed"])
+
     def test_stall_profile_is_counter_association_not_pc_timing(self):
         def frame(f,ms,game):
             p=["F",str(f),"1000","16","16","0","16666667"]+["0"]*32
@@ -51,6 +57,9 @@ class CrossingReceipt(unittest.TestCase):
                 self.assertIn('crossing_clean_exit_missing',recognize(log,name,[4200,4200,0],124)['failures'])
                 self.assertIn('crossing_stereo_incomplete',recognize(log,name,[4200,4199,1],0)['failures'])
                 self.assertIn('crossing_initial_warp_mismatch',recognize(log+'\n'+log.splitlines()[0],name,[4200,4200,0],0)['failures'])
+                self.assertIn('roomvis_admission_rejected',recognize(log+'\nDVR_ROOMVIS_ADMISSION: model=4685f454 count=48/48 cap=48/48 unavailable',name,[capture,capture,0],0)['failures'])
+                self.assertIn('roomvis_sphere_admission_rejected',recognize(log+'\nDVR_ROOMVIS_SPHERE_ADMISSION: model=4685f454',name,[capture,capture,0],0)['failures'])
+                self.assertIn('roomvis_read_rejected',recognize(log+'\nDVR_ROOMVIS_READ_REJECT: f=3916 model=4685f454 mesh=123 idx=48 shape=1',name,[capture,capture,0],0)['failures'])
 
     def test_owner_crash_archive_is_not_pass(self):
         root=Path(__file__).resolve().parents[3]

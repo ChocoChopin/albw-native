@@ -1,5 +1,5 @@
-/* Native 0x70-byte room visibility list entries. The array is embedded in
- * each of the two 0x5c1c-byte manager buffers (002334E0, original EU ARM).
+/* Native 0x70-byte room visibility list entries. The original array is embedded in
+ * each 0x5c1c-byte manager buffer; consumers use its +0x88 array pointer.
  * +0x6c reserves the descriptor; +0x4c is a per-submission model pointer,
  * cleared by 00232D34. Never treat the latter as the allocation owner. */
 #ifndef ALBW_ROOMVIS_SLOT_H
