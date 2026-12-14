@@ -279,6 +279,8 @@ void interp_debug_set_seeding(int on);
 #ifdef ALBW_TEST_HOOKS   /* host tests only (native/render/test/build.sh, tools/run_host_tests.sh): never in the game */
 /* called before each kept node during replay (index in capture order) */
 void interp_debug_set_node_hook(void (*fn)(int node));
+/* Retained draw counts by exact output dependency mask (left=1,right=2). */
+int interp_debug_draw_eyes(uint32_t counts[4]);
 /* called after the scan-out and the replay's fence, right before the final generation check */
 void interp_debug_set_post_hook(void (*fn)(void));
 /* called right after every interp_notify_cfg_change bump, on the bumping thread */
