@@ -79,6 +79,7 @@
 #define _GNU_SOURCE
 #include "../render.h"
 #include "../texpack.h"
+#include "../texdecode.h"
 #include "../fraglight.h"
 #include "../h3d.h"
 #include "../interp.h"
@@ -1584,6 +1585,150 @@ static void test_h3d_pair_shadow(void) {
     if (pid < 0) return;
     int st = 0; CHECK(waitpid(pid, &st, 0) == pid); CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
+
+/* The marker format is part of saved game memory; use the old formula as an
+ * independent oracle, and feed the legacy serialized POOL format directly. */
+extern uint32_t render_debug_pool_slot(uint32_t slot);
+extern uint32_t render_debug_pool_collect(void);
+extern uint64_t render_debug_pool_age_writes(void);
+extern uint32_t render_debug_pool_capacity(void);
+extern int dvr_tree_marker_texture_snapshot(uintptr_t, uint32_t, unsigned, uint32_t[3]);
+static uint32_t pool_fixture_token(uint32_t slot, unsigned gen) {
+    uint32_t check = ((slot * 2654435761u >> 28) ^ gen) & 15u;
+    return (slot + 1) | (gen << 20) | (check << 28);
+}
+static uint8_t *pool_fixture_entry(uint8_t *p, unsigned gen, unsigned flags, const ROp *op, uint16_t len) {
+    p[0] = (uint8_t)gen; p[1] = (uint8_t)flags; memcpy(p + 2, &len, 2);
+    if (len) memcpy(p + 4, op, len);
+    return p + 4 + len;
+}
+#define POOL_FIXTURE_LEN(member) (uint16_t)(offsetof(ROp, u) + sizeof(((ROp *)0)->u.member))
+static unsigned g_pool_fixture_seen, g_pool_fixture_grow;
+static uint32_t g_pool_fixture_last;
+static void pool_fixture_op(const ROp *op) {
+    CHECK(op->type == ROP_EXT && op->u.ext.kind == 0x1234);
+    g_pool_fixture_seen++;
+    g_pool_fixture_last = op->u.ext.a;
+    if (g_pool_fixture_grow) {
+        /* Execute from a copied ROp while the same recursive render lock
+         * admits enough recordings to force a pool reallocation. */
+        ROp before = *op, other = {0}; other.type = ROP_EXT; other.u.ext.kind = 0x1234;
+        uint32_t capacity = render_debug_pool_capacity();
+        g_pool_fixture_grow = 0;
+        for (uint32_t i = 0; i <= capacity; i++) {
+            other.u.ext.a = 0x80000000u + i;
+            render_rec(NULL, &other);
+        }
+        CHECK(render_debug_pool_capacity() > capacity);
+        CHECK(!memcmp(&before, op, sizeof before));
+    }
+}
+static int pool_fixture_run(uint32_t token) {
+    uint32_t *m = (uint32_t *)(void *)(g_low + 0x3000);
+    m[0] = token; m[1] = RENDER_MARK;
+    return render_exec_cmds(m, 8);
+}
+static void test_pool_hot_lookup(void) {
+    if (!g_h3d_on) return;
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (pid == 0) {
+        RenderExt ext = {.op = pool_fixture_op}; render_set_ext(&ext);
+        ROp a = {0}, b = {0}, vp = {0}, tex = {0}, target = {0}, scissor = {0};
+        a.type = b.type = ROP_EXT; a.u.ext.kind = b.u.ext.kind = 0x1234;
+        a.u.ext.a = 111; b.u.ext.a = 222; a.u.ext.f[7] = 42.5f;
+        vp.type = ROP_VIEWPORT; vp.u.rect.w = 240; vp.u.rect.h = 400;
+        tex.type = ROP_TEXUNIT; tex.u.tex.addr = 0x34560000u;
+        tex.u.tex.w = 8; tex.u.tex.h = 8; tex.u.tex.fmt = TEXFMT_RGBA8;
+        target.type = ROP_TARGET; scissor.type = ROP_SCISSOR;
+        uint8_t legacy[8 + 7 * (4 + sizeof(ROp))], *q = legacy;
+        uint32_t slots = 7;
+        memcpy(q, "POOL", 4); memcpy(q + 4, &slots, 4); q += 8;
+        q = pool_fixture_entry(q, 255, 1, &a, POOL_FIXTURE_LEN(ext));
+        q = pool_fixture_entry(q, 7, 3, &b, POOL_FIXTURE_LEN(ext));
+        q = pool_fixture_entry(q, 1, 1, &vp, POOL_FIXTURE_LEN(rect));
+        q = pool_fixture_entry(q, 42, 0, NULL, 0);
+        q = pool_fixture_entry(q, 12, 1, &tex, POOL_FIXTURE_LEN(tex));
+        q = pool_fixture_entry(q, 8, 1, &target, POOL_FIXTURE_LEN(target));
+        q = pool_fixture_entry(q, 8, 1, &scissor, POOL_FIXTURE_LEN(rect));
+        size_t size = (size_t)(q - legacy);
+        CHECK(render_pool_import(legacy, size) == 0);
+        void *exported = NULL;
+        size_t got = render_pool_export(&exported);
+        CHECK(got == size && exported && !memcmp(exported, legacy, size)); free(exported);
+        CHECK(render_stats().ops_pooled == 6);
+        uint32_t ta = pool_fixture_token(0, 255), tb = pool_fixture_token(1, 7), tt = pool_fixture_token(4, 12);
+        uint32_t *m = (uint32_t *)(void *)(g_low + 0x3000), out[3];
+        RTexAddrRepair repair = {.old_base = tex.u.tex.addr, .new_base = 0x34570000u,
+                                .sheet_size = 256, .sheets = 1, .w = 8, .h = 8, .fmt = TEXFMT_RGBA8};
+        CHECK(render_pool_repair_texaddrs(&repair, 1) == 1);
+        tex.u.tex.addr = repair.new_base; render_rec(m, &tex);
+        CHECK(m[0] == tt && m[1] == RENDER_MARK);
+        CHECK(dvr_tree_marker_texture_snapshot((uintptr_t)m, 2, 0, out) == 1 && out[0] == repair.new_base);
+        /* All first-frame records were imported/refreshed at the same frame.
+         * On the next frame only one age update is needed for 202 hits. */
+        render_frame_end();
+        uint64_t writes = render_debug_pool_age_writes();
+        for (unsigned i = 0; i < 101; i++) {
+            CHECK(pool_fixture_run(ta) == 1 && g_pool_fixture_last == 111);
+            CHECK(pool_fixture_run(tb) == 1 && g_pool_fixture_last == 222);
+        }
+        CHECK(g_pool_fixture_seen == 202 && render_debug_pool_age_writes() == writes + 1);
+        CHECK(pool_fixture_run(ta ^ 0x10000000u) == 0);
+        CHECK(pool_fixture_run(pool_fixture_token(0, 254)) == 0);
+        CHECK(pool_fixture_run(0) == 0);
+        CHECK(pool_fixture_run(42u << 20) == 0); /* dead generation, no slot bits */
+        CHECK(pool_fixture_run(pool_fixture_token(3, 42)) == 0);
+        CHECK(pool_fixture_run(pool_fixture_token(10000, 0)) == 0);
+        CHECK(g_pool_fixture_seen == 202 && render_debug_pool_age_writes() == writes + 1);
+        for (unsigned i = 0; i < 599; i++) render_frame_end();
+        CHECK(render_debug_pool_collect() == 0); /* exact 600-frame boundary */
+        m[0] = tt; m[1] = RENDER_MARK;
+        CHECK(dvr_tree_marker_texture_snapshot((uintptr_t)m, 2, 0, out) == 1 && out[0] == repair.new_base);
+        m[0] ^= 0x80000000u;
+        CHECK(dvr_tree_marker_texture_snapshot((uintptr_t)m, 2, 0, out) == -1);
+        render_frame_end();
+        CHECK(render_debug_pool_collect() == 1); /* texture inspection did not refresh age */
+        CHECK((render_debug_pool_slot(4) & 1) == 0 && (render_debug_pool_slot(4) >> 24) == 13);
+        m[0] = tt; CHECK(dvr_tree_marker_texture_snapshot((uintptr_t)m, 2, 0, out) == -1);
+        CHECK(render_debug_pool_slot(0) & 1); /* most recent execution was one frame later */
+        render_frame_end();
+        CHECK(render_debug_pool_collect() == 1);
+        CHECK((render_debug_pool_slot(0) & 1) == 0 && (render_debug_pool_slot(0) >> 24) == 0);
+        CHECK((render_debug_pool_slot(1) & 0x10001u) == 0x10001u);
+        CHECK((render_debug_pool_slot(2) & 1) && (render_debug_pool_slot(5) & 1) && (render_debug_pool_slot(6) & 1));
+        CHECK(render_stats().ops_pooled == 4);
+        a.u.ext.a = 333; render_rec(m, &a);
+        uint32_t reused = m[0]; CHECK(reused == pool_fixture_token(0, 0));
+        CHECK(pool_fixture_run(ta) == 0);
+        CHECK(pool_fixture_run(reused) == 1 && g_pool_fixture_last == 333);
+        render_rec_pinned(m, &a); CHECK(m[0] == reused);
+        render_frame_end(); writes = render_debug_pool_age_writes();
+        CHECK(pool_fixture_run(reused) == 1 && render_debug_pool_age_writes() == writes);
+        /* Dead slots, pin promotion and wrapped generation survive the same
+         * byte-format import/export, including a failed import and recovery. */
+        size = render_pool_export(&exported);
+        CHECK(size > 8 && exported);
+        CHECK(render_pool_import(exported, size - 1) == -1);
+        CHECK(pool_fixture_run(reused) == 0 && pool_fixture_run(tb) == 0);
+        CHECK(render_pool_import(exported, size) == 0);
+        void *again = NULL; got = render_pool_export(&again);
+        CHECK(got == size && again && !memcmp(again, exported, size)); free(again); free(exported);
+        CHECK(pool_fixture_run(reused) == 1 && pool_fixture_run(tb) == 1 && pool_fixture_run(ta) == 0);
+        /* A nested CALL must still copy the operation before running it. */
+        uint32_t *inner = (uint32_t *)(void *)(g_low + 0x4000);
+        inner[0] = reused; inner[1] = RENDER_MARK;
+        ROp call = {0}; call.type = ROP_CALL; call.u.call.addr = (uintptr_t)inner; call.u.call.size = 8;
+        render_rec(m, &call); m[2] = m[3] = 0;
+        g_pool_fixture_grow = 1;
+        CHECK(render_exec_cmds(m, 16) == 1 && !g_pool_fixture_grow && g_pool_fixture_last == 333);
+        CHECK(pool_fixture_run(reused) == 1 && pool_fixture_run(ta) == 0);
+        if (!g_failures) fprintf(stderr, "Pool hot lookup: exact legacy tokens and POOL bytes; 201 age writes avoided; stale/corrupt, repair, GC boundary, generation wrap, nested realloc PASS\n");
+        _exit(g_failures ? 1 : 0);
+    }
+    if (pid < 0) return;
+    int status = 0; CHECK(waitpid(pid, &status, 0) == pid); CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#undef POOL_FIXTURE_LEN
 
 static RTexUnit tex_unit(const void *addr, int w, int h) {
     RTexUnit u;
@@ -4399,6 +4544,7 @@ static int run_suite(void) {
     h3d_fixture_init();
     test_h3d_constant_shadow();
     test_h3d_pair_shadow();
+    test_pool_hot_lookup();
 
     /* load time (before any capture): LUTs, displays, texture bytes */
     for (int i = 0; i < 128; i++) { g_fog_lut[i][0] = (float)i / 128.0f; g_fog_lut[i][1] = 0.001f; }
