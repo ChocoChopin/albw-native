@@ -94,7 +94,7 @@ static void *run(void *unused){
         goto done;
     }
     fprintf(stderr,"DVR_XR_CONSUMER: independent context and wire v5 active\n");
-    uint32_t panel=UINT32_MAX,reset=UINT32_MAX;
+    uint32_t panel=UINT32_MAX,reset=UINT32_MAX,rejected=0;
     while(!atomic_load_explicit(&stopping,memory_order_acquire)){
         uint32_t p=atomic_load_explicit(&panel_control,memory_order_relaxed);
         uint32_t r=atomic_load_explicit(&reset_serial,memory_order_relaxed);
@@ -117,9 +117,16 @@ static void *run(void *unused){
         q.target_world_qpc=dvr_wire_u64(f.request.world_qpc_lo,f.request.world_qpc_hi);
         q.qpc_hz=dvr_wire_u64(f.request.qpc_hz_lo,f.request.qpc_hz_hi);
         DvrSceneRenderResult out={0};DvrWireSample s={0};
-        int ok=begin&&q.target_world_qpc&&q.qpc_hz&&dvr_scene_executor_render(e,&q,&out);
+        int rendered=begin&&q.target_world_qpc&&q.qpc_hz&&dvr_scene_executor_render(e,&q,&out);
         uint64_t end=counter();
-        ok=ok&&sample_from(&f,&out,begin,end,&s);
+        int ok=rendered&&sample_from(&f,&out,begin,end,&s);
+        if(!ok){
+            if(rejected<UINT32_MAX)++rejected;
+            if(rejected<=4||!(rejected&(rejected-1)))
+                fprintf(stderr,"DVR_XR_CONSUMER_REJECT serial=%u count=%u reason=%s scene=%llu target_world_qpc=%llu qpc_hz=%llu\n",
+                    f.request.ticket.serial,rejected,!begin||!q.target_world_qpc||!q.qpc_hz?"request_clock":rendered?"wire_sample":"scene",
+                    (unsigned long long)out.scene_sequence,(unsigned long long)q.target_world_qpc,(unsigned long long)q.qpc_hz);
+        }
         /* Even a partial attempt gets a release semaphore and retirement
          * fence; no captured lease is released at submission time. */
         if(w.finish(ring,(uint32_t)out.scene_sequence,(uint32_t)(out.scene_sequence>>32),
