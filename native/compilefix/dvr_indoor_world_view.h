@@ -15,8 +15,8 @@ static inline unsigned dvr_world_cull_kind(int scope,int native_ok,int actor_dec
     return flags&(DVR_WORLD_RANGE|DVR_WORLD_SPHERE);
 }
 
-/* Conservative world AABB of the transformed native sphere. The actor
- * path keeps its original root matrix, padding and dirty-transform policy. */
+/* Conservative world AABB of the transformed native sphere. Preserve the
+ * existing padding and dirty-transform policy. */
 static inline int dvr_sphere_matrix_in_view(char *m,const float *w,const DvrVisibility *v,float min_scale){
     if(!w||!v||(RF(m,0x164,uint32_t)&0x40800000u))return 1;
     const float *c=(const float *)(m+0x140);
@@ -33,11 +33,10 @@ static inline int dvr_sphere_matrix_in_view(char *m,const float *w,const DvrVisi
 }
 
 static inline int dvr_model_sphere_in_view(char *m,const DvrVisibility *v){
-    return dvr_sphere_matrix_in_view(m,(const float *)(m+0x104),v,0.f);
-}
-
-static inline int dvr_world_apply_sphere(char *m,const DvrVisibility *v){
     uint32_t flags=RF(m,0x164,uint32_t);
+    /* 004CE0BC publishes these bounds only after successful native sphere
+     * registration. A range-only/unregistered model has no such sphere. */
+    if(!v||(flags&0x40800000u)||!(flags&DVR_WORLD_SPHERE)||RF(m,0x13c,int32_t)<0)return 1;
     const float *matrix=(const float *)(m+0x104);
     /* Same matrix selection as rv_sphere_bind_locked, including the
      * skeleton's live first matrix. Keep at least the native scale bound. */
@@ -50,7 +49,12 @@ static inline int dvr_world_apply_sphere(char *m,const DvrVisibility *v){
         if(!isfinite(value)){matrix=NULL;break;}
         scale=fmaxf(scale,value);
     }
-    int visible=dvr_sphere_matrix_in_view(m,matrix,v,scale);
+    return dvr_sphere_matrix_in_view(m,matrix,v,scale);
+}
+
+static inline int dvr_world_apply_sphere(char *m,const DvrVisibility *v){
+    uint32_t flags=RF(m,0x164,uint32_t);
+    int visible=dvr_model_sphere_in_view(m,v);
     RF(m,0x168,uint8_t)=visible?(uint8_t)(~flags&0x7fu):0;
     RF(m,0x164,uint32_t)=visible?flags&~0x20000u:flags|0x20000u;
     return visible;

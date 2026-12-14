@@ -230,6 +230,34 @@ int main(void)
     set_matrix(skinned_matrix,10); RSETP(skeleton,0x14,skinned_matrix);
     RSETP(models[0],0x24,skeleton); RF(models[0],0x16b,uint8_t)=1;
     sync_bind(0,0); assert(RF(entry(0,0),0x35,uint8_t)==1);
+    /* The actor selector must follow the same native first-bone sphere
+     * transform. A root-only test would wrongly reject this live pose. */
+    assert(!dvr_sphere_matrix_in_view(models[0],(float *)(models[0]+0x104),&current,0));
+    assert(!memcmp(entry(0,0),skinned_matrix,0x30));
+    char unchanged[0x170]; memcpy(unchanged,models[0],sizeof unchanged);
+    assert(dvr_model_sphere_in_view(models[0],&current));
+    assert(!memcmp(unchanged,models[0],sizeof unchanged));
+    DvrVisibility root_view={.box={-12,-3,-3,-8,3,3},.box_enabled=1};
+    assert(!dvr_model_sphere_in_view(models[0],&root_view));
+    RF(models[0],0x16b,uint8_t)=0;
+    assert(dvr_model_sphere_in_view(models[0],&root_view));
+    assert(!dvr_model_sphere_in_view(models[0],&current));
+    RF(models[0],0x16b,uint8_t)=1;
+    RF(models[0],0x74,float)=8.f;
+    DvrVisibility scale_edge={.box={20,-3,-3,22,3,3},.box_enabled=1};
+    assert(dvr_model_sphere_in_view(models[0],&scale_edge)); /* native scale floor */
+    RF(models[0],0x74,float)=1.f;
+    assert(!dvr_model_sphere_in_view(models[0],&scale_edge));
+    RF(skeleton,0x14,uint32_t)=0;
+    assert(dvr_model_sphere_in_view(models[0],&root_view)); /* no live matrix */
+    RSETP(skeleton,0x14,skinned_matrix);
+    RF(models[0],0x164,uint32_t)|=0x40000000u;
+    assert(dvr_model_sphere_in_view(models[0],&root_view)); /* dirty transform */
+    RF(models[0],0x164,uint32_t)&=~0x40000000u;
+    assert(dvr_model_sphere_in_view(models[0],NULL)); /* no optical packet */
+    RF(models[0],0x164,uint32_t)&=~0x4000000u;
+    assert(dvr_model_sphere_in_view(models[0],&root_view)); /* no authored sphere */
+    RF(models[0],0x164,uint32_t)|=0x4000000u;
     assert(dvr_world_apply_sphere(models[0],&current)); /* native bone matrix, not stale root */
     assert(RF(models[0],0x168,uint8_t)==0x7a);
     RF(models[0],0x13c,uint32_t)=CAP;
