@@ -3,6 +3,31 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+/* Exercise the actual pre-relocation entry against the stock owner layout,
+ * using a private low-address fixture allocation (never game memory). */
+static void native_entry_probe(const uint8_t *raw,size_t size,const uint32_t h[15]){
+    uint8_t *buf=VirtualAlloc((void *)(uintptr_t)0x10000000,size,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    uint8_t *owner=VirtualAlloc((void *)(uintptr_t)0x20000000,0x2000,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    assert(buf&&owner&&(uintptr_t)buf<=UINT32_MAX&&(uintptr_t)owner<=UINT32_MAX-0x2000);
+    memcpy(buf,raw,size);
+    uint32_t *r=(uint32_t *)owner,*sec=(uint32_t *)(owner+0xe4),*out=(uint32_t *)(owner+0x1000);
+    r[0x14/4]=(uint32_t)(uintptr_t)buf;r[0x18/4]=(uint32_t)size;r[0x1c/4]=(uint32_t)size;
+    r[0xc4/4]=(uint32_t)(uintptr_t)out;
+    for(unsigned i=0;i<6;i++)sec[i]=(uint32_t)(uintptr_t)buf+h[2+i];
+    assert(!_putenv_s("ALBW_DVR_WALL_SOURCE","0"));assert(!dvr_wall_source_prepare(out,(uint32_t *)buf,sec));
+    assert(!_putenv_s("ALBW_DVR_WALL_SOURCE","1"));r[0x18/4]--;
+    assert(!dvr_wall_source_prepare(out,(uint32_t *)buf,sec));r[0x18/4]++;
+    void *t=dvr_wall_source_prepare(out,(uint32_t *)buf,sec);assert(t);
+    /* Simulate native relocation altering original bytes only after prepare. */
+    buf[0x40]|=2;assert(dvr_wall_source_finish(t,1));
+    DvrWallSourceId src;assert(dvr_wall_source_lookup((uint32_t)(uintptr_t)out,&src));
+    dvr_wall_registry_forget((uint32_t)(uintptr_t)buf,size);assert(!dvr_wall_source_lookup((uint32_t)(uintptr_t)out,&src));
+    assert(VirtualFree(owner,0,MEM_RELEASE));assert(VirtualFree(buf,0,MEM_RELEASE));
+    assert(!_putenv_s("ALBW_DVR_WALL_SOURCE",""));
+}
+#endif
 
 int main(int argc,char **argv){
     assert(argc==3);unsigned id=(unsigned)atoi(argv[1]);assert(id<2);
@@ -11,6 +36,9 @@ int main(int argc,char **argv){
     long n=ftell(f);assert(n>0&&n<1024*1024);rewind(f);
     uint8_t *raw=malloc((size_t)n);assert(raw&&fread(raw,1,(size_t)n,f)==(size_t)n);fclose(f);
     uint32_t h[15];memcpy(h,raw,sizeof h);
+#ifdef _WIN32
+    native_entry_probe(raw,(size_t)n,h);
+#endif
     const uint32_t base=0x10000000,owner=0x20000000,resfile=0x20001000;
     uint32_t sec[6];for(unsigned i=0;i<6;i++)sec[i]=base+h[2+i];
     sec[3]=0x30000000;sec[4]=0x31000000;

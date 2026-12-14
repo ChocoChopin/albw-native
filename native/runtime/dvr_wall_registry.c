@@ -125,6 +125,23 @@ static int canonical_addresses(Entry *e,const BchFile *f,const DvrWallAssetSpec 
            content_address(h,live,(uint64_t)me+0x38*s->mesh,0x38,&e->id.mesh_resource)&&
            content_address(h,live,(uint64_t)ma+0x2c*s->material,0x2c,&e->id.material_resource);
 }
+/* The stock header may include aligned tail bytes overlapping the next
+ * section when both are still in the original allocation. Coalesce only
+ * identical affine source/live mappings, never competing address maps.
+ * A draw still needs an exact immutable vertex/index payload comparison. */
+static int add_relocation(Entry *e,DvrWallRelocation r){
+    for(unsigned i=0;i<e->nr;){
+        DvrWallRelocation a=e->rel[i];
+        if(!overlap(a.live,a.size,r.live,r.size)){i++;continue;}
+        if(a.live+r.source!=r.live+a.source)return 0;
+        uint64_t end=a.live+a.size>r.live+r.size?a.live+a.size:r.live+r.size;
+        if(a.live<r.live){r.live=a.live;r.source=a.source;}
+        r.size=end-r.live;
+        e->rel[i]=e->rel[--e->nr];i=0;
+    }
+    if(e->nr>=SECTION_CAP)return 0;
+    e->rel[e->nr++]=r;return 1;
+}
 void *dvr_wall_source_prepare_raw(uint32_t resource,uint32_t resfile,uint32_t source,
     const void *raw,size_t size,const uint32_t sections[6]){
     int id=candidate(raw,size);
@@ -134,7 +151,8 @@ void *dvr_wall_source_prepare_raw(uint32_t resource,uint32_t resfile,uint32_t so
     if(sections[0]!=source+h[2]||sections[1]!=source+h[3]||sections[5]!=source+h[7])return NULL;
     for(unsigned i=0;i<6;i++){
         if(!valid_range(sections[i],h[8+i])||(uint64_t)h[2+i]+h[8+i]>size)return NULL;
-        for(unsigned j=0;j<i;j++)if(overlap(sections[i],h[8+i],sections[j],h[8+j]))return NULL;
+        for(unsigned j=0;j<i;j++)if(overlap(sections[i],h[8+i],sections[j],h[8+j])&&
+            (uint64_t)sections[i]+h[2+j]!=(uint64_t)sections[j]+h[2+i])return NULL;
     }
     pthread_mutex_lock(&lock);
     if(pending>=SOURCE_CAP||epoch==UINT64_MAX){pthread_mutex_unlock(&lock);return NULL;}
@@ -151,7 +169,7 @@ void *dvr_wall_source_prepare_raw(uint32_t resource,uint32_t resfile,uint32_t so
     int ok=dvr_wall_asset_decode(&e->asset,&file,spec->scene,spec->member,spec->placement,hash)&&
            canonical_addresses(e,&file,spec,h,sections[0]);
     bch_free(&file);if(!ok)goto fail;
-    for(unsigned i=0;i<6;i++)e->rel[e->nr++]=(DvrWallRelocation){start_epoch,0,h[2+i],sections[i],h[8+i]};
+    for(unsigned i=0;i<6;i++)if(!add_relocation(e,(DvrWallRelocation){start_epoch,0,h[2+i],sections[i],h[8+i]}))goto fail;
     return e;
 fail:
     free(e);pthread_mutex_lock(&lock);pending--;pthread_mutex_unlock(&lock);return NULL;
