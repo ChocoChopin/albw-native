@@ -86,6 +86,20 @@ void dvr_stream_gl_candidate_lineage_reset(DvrStreamGl *);
 DvrStreamFrameResult dvr_stream_gl_sample(DvrStreamGl *,const DvrCmdJournal *,
     const DvrCmdLease *,const DvrStreamGlMatches *,float alpha,
     DvrStreamGlOutput *,size_t op_budget,DvrStreamWalkStats *);
+/* Optional linked OBS sample transaction. Both executors belong to the same
+ * current private GL context. While normal still holds the exact previous
+ * endpoint, clone only its proven contents and persistent state into scratch.
+ * The caller then executes/collects current normally and requests an explicit
+ * fractional sample using both completed strict sets and the SAME lease.
+ * The scratch clone is single-use; abort/reset drops it. No native work,
+ * retained lease, waiting, implicit alpha, or ordinary endpoint advancement. */
+int dvr_stream_gl_prepare_linked_scratch(DvrStreamGl *scratch,const DvrStreamGl *normal,
+    const DvrCmdJournal *,const DvrCmdLease *);
+void dvr_stream_gl_discard_linked_scratch(DvrStreamGl *scratch);
+DvrStreamFrameResult dvr_stream_gl_sample_observed(DvrStreamGl *scratch,const DvrStreamGl *normal,
+    const DvrCmdJournal *,const DvrCmdLease *,const DvrStreamSemanticSet *previous,
+    const DvrStreamSemanticSet *current,float max_turn_rad,float max_translation,float alpha,
+    DvrStreamGlOutput *,size_t,DvrStreamWalkStats *);
 int dvr_stream_gl_output_ready(DvrStreamGl *,const DvrStreamGlOutput *);
 void dvr_stream_gl_output_release(DvrStreamGl *,DvrStreamGlOutput *);
 const char *dvr_stream_gl_error(const DvrStreamGl *);

@@ -9,7 +9,13 @@ typedef struct {
     DvrStreamGeometryView geometry;
     DvrStreamUVProof uv[DVR_STREAM_UV];
     unsigned draw_flags,draw_unit,draw_count,primitive,geometry_valid;
+    unsigned pass_index,branch;
 } Record;
+typedef struct {
+    DvrStreamSemanticPassReceipt receipt;
+    unsigned seen,camera_ok;
+    float vsf[RENDER_VS_FLOATS*4];
+} Pass;
 struct DvrStreamSemanticSet {
     Record *record;
     unsigned capacity,count,sealed,overflow;
@@ -17,6 +23,10 @@ struct DvrStreamSemanticSet {
     const DvrCmdJournal *journal;
     DvrStreamScopeLookup lookup;
     void *context;
+    unsigned strict,np,nd,seen,invalid;
+    uint64_t seal_ns;
+    Pass *pass;
+    DvrStreamSemanticDrawReceipt *receipt;
 };
 static int source_equal(const DvrStreamSourceView *a,const DvrStreamSourceView *b){
     const DvrCmdResourceBinding *x=&a->binding,*y=&b->binding;
@@ -101,27 +111,131 @@ int dvr_stream_palette_mask(const DvrStreamState *s,const DvrStreamGeometryView 
     }
     *out=mask;return mask!=0;
 }
-DvrStreamSemanticSet *dvr_stream_semantic_create(unsigned cap,DvrStreamScopeLookup lookup,void *context){
-    if(!cap||cap>DVR_RIGID_MATCH_MAX||!lookup)return NULL;
+static DvrStreamSemanticSet *create(unsigned cap,DvrStreamScopeLookup lookup,void *context){
+    if(!cap||cap>DVR_RIGID_MATCH_MAX)return NULL;
     DvrStreamSemanticSet *s=calloc(1,sizeof *s);if(!s)return NULL;
     s->record=calloc(cap,sizeof *s->record);if(!s->record){free(s);return NULL;}
     s->capacity=cap;s->lookup=lookup;s->context=context;return s;
 }
-void dvr_stream_semantic_destroy(DvrStreamSemanticSet *s){if(s){free(s->record);free(s);}}
-void dvr_stream_semantic_begin(DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdTick *t){
-    if(s){s->count=s->sealed=s->overflow=0;s->tick=*t;s->journal=j;}
+DvrStreamSemanticSet *dvr_stream_semantic_create(unsigned cap,DvrStreamScopeLookup lookup,void *context){
+    return lookup?create(cap,lookup,context):NULL;
 }
-void dvr_stream_semantic_end(DvrStreamSemanticSet *s,int success){if(s)s->sealed=success&&!s->overflow;}
+DvrStreamSemanticSet *dvr_stream_semantic_create_observed(unsigned cap){
+    DvrStreamSemanticSet *s=create(cap,NULL,NULL);if(!s)return NULL;
+    s->strict=1;s->pass=calloc(cap,sizeof *s->pass);s->receipt=calloc(cap,sizeof *s->receipt);
+    if(!s->pass||!s->receipt){dvr_stream_semantic_destroy(s);return NULL;}
+    return s;
+}
+void dvr_stream_semantic_destroy(DvrStreamSemanticSet *s){if(s){free(s->receipt);free(s->pass);free(s->record);free(s);}}
+void dvr_stream_semantic_begin(DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdTick *t){
+    if(s){s->count=s->sealed=s->overflow=s->np=s->nd=s->seen=0;s->invalid=s->strict||!j||!t;
+        s->tick=t?*t:(DvrCmdTick){0};s->journal=j;s->seal_ns=0;}
+}
+static int cursor_equal(DvrCmdCursor a,DvrCmdCursor b){return a.kind==b.kind&&a.segment==b.segment&&a.offset==b.offset;}
+static int location_equal(const DvrCmdLocation *a,const DvrCmdLocation *b){
+    return a->occurrence==b->occurrence&&a->parent==b->parent&&a->source==b->source&&
+        a->world==b->world&&a->camera==b->camera&&a->pass==b->pass&&a->kind==b->kind&&
+        a->flags==b->flags&&cursor_equal(a->at,b->at)&&cursor_equal(a->caller,b->caller);
+}
+static int cursor_order(const void *a,const void *b){
+    const DvrCmdLocation *x=a,*y=b;
+#define CMP(field) do {if(x->field!=y->field)return x->field<y->field?-1:1;} while(0)
+    CMP(occurrence);CMP(at.kind);CMP(at.segment);CMP(at.offset);
+#undef CMP
+    return 0;
+}
+int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdFrame *f,
+        const DvrStreamSemanticPassReceipt *p,unsigned np,const DvrStreamSemanticDrawReceipt *d,unsigned nd){
+    if(!s)return 0;
+    dvr_stream_semantic_begin(s,j,f?&f->tick:NULL);
+    if(!s->strict){s->invalid=1;return 0;}
+    if(!j||!f||f->flags||!f->tick.tick||!f->event_count||!f->events||f->seal_ns<f->tick.time_ns||
+       !np||!nd||!p||!d||np>s->capacity||nd>s->capacity)return 0;
+    s->np=np;s->nd=nd;s->seal_ns=f->seal_ns;
+    for(unsigned i=0;i<np;i++){
+        if(!p[i].world||!p[i].pass||!p[i].camera||!p[i].projection_space||!p[i].draw_count||
+           p[i].draw_count>nd||p[i].camera_coverage&~DVR_SEM_DIRECT_CAMERA_CLOSED)return 0;
+        for(unsigned k=0;k<i;k++)if(p[k].pass==p[i].pass)return 0;
+        s->pass[i]=(Pass){.receipt=p[i],.camera_ok=p[i].camera_coverage==DVR_SEM_DIRECT_CAMERA_CLOSED};
+    }
+    DvrCmdLocation *keys=malloc(nd*sizeof *keys);if(!keys)return 0;
+    int ok=1;
+    for(unsigned i=0;i<nd&&ok;i++){
+        const DvrStreamSemanticDrawReceipt *r=d+i;const DvrCmdLocation *a=&r->at;
+        keys[i]=*a;
+        if(!a->occurrence||!a->source||
+           (a->at.kind!=DVR_CMD_CURSOR_RAW&&a->at.kind!=DVR_CMD_CURSOR_DECODED)||
+           (a->at.kind==DVR_CMD_CURSOR_DECODED&&a->at.segment)||
+           r->branch<DVR_SEM_OPAQUE||r->branch>DVR_SEM_INDEPENDENT_NONWORLD||r->flags&~DVR_SEM_SINGLE_WORLD){ok=0;break;}
+        if(r->branch==DVR_SEM_INDEPENDENT_NONWORLD){
+            const DvrRigidId zero={0};
+            if(r->pass_index!=UINT_MAX||r->flags||r->scope.world_eligible||r->scope.palette_layout||
+               dvr_rigid_id_compare(&r->scope.id,&zero))ok=0;
+            continue;
+        }
+        if(r->pass_index>=np||!dvr_rigid_id_valid(r->scope.id)||r->scope.id.eye){ok=0;break;}
+        Pass *q=s->pass+r->pass_index;
+        if(r->scope.id.pass!=q->receipt.pass||(a->world&&a->world!=q->receipt.world)||
+           (a->camera&&a->camera!=q->receipt.camera)||(a->pass&&a->pass!=q->receipt.pass)||
+           (r->scope.world_eligible&&(r->branch!=DVR_SEM_OPAQUE||r->flags!=DVR_SEM_SINGLE_WORLD))||
+           ++q->seen>q->receipt.draw_count)ok=0;
+    }
+    if(ok){qsort(keys,nd,sizeof *keys,cursor_order);for(unsigned i=1;i<nd;i++)if(!cursor_order(keys+i-1,keys+i))ok=0;}
+    free(keys);
+    for(unsigned i=0;i<np;i++){
+        if(s->pass[i].seen!=s->pass[i].receipt.draw_count)ok=0;
+        s->pass[i].seen=0;
+    }
+    if(!ok)return 0;
+    memcpy(s->receipt,d,nd*sizeof *d);s->invalid=0;return 1;
+}
+void dvr_stream_semantic_end(DvrStreamSemanticSet *s,int success){
+    if(!s)return;
+    if(s->strict){
+        if(s->seen!=s->nd)s->invalid=1;
+        for(unsigned i=0;i<s->np;i++)if(s->pass[i].seen!=s->pass[i].receipt.draw_count)s->invalid=1;
+    }
+    s->sealed=success&&!s->overflow&&!s->invalid;
+}
+/* The camera receipt is separate from occurrence authority. A direct view
+ * change is conservative even with whole-pass coverage: require actual
+ * H3D default draws and identical authored camera rows throughout the pass.
+ * The producer/adapter must separately prove the non-draw dependencies. */
+static void pass_draw(Pass *p,const DvrStreamState *s,const ROp *op){
+    ++p->seen;
+    if(!p->camera_ok)return;
+    if(s->program!=RPROG_H3D_DEFAULT||s->batch_count>=2||op->type!=ROP_EXT||op->u.ext.kind!=H3D_DRAW||
+       (op->flags&H3D_DRAW_DVR_SHADOW_RECEIVER)||((s->variant>>3)&3)!=H3D_LIGHT_NL||
+       (s->known_rows[2]&0x1fc00000u)!=0x1fc00000u||!dvr_rt64_finite(s->vsf+86*4,28)){
+        p->camera_ok=0;return;
+    }
+    /* Normals/generated coordinates may need camera-dependent replacement.
+     * For now only admit direct UV for actually selected texture units. */
+    for(unsigned i=0;i<3;i++)if((s->tex_enable&(1u<<i))&&!(s->bools&(1u<<(9+i)))){p->camera_ok=0;return;}
+    if(p->seen==1)memcpy(p->vsf+86*4,s->vsf+86*4,28*sizeof(float));
+    else if(memcmp(p->vsf+86*4,s->vsf+86*4,28*sizeof(float)))p->camera_ok=0;
+}
 void dvr_stream_semantic_draw(DvrStreamSemanticSet *set,const DvrCmdLocation *loc,const DvrStreamState *s,
         const ROp *op,const DvrStreamGeometryView *g,const DvrStreamUVProof uv[DVR_STREAM_UV]){
-    if(!set||set->overflow)return;
+    if(!set||set->overflow||set->invalid)return;
     DvrStreamSemanticScope scope={0};
     /* Unknown identity cannot match; no expensive record for it. Known but
      * ineligible occurrences ARE kept, so they can expose duplicates. */
-    if(!set->lookup(set->context,loc,&scope)||!dvr_rigid_id_valid(scope.id))return;
+    unsigned pass_index=UINT_MAX,branch=0;
+    if(set->strict){
+        if(!loc||!s||!op||set->seen>=set->nd||!location_equal(loc,&set->receipt[set->seen].at)){
+            set->invalid=1;return;
+        }
+        const DvrStreamSemanticDrawReceipt *r=set->receipt+set->seen++;
+        if(r->branch==DVR_SEM_INDEPENDENT_NONWORLD)return;
+        scope=r->scope;pass_index=r->pass_index;branch=r->branch;
+        pass_draw(set->pass+pass_index,s,op);
+        if(r->branch!=DVR_SEM_OPAQUE)set->pass[pass_index].camera_ok=0;
+    }else if(!set->lookup(set->context,loc,&scope)||!dvr_rigid_id_valid(scope.id))return;
     if(set->count==set->capacity){set->overflow=1;return;}
     Record *r=&set->record[set->count++];memset(r,0,sizeof *r);
     r->location=*loc;r->ep.id=scope.id;r->ep.palette_layout=scope.palette_layout;
+    r->pass_index=pass_index;r->branch=branch;
     r->ep.program=s->program;r->ep.variant=s->variant;r->ep.bools=s->bools;
     if(!g||!scope.world_eligible||s->program!=RPROG_H3D_DEFAULT||s->batch_count>=2||
        op->type!=ROP_EXT||op->u.ext.kind!=H3D_DRAW||(op->flags&H3D_DRAW_DVR_SHADOW_RECEIVER)||
@@ -137,19 +251,84 @@ void dvr_stream_semantic_draw(DvrStreamSemanticSet *set,const DvrCmdLocation *lo
     memcpy(r->ep.known_rows,s->known_rows,sizeof r->ep.known_rows);
     if(uv)memcpy(r->uv,uv,sizeof r->uv);
 }
+void dvr_stream_semantic_camera_inhibit_last(DvrStreamSemanticSet *s){
+    if(!s||!s->strict||s->invalid||!s->seen)return;
+    unsigned p=s->receipt[s->seen-1].pass_index;
+    if(p<s->np)s->pass[p].camera_ok=0;
+}
 static int tick_equal(const DvrCmdTick *a,const DvrCmdTick *b){
     return a->tick==b->tick&&a->scene==b->scene&&a->cut==b->cut&&a->time_ns==b->time_ns&&a->base_tick==b->base_tick;
+}
+/* Exact observed continuity, independent of the matcher's semantic IDs.
+ * The normal executor must also have accepted BOTH endpoint states before
+ * sealing their inventories. This check cannot establish a GL predecessor. */
+static int observed_link(const DvrCmdFrame *p,const DvrCmdFrame *c){
+    if(p->flags||c->flags||c->tick.base_tick!=p->tick.tick||!c->event_count||!c->events||!c->bytes||
+       p->seal_ns<p->tick.time_ns||p->seal_ns>c->tick.time_ns||c->seal_ns<c->tick.time_ns)return 0;
+    const DvrCmdEvent *e=c->events;const DvrCmdLocation *l=&e->location;
+    if(l->kind!=DVR_CMD_OBSERVATION||l->occurrence!=1||l->parent||l->source||l->flags||
+       l->at.kind||l->at.segment||l->at.offset||l->caller.kind||l->caller.segment||l->caller.offset||
+       e->version.generation||e->size!=sizeof(DvrCmdObservation)||e->offset>c->byte_count||e->size>c->byte_count-e->offset)return 0;
+    DvrCmdObservation o;memcpy(&o,c->bytes+e->offset,sizeof o);
+    return o.kind==DVR_CMD_OBS_CONTINUITY&&!o.request&&o.flags==DVR_CMD_OBS_CONTINUITY_COVERED&&
+        o.u.continuity.mutation_epoch&&o.u.continuity.previous_seal_ns==p->seal_ns&&
+        tick_equal(&o.u.continuity.previous,&p->tick)&&tick_equal(&o.u.continuity.current,&c->tick);
+}
+static int endpoint_pair(const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *c,const DvrCmdJournal *j,const DvrCmdLease *lease){
+    if(!p||!c||!p->sealed||!c->sealed||p->strict!=c->strict||!j||p->journal!=j||c->journal!=j||
+       !p->count||!c->count||!lease||!lease->previous||!lease->current||lease->held_after_loss||
+       lease->previous->flags||lease->current->flags||
+       !tick_equal(&p->tick,&lease->previous->tick)||!tick_equal(&c->tick,&lease->current->tick)||
+       p->tick.tick==UINT64_MAX||c->tick.tick!=p->tick.tick+1||p->tick.scene!=c->tick.scene||
+       p->tick.cut!=c->tick.cut||p->tick.time_ns>=c->tick.time_ns)return 0;
+    if(!p->strict)return !c->tick.base_tick;
+    return p->seal_ns==lease->previous->seal_ns&&c->seal_ns==lease->current->seal_ns&&observed_link(lease->previous,lease->current);
+}
+static int same_pass(const DvrStreamSemanticPassReceipt *p,const DvrStreamSemanticPassReceipt *c){
+    return p->world==c->world&&p->pass==c->pass&&p->camera==c->camera&&p->projection_space==c->projection_space;
+}
+/* A known related depth/color/shadow use contradicts the independently
+ * substitutable occurrence proof. Until atomic multi-pass substitution is
+ * implemented, conservative exclusion is intentional. */
+static int independent_use(const DvrStreamSemanticSet *s,const Record *r){
+    for(unsigned i=0;i<s->count;i++){
+        const Record *q=s->record+i;
+        if(q!=r&&q->ep.id.lifetime==r->ep.id.lifetime&&q->ep.id.owner==r->ep.id.owner&&
+           (q->ep.id.pass!=r->ep.id.pass||q->branch!=DVR_SEM_OPAQUE||!q->ep.eligible))return 0;
+    }
+    return 1;
 }
 void dvr_stream_semantic_matches_release(DvrStreamSemanticMatches *m){
     if(m){free(m->previous);free(m->current);free(m->current_locations);memset(m,0,sizeof *m);}
 }
+int dvr_stream_semantic_replay_draw(const DvrStreamSemanticSet *s,DvrStreamSemanticReplay *at,
+        const DvrCmdLocation *loc,const DvrStreamState *state,const ROp *op,
+        const DvrStreamGeometryView *g,const DvrStreamUVProof uv[DVR_STREAM_UV]){
+    if(!s||!s->strict||!s->sealed||!at||!loc||!state||!op||at->draw>=s->nd)return 0;
+    const DvrStreamSemanticDrawReceipt *receipt=s->receipt+at->draw;
+    if(!location_equal(loc,&receipt->at))return 0;
+    if(receipt->branch==DVR_SEM_INDEPENDENT_NONWORLD){++at->draw;return 1;}
+    if(at->record>=s->count)return 0;
+    const Record *r=s->record+at->record;
+    if(!location_equal(loc,&r->location)||r->ep.program!=state->program||r->ep.variant!=state->variant||r->ep.bools!=state->bools)return 0;
+    if(r->ep.eligible){
+        if(!g||op->type!=ROP_EXT||op->u.ext.kind!=H3D_DRAW||state->batch_count>=2||
+           r->draw_flags!=op->flags||r->draw_unit!=op->unit||r->draw_count!=op->u.ext.b||r->primitive!=op->u.ext.c||
+           r->geometry.used_vertices!=g->used_vertices||!source_equal(&r->geometry.layout,&g->layout)||!source_equal(&r->geometry.index,&g->index)||
+           memcmp(r->ep.known_rows,state->known_rows,sizeof state->known_rows))return 0;
+        for(unsigned i=0;i<RENDER_VS_FLOATS;i++)if((state->known_rows[i/32]&(1u<<(i%32)))&&memcmp(r->vsf+4*i,state->vsf+4*i,4*sizeof(float)))return 0;
+        for(unsigned i=0;i<H3D_MAX_VBUF;i++)if((g->used_vertices&(1u<<i))&&!source_equal(&r->geometry.vertex[i],&g->vertex[i]))return 0;
+        for(unsigned i=0;i<DVR_STREAM_UV;i++)if(r->uv[i].levels&&(!uv||!uv_equal(&r->uv[i],uv+i)))return 0;
+        unsigned mask=0;if(!dvr_stream_palette_mask(state,g,&mask)||mask!=r->ep.palette_mask)return 0;
+    }
+    ++at->draw;++at->record;return 1;
+}
+int dvr_stream_semantic_replay_end(const DvrStreamSemanticSet *s,const DvrStreamSemanticReplay *at){
+    return s&&s->strict&&s->sealed&&at&&at->draw==s->nd&&at->record==s->count;
+}
 int dvr_stream_semantic_matches(const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *c,const DvrCmdJournal *j,const DvrCmdLease *lease,
         float turn,float translation,DvrStreamSemanticMatches *out){
-    if(!out||out->previous||out->current||out->current_locations||!p||!c||!p->sealed||!c->sealed||
-       !j||p->journal!=j||c->journal!=j||!p->count||!c->count||!lease||!lease->previous||!lease->current||lease->held_after_loss||
-       !tick_equal(&p->tick,&lease->previous->tick)||!tick_equal(&c->tick,&lease->current->tick)||
-       c->tick.base_tick||p->tick.tick==UINT64_MAX||c->tick.tick!=p->tick.tick+1||
-       p->tick.scene!=c->tick.scene||p->tick.cut!=c->tick.cut||p->tick.time_ns>=c->tick.time_ns||
+    if(!out||out->previous||out->current||out->current_locations||!endpoint_pair(p,c,j,lease)||
        !isfinite(turn)||turn<0||!isfinite(translation)||translation<0)return 0;
     out->previous=calloc(p->count,sizeof *out->previous);out->current=calloc(c->count,sizeof *out->current);
     out->current_locations=calloc(c->count,sizeof *out->current_locations);
@@ -162,6 +341,8 @@ int dvr_stream_semantic_matches(const DvrStreamSemanticSet *p,const DvrStreamSem
     for(unsigned i=0;i<c->count;i++){
         if(map[i]==DVR_RIGID_NO_MATCH)continue;
         const Record *a=&p->record[map[i]],*b=&c->record[i];
+        if(p->strict&&(!same_pass(&p->pass[a->pass_index].receipt,&c->pass[b->pass_index].receipt)||
+           a->branch!=b->branch||!independent_use(p,a)||!independent_use(c,b)))continue;
         if(!geometry_equal(a,b))continue;
         DvrStreamTransformEndpoint *pe=&out->previous[map[i]],*ce=&out->current[i];
         pe->geometry=ce->geometry=(uint64_t)i+1;
@@ -176,4 +357,21 @@ int dvr_stream_semantic_matches(const DvrStreamSemanticSet *p,const DvrStreamSem
     return 1;
 fail:
     free(scratch);free(map);dvr_stream_semantic_matches_release(out);return 0;
+}
+
+static const Pass *camera_pass(const DvrStreamSemanticSet *s,uint64_t id){
+    for(unsigned i=0;i<s->np;i++)if(s->pass[i].receipt.pass==id)return s->pass+i;
+    return NULL;
+}
+int dvr_stream_semantic_camera_pair(const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *c,const DvrCmdJournal *j,
+        const DvrCmdLease *lease,uint64_t pass,float turn,float translation,DvrStreamCameraPair *out){
+    if(!out)return 0;
+    memset(out,0,sizeof *out);
+    if(!endpoint_pair(p,c,j,lease)||!p->strict||!pass)return 0;
+    const Pass *a=camera_pass(p,pass),*b=camera_pass(c,pass);
+    if(!a||!b||!a->camera_ok||!b->camera_ok||!same_pass(&a->receipt,&b->receipt))return 0;
+    DvrStreamCameraEndpoint x={.world=a->receipt.world,.camera=a->receipt.camera,.pass=pass,
+        .projection_space=a->receipt.projection_space,.complete_pass=1,.known_rows={0,0,0x1fc00000u},.vsf=a->vsf};
+    DvrStreamCameraEndpoint y=x;y.vsf=b->vsf;
+    return dvr_stream_prepare_camera(&x,&y,1,turn,translation,out);
 }

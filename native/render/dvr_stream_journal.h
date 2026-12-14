@@ -35,6 +35,10 @@ DvrStreamInterpreter *dvr_stream_interpreter_create(size_t token_capacity);
 void dvr_stream_interpreter_destroy(DvrStreamInterpreter *);
 void dvr_stream_interpreter_invalidate(DvrStreamInterpreter *);
 const DvrCmdTick *dvr_stream_interpreter_applied(const DvrStreamInterpreter *);
+/* Seed only from a live applied interpreter whose matching private GL state
+ * has independently been cloned. Strict observed replay reissues tokens;
+ * no borrowed token dictionary or arbitrary tick setter. */
+int dvr_stream_interpreter_clone_observed_base(DvrStreamInterpreter *,const DvrStreamInterpreter *);
 /* Apply a leased endpoint once. Never retain frame or version pointers.
  * Endpoint re-rendering and scheduling are separate consumer concerns. */
 DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *,

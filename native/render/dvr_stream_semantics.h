@@ -14,6 +14,35 @@ typedef struct {
 } DvrStreamSemanticScope;
 typedef int (*DvrStreamScopeLookup)(void *,const DvrCmdLocation *,DvrStreamSemanticScope *);
 
+/* Authoritative inventory input for strict observed execution. The native
+ * source adapter must prove membership at the actual executed cursor and
+ * stable lifetimes at the original authoring boundaries. These are NOT
+ * derivable from a ROp, draw ordinal, command pointer or scope tag alone.
+ * 00330B40 and 003308E0 both call 00170558 but have distinct branches. */
+enum DvrStreamSemanticBranch {
+    DVR_SEM_OPAQUE=1, DVR_SEM_ZSURFACE, DVR_SEM_DEPTH_ONLY,
+    DVR_SEM_FADE_COLOR, DVR_SEM_TRANSLUCENT, DVR_SEM_OTHER_WORLD,
+    DVR_SEM_INDEPENDENT_NONWORLD
+};
+enum {
+    /* All geometry-dependent uses of this object are accounted for; this
+     * occurrence is safe to substitute without a related pass changing. */
+    DVR_SEM_SINGLE_WORLD=1u,
+    /* Whole-pass proof including non-draw consumers (view-space lighting,
+     * normals, generated coordinates, effects/shadows). Every dependent
+     * operation can be reproduced by the proposed direct camera change. */
+    DVR_SEM_DIRECT_CAMERA_CLOSED=1u
+};
+typedef struct {
+    uint64_t world,pass,camera,projection_space;
+    unsigned draw_count, camera_coverage;
+} DvrStreamSemanticPassReceipt;
+typedef struct {
+    DvrCmdLocation at; /* exact executed draw location in THIS frame */
+    DvrStreamSemanticScope scope;
+    unsigned pass_index, branch, flags;
+} DvrStreamSemanticDrawReceipt;
+
 typedef struct {
     DvrCmdResourceBinding binding;
     uint64_t generation;
@@ -40,6 +69,19 @@ typedef struct {
 } DvrStreamUVProof;
 
 DvrStreamSemanticSet *dvr_stream_semantic_create(unsigned capacity,DvrStreamScopeLookup,void *);
+/* Strict sets never use the legacy fixture lookup. Inventory arrays are
+ * copied, bounded by capacity; caller supplies validated author-side scope
+ * evidence, not reconstructed IDs. Exact endpoint execution is independent
+ * of fractional eligibility. Unknown/missing receipt rejects the set. */
+DvrStreamSemanticSet *dvr_stream_semantic_create_observed(unsigned capacity);
+int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *,const DvrCmdJournal *,const DvrCmdFrame *,
+    const DvrStreamSemanticPassReceipt *,unsigned np,
+    const DvrStreamSemanticDrawReceipt *,unsigned nd);
+/* Collect strict inventory during actual normal observed GL execution. A
+ * rejected inventory disables interpolation, not the exact endpoint. */
+DvrStreamFrameResult dvr_stream_gl_endpoint_collect_observed(DvrStreamGl *,const DvrCmdJournal *,
+    const DvrCmdFrame *,DvrStreamGlOutput *,size_t,DvrStreamWalkStats *,DvrStreamSemanticSet *,
+    const DvrStreamSemanticPassReceipt *,unsigned,const DvrStreamSemanticDrawReceipt *,unsigned);
 void dvr_stream_semantic_destroy(DvrStreamSemanticSet *);
 /* The set must not outlive the source journal. */
 void dvr_stream_semantic_begin(DvrStreamSemanticSet *,const DvrCmdJournal *,const DvrCmdTick *);
@@ -49,6 +91,9 @@ void dvr_stream_semantic_end(DvrStreamSemanticSet *,int success);
 void dvr_stream_semantic_draw(DvrStreamSemanticSet *,const DvrCmdLocation *,
     const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,
     const DvrStreamUVProof uv[DVR_STREAM_UV]);
+/* Executor-observed additional camera-dependent fragment state disqualifies
+ * direct camera replacement, even if the author asserted pass coverage. */
+void dvr_stream_semantic_camera_inhibit_last(DvrStreamSemanticSet *);
 
 typedef struct {
     DvrStreamGlMatches view;
@@ -61,4 +106,18 @@ typedef struct {
 int dvr_stream_semantic_matches(const DvrStreamSemanticSet *,const DvrStreamSemanticSet *,
     const DvrCmdJournal *,const DvrCmdLease *,float max_turn_rad,float max_translation,DvrStreamSemanticMatches *);
 void dvr_stream_semantic_matches_release(DvrStreamSemanticMatches *);
+typedef struct { unsigned draw,record; } DvrStreamSemanticReplay;
+/* Recheck exact actual current draw provenance and immutable selections
+ * during the scratch pass, before issuing the draw. No record/receipt is
+ * permitted to disappear or be replayed twice. */
+int dvr_stream_semantic_replay_draw(const DvrStreamSemanticSet *,DvrStreamSemanticReplay *,
+    const DvrCmdLocation *,const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrStreamUVProof [DVR_STREAM_UV]);
+int dvr_stream_semantic_replay_end(const DvrStreamSemanticSet *,const DvrStreamSemanticReplay *);
+/* Camera preparation is deliberately separate from per-draw substitutions.
+ * Only complete strict passes, exact leased lineage and identical projection
+ * admit math. This does not apply it; the executor must still reproduce all
+ * view-dependent operations atomically, or retain the authored camera. */
+int dvr_stream_semantic_camera_pair(const DvrStreamSemanticSet *,const DvrStreamSemanticSet *,
+    const DvrCmdJournal *,const DvrCmdLease *,uint64_t pass,float max_turn_rad,
+    float max_translation,DvrStreamCameraPair *);
 #endif

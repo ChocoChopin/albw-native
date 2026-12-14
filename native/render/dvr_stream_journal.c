@@ -39,6 +39,10 @@ void dvr_stream_interpreter_invalidate(DvrStreamInterpreter *i) {
 const DvrCmdTick *dvr_stream_interpreter_applied(const DvrStreamInterpreter *i) {
     return i && i->applied.tick ? &i->applied : NULL;
 }
+int dvr_stream_interpreter_clone_observed_base(DvrStreamInterpreter *i,const DvrStreamInterpreter *source){
+    if(!i||i==source||i->applied.tick||!source||!source->applied.tick)return 0;
+    dvr_stream_interpreter_invalidate(i);i->applied=source->applied;return 1;
+}
 
 static Token *find_token(DvrStreamInterpreter *i, uint32_t token, int create) {
     uint32_t h = token;
