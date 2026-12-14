@@ -161,7 +161,7 @@ static int bindings(Apply *a,const DvrCmdLocation *loc,int raw,uint32_t token,in
             }
             break;
         }
-        case DVR_CMD_RESOURCE: case DVR_CMD_UNBIND:
+        case DVR_CMD_RESOURCE: case DVR_CMD_UNBIND: case DVR_CMD_OBSERVATION:
             if (!backend_event(a,e)) return 0;
             break;
         default: return 1;
@@ -254,7 +254,8 @@ static DvrStreamFrameResult apply_frame(DvrStreamInterpreter *i,const DvrCmdJour
             if (r!=DVR_STREAM_WALK_OK) result=DVR_STREAM_FRAME_WALK;
         } else if (e->location.at.kind==DVR_CMD_CURSOR_NONE&&!e->location.parent&&
             (e->location.kind==DVR_CMD_REQUEST||e->location.kind==DVR_CMD_PRESENT||
-             e->location.kind==DVR_CMD_RESOURCE||e->location.kind==DVR_CMD_UNBIND)) {
+             e->location.kind==DVR_CMD_RESOURCE||e->location.kind==DVR_CMD_UNBIND||
+             e->location.kind==DVR_CMD_OBSERVATION)) {
             if (!backend_event(&a,e)) result=DVR_STREAM_FRAME_BACKEND;
             ++a.next;
         } else result=DVR_STREAM_FRAME_EVENT;
