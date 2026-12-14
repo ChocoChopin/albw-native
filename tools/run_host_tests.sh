@@ -448,6 +448,7 @@ suite_render_standalone() {
     fi
     local m
     local -a SDL_CFLAGS=()
+    local -a DVR_COMMAND_SRC=(native/render/dvr_command_native.c native/render/dvr_command_source.c native/render/dvr_command_journal.c)
     for m in "${ARCHES[@]}"; do
         # Match link.sh's VFP-compatible float model for exact matrix identity.
         clang -m"$m" -std=gnu11 -O2 -Wall -Wextra -Werror -fno-strict-aliasing -msse2 -mfpmath=sse -ffp-contract=off \
@@ -473,6 +474,7 @@ suite_render_standalone() {
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing -fms-extensions \
             -Inative/include "${SDL_CFLAGS[@]}" \
             native/render/render.c native/render/interp.c native/render/spec_key.c native/render/prog_cache.c \
+            "${DVR_COMMAND_SRC[@]}" \
             native/render/fraglight.c native/render/prim.c native/render/effects.c native/render/font.c native/render/texdecode.c \
             native/render/test/render_shadow_test.c -lm -lpthread -no-pie -o "$TMP/render_shadow_test$m" || return 1
         "$TMP/render_shadow_test$m" || return 1
@@ -487,6 +489,7 @@ suite_render_standalone() {
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing -fms-extensions \
             -DALBW_TEST_HOOKS -Inative/include -I"$TMP/progbin" "${SDL_CFLAGS[@]}" \
             native/render/render.c native/render/interp.c native/render/spec_key.c native/render/prog_cache.c \
+            "${DVR_COMMAND_SRC[@]}" \
             native/render/fraglight.c native/render/prim.c native/render/effects.c native/render/font.c native/render/texdecode.c \
             native/render/h3d.c native/render/test/interp_sandbox_test.c -lm -lpthread -o "$TMP/interp_sandbox_test$m" || return 1
         "$TMP/interp_sandbox_test$m" || return 1

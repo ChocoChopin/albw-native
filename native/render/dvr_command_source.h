@@ -20,6 +20,9 @@ int dvr_cmd_source_begin(DvrCmdSource *s, DvrCmdTick tick);
 void dvr_cmd_source_scope(DvrCmdSource *s, uint64_t world, uint64_t camera, uint32_t pass);
 void dvr_cmd_source_request(DvrCmdSource *s, const DvrCmdGraphicsRequest *r);
 void dvr_cmd_source_raw(DvrCmdSource *s, uint64_t address, const void *bytes, uint32_t size);
+/* Compare actual native marker scanning with the retained segment. Reject
+ * changed marker presence/token; unrelated ignored PICA words need not match. */
+void dvr_cmd_source_raw_word(DvrCmdSource *s,uint32_t offset,int marker,uint32_t token);
 void dvr_cmd_source_blob(DvrCmdSource *s, uint64_t address, DvrCmdRef version, uint32_t ops);
 /* revision is a native registration identity, never a hash. A stale marker
  * has op=NULL; a live marker needs a nonzero revision. Definition payload
@@ -42,4 +45,6 @@ void dvr_cmd_source_cut(DvrCmdSource *s);
  * persistent surfaces) before allowing consumer-visible publication. */
 int dvr_cmd_source_finish(DvrCmdSource *s, const DvrCmdPresent *present,
                           uint64_t seal_ns, int closure_proven);
+/* Explicit diagnostic candidate, never a display-eligible frame. */
+int dvr_cmd_source_finish_candidate(DvrCmdSource *s,const DvrCmdPresent *present,uint64_t seal_ns);
 #endif

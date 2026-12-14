@@ -1,0 +1,62 @@
+/* Opt-in native execution observer. All mutation belongs to the original GL
+ * owner; no context sharing, new synchronization, or consumer wait. */
+#ifndef DVR_COMMAND_NATIVE_H
+#define DVR_COMMAND_NATIVE_H
+#include "dvr_command_source.h"
+
+extern unsigned dvr_native_observer_enabled;
+static inline int dvr_native_observing(void) {
+    return __atomic_load_n(&dvr_native_observer_enabled,__ATOMIC_RELAXED)!=0;
+}
+/* GL owner only. The returned pointer is NULL outside the source window. */
+DvrCmdSource *dvr_native_source(void);
+/* For private closure diagnostics only; only acquire_candidate can read
+ * native unproved observations. No consumer/presentation is started here. */
+DvrCmdJournal *dvr_native_candidate_journal(void);
+/* Inclusive platform-frame window, checked before clocks/area queries or
+ * allocating observer state. Called on the actual game GL owner. */
+int dvr_native_window(long platform_frame);
+void dvr_native_tick_begin(uint64_t time_ns, int32_t area);
+void dvr_native_tick_end(void);
+void dvr_native_present(const DvrCmdPresent *present, uint64_t seal_ns);
+/* Mutation may occur on loader threads. Only the GL owner performs a cut;
+ * other threads set an atomic discontinuity latch, never write the journal. */
+void dvr_native_discontinuity(void);
+void dvr_native_unproven(void); /* missing source dependency, keep observing */
+void dvr_native_request(const DvrCmdGraphicsRequest *request);
+/* revision=0 is a one-off native dynamic translation. Registered blobs
+ * have nonzero host-only revision assigned under their existing lock. */
+void dvr_native_blob_enter(uintptr_t address, const ROp *ops, uint32_t count, uint64_t revision);
+void dvr_native_blob_op(uint32_t index);
+void dvr_native_blob_leave(void);
+/* Exact upload source, not reconstructed per-draw geometry. The returned
+ * bytes remain valid until dvr_native_upload_done on this thread. */
+typedef struct { const void *bytes; DvrCmdRef ref; } DvrNativeUpload;
+DvrNativeUpload dvr_native_upload(const DvrCmdResourceBinding *binding,const void *bytes);
+void dvr_native_upload_done(DvrNativeUpload *upload);
+/* Actual persistent upload boundary. owner_id/name are private native
+ * identities, never included in the published resource payload. Cache
+ * misses/collisions are conservative; selected old bytes are never read
+ * again from mutable game memory. */
+const void *dvr_native_cache_upload(const DvrCmdResourceBinding *binding,const void *bytes,
+                                    uintptr_t owner_id,uint32_t name,int reuse_identical);
+void dvr_native_select_resource(const DvrCmdResourceBinding *binding,uintptr_t owner_id,uint32_t name);
+void dvr_native_texture_invalidate(uint32_t name);
+/* Sparse profiling brackets exclusively surround observer work, not native
+ * draw/GL execution. Sampled elapsed includes clock-call/preemption cost. */
+extern unsigned dvr_native_profile_active;
+uint64_t dvr_native_profile_clock(void);
+void dvr_native_profile_record(uint64_t start);
+static inline uint64_t dvr_native_profile_begin(void) {
+    return __atomic_load_n(&dvr_native_profile_active,__ATOMIC_RELAXED)?dvr_native_profile_clock():0;
+}
+static inline void dvr_native_profile_end(uint64_t start) { if(start)dvr_native_profile_record(start); }
+#ifdef ALBW_TEST_HOOKS
+/* Only controlled host fixtures can assert independent closure at present. */
+int dvr_native_test_begin(DvrCmdLimits limits,uint64_t tick);
+int dvr_native_test_finish(uint64_t seal_ns,int closure_proven);
+DvrCmdJournal *dvr_native_test_journal(void);
+DvrCmdSourceStats dvr_native_test_stats(void);
+void dvr_native_test_stop(void);
+#endif
+#endif

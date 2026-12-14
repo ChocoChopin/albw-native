@@ -82,6 +82,7 @@
 #include "../texdecode.h"
 #include "../fraglight.h"
 #include "../h3d.h"
+#include "../dvr_command_native.h"
 #include "../interp.h"
 #include "../prog_cache.h"
 #include "../../platform/gl.h"
@@ -1402,6 +1403,126 @@ static void h3d_call(void) {
     call.u.call.addr = g_h3d_blob;
     call.u.call.size = 64;
     render_exec_op(&call);
+}
+
+/* Exercise the production executor's actual marker/return/decoded upload
+ * hooks, not a synthetic replacement dispatcher. The test-only closure
+ * switch permits inspection of ownership, not an assertion of a full
+ * independent renderer state. Ordinary production observation never seals
+ * an unproven source window. Isolate all mutations from the legacy suite. */
+static void test_native_command_observer(void) {
+    if (!g_h3d_on) return;
+    pid_t pid=fork(); CHECK(pid>=0);
+    if (pid==0) {
+        int failures=g_failures;
+        interp_set_enabled(0);
+        render_set_target((uintptr_t)g_main,RFMT_RGBA8,(uintptr_t)g_depth,RDEPTH_D24S8,TOP_W,TOP_H);
+        render_set_viewport(0,0,TOP_W,TOP_H);
+        render_set_program_variant(RPROG_H3D_DEFAULT,0);
+        for(size_t i=0;i<sizeof g_tex1;i++) g_tex1[i]=(uint8_t)(i*7+11);
+        RTexUnit tu={.addr=(uintptr_t)g_tex1,.w=16,.h=16,.min=3,.mag=1};
+        render_set_texunit(0,&tu); render_set_texconfig(1,0);
+        uint32_t *raw=(uint32_t *)(void *)(g_low+0x1000);
+        ROp bit={.type=ROP_VS_BOOL,.u.vsb={.mask=0}},call={.type=ROP_CALL,.u.call={.addr=g_h3d_blob,.size=64}};
+        render_rec(raw,&bit); render_rec(raw+2,&call);
+        raw[4]=1; raw[5]=0; render_rec(raw+6,&bit);
+        uint32_t root[8]; memcpy(root,raw,sizeof root);
+        DvrCmdLimits limits={256,65536,256,1u<<20};
+        CHECK(!dvr_native_observing());
+        CHECK(dvr_native_test_begin(limits,1));
+        unsigned before=g_draws;
+        CHECK(render_exec_cmds(raw,16)==3 && g_draws==before+1);
+        CHECK(dvr_native_test_finish(1100,1));
+        DvrCmdJournal *j=dvr_native_test_journal(); DvrCmdLease l=DVR_CMD_LEASE_INIT;
+        if (!dvr_cmd_acquire(j,&l)) _exit(1);
+        uint64_t blob_generation=0,index_generation=0,vertex_generation=0,texture_generation=0;
+        unsigned ranges=0,returns=0,tokens=0,layouts=0;
+        const DvrCmdVersion *old_vertex=NULL,*old_index=NULL,*old_texture=NULL;
+        unsigned actual_tex=G.t2d[0];
+        for (uint32_t i=0;i<l.current->event_count;i++) {
+            const DvrCmdEvent *e=&l.current->events[i];
+            const DvrCmdVersion *v=dvr_cmd_event_version(j,e);
+            if(e->location.kind==DVR_CMD_RANGE) {
+                ++ranges; CHECK(e->size==(ranges==1?16:8));
+                CHECK(!memcmp(l.current->bytes+e->offset,ranges==1?root:root+6,e->size));
+            } else if(e->location.kind==DVR_CMD_RETURN) {
+                uint32_t n; memcpy(&n,l.current->bytes+e->offset,sizeof n);
+                CHECK(e->location.source==(uintptr_t)(raw+4) && e->location.at.offset==8 && n==1); ++returns;
+            } else if(e->location.kind==DVR_CMD_TOKEN) ++tokens;
+            else if(e->location.kind==DVR_CMD_BLOB) {
+                CHECK(v&&v->size==2*sizeof(ROp)&&e->location.caller.offset==8);
+                if(v)blob_generation=v->generation;
+            } else if(e->location.kind==DVR_CMD_RESOURCE) {
+                DvrCmdResourceBinding b; memcpy(&b,l.current->bytes+e->offset,sizeof b);
+                CHECK(v&&dvr_cmd_resource_size_valid(&b,v));
+                if(b.kind==DVR_CMD_RES_H3D_LAYOUT) ++layouts;
+                if(b.kind==DVR_CMD_RES_INDEX && v) {
+                    CHECK(b.source==(uintptr_t)(g_low+0x400)&&b.u.buffer.layout==(uintptr_t)g_h3d_vtx);
+                    CHECK(e->location.at.kind==DVR_CMD_CURSOR_DECODED&&e->location.at.offset==1);
+                    index_generation=v->generation; old_index=v;
+                }
+                if(b.kind==DVR_CMD_RES_VERTEX && v) {
+                    CHECK(b.source==(uintptr_t)g_h3d_pos&&b.bytes==4*28);
+                    vertex_generation=v->generation; old_vertex=v;
+                }
+                if(b.kind==DVR_CMD_RES_TEXTURE_LEVEL && v) {
+                    CHECK(b.source==(uintptr_t)g_tex1&&b.bytes==sizeof g_tex1&&b.u.texture.encoding==DVR_CMD_TEX_RGBA8);
+                    CHECK(actual_tex&&g_tex[actual_tex].pxn==v->size&&!memcmp(g_tex[actual_tex].px,v->data,v->size));
+                    texture_generation=v->generation; old_texture=v;
+                }
+            }
+        }
+        CHECK(ranges==2&&returns==1&&tokens==2&&layouts==1&&blob_generation&&index_generation&&vertex_generation&&texture_generation);
+        DvrCmdStats first=dvr_cmd_stats(j);
+        /* Reuse the live command storage and mutate guest geometry without
+         * a native upload. The actual selected cached GL data is unchanged. */
+        memset(raw,0,sizeof root); g_h3d_pos[0]=999;
+        ((uint16_t *)(void *)(g_low+0x400))[0]=3;
+        memset(g_tex1,0,sizeof g_tex1);
+        CHECK(old_vertex&&((const float *)old_vertex->data)[0]==0);
+        CHECK(old_index&&((const uint16_t *)old_index->data)[0]==0);
+        CHECK(old_texture&&actual_tex&&!memcmp(g_tex[actual_tex].px,old_texture->data,old_texture->size));
+        memcpy(raw,root,sizeof root);
+        CHECK(dvr_native_test_begin(limits,2));
+        CHECK(render_exec_cmds(raw,16)==3 && g_draws==before+2);
+        CHECK(dvr_native_test_finish(2100,1));
+        DvrCmdLease pair=DVR_CMD_LEASE_INIT;
+        if(!dvr_cmd_acquire(j,&pair))_exit(1);
+        CHECK(pair.previous==l.current);
+        unsigned matched=0;
+        for(uint32_t i=0;i<pair.current->event_count;i++) {
+            const DvrCmdEvent *e=&pair.current->events[i]; const DvrCmdVersion *v=dvr_cmd_event_version(j,e);
+            if(v&&(v->generation==blob_generation||v->generation==index_generation||v->generation==vertex_generation||v->generation==texture_generation))++matched;
+        }
+        CHECK(matched==4);
+        CHECK(dvr_cmd_stats(j).version_bytes_copied==first.version_bytes_copied);
+        dvr_cmd_release(j,&pair); dvr_cmd_release(j,&l);
+        /* Re-registration of the exact same address changes blob identity.
+         * A registered empty decode still supersedes the raw range. */
+        h3d_blob_set(g_h3d_blob,64,NULL,0);
+        CHECK(dvr_native_test_begin(limits,3));
+        CHECK(render_exec_cmds(raw,16)==3);
+        CHECK(dvr_native_test_finish(3100,1));
+        if(!dvr_cmd_acquire(j,&l))_exit(1);
+        int empty=0;
+        for(uint32_t i=0;i<l.current->event_count;i++) if(l.current->events[i].location.kind==DVR_CMD_BLOB) {
+            const DvrCmdVersion *v=dvr_cmd_event_version(j,&l.current->events[i]);
+            empty=v&&!v->size&&v->generation!=blob_generation;
+        }
+        CHECK(empty); dvr_cmd_release(j,&l);
+        CHECK(dvr_native_test_begin(limits,4));
+        CHECK(render_exec_cmds(raw,16)==3);
+        DvrCmdPresent p={0}; dvr_native_present(&p,4100);
+        CHECK(!dvr_cmd_acquire(j,&l));
+        if(!dvr_cmd_acquire_candidate(j,&l))_exit(1);
+        CHECK(l.current->tick.tick==4 && l.current->flags==DVR_CMD_FRAME_CANDIDATE && !l.previous);
+        CHECK(!dvr_cmd_can_apply(l.current,NULL));
+        dvr_cmd_release(j,&l);
+        dvr_native_test_stop(); CHECK(!dvr_native_observing());
+        if (g_failures==failures) printf("native command observer: actual root/terminal CALL, registered empty/reused blob, selected immutable geometry/texture, disabled and unproven closure PASS\n");
+        fflush(stdout); fflush(stderr); _exit(g_failures!=failures);
+    }
+    if(pid>0) { int st=0; waitpid(pid,&st,0); CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0); }
 }
 
 /* Actual ordinary H3D extension, not a duplicate of the state-cache logic.
@@ -4876,6 +4997,7 @@ static int run_suite(void) {
     CHECK(interp_enabled());
     h3d_init();   /* the real render/h3d.c extension: model blob CALLs, H3D_VTX / H3D_DRAW */
     h3d_fixture_init();
+    test_native_command_observer();
     test_h3d_constant_shadow();
     test_h3d_pair_shadow();
     test_pool_hot_lookup();

@@ -20,6 +20,7 @@
 #define _GNU_SOURCE
 #include "render.h"
 #include "dvr_adapt.h"
+#include "dvr_command_native.h"
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -2683,6 +2684,10 @@ static Display *display_at(uintptr_t a) {
  * never accept output for a display that was already invalid. */
 void render_display_register(const void *mem, size_t bytes, int w, int h, int fmt) {
     lock();
+    if (dvr_native_observing()) {
+        DvrCmdGraphicsRequest r={.kind=DVR_CMD_REQ_DISPLAY_REGISTER,.u.display={(uintptr_t)mem,bytes,w,h,fmt}};
+        dvr_native_request(&r);
+    }
     interp_notify_cfg_change();   /* display change: retained frames show other buffers */
     Display *d = display_at((uintptr_t)mem);
     if (!d) {
@@ -2708,6 +2713,10 @@ static void dead_push(GLuint name, bool fbo) {
 }
 void render_display_unregister(const void *mem) {
     lock();
+    if (dvr_native_observing()) {
+        DvrCmdGraphicsRequest r={.kind=DVR_CMD_REQ_DISPLAY_UNREGISTER,.u.display={.addr=(uintptr_t)mem}};
+        dvr_native_request(&r);
+    }
     for (size_t i = 0; i < R.ndisp; i++)
         if (R.disp[i].mem == (uintptr_t)mem) {
             Surface *img = R.disp[i].img;
@@ -3476,6 +3485,10 @@ static int tex_put_replacement_body(TexEnt *t, GLenum target, uint8_t *cp, int c
         return 0;
     }
     (void)gl_err_drain();   /* bracket: earlier errors are not this upload's (the caller verified its bind) */
+    if (dvr_native_observing()) {
+        dvr_native_texture_invalidate(t->tex);
+        dvr_native_unproven(); /* replacement/generated mip chain is not yet represented */
+    }
     tex_proof_forget(t);
     if (tex_upload_trace_on()) {
         ++g_tex_upload_trace.replacement;
@@ -3518,6 +3531,34 @@ static int tp_async_on(void) {
     return texpack_async_enabled && texpack_request && texpack_poll && texpack_async_enabled();
 }
 
+/* Actual ordinary texture upload payload, after native decode and any
+ * configured transforms, before the shared decode scratch is reused. */
+static DvrCmdResourceBinding dvr_texture_level(const TexEnt *t,int face,int level,uint64_t offset) {
+    DvrCmdResourceBinding b={0};
+    b.kind=DVR_CMD_RES_TEXTURE_LEVEL;
+    b.source=(t->cube?t->faces[face]:t->addr)+offset;
+    b.u.texture.base=t->addr;
+    if(t->cube) for(int f=0;f<6;f++) b.u.texture.faces[f]=t->faces[f];
+    b.u.texture.w=t->w; b.u.texture.h=t->h;
+    b.u.texture.level_w=t->w>>level; b.u.texture.level_h=t->h>>level;
+    b.u.texture.fmt=t->fmt; b.u.texture.cube=t->cube;
+    b.u.texture.face=face; b.u.texture.level=level; b.u.texture.levels=t->levels;
+    b.u.texture.encoding=DVR_CMD_TEX_RGBA8;
+    b.bytes=(uint64_t)b.u.texture.level_w*b.u.texture.level_h*4;
+    return b;
+}
+static void dvr_texture_select(const TexEnt *t,int levels) {
+    if (!t->tex || t->dirty || levels<1 || levels>t->up_levels) { dvr_native_unproven(); return; }
+    for(int f=0;f<(t->cube?6:1);f++) {
+        if (!(t->cube?t->faces[f]:t->addr)) { dvr_native_unproven(); continue; }
+        uint64_t off=0;
+        for(int l=0;l<levels;l++) {
+            DvrCmdResourceBinding b=dvr_texture_level(t,f,l,off);
+            dvr_native_select_resource(&b,t->tex,t->tex);
+            off+=texfmt_size(t->fmt,t->w>>l,t->h>>l);
+        }
+    }
+}
 static void tex_upload_body(TexEnt *t) {
     static uint8_t *buf;
     static size_t cap;
@@ -3538,6 +3579,7 @@ static void tex_upload_body(TexEnt *t) {
         }
     }
     tex_proof_forget(t);
+    if (dvr_native_observing() && t->tex) dvr_native_texture_invalidate(t->tex);
     if (!t->tex) glGenTextures(1, &t->tex);   /* tex_lookup got no name: never upload into whatever is bound */
     if (!t->tex) { WARN_ONCE("texture %#lx: no GL texture object (upload skipped)", (unsigned long)t->addr); t->dirty = true; return; }
     size_t need = (size_t)t->w * t->h * 4;
@@ -3598,6 +3640,7 @@ static void tex_upload_body(TexEnt *t) {
                     x->tp_levels = (uint8_t)n;
                 }
                 t->up_levels = n;
+                if(dvr_native_observing()) dvr_native_unproven();
                 t->dirty = false;
                 render_texpack_kept++;
                 return;
@@ -3637,6 +3680,7 @@ static void tex_upload_body(TexEnt *t) {
         const uint8_t *src = proof ? proof->bytes : (const uint8_t *)(t->cube ? t->faces[f] : t->addr);
         if (!src) continue;
         int l = 0;
+        uint64_t dvr_offset=0;
         for (; l < t->levels; l++) {
             int lw = t->w >> l, lh = t->h >> l;
             if (lw < 8 || lh < 8) break;
@@ -3692,9 +3736,16 @@ static void tex_upload_body(TexEnt *t) {
                 ++g_tex_upload_trace.native_levels;
                 g_tex_upload_trace.native_bytes += (uint64_t)lw * lh * 4;
             }
+            const void *upload_bytes=buf;
+            if(dvr_native_observing()) {
+                DvrCmdResourceBinding b=dvr_texture_level(t,f,l,dvr_offset);
+                upload_bytes=dvr_native_cache_upload(&b,buf,t->tex,t->tex,0);
+            }
             glTexImage2D(t->cube ? (GLenum)(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f) : GL_TEXTURE_2D, l, GL_RGBA8, lw, lh, 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, buf);
-            src += texfmt_size(t->fmt, lw, lh);
+                         GL_RGBA, GL_UNSIGNED_BYTE, upload_bytes);
+            size_t level_n=texfmt_size(t->fmt,lw,lh);
+            src += level_n;
+            if(dvr_native_observing()) dvr_offset+=level_n;
         }
         levels = l;
     }
@@ -3707,7 +3758,10 @@ static void tex_upload_body(TexEnt *t) {
         if (gm && levels > 1) {
             static void (GLPCS *genmip)(GLenum);
             if (!genmip) genmip = (void (GLPCS *)(GLenum))SDL_GL_GetProcAddress("glGenerateMipmap");
-            if (genmip) genmip(target);
+            if (genmip) {
+                if(dvr_native_observing()) { dvr_native_texture_invalidate(t->tex); dvr_native_unproven(); }
+                genmip(target);
+            }
         }
     }
     t->dirty = false;
@@ -3873,6 +3927,7 @@ static void bind_unit(int i) {
         Surface *s = surface_at(u->addr, 0); /* render-to-texture */
         if (!s) s = surface_at(u->addr, 1);
         if (s && s->addr == u->addr) {
+            if(dvr_native_observing()) dvr_native_unproven(); /* persistent render-target lineage */
             if (!s->tex) {   /* its texture could not be made (surface_alloc): no sampler parameter goes to texture 0 */
                 bind_tex2d(i, 0);
                 if (cu) interp_cap_fail(INTERP_FB_MISSING_RESOURCE);
@@ -3947,6 +4002,7 @@ static void bind_unit(int i) {
     int have = t->up_levels > 0 && t->up_levels < t->levels ? t->up_levels : t->levels;   /* never past the uploaded levels: */
     int eff = want < have ? want : have;                                                    /* mipmap-incomplete samples black */
     if (eff < 1) eff = 1;
+    if(dvr_native_observing()) dvr_texture_select(t,eff);
     int minl = u->min_level < eff ? u->min_level : eff - 1;
     if (t->p_maxl != eff - 1) { set_active_tex(unit); glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, eff - 1); t->p_maxl = eff - 1; }
     if (t->p_minl != minl) { set_active_tex(unit); rglTexParameterf(target, GL_TEXTURE_MIN_LOD, (float)minl); t->p_minl = minl; }
@@ -5336,8 +5392,15 @@ static bool draw_setup(uint32_t vmin, uint32_t vmax) {
     size_t goff[RENDER_MAX_ATTRIBS];
     g_draw_vtx_uploads = 0;
     for (int g = 0; g < pl.n; g++) {
-        if (!stream(GL_ARRAY_BUFFER, R.vbo, &R.vbo_off, STREAM_BYTES,
-                    (const uint8_t *)pl.g[g].base + (size_t)vmin * pl.g[g].stride, pl.g[g].len, &goff[g]))
+        const void *src=(const uint8_t *)pl.g[g].base+(size_t)vmin*pl.g[g].stride;
+        if (dvr_native_observing()) {
+            DvrCmdResourceBinding b={.kind=DVR_CMD_RES_STREAM,.source=(uintptr_t)src,.bytes=pl.g[g].len,
+                .u.buffer={.element_count=vmax-vmin+1,.stride=pl.g[g].stride,.buffer=g}};
+            DvrNativeUpload u=dvr_native_upload(&b,src);
+            int ok=stream(GL_ARRAY_BUFFER,R.vbo,&R.vbo_off,STREAM_BYTES,u.bytes,pl.g[g].len,&goff[g]);
+            dvr_native_upload_done(&u);
+            if(!ok){dvr_native_unproven();return false;}
+        } else if (!stream(GL_ARRAY_BUFFER, R.vbo, &R.vbo_off, STREAM_BYTES,src,pl.g[g].len,&goff[g]))
             return false;   /* a failed upload: nothing to draw from */
         g_draw_vtx_uploads++;
         render_vtx_uploads++;
@@ -5694,7 +5757,15 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
     bool ok = draw_setup(mn, mx);
     /* the indices go up before the draw is captured: a failed upload drops the draw, captured or not */
     size_t ibo_o = 0;
-    if (ok && !stream(GL_ELEMENT_ARRAY_BUFFER, R.ibo, &R.ibo_off, STREAM_BYTES / 4, indices,
+    if (ok && dvr_native_observing()) {
+        DvrCmdResourceBinding b={.kind=DVR_CMD_RES_INDEX,.source=(uintptr_t)indices,
+            .bytes=(uint64_t)count*(index_u16?2u:1u),
+            .u.buffer={.element_count=count,.stride=index_u16?2u:1u,.index_u16=!!index_u16}};
+        DvrNativeUpload u=dvr_native_upload(&b,indices);
+        ok=stream(GL_ELEMENT_ARRAY_BUFFER,R.ibo,&R.ibo_off,STREAM_BYTES/4,u.bytes,(size_t)b.bytes,&ibo_o);
+        dvr_native_upload_done(&u);
+        if(!ok)dvr_native_unproven();
+    } else if (ok && !stream(GL_ELEMENT_ARRAY_BUFFER, R.ibo, &R.ibo_off, STREAM_BYTES / 4, indices,
                       (size_t)count * (index_u16 ? 2 : 1), &ibo_o)) ok = false;
     if (!ok) g_cap_pending = false;
     int routed=ok&&!dumping()?dvr_panel_route_draw():0;
@@ -5785,6 +5856,23 @@ static uint8_t pool_generation(const PoolEnt *p) { return (uint8_t)(p->key >> 20
 
 static PoolEnt *g_pool;
 static uint32_t g_npool, g_cappool, g_live;
+/* Optional, host-only registration identity; never change PoolEnt or the
+ * POOL save format. Existing renderer lock guards both pool and revisions.
+ * Pre-observer registrations receive identity on their first observed use. */
+static uint64_t *g_dvr_pool_revision, g_dvr_pool_serial;
+static void dvr_pool_changed(uint32_t slot) {
+    if (g_dvr_pool_revision) g_dvr_pool_revision[slot]=0;
+}
+static uint64_t dvr_pool_revision(uint32_t token) {
+    uint32_t slot=(token&0xfffffu)-1;
+    if (slot>=g_npool || g_dvr_pool_serial==UINT64_MAX) return 0;
+    if (!g_dvr_pool_revision) {
+        g_dvr_pool_revision=calloc(POOL_MAX,sizeof *g_dvr_pool_revision);
+        if (!g_dvr_pool_revision) return 0;
+    }
+    if (!g_dvr_pool_revision[slot]) g_dvr_pool_revision[slot]=++g_dvr_pool_serial;
+    return g_dvr_pool_revision[slot];
+}
 static uint32_t *g_free; static uint32_t g_nfree, g_capfree;
 static uint32_t *g_htab; static uint32_t g_hcap; /* open addressing: slot+1, 0 empty */
 
@@ -5999,6 +6087,7 @@ static uint32_t pool_put(const ROp *op, int pinned) {
         g_pool[slot].key = 0;
     }
     PoolEnt *p = &g_pool[slot];
+    dvr_pool_changed(slot);
     p->op = *op;
     p->hash = h;
     p->last_frame = R.frame;
@@ -6093,6 +6182,7 @@ static uint32_t pool_collect_expired(void) {
         if (pool_live(p) && !p->pinned && R.frame - p->last_frame > POOL_GC_AGE &&
             p->op.type != ROP_TARGET && p->op.type != ROP_VIEWPORT && p->op.type != ROP_SCISSOR) {
             p->key = (uint32_t)(uint8_t)(pool_generation(p) + 1u) << 20;
+            dvr_pool_changed(s);
             g_live--;
             VEC_PUSH(g_free, g_nfree, g_capfree);
             g_free[g_nfree++] = s;
@@ -6157,7 +6247,7 @@ void render_frame_end(void) {
     for (size_t i = 0; i < R.ndead; i++) {   /* canonical objects unregistered since the last frame end */
         GLuint n = R.dead[i].name;
         if (R.dead[i].fbo) rglDeleteFramebuffers(1, &n);
-        else { invalidate_tex_id(n); glDeleteTextures(1, &n); }
+        else { if(dvr_native_observing()) dvr_native_texture_invalidate(n); invalidate_tex_id(n); glDeleteTextures(1, &n); }
     }
     R.ndead = 0;
     END_MARK(7);
@@ -6248,6 +6338,8 @@ int render_pool_import(const void *in, size_t n) {
     q += 8;
     if (np > POOL_MAX) return -1;
     lock();
+    if (g_dvr_pool_revision) memset(g_dvr_pool_revision,0,POOL_MAX*sizeof *g_dvr_pool_revision);
+    if (dvr_native_observing()) dvr_native_discontinuity();
     if (np > g_cappool) { g_cappool = np; g_pool = xrealloc(g_pool, g_cappool * sizeof *g_pool); }
     g_npool = np;
     g_nfree = 0;
@@ -6303,6 +6395,7 @@ int render_pool_repair_texaddrs(const RTexAddrRepair *repairs, int nrepairs) {
                     break;
                 if (t->addr == r->old_base + (uintptr_t)off) {
                     t->addr = r->new_base + (uintptr_t)off;
+                    dvr_pool_changed(s);
                     p->hash = op_hash(&p->op);
                     fixed++;
                     matched = 1;
@@ -6312,6 +6405,7 @@ int render_pool_repair_texaddrs(const RTexAddrRepair *repairs, int nrepairs) {
         }
     }
     if (fixed > 0) {
+        if (dvr_native_observing()) dvr_native_discontinuity();
         uint32_t cap = g_hcap ? g_hcap : 8192;
         while (g_live * 2 >= cap) cap *= 2;
         htab_rebuild(cap);
@@ -6564,6 +6658,9 @@ int render_exec_cmds(const void *addr, uint32_t size) {
     int n = 0;
     lock();
     if (rrp_guard()) { unlock(); return 0; }
+    DvrCmdSource *source=dvr_native_observing()?dvr_native_source():NULL;
+    uintptr_t source_base=(uintptr_t)addr;
+    if (source) { uint64_t p=dvr_native_profile_begin(); dvr_cmd_source_raw(source,source_base,addr,size); dvr_native_profile_end(p); }
     const bool root = exec_depth == 0;
     if (root) {
         gl_shadow_invalidate_all();
@@ -6579,10 +6676,18 @@ int render_exec_cmds(const void *addr, uint32_t size) {
         for (; a + 8 <= e; a += 4) {
             const uint32_t *w = (const uint32_t *)a;
             if (w[1] != RENDER_MARK) {
+                if (source) { uint64_t p=dvr_native_profile_begin(); dvr_cmd_source_raw_word(source,(uint32_t)(a-source_base),0,0); dvr_native_profile_end(p); }
                 if (g_raw_on && !((a - (uintptr_t)addr) & 7)) raw_note(w, e - a);
                 continue;
             }
-            const ROp *op = pool_get(w[0]);
+            uint32_t token=w[0];
+            const ROp *op = pool_get(token);
+            if (source) {
+                uint64_t p=dvr_native_profile_begin();
+                dvr_cmd_source_raw_word(source,(uint32_t)(a-source_base),1,token);
+                dvr_cmd_source_marker(source,(uint32_t)(a-source_base),token,op?dvr_pool_revision(token):0,op);
+                dvr_native_profile_end(p);
+            }
             if (!op) {
                 static int told;
                 int st = getenv("ALBW_STALE_TRACE") != NULL;
@@ -6613,10 +6718,19 @@ int render_exec_cmds(const void *addr, uint32_t size) {
            tail after its last CALL (slot = 0 or the call not last), so nothing runs twice. */
         if (!call_slot || call_slot + 8 < e || seg > 65536) break;
         uint32_t next = *(const uint32_t *)call_slot;
+        if (source) {
+            uint64_t p=dvr_native_profile_begin();
+            if(next&&next<=DVR_CMD_RETURN_MAX_UNITS&&
+               (uint64_t)call_slot+8+(uint64_t)next*8>=0x100000000ull) dvr_cmd_source_reject(source);
+            else dvr_cmd_source_return(source,(uint32_t)(call_slot-8-source_base),next,(const void *)(call_slot+8));
+            dvr_native_profile_end(p);
+        }
         if (!next || next > (1u << 21)) break;
         a = call_slot + 8;
         e = a + (uintptr_t)next * 8;
+        if (source) source_base=a;
     }
+    if (source) { uint64_t p=dvr_native_profile_begin(); dvr_cmd_source_leave(source); dvr_native_profile_end(p); }
     R.st.ops_run += (uint64_t)n;
     if (root) g_h3d_pair_scope = g_h3d_pair_valid = false;
     unlock();
@@ -6629,6 +6743,7 @@ RStats render_stats(void) { return R.st; }
  * (large ones are otherwise re-uploaded only when announced by render_mem_written). The op pool
  * needs nothing: markers of pinned ops (model data) stay valid, per-frame ops are re-recorded. */
 void render_ss_loaded(void) {
+    if (dvr_native_observing()) dvr_native_discontinuity();
     for (size_t i = 0; i < R.ntex; i++) { R.tex[i].dirty = true; R.tex[i].hash = 0; }
     for (size_t i = 0; i < TEX_PROOF_SLOTS; i++) g_tex_proof[i].owner = 0;
     for (size_t i = 0; i < g_tex_lodbias_cap; i++) g_tex_lodbias[i] = -1e9f;
