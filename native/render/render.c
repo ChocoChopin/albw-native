@@ -360,6 +360,11 @@ static size_t g_nrt_samp, g_caprt_samp;
 
 static bool g_gl_vao_valid;
 static GLuint g_gl_vao;
+/* Only the currently bound ordinary H3D pair, within one GL-thread root
+ * command submission. EBO binding belongs to the VAO, never to the context
+ * independently. Platform/Qt writers can run between submissions. */
+static bool g_h3d_pair_scope, g_h3d_pair_valid;
+static GLuint g_h3d_pair_vao, g_h3d_pair_ebo;
 static bool g_gl_rvao_enabled_valid;
 static uint16_t g_gl_rvao_enabled;
 static uint16_t g_gl_attr_val_valid;
@@ -494,6 +499,7 @@ static RtSamplerShadow *rt_samp_get(GLuint tex) {
 }
 
 static void bind_vao(GLuint vao) {
+    g_h3d_pair_valid = false;   /* regular / replay VAO ownership */
     if (!glshadow_disabled() && g_gl_vao_valid && g_gl_vao == vao) return;
     glBindVertexArray(vao);
     g_gl_vao = vao;
@@ -528,6 +534,7 @@ static void gl_shadow_invalidate_all(void) {
     invalidate_fbo();
     invalidate_tex_bindings();
     g_gl_vao_valid = false;
+    g_h3d_pair_valid = false;
     g_gl_attr_val_valid = 0;
     invalidate_frag_gl();
 }
@@ -4373,6 +4380,7 @@ static int render_draw_bind_external(bool tracked_attributes) {
     /* External callers (h3d.c ibuf_upload/vtx_upload) may have already changed the bound VAO
      * (leaving VAO 0 bound) before calling render_draw_bind; invalidate BEFORE early returns too. */
     g_gl_vao_valid = false;
+    if (!tracked_attributes) g_h3d_pair_valid = false;
     if (!tracked_attributes) g_gl_attr_val_valid = 0;
     g_gl_rvao_enabled_valid = false;
     if (!render_ready()) return 0;
@@ -4444,6 +4452,18 @@ static int render_draw_bind_external(bool tracked_attributes) {
 
 int render_draw_bind(void) { return render_draw_bind_external(false); }
 int render_draw_bind_h3d(void) { return render_draw_bind_external(true); }
+
+void render_h3d_geometry_invalidate(void) { g_h3d_pair_valid = false; }
+
+void render_draw_h3d_geometry(unsigned vao, unsigned ebo) {
+    const bool reuse = g_h3d_pair_scope && g_h3d_pair_valid && !glshadow_disabled();
+    const bool same_vao = reuse && g_h3d_pair_vao == vao;
+    if (!same_vao) glBindVertexArray(vao);
+    if (!same_vao || g_h3d_pair_ebo != ebo) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    g_h3d_pair_vao = vao;
+    g_h3d_pair_ebo = ebo;
+    g_h3d_pair_valid = g_h3d_pair_scope && !glshadow_disabled();
+}
 
 void render_draw_h3d_constant(unsigned reg, const float value[4]) {
     if (reg >= RENDER_MAX_ATTRIBS) return;
@@ -4555,6 +4575,7 @@ static void render_draw_done_external(uint16_t unknown_attributes) {
     if (glshadow_disabled()) glBindVertexArray(0);
     g_in_ext_draw = false;
     g_gl_vao_valid = false;
+    if (unknown_attributes == UINT16_MAX) g_h3d_pair_valid = false;
     g_gl_attr_val_valid &= (uint16_t)~unknown_attributes;
     R.st.draws++;
     unlock();
@@ -6364,8 +6385,10 @@ int render_exec_cmds(const void *addr, uint32_t size) {
     int n = 0;
     lock();
     if (rrp_guard()) { unlock(); return 0; }
-    if (exec_depth == 0) {
+    const bool root = exec_depth == 0;
+    if (root) {
         gl_shadow_invalidate_all();
+        g_h3d_pair_scope = true;
         g_gl_rvao_enabled_valid = false;
         R.frag_dirty = true;
         if (interp_capturing()) interp_cap_chunk((uintptr_t)addr, size);
@@ -6416,6 +6439,7 @@ int render_exec_cmds(const void *addr, uint32_t size) {
         e = a + (uintptr_t)next * 8;
     }
     R.st.ops_run += (uint64_t)n;
+    if (root) g_h3d_pair_scope = g_h3d_pair_valid = false;
     unlock();
     return n;
 }

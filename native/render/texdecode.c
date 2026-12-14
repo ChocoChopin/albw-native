@@ -78,8 +78,8 @@ static const int ETC_MOD[8][2] = {{2, 8}, {5, 17}, {9, 29}, {13, 42}, {18, 60}, 
 
 static inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-/* decode a 4x4 ETC1 block; out[y][x] RGB with y from the top */
-static void etc1_block(uint64_t v, uint8_t out[4][4][3]) {
+/* Decode directly into GL-order RGBA8 rows. top points at the top row. */
+static void etc1_block(uint64_t v, uint64_t a, int alpha, uint8_t *top, size_t stride) {
     unsigned hi = (unsigned)(v >> 32), lo = (unsigned)v;
     int diff = hi >> 1 & 1, flip = hi & 1;
     int cw[2] = {(int)(hi >> 5 & 7), (int)(hi >> 2 & 7)};
@@ -98,15 +98,29 @@ static void etc1_block(uint64_t v, uint8_t out[4][4][3]) {
         c[0][1] = x4(hi >> 20 & 15); c[1][1] = x4(hi >> 16 & 15);
         c[0][2] = x4(hi >> 12 & 15); c[1][2] = x4(hi >> 8 & 15);
     }
-    for (int x = 0; x < 4; x++)
-        for (int y = 0; y < 4; y++) {
+    /* There are only four possible RGB values in each subblock. Clamp
+     * once per palette entry, rather than once for every texel. */
+    uint8_t palette[2][4][3];
+    for (int sub = 0; sub < 2; sub++)
+        for (int sel = 0; sel < 4; sel++) {
+            int m = ETC_MOD[cw[sub]][sel & 1];
+            if (sel & 2) m = -m;
+            for (int k = 0; k < 3; k++)
+                palette[sub][sel][k] = (uint8_t)clamp255(c[sub][k] + m);
+        }
+    unsigned ac[4] = {(unsigned)a & 65535u, (unsigned)(a >> 16) & 65535u,
+                      (unsigned)(a >> 32) & 65535u, (unsigned)(a >> 48)};
+    for (int y = 0; y < 4; y++) {
+        uint8_t *row = top - (size_t)y * stride;
+        for (int x = 0; x < 4; x++) {
             int i = x * 4 + y;
             int sub = flip ? y >= 2 : x >= 2;
-            int msb = lo >> (16 + i) & 1, lsb = lo >> i & 1;
-            int m = ETC_MOD[cw[sub]][lsb];
-            if (msb) m = -m;
-            for (int k = 0; k < 3; k++) out[y][x][k] = (uint8_t)clamp255(c[sub][k] + m);
+            unsigned sel = (lo >> i & 1u) | (lo >> (15 + i) & 2u);
+            const uint8_t *p = palette[sub][sel];
+            unsigned al = alpha ? x4(ac[x] >> (4 * y) & 15u) : 255u;
+            put(row + x * 4, p[0], p[1], p[2], al);
         }
+    }
 }
 
 static uint64_t le64(const uint8_t *p) {
@@ -120,16 +134,10 @@ static void etc_tile(int alpha, const uint8_t *t, uint8_t *dst, int w, int h, in
     for (int sb = 0; sb < 4; sb++) {
         const uint8_t *b = t + sb * bs;
         uint64_t a = alpha ? le64(b) : 0;
-        uint8_t rgb[4][4][3];
-        etc1_block(le64(b + (alpha ? 8 : 0)), rgb);
-        int ox = (sb & 1) * 4, oy = (sb >> 1) * 4; /* y from the top of the tile */
-        for (int y = 0; y < 4; y++)
-            for (int x = 0; x < 4; x++) {
-                int px = tx * 8 + ox + x, py = ty * 8 + oy + y; /* py from the image top */
-                uint8_t *d = dst + ((size_t)(h - 1 - py) * w + px) * 4;
-                unsigned al = alpha ? x4((unsigned)(a >> (4 * (x * 4 + y)) & 15)) : 255;
-                put(d, rgb[y][x][0], rgb[y][x][1], rgb[y][x][2], al);
-            }
+        int ox = (sb & 1) * 4, oy = (sb >> 1) * 4;
+        int px = tx * 8 + ox, py = ty * 8 + oy;
+        uint8_t *top = dst + ((size_t)(h - 1 - py) * w + px) * 4;
+        etc1_block(le64(b + (alpha ? 8 : 0)), a, alpha, top, (size_t)w * 4);
     }
 }
 

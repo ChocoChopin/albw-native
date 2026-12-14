@@ -556,7 +556,9 @@ static GLuint *buf_binding(GLenum t) {
     }
     return NULL;
 }
+static unsigned g_ebo_binds, g_vao_binds;
 static void mk_glBindBuffer(GLenum t, GLuint b) {
+    if (t == GL_ELEMENT_ARRAY_BUFFER) g_ebo_binds++;
     if (g_inject_fresh_cw_bind && t == 0x8F37 && b && b < MAXN && !g_buf[b].bound_once) { g_inject_fresh_cw_bind = 0; g_gl_error = 0x0502; return; }
     if (g_inject_fresh_ab_bind && t == 0x8892 && b && b < MAXN && !g_buf[b].bound_once) { g_inject_fresh_ab_bind = 0; g_gl_error = 0x0502; return; }
     if (b && b < MAXN) g_buf[b].bound_once = 1;
@@ -654,6 +656,7 @@ static void mk_glGenVertexArrays(GLsizei n, GLuint *ids) {
     }
 }
 static void mk_glBindVertexArray(GLuint v) {
+    g_vao_binds++;
     if (g_inject_fresh_vao_bind && v && v < MAXN && !g_vao[v].bound_once) { g_inject_fresh_vao_bind = 0; g_gl_error = 0x0502; return; }
     if (v && v < MAXN) g_vao[v].bound_once = 1;
     G.vao = v < MAXN ? v : 0;
@@ -919,9 +922,15 @@ static uint64_t draw_digest(GLenum mode, GLsizei count, int indexed, GLenum ityp
     return h;
 }
 static uint64_t g_last_dg;   /* the last draw's digest (what it read: state, textures, vertices, indices) */
+typedef struct { uint64_t digest; GLuint vao, ebo; } PairDraw;
+static PairDraw g_pair_draws[256];
+static unsigned g_pair_draw_count;
+static int g_pair_draw_record;
 static void do_draw(uint64_t dg) {
     GLuint f = G.draw_fbo;
     g_last_dg = dg;
+    if (g_pair_draw_record && g_pair_draw_count < sizeof g_pair_draws / sizeof g_pair_draws[0])
+        g_pair_draws[g_pair_draw_count++] = (PairDraw){dg, G.vao, g_vao[G.vao].ebo};
     /* desktop core: an enabled array's current generic value is undefined after the draw. Modelled for replay draws
        only (what the replay saves must not depend on it); canonical's attribute-value shadow is outside this gate */
     if ((in_replay() && !g_gl_es) || g_poison_canonical_arrays)
@@ -1178,7 +1187,8 @@ static void init_mock_gl(void) {
 /* ================================================================== SDL / platform / texpack / weak-symbol stubs */
 
 void *SDL_GL_GetCurrentContext(void);
-void *SDL_GL_GetCurrentContext(void) { return (void *)(uintptr_t)1; }
+static uintptr_t g_mock_context = 1;
+void *SDL_GL_GetCurrentContext(void) { return (void *)g_mock_context; }
 uint64_t SDL_GetTicksNS(void) { static uint64_t t = 1000000; t += 1000; return t; }
 uint64_t plat_ticks_ns(void);
 uint64_t plat_ticks_ns(void) { return SDL_GetTicksNS(); }
@@ -1437,6 +1447,128 @@ static void test_h3d_constant_shadow(void) {
     int st = 0;
     CHECK(waitpid(pid, &st, 0) == pid);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+/* A real marker submission containing ordinary decoded H3D blob calls.
+ * The trailing non-marker words prevent an artificial chained segment. */
+static void h3d_pair_submit(const uint32_t *blobs, unsigned n) {
+    uint32_t *cmd = (uint32_t *)(void *)(g_low + 0x2000), *p = cmd;
+    for (unsigned i = 0; i < n; i++) {
+        ROp call = {0}; call.type = ROP_CALL;
+        call.u.call.addr = blobs[i]; call.u.call.size = 64;
+        p = render_rec(p, &call);
+    }
+    p[0] = p[1] = 0;
+    CHECK(render_exec_cmds(cmd, (uint32_t)((p + 2 - cmd) * sizeof *p)) == (int)n);
+}
+
+static uint32_t h3d_pair_blob(unsigned off, H3dVtx *v, uintptr_t ix, unsigned flags) {
+    ROp ops[2] = {0};
+    ops[0].type = ROP_EXT; ops[0].u.ext.kind = H3D_VTX; ops[0].u.ext.ptr = (uintptr_t)v;
+    ops[1].type = ROP_EXT; ops[1].u.ext.kind = H3D_DRAW; ops[1].flags = flags; ops[1].unit = 1;
+    ops[1].u.ext.a = (uint32_t)ix; ops[1].u.ext.b = 6; ops[1].u.ext.c = RPRIM_TRIANGLES;
+    uint32_t addr = (uint32_t)(uintptr_t)(g_low + off);
+    h3d_blob_set(addr, 64, ops, 2);
+    return addr;
+}
+
+static void test_h3d_pair_shadow(void) {
+    if (!g_h3d_on) return;
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (pid == 0) {
+        render_set_target((uintptr_t)g_main, RFMT_RGBA8, (uintptr_t)g_depth, RDEPTH_D24S8, TOP_W, TOP_H);
+        render_set_viewport(0, 0, TOP_W, TOP_H);
+        render_set_program_variant(RPROG_H3D_DEFAULT, 0); render_set_texconfig(0, 0);
+        const uint32_t a = g_h3d_blob;
+        const uintptr_t ix = (uintptr_t)(g_low + 0x400), ix2 = (uintptr_t)(g_low + 0x440);
+        const uint16_t alt[6] = {1, 0, 2, 3, 1, 2};
+        memcpy((void *)ix2, alt, sizeof alt);
+        H3dVtx *v2 = h3d_vtx_new(); *v2 = *g_h3d_vtx;
+        v2->vao = v2->vbo = 0; v2->verts = 0; v2->dirty = 1;
+        v2->addr = (uint32_t)(uintptr_t)(g_low + 0x500);
+        memcpy((void *)(uintptr_t)v2->addr, g_h3d_pos, 4 * 28);
+        ((float *)(uintptr_t)v2->addr)[0] = .125f;
+        const uint32_t b = h3d_pair_blob(0x1000, g_h3d_vtx, ix2, 1);
+        const uint32_t c = h3d_pair_blob(0x1100, v2, ix2, 1);
+        const uint32_t d = h3d_pair_blob(0x1200, v2, ix, 1);
+        const uint32_t u = h3d_pair_blob(0x1300, g_h3d_vtx, ix, 3); /* untracked live extension */
+        uint32_t mixed[] = {a,a,b,b,c,c,d,d,a,u,a,a};
+        const unsigned nm = sizeof mixed / sizeof mixed[0];
+        for (unsigned i = 0; i < nm; i++) h3d_pair_submit(&mixed[i], 1); /* warm resources */
+        g_pair_draw_record = 1; g_pair_draw_count = 0;
+        unsigned va = g_vao_binds, eb = g_ebo_binds;
+        for (unsigned i = 0; i < nm; i++) h3d_pair_submit(&mixed[i], 1);
+        CHECK(g_pair_draw_count == nm && g_vao_binds - va == nm && g_ebo_binds - eb == nm);
+        PairDraw expected[12]; memcpy(expected, g_pair_draws, sizeof expected);
+        CHECK(expected[0].vao == expected[2].vao && expected[0].ebo != expected[2].ebo);
+        CHECK(expected[2].vao != expected[4].vao && expected[2].ebo == expected[4].ebo);
+        CHECK(expected[0].digest != expected[2].digest && expected[2].digest != expected[4].digest);
+        g_pair_draw_count = 0; va = g_vao_binds; eb = g_ebo_binds;
+        h3d_pair_submit(mixed, nm);
+        CHECK(g_pair_draw_count == nm && g_vao_binds - va == 5 && g_ebo_binds - eb == 7);
+        for (unsigned i = 0; i < nm; i++) {
+            CHECK(g_pair_draws[i].digest == expected[i].digest);
+            CHECK(g_pair_draws[i].vao == expected[i].vao && g_pair_draws[i].ebo == expected[i].ebo);
+        }
+        uint32_t repeated[101]; for (unsigned i = 0; i < 101; i++) repeated[i] = a;
+        g_pair_draw_count = 0; va = g_vao_binds; eb = g_ebo_binds;
+        h3d_pair_submit(repeated, 101);
+        CHECK(g_pair_draw_count == 101 && g_vao_binds - va == 1 && g_ebo_binds - eb == 1);
+        for (unsigned i = 0; i < 101; i++) CHECK(g_pair_draws[i].digest == expected[0].digest);
+        g_pair_draw_record = 0;
+        /* An external caller can change BOTH a foreign VAO and the H3D VAO's
+         * EBO between submissions. No binding belief survives the boundary. */
+        GLuint foreign; mk_glGenVertexArrays(1, &foreign);
+        for (unsigned boundary = 0; boundary < 4; boundary++) {
+            if (boundary == 1) render_frame_end();
+            if (boundary == 2) { CHECK(render_replay_begin()); CHECK(render_replay_end()); }
+            if (boundary == 3) g_mock_context = 2; /* independent context binding state, same mock object names */
+            mk_glBindVertexArray(expected[0].vao); mk_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+            mk_glBindVertexArray(foreign);
+            va = g_vao_binds; eb = g_ebo_binds;
+            h3d_pair_submit(repeated, 2);
+            CHECK(g_vao_binds - va == 1 && g_ebo_binds - eb == 1);
+            CHECK(G.vao == expected[0].vao && g_vao[G.vao].ebo == expected[0].ebo && g_last_dg == expected[0].digest);
+        }
+        g_mock_context = 1;
+        /* An intervening canonical draw owns its own VAO, so H3D must bind
+         * again even when its VAO and EBO names are the same as before. */
+        ROp regular[4] = {0};
+        regular[0].type = ROP_PROGRAM; regular[0].u.program.id = RPROG_GR_DEFAULT;
+        regular[1].type = ROP_ATTRIB; regular[1].unit = 0;
+        regular[1].u.attrib.ptr = (uintptr_t)g_pos; regular[1].u.attrib.type = RATTR_FLOAT;
+        regular[1].u.attrib.count = 3; regular[1].u.attrib.stride = 12;
+        regular[2].type = ROP_ATTRIB; regular[2].unit = 3;
+        regular[2].u.attrib.ptr = (uintptr_t)g_col; regular[2].u.attrib.type = RATTR_FLOAT;
+        regular[2].u.attrib.count = 4; regular[2].u.attrib.stride = 16;
+        regular[3].type = ROP_DRAW; regular[3].u.draw.prim = RPRIM_TRIANGLES; regular[3].u.draw.count = 3;
+        uint32_t plain = (uint32_t)(uintptr_t)(g_low + 0x1400);
+        h3d_blob_set(plain, 64, regular, 4);
+        uint32_t interleaved[] = {a, plain, a};
+        /* The ordinary renderer may legitimately change shader state. Warm
+         * the sequence, then compare against the same uncached submissions,
+         * rather than assuming the first and third draws are identical. */
+        for (unsigned i = 0; i < 3; i++) h3d_pair_submit(&interleaved[i], 1);
+        g_pair_draw_record = 1; g_pair_draw_count = 0;
+        for (unsigned i = 0; i < 3; i++) h3d_pair_submit(&interleaved[i], 1);
+        CHECK(g_pair_draw_count == 3);
+        PairDraw expected_plain[3]; memcpy(expected_plain, g_pair_draws, sizeof expected_plain);
+        va = g_vao_binds; eb = g_ebo_binds;
+        g_pair_draw_count = 0;
+        h3d_pair_submit(interleaved, 3);
+        CHECK(g_pair_draw_count == 3);
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK(g_pair_draws[i].digest == expected_plain[i].digest);
+            CHECK(g_pair_draws[i].vao == expected_plain[i].vao && g_pair_draws[i].ebo == expected_plain[i].ebo);
+        }
+        CHECK(g_pair_draws[0].vao != g_pair_draws[1].vao && g_pair_draws[0].vao == g_pair_draws[2].vao);
+        CHECK(g_pair_draws[0].ebo == g_pair_draws[2].ebo && g_vao_binds - va == 3 && g_ebo_binds - eb == 2);
+        CHECK(g_gl_error == 0 && g_core_violations == 0);
+        if (!g_failures) fprintf(stderr, "H3D VAO/EBO shadow: 200 repeated binds avoided, changed identities, external/regular draws and submission/frame/replay/context resets PASS\n");
+        _exit(g_failures ? 1 : 0);
+    }
+    if (pid < 0) return;
+    int st = 0; CHECK(waitpid(pid, &st, 0) == pid); CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
 static RTexUnit tex_unit(const void *addr, int w, int h) {
@@ -4114,6 +4246,7 @@ static int run_suite(void) {
     h3d_init();   /* the real render/h3d.c extension: model blob CALLs, H3D_VTX / H3D_DRAW */
     h3d_fixture_init();
     test_h3d_constant_shadow();
+    test_h3d_pair_shadow();
 
     /* load time (before any capture): LUTs, displays, texture bytes */
     for (int i = 0; i < 128; i++) { g_fog_lut[i][0] = (float)i / 128.0f; g_fog_lut[i][1] = 0.001f; }
