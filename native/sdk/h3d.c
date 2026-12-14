@@ -2030,13 +2030,16 @@ static const DvrGatewaySpec *dvr_gateway_local(uint32_t model,uint32_t res,uint3
     uint32_t first=G32(res,0x40),nm=G32(res,0x44),nmat=G32(res,0x38);
     if(!first||mesh<first||(mesh-first)%0x38)return NULL;
     unsigned idx=(mesh-first)/0x38;
-    /* Fast shape rejection before names or materials. */
-    if(!((idx==0&&mat==20&&nm==34&&nmat==32)||
-         (idx==1&&mat==12&&nm==15&&nmat==15)||
-         (idx==1&&mat==10&&nm==11&&nmat==11))||G32(res,0x74)||G32(mesh,0x14)||G32(mesh,0x2C)!=res)return NULL;
-    const float centre[3]={GF(mesh,0x20),GF(mesh,0x24),GF(mesh,0x28)};
-    const DvrGatewaySpec *spec=dvr_gateway_shape(idx,mat,nm,nmat,centre);
-    if(!spec||!albw_neighbour_full_course_active||!albw_neighbour_full_course_active())return NULL;
+    /* Integer layout and exact names precede the floating-point boundary.
+     * All three candidate shapes have distinct mesh/material counts. */
+    unsigned id;
+    if(idx==0&&mat==20&&nm==34&&nmat==32)id=DVR_GATEWAY_PRIMARY;
+    else if(idx==1&&mat==12&&nm==15&&nmat==15)id=DVR_GATEWAY_PAIR_HIGH;
+    else if(idx==1&&mat==10&&nm==11&&nmat==11)id=DVR_GATEWAY_PAIR_LOW;
+    else return NULL;
+    if(G32(res,0x74)||G32(mesh,0x14)||G32(mesh,0x2C)!=res)return NULL;
+    const DvrGatewaySpec *spec=&dvr_gateway_specs[id];
+    if(!albw_neighbour_full_course_active||!albw_neighbour_full_course_active())return NULL;
     uint32_t np=G32(res,0x84);
     if(!np||strcmp((const char*)GA(np),spec->name))return NULL;
     uint32_t mats=G32(res,0x34);
@@ -2044,22 +2047,38 @@ static const DvrGatewaySpec *dvr_gateway_local(uint32_t model,uint32_t res,uint3
     uint32_t mn=G32(mats+mat*0x2c,0x28);
     if(!mn||strcmp((const char*)GA(mn),"m_sp_arch"))return NULL;
     const char *mode=render_env(RENV_DVR_GATEWAY_MODE);
-    uint32_t bits=dvr_incline_selected_bits(albw_dvr_incline_state(),0);
-    float ratio;memcpy(&ratio,&bits,sizeof ratio);
-    if(spec!=&dvr_gateway_specs[DVR_GATEWAY_PRIMARY]){
+    uint32_t state=albw_dvr_incline_state();
+    uint32_t bits=dvr_incline_selected_bits(state,0);
+    if(id!=DVR_GATEWAY_PRIMARY){
         /* The matched high/low source geometry is proven, but actual
          * live placement and raster continuity are still unverified.
          * Isolate its A/B from the existing primary experiment. */
-        static const float identity[12]={1,0,0,0,0,1,0,0,0,0,1,0};
-        float resource[12],world[12];read_mtx(res+4,resource,12);read_mtx(model+0x104,world,12);
-        if(G32(res,0)!=4||memcmp(resource,identity,sizeof resource)||!mode||!dvr_gateway_world_match(spec,world))return NULL;
-        if(!strcmp(mode,"paired-upright"))ratio=0.f;
-        else if(strcmp(mode,"paired-dynamic"))return NULL;
+        if(!mode)return NULL;
+        if(!strcmp(mode,"paired-upright"))bits=0;
+        else if(!strcmp(mode,"paired-dynamic")){
+            /* Explicitly selected exact pair may consume the stage ratio
+             * without globally enabling every actor. No implicit expansion
+             * to the primary gateway or any other resource. */
+            bits=dvr_incline_selected_bits(state,1);
+        }else return NULL;
     }else if(mode&&*mode){
         if(!strcmp(mode,"authored"))return NULL;
-        if(!strcmp(mode,"upright"))ratio=0.f;
+        if(!strcmp(mode,"upright"))bits=0;
         else if(strcmp(mode,"dynamic"))return NULL;
     }
+    if(bits==DVR_INCLINE_NEUTRAL||bits>UINT32_C(0x40000000))return NULL;
+    /* i386 float operations/returns are unsafe on a leaked full x87
+     * stack. Only an explicitly active, exact named candidate pays for
+     * the existing ABI guard; all neutral and unrelated paths return. */
+    albw_x87_guard("diorama gateway inclination",__builtin_return_address(0));
+    const float centre[3]={GF(mesh,0x20),GF(mesh,0x24),GF(mesh,0x28)};
+    if(dvr_gateway_shape(idx,mat,nm,nmat,centre)!=spec)return NULL;
+    if(id!=DVR_GATEWAY_PRIMARY){
+        static const float identity[12]={1,0,0,0,0,1,0,0,0,0,1,0};
+        float resource[12],world[12];read_mtx(res+4,resource,12);read_mtx(model+0x104,world,12);
+        if(G32(res,0)!=4||memcmp(resource,identity,sizeof resource)||!dvr_gateway_world_match(spec,world))return NULL;
+    }
+    float ratio;memcpy(&ratio,&bits,sizeof ratio);
     if(!dvr_gateway_delta_for(spec,ratio,local))return NULL;
     *used_ratio=ratio;
     return spec;
