@@ -6920,6 +6920,9 @@ static int rcap_touch(Surface *s, int display, int how) {
     if (s && (!s->fbo || !s->tex)) interp_cap_fail(INTERP_FB_MISSING_RESOURCE);
     int id = rcap_surf(s, display);
     if (id >= 0 && interp_cap_first_touch(id, how)) {
+        if(!dvr_scene_seed_budget((size_t)s->w*R.scale,(size_t)sph(s)*R.scale)){
+            interp_cap_seed(id,0);interp_cap_fail(INTERP_FB_MISSING_RESOURCE);return id;
+        }
         RGLPhys ph;
         RShadowSave sv;
         RStats st = R.st;
@@ -8651,4 +8654,19 @@ unsigned render_debug_twin_display_tex(uintptr_t addr) {
     for (size_t i = 0; i < R.nrtw; i++)
         if (R.rtw[i].d.addr == addr && R.rtw[i].d.display) return R.rtw[i].s->tex;
     return 0;
+}
+
+#include "dvr_scene_gl.h"
+int render_dvr_independent_options(DvrSceneGlOptions *out) {
+    if(!out||!R.ready||g_gl_es)return 0;
+    const char *bias=getenv("ALBW_TEX_LODBIAS");
+    const char *eft=getenv("ALBW_EFT_FRAG");
+    unsigned mask=0;
+    if(eft){if(strchr(eft,'d'))mask|=1;if(strchr(eft,'a'))mask|=2;
+        if(strchr(eft,'b'))mask|=4;if(strchr(eft,'c'))mask|=8;if(strchr(eft,'s'))mask|=16;}
+    *out=(DvrSceneGlOptions){.polyofs_unit_scale=g_polyofs_unit_scale,
+        .polyofs_user_scale=polyofs_user_scale(),.texture_lod_bias=bias?(float)atof(bias):0.f,
+        .eft_frag_mask=mask,.force_linear=getenv("ALBW_TEX_FORCE_LINEAR")!=NULL,
+        .cull_flip=getenv("ALBW_CULL_FLIP")!=NULL};
+    return 1;
 }

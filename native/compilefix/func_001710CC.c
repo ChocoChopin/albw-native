@@ -1,11 +1,11 @@
 #include "ghidra_types.h"
 #include <stdint.h>
 #include "roomvis_slot.h"
+#include "dvr_indoor_world_ranges.h"
+#include <stdio.h>
 extern int albw_dvr_actor_mesh_optical(uint32_t);
 
 extern int *DAT_001712a8;
-extern int DAT_001712ac;
-extern int DAT_001712b0;
 
 // USA 001710CC <- EU 001710CC (Ghidra, non-matching)
 // GLOBAL DAT_001712a8 int *
@@ -22,7 +22,6 @@ undefined4 func_001710CC(int *param_1,int param_2)
   ushort *puVar6;
   int iVar7;
   int iVar8;
-  int iVar9;
   
   iVar3 = param_1[0x27];
   *(undefined1 *)(param_1 + 0x27) = 0;
@@ -34,12 +33,19 @@ undefined4 func_001710CC(int *param_1,int param_2)
       (*(uint *)(iVar7 + 0x164) & 0x2000000) != 0) {
     iVar8 = *DAT_001712a8;
     uVar4 = *(uint *)(iVar7 + 0x13c);
-    iVar9 = iVar8 + (int)(short)(ushort)*(byte *)(DAT_001712b0 + iVar8) * (int)(short)DAT_001712ac *
-                    4;
-    if (*(char *)(iVar9 + 0x8c) == '\0') {
-      iVar9 = iVar8 + (1 - (uint)*(byte *)(DAT_001712b0 + iVar8)) * DAT_001712ac * 4;
+    char *buf=rv_read_buffer(GPTR_TO(char,iVar8));
+    DvrWorldRangeTicket ticket=albw_dvr_indoor_world_mesh_ticket((uint32_t)iVar7);
+    if(ticket.view){
+      DvrWorldRangeStats stats={0};
+      int result=dvr_world_refresh_ranges(buf,(uint32_t)iVar7,uVar4,ticket.view,ticket.synchronous,ticket.trace?&stats:NULL);
+      if(ticket.trace){
+        extern long g_plat_frames;
+        fprintf(stderr,"DVR_INDOOR_WORLD_RANGE: f=%ld model=%08x idx=%u result=%d meshes=%u hidden_before=%u hidden_after=%u\n",
+                g_plat_frames,(uint32_t)iVar7,uVar4,result,stats.meshes,stats.before,stats.after);
+        if(result)dvr_world_trace_ranges(buf,(uint32_t)iVar7,uVar4,g_plat_frames);
+      }
     }
-    if (rv_cached_hidden(GPTR_TO(char, iVar9) + 0x10, (uint32_t)iVar7,
+    if (rv_cached_hidden(buf, (uint32_t)iVar7,
                          uVar4, (uint32_t)param_1[0x28])) {
       bVar2 = false;
       goto LAB_00171198;

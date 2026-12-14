@@ -64,6 +64,11 @@ static int indoor_scope(DvrIndoorScope *out){
     *out=v;return 1;
 }
 
+int albw_dvr_indoor_scope_active(void){
+    DvrIndoorScope scope;
+    return indoor_scope(&scope);
+}
+
 int albw_dvr_indoor_actor_packet(int have_optical){
     const char *off=getenv("ALBW_DVR_ACTOR_VIEW");
     DvrIndoorScope scope={0};
