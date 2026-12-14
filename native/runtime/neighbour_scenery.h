@@ -550,15 +550,22 @@ static int sc_bch_has_model(const uint8_t *b,size_t n,const char *name){
     }
     return 0;
 }
-static uint8_t *sc_read_archive_checked(const char *archive,const char *name,int sign_profile,unsigned wall_key,size_t *size){
-    if(romfs_open(albw_rom_path())!=0)return NULL;
+typedef struct {double read_ms,decompress_ms,parse_ms;unsigned attempts;} ScArchiveProfile;
+static uint8_t *sc_read_archive_profiled(const char *archive,const char *name,int sign_profile,unsigned wall_key,size_t *size,ScArchiveProfile *profile){
+    double started=profile?now_ms():0.;
+    if(profile)++profile->attempts;
+    if(romfs_open(albw_rom_path())!=0){if(profile)profile->read_ms+=now_ms()-started;return NULL;}
     char path[96];
     snprintf(path,sizeof path,"Archive/%s.szs",archive);
     size_t zn=0,n=0;
     uint8_t *z=romfs_read(path,&zn);
+    if(profile)profile->read_ms+=now_ms()-started;
     if(!z)return NULL;
+    started=profile?now_ms():0.;
     uint8_t *arc=yaz0_decompress_alloc(z,zn,&n);free(z);
+    if(profile)profile->decompress_ms+=now_ms()-started;
     if(!arc)return NULL;
+    started=profile?now_ms():0.;
     uint8_t *out=NULL;Sarc sarc;
     if(sarc_open(&sarc,arc,n)==0){
         const SarcFile *f=NULL;
@@ -587,13 +594,29 @@ static uint8_t *sc_read_archive_checked(const char *archive,const char *name,int
         sarc_close(&sarc);
     }
     free(arc);
+    if(profile)profile->parse_ms+=now_ms()-started;
     return out;
+}
+static uint8_t *sc_read_archive_checked(const char *archive,const char *name,int sign_profile,unsigned wall_key,size_t *size){
+    return sc_read_archive_profiled(archive,name,sign_profile,wall_key,size,NULL);
 }
 static uint8_t *sc_read_archive_kind(const char *archive,const char *name,int sign_profile,size_t *size){
     return sc_read_archive_checked(archive,name,sign_profile,0,size);
 }
 static uint8_t *sc_read_archive(const char *archive,const char *name,size_t *size){
     return sc_read_archive_kind(archive,name,0,size);
+}
+/* Original Light sign assets are byte-identical within each profile.
+ * These are the smallest original compressed archives for each profile;
+ * keep the guarded owner archive lookup if the preferred read fails. */
+static uint8_t *sc_read_sign_resource(const char *owner,int course,const char *name,int profile,size_t *size,ScArchiveProfile *timing){
+    const char *preferred=course==0?(profile==DVR_SIGN_NORMAL?"FieldLight15":
+                                      profile==DVR_SIGN_RENTAL?"FieldLight19":NULL):NULL;
+    if(preferred&&strcmp(preferred,owner)){
+        uint8_t *raw=sc_read_archive_profiled(preferred,name,profile,0,size,timing);
+        if(raw)return raw;
+    }
+    return sc_read_archive_profiled(owner,name,profile,0,size,timing);
 }
 /* Exact original BCH copies with all material textures embedded.
  * The scenery owner is a spatial tile, not necessarily the archive which
@@ -615,14 +638,14 @@ static const ScTreeFallback sc_tree_fallbacks[]={
     {"TreeStumpLight","FieldLight1",0,23740,UINT64_C(0x74a29fe4bce8b420)},
     {"TreeLight_Yellow","FieldLight20",0,90120,UINT64_C(0xf7ab93369dafd7fc)}
 };
-static uint8_t *sc_read_tree_fallback(const char *name,int area,size_t *size){
+static uint8_t *sc_read_tree_fallback(const char *name,int area,size_t *size,ScArchiveProfile *profile){
     if(!g_sc_tree_compat||area<0||area>=NT_SLOTS)return NULL;
     for(unsigned i=0;i<sizeof sc_tree_fallbacks/sizeof *sc_tree_fallbacks;i++){
         const ScTreeFallback *r=sc_tree_fallbacks+i;
         if(r->course!=field_areas[area].course||strcmp(r->name,name)||
            !strcmp(r->archive,field_areas[area].archive))continue;
         size_t n=0;
-        uint8_t *bch=sc_read_archive(r->archive,name,&n);
+        uint8_t *bch=sc_read_archive_profiled(r->archive,name,0,0,&n,profile);
         if(!bch)return NULL;
         uint64_t h=UINT64_C(14695981039346656037);
         if(n==r->bytes)for(size_t j=0;j<n;j++)h=(h^bch[j])*UINT64_C(1099511628211);
@@ -793,7 +816,32 @@ static int sc_wall_bound_asset(unsigned key,uint32_t res,uint32_t mres){
     }
     return bound==(w->nodes==2?9u:2u);
 }
-static uint32_t sc_resource(ScRecord *s){
+/* Both exact sign BCH variants contain two independent named model holders.
+ * The owner entry is kept until every copy is destroyed by sc_clear. An
+ * alias owns no Res object; its holder lives in that same course heap. */
+static uint32_t sc_sign_resource_alias(ScRecord *s){
+    int profile=sc_sign_profile(s->kind);
+    if(!profile||g_sc_res_count>=SC_MAX_RESOURCES)return 0;
+    for(unsigned i=0;i<g_sc_res_count;i++){
+        const ScResource *r=g_sc_resource+i;
+        if(r->kind==s->kind||sc_sign_profile(r->kind)!=profile||r->area!=-2||!r->res||!r->mres)continue;
+        void *res=sc_owned_span(r->res,0xd4);
+        if(!res||!sc_owned_span(r->mres,12))continue;
+        route_safestr key=route_safestr_make(sc_names[s->kind]);
+        uint32_t mr=func_00533400(res,&key);
+        if(!mr||mr==r->mres||!sc_owned_span(mr,12))continue;
+        s->batch_ok=0;
+        g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,-2,0,mr,0};
+        return mr;
+    }
+    return 0;
+}
+typedef struct {
+    int cache; /* 0=cold, 1=exact cached model, 2=sibling holder */
+    double read_ms,alloc_ms,relocate_ms,lookup_ms;
+    ScArchiveProfile archive;
+} ScCreateProfile;
+static uint32_t sc_resource(ScRecord *s,ScCreateProfile *profile){
     int common=sc_common(s->kind);
     int area=common?-1:sc_shared_field(s->kind)?-2:s->area;
     /* Positive shared resources are course-lifetime entries; a missing
@@ -804,30 +852,41 @@ static uint32_t sc_resource(ScRecord *s){
         ScResource *r=g_sc_resource+i;
         if(r->kind!=s->kind)continue;
         int match=dvr_scenery_resource_match(area,s->area,r->area,r->mres);
-        if(match>0){s->batch_ok=r->batch_ok;return r->mres;}
+        if(match>0){if(profile)profile->cache=1;s->batch_ok=r->batch_ok;return r->mres;}
         if(match<0)missed=1;
     }
     if(missed||g_sc_res_count==SC_MAX_RESOURCES)return 0;
     size_t n=0;
     const char *name=sc_names[s->kind];
     int sign_profile=sc_sign_profile(s->kind);
+    if(sign_profile){
+        double started=profile?now_ms():0.;
+        uint32_t alias=sc_sign_resource_alias(s);
+        if(profile)profile->lookup_ms+=now_ms()-started;
+        if(alias){if(profile)profile->cache=2;return alias;}
+    }
     unsigned wall_key=sc_wall_key(s->kind);
     uint32_t wall_common=0;
     if(wall_key&&dvr_breakwall(wall_key)->nodes==2){
         wall_common=sc_wall_load_common();
         if(!wall_common)return 0;
     }
-    uint8_t *bch=sc_read_archive_checked(common?"ActorCommon":field_areas[s->area].archive,name,sign_profile,wall_key,&n);
+    double read_started=profile?now_ms():0.;
+    ScArchiveProfile *archive_profile=profile?&profile->archive:NULL;
+    uint8_t *bch=sign_profile?sc_read_sign_resource(field_areas[s->area].archive,field_areas[s->area].course,name,sign_profile,&n,archive_profile):
+        sc_read_archive_profiled(common?"ActorCommon":field_areas[s->area].archive,name,0,wall_key,&n,archive_profile);
     if(!sign_profile&&!wall_key){
-        if(!bch&&!common)bch=sc_read_archive("ActorCommon",name,&n);
-        if(!bch)bch=sc_read_tree_fallback(name,s->area,&n);
+        if(!bch&&!common)bch=sc_read_archive_profiled("ActorCommon",name,0,0,&n,archive_profile);
+        if(!bch)bch=sc_read_tree_fallback(name,s->area,&n,archive_profile);
     }
+    if(profile)profile->read_ms=now_ms()-read_started;
     if(!bch||!n||n>2u*1024*1024){
         free(bch);
         g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,miss_area,0,0};
         fprintf(stderr,"DVR_SCENERY_RESOURCE: ROM model unavailable %s area=%d\n",name,miss_area);
         return 0;
     }
+    double alloc_started=profile?now_ms():0.;
     void *heap=GPTR_TO(void,g_sc_heap);
     uint8_t *data=func_0010CF28((uint32_t)n,heap,0x80);
     char *res=data?func_006893EC(NULL,heap,4):NULL;
@@ -838,6 +897,8 @@ static uint32_t sc_resource(ScRecord *s){
     RF(res,R_SIZE,uint32_t)=(uint32_t)n;
     RF(res,R_BUFSIZE,uint32_t)=(uint32_t)n;
     RF(res,R_FLAGS,uint32_t)&=~1u;
+    if(profile)profile->alloc_ms=now_ms()-alloc_started;
+    double relocate_started=profile?now_ms():0.;
     RVFN(vfn_do_create,res,0x18)(res,data,(uint32_t)n,heap);
     if(wall_common){
         RF(res,0xe0,uint32_t)=wall_common;
@@ -845,6 +906,8 @@ static uint32_t sc_resource(ScRecord *s){
     }
     func_0023387C(res,heap);
     if(wall_common)__atomic_store_n(&g_sc_wall_bind_res,0,__ATOMIC_RELEASE);
+    if(profile)profile->relocate_ms=now_ms()-relocate_started;
+    double lookup_started=profile?now_ms():0.;
     route_safestr key=route_safestr_make(name);
     uint32_t mr=func_00533400(res,&key);
     if(wall_key){
@@ -854,6 +917,7 @@ static uint32_t sc_resource(ScRecord *s){
     }
     g_sc_resource[g_sc_res_count++]=(ScResource){s->kind,mr?area:miss_area,GPTR_OF(res),mr,s->batch_ok};
     if(!mr)fprintf(stderr,"DVR_SCENERY_RESOURCE: missing model %s\n",name);
+    if(profile)profile->lookup_ms+=now_ms()-lookup_started;
     return mr;
 }
 #include "dvr_scenery_apply_profile.h"
@@ -900,6 +964,9 @@ static void sc_initial_state(ScRecord *s){
     }
 }
 static int sc_create(ScRecord *s){
+    int timed=env_int("ALBW_DVR_TRANSITION_PROFILE",0)>0;
+    ScCreateProfile profile={0};
+    double started=timed?now_ms():0.,construct_ms=0.,apply_ms=0.,receipt_ms=0.;
     if(!g_sc_heap){
         void *block=pmem_try_alloc(SC_HEAP_SIZE,40u<<20);
         if(!block)return 0;
@@ -910,7 +977,9 @@ static int sc_create(ScRecord *s){
     }
     void *heap=GPTR_TO(void,g_sc_heap);
     void *prev=func_0010983C(heap_mgr(),heap);
-    uint32_t mr=sc_resource(s);
+    double resource_started=timed?now_ms():0.;
+    uint32_t mr=sc_resource(s,timed?&profile:NULL);
+    double resource_ms=timed?now_ms()-resource_started:0.;
     if(mr){
         static const char empty[]="";
         uint32_t arg[16]={0};
@@ -920,9 +989,12 @@ static int sc_create(ScRecord *s){
         arg[8]=arg[9]=arg[10]=arg[11]=g_sc_heap;
         RF(arg,0x38,uint8_t)=1;RF(arg,0x39,uint8_t)=0xc4;
         g_sc_build_detached=g_sc_authored;
+        double construct_started=timed?now_ms():0.;
         s->copy=func_002C2D00(arg);
+        if(timed)construct_ms=now_ms()-construct_started;
         g_sc_build_detached=0;
         if(s->copy){
+            double apply_started=timed?now_ms():0.;
             s->detached=g_sc_authored;
             /* Wall observations convey precedence, not material/pass state. */
             if(s->authored&&(!s->observed||sc_wall_key(s->kind)))sc_initial_state(s);
@@ -931,6 +1003,8 @@ static int sc_create(ScRecord *s){
             sc_apply(s,NULL);
             sc_index_copy((unsigned)(s-g_sc_record));
             ++g_sc_copy_count;
+            if(timed)apply_ms=now_ms()-apply_started;
+            double receipt_started=timed?now_ms():0.;
             /* Preserve the individual receipt, but avoid a byte-at-a-time
              * fprintf through the Windows loader's unbuffered stderr. */
             char receipt[256];
@@ -942,9 +1016,18 @@ static int sc_create(ScRecord *s){
             sc_trace_tree(s,"copy",0,0);
             sc_trace_sign(s,"copy",0);
             sc_trace_wall(s,"copy",0,s->copy,1);
+            if(timed)receipt_ms=now_ms()-receipt_started;
         }
     }
     func_0010983C(heap_mgr(),prev);
+    if(timed){
+        double total=now_ms()-started;
+        if(total>=1.||!s->authored)
+            fprintf(stderr,"DVR_TRANSITION_SCENERY_CREATE: f=%ld area=%s model=%s authored=%u cache=%d ok=%d total_ms=%.3f resource_ms=%.3f archive_ms=%.3f archive_attempts=%u read_ms=%.3f decompress_ms=%.3f parse_ms=%.3f alloc_ms=%.3f relocate_ms=%.3f lookup_ms=%.3f construct_ms=%.3f apply_ms=%.3f receipt_ms=%.3f\n",
+                g_plat_frames,field_areas[s->area].archive,sc_names[s->kind],s->authored,profile.cache,s->copy!=0,total,resource_ms,
+                profile.read_ms,profile.archive.attempts,profile.archive.read_ms,profile.archive.decompress_ms,profile.archive.parse_ms,
+                profile.alloc_ms,profile.relocate_ms,profile.lookup_ms,construct_ms,apply_ms,receipt_ms);
+    }
     return s->copy!=0;
 }
 /* The resident representation reads the course and stage data directly.
