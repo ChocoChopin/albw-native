@@ -13,9 +13,11 @@
 #include "dvr_authored_stage.h"
 #include "dvr_sign_scenery_policy.h"
 #include "dvr_breakwall_policy.h"
+#include "dvr_observed_scenery_policy.h"
 #include "dvr_residency_budget.h"
 enum { SC_MAX_RECORDS=4096, SC_LEGACY_COPIES=192, SC_MAX_RESOURCES=256,
        SC_HEAP_SIZE=32*1024*1024, SC_NATIVE_RESERVE=128, SC_MASK_BYTES=32,
+       SC_GRASS_LIGHT=0,SC_LAWN_LIGHT=2,SC_ROCK_LIGHT=18,
        SC_SIGN_UPPER=29,SC_SIGN_LOWER=30,SC_RENTAL_UPPER=34,SC_RENTAL_LOWER=35,
        SC_BREAKWALL_FIRST=36 };
 static const char *const sc_names[]={
@@ -42,7 +44,7 @@ typedef struct {
     float home[3],world[12];
     uint8_t mask[SC_MASK_BYTES];
     long retry;
-    unsigned sign_key;
+    unsigned sign_key,conditional_key;
 } ScRecord;
 typedef struct {int kind,area;uint32_t res,mres;int batch_ok;} ScResource;
 static ScRecord g_sc_record[SC_MAX_RECORDS];
@@ -60,7 +62,7 @@ static float g_sc_origin[NT_SLOTS][3];
 static int g_sc_course_read=-1;
 static uint8_t g_sc_sign_events[DVR_SIGN_EVENT_BYTES];
 static int g_sc_sign_events_valid;
-static int g_sc_course_sign_seen;
+static int g_sc_course_sign_seen,g_sc_conditional_course_seen;
 /* The validated course bank also supplies the exact FieldLight35 sign
  * predicate; its lifetime is independent of the wall rendering toggle. */
 static uint8_t g_sc_wall_flags[DVR_COURSE_FLAG_BYTES];
@@ -92,12 +94,16 @@ _Static_assert(SC_MAX_RECORDS<UINT16_MAX,"scenery identity index width");
 typedef struct {uint16_t first,last;} ScIdentityList;
 static ScIdentityList g_sc_kind_list[SC_KINDS],g_sc_area_kind_list[NT_SLOTS][SC_KINDS];
 static uint16_t g_sc_kind_next[SC_MAX_RECORDS],g_sc_area_kind_next[SC_MAX_RECORDS];
+/* Original conditional key -> append-only record slot. This is independent
+ * of guest pointer reuse and avoids a second area-wide scan per observation. */
+static uint16_t g_sc_conditional_slot[DVR_OBS_SCENERY_COUNT];
 static unsigned g_sc_identity_count;
 static void sc_identity_clear(void){
     memset(g_sc_kind_list,0,sizeof g_sc_kind_list);
     memset(g_sc_area_kind_list,0,sizeof g_sc_area_kind_list);
     memset(g_sc_kind_next,0,sizeof g_sc_kind_next);
     memset(g_sc_area_kind_next,0,sizeof g_sc_area_kind_next);
+    memset(g_sc_conditional_slot,0,sizeof g_sc_conditional_slot);
     g_sc_identity_count=0;
 }
 static void sc_identity_append(ScIdentityList *list,uint16_t *next,unsigned i){
@@ -112,6 +118,8 @@ static void sc_identity_sync(void){
         unsigned i=g_sc_identity_count++;
         const ScRecord *s=g_sc_record+i;
         if((unsigned)s->kind>=SC_KINDS)continue;
+        if(s->conditional_key&&s->conditional_key<=DVR_OBS_SCENERY_COUNT&&
+           !g_sc_conditional_slot[s->conditional_key-1])g_sc_conditional_slot[s->conditional_key-1]=(uint16_t)(i+1);
         sc_identity_append(&g_sc_kind_list[s->kind],g_sc_kind_next,i);
         if((unsigned)s->area<NT_SLOTS)
             sc_identity_append(&g_sc_area_kind_list[s->area][s->kind],g_sc_area_kind_next,i);
@@ -134,7 +142,7 @@ static unsigned sc_find_native(uint32_t model,int kind,int *area,unsigned sign_k
         unsigned i=entry-1;
         const ScRecord *s=g_sc_record+i;
         if(sign_key){if(s->sign_key==sign_key)return i;continue;}
-        if(s->sign_key)continue;
+        if(s->sign_key||s->conditional_key)continue;
         if(s->source==model&&s->seen+1==g_sc_epoch&&s->area==*area)return i;
         if(tree_compat&&s->source==model&&s->area>=0&&s->area<NT_SLOTS){
             const FieldArea *old=field_areas+s->area;
@@ -156,6 +164,7 @@ static unsigned sc_find_home(int area,int kind,const float *w,int seeding){
     for(unsigned entry=g_sc_area_kind_list[area][kind].first;entry;entry=g_sc_area_kind_next[entry-1]){
         unsigned i=entry-1;
         const ScRecord *s=g_sc_record+i;
+        if(s->conditional_key)continue; /* never become an unconditional authored/home match */
         if(seeding){
             if(fabsf(s->home[0]-w[3])<.08f&&fabsf(s->home[2]-w[11])<.08f)return i;
         }else if(s->seen!=g_sc_epoch&&fabsf(s->home[0]-w[3])<.12f&&
@@ -196,6 +205,10 @@ static int sc_live_sign_kind(const char *m,int kind){
 static int sc_sign_allowed(unsigned key){
     return dvr_sign_allowed(key,g_sc_sign_events_valid?g_sc_sign_events:NULL,
                             g_sc_wall_flags_valid?g_sc_wall_flags:NULL);
+}
+static int sc_conditional_allowed(unsigned key){
+    return dvr_observed_scenery_allowed(key,g_sc_sign_events_valid?g_sc_sign_events:NULL,
+                                         g_sc_wall_flags_valid?g_sc_wall_flags:NULL);
 }
 static void sc_sign_sample_events(void){
     extern char data_0070B728[];
@@ -378,10 +391,10 @@ static void sc_begin(const void *packet,int count,int cap){
     g_sc_have_view=packet!=NULL;
     if(packet)memcpy(&g_sc_view,packet,sizeof g_sc_view);
     sc_sign_sample_events();
-    /* Avoid course-bank reads in unrelated areas until this sign has
-     * actually been observed. Its first observation samples on demand. */
+    /* Avoid course-bank reads until an exact course-dependent sign or
+     * observed conditional rock needs them. First observation samples on demand. */
     g_sc_wall_flags_valid=0;
-    if(g_sc_wall_enabled||g_sc_course_sign_seen)sc_wall_sample_flags();
+    if(g_sc_wall_enabled||g_sc_course_sign_seen||g_sc_conditional_course_seen)sc_wall_sample_flags();
 }
 /* Existing sweep-only diagnostics: correlate the observed native tree
  * with its render-only instance and original position across scene exit.
@@ -439,6 +452,55 @@ static void sc_sign_retire_source(uint32_t model,int base_kind,unsigned keep_key
         }
     }
 }
+static int sc_conditional_family(int kind){
+    switch(kind){
+        case SC_GRASS_LIGHT:return DVR_OBS_GRASS;
+        case SC_LAWN_LIGHT:return DVR_OBS_LAWN;
+        case SC_ROCK_LIGHT:return DVR_OBS_ROCK;
+        default:return 0;
+    }
+}
+static unsigned sc_find_conditional(int area,int kind,unsigned key){
+    sc_identity_sync();
+    if(!key||key>DVR_OBS_SCENERY_COUNT)return g_sc_count;
+    unsigned entry=g_sc_conditional_slot[key-1];
+    if(entry&&entry<=g_sc_count){
+        const ScRecord *s=g_sc_record+entry-1;
+        if(s->conditional_key==key&&s->area==area&&s->kind==kind)return entry-1;
+    }
+    return g_sc_count;
+}
+static void sc_trace_conditional(const ScRecord *s,const char *event,int added){
+    const DvrObservedScenery *p=dvr_observed_scenery_get(s->conditional_key);
+    if(!p||(!g_nt_coverage_probe&&!dvr_visual_trace_frame(g_plat_frames)))return;
+    fprintf(stderr,"DVR_SCENERY_CONDITIONAL: f=%ld event=%s scene=%d family=%d unq=%d group=%d source=%#x copy=%#x enabled=%u observed=%u submitted=%u added=%d allowed=%d events_valid=%d course_valid=%d\n",
+            g_plat_frames,event,p->scene,p->family,p->unq,p->group,s->source,s->copy,
+            s->enabled,s->observed,s->submitted,added,sc_conditional_allowed(s->conditional_key),
+            g_sc_sign_events_valid,g_sc_wall_flags_valid);
+}
+/* A continuous source moving away from its original home cannot transfer
+ * the conditional copy to a different placement. Hold no guest pointer
+ * authority across area changes or an observation gap. The live native
+ * draw is never altered. */
+static int sc_conditional_retire_moved(uint32_t model,int kind,unsigned keep_key){
+    if(g_full_course!=0||(unsigned)g_sc_current>=NT_SLOTS)return 0;
+    int scene=field_areas[g_sc_current].scene;
+    if(scene!=1&&scene!=5&&scene!=13)return 0;
+    if(scene!=13&&kind!=SC_ROCK_LIGHT)return 0;
+    sc_identity_sync();
+    uint32_t previous=g_sc_epoch==1?UINT32_MAX:g_sc_epoch-1;
+    int moved=0;
+    for(unsigned k=dvr_observed_scenery_begin(scene);k<dvr_observed_scenery_end(scene);k++){
+        unsigned entry=g_sc_conditional_slot[k];
+        if(!entry||entry>g_sc_count)continue;
+        ScRecord *s=g_sc_record+entry-1;
+        if(s->conditional_key!=k+1||s->conditional_key==keep_key||s->kind!=kind||s->area!=g_sc_current||s->source!=model||
+           (s->seen!=previous&&s->seen!=g_sc_epoch))continue;
+        s->enabled=0;s->seen=g_sc_epoch;s->submitted=0;
+        moved=1;sc_trace_conditional(s,"source_reject",0);
+    }
+    return moved;
+}
 static void sc_note(uint32_t model,int added,int optical_rejected){
     if(!g_sc_enabled||g_sc_current<0||!model)return;
     char *m=GPTR_TO(char,model);
@@ -487,13 +549,43 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         if(!sc_sign_allowed(sign_key))return;
     }
     if(area<0)return;
+    int enabled=RF(m,0x30,uint8_t)!=0&&!(RF(m,M_FLAGS,uint32_t)&M_FLAG_HIDDEN);
+    int family=sc_conditional_family(kind);
+    unsigned conditional_key=family?dvr_observed_scenery_match(g_full_course,field_areas[area].scene,family,w):0;
+    int moved_conditional=family&&sc_conditional_retire_moved(model,kind,conditional_key);
     /* First use a continuously observed live identity. Never dereference
      * a saved source pointer: allocator reuse after teardown is normal. */
-    unsigned i=sc_find_native(model,kind,&area,sign_key,tree_compat,w);
+    unsigned i=conditional_key?sc_find_conditional(area,kind,conditional_key):
+        sc_find_native(model,kind,&area,sign_key,tree_compat,w);
     if(sign_key&&(i==g_sc_count||g_sc_record[i].source!=model))
         sc_sign_retire_source(model,base_sign_kind,sign_key,kind);
-    if(!sign_key&&i==g_sc_count)i=sc_find_home(area,kind,w,0);
-    int enabled=RF(m,0x30,uint8_t)!=0&&!(RF(m,M_FLAGS,uint32_t)&M_FLAG_HIDDEN);
+    if(!sign_key&&!conditional_key&&i==g_sc_count)i=sc_find_home(area,kind,w,0);
+    /* A moved conditional source must not create a new unguarded snapshot.
+     * Existing unrelated home records still receive their native precedence. */
+    if(moved_conditional&&!conditional_key&&i==g_sc_count)return;
+    if(conditional_key){
+        /* No flag-derived first admission, including zero draws and optical
+         * rejection. Only a current-area positive native observation may
+         * create or reactivate this exact original record. */
+        int fresh=area==g_sc_current&&enabled&&added>0;
+        if(i==g_sc_count&&!fresh)return;
+        if(field_areas[area].scene==1&&!g_sc_conditional_course_seen){
+            g_sc_conditional_course_seen=1;
+            if(!g_sc_wall_flags_valid)sc_wall_sample_flags();
+        }
+        if(!sc_conditional_allowed(conditional_key)){
+            if(i<g_sc_count){g_sc_record[i].enabled=0;sc_trace_conditional(g_sc_record+i,"predicate_reject",added);}
+            return;
+        }
+        if(i<g_sc_count){
+            const ScRecord *s=g_sc_record+i;
+            if(!s->enabled&&!fresh)return;
+            /* A different source's non-draw cannot erase the positive
+             * native owner in this epoch. An explicit same-source state
+             * change is still recorded below. */
+            if(s->seen==g_sc_epoch&&s->submitted&&s->source!=model&&added<=0)return;
+        }
+    }
     if(i==g_sc_count){
         /* A verified optical rejection also proves that an enabled tree
          * exists. Otherwise an offscreen tree can vanish forever after
@@ -507,12 +599,13 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         ScRecord *s=g_sc_record+g_sc_count++;
         memset(s,0,sizeof *s);s->area=area;s->kind=kind;
         s->sign_key=sign_key;
+        s->conditional_key=conditional_key;
         s->home[0]=w[3];s->home[1]=w[7];s->home[2]=w[11];
         s->enabled=1;
     }
     ScRecord *s=g_sc_record+i;
     if(course_sign)g_sc_course_sign_seen=1;
-    int already_submitted=(tree_compat||sign_key)&&s->seen==g_sc_epoch&&s->submitted;
+    int already_submitted=(tree_compat||sign_key||conditional_key)&&s->seen==g_sc_epoch&&s->submitted;
     if(sign_key&&already_submitted&&added<=0)return;
     int first_observation=!s->observed||s->source!=model;
     s->source=model;s->seen=g_sc_epoch;s->submitted=already_submitted||added>0;
@@ -532,6 +625,7 @@ static void sc_note(uint32_t model,int added,int optical_rejected){
         if(n)memcpy(s->mask,RP(m,0x28),n);
         if(first_observation)sc_trace_tree(s,"observe",added,optical_rejected);
         if(sign_key&&(first_observation||g_nt_coverage_probe))sc_trace_sign(s,"observe",added);
+        if(conditional_key&&(first_observation||g_nt_coverage_probe))sc_trace_conditional(s,"observe",added);
     }
 }
 static void sc_finish(void){
@@ -544,6 +638,9 @@ static void sc_finish(void){
         /* Invalidated conditions do not resurrect an old broken/intact
          * observation if the flag returns. Require a fresh native state. */
         if(s->sign_key&&!sc_sign_allowed(s->sign_key))s->enabled=0;
+        if(s->conditional_key&&s->enabled&&!sc_conditional_allowed(s->conditional_key)){
+            s->enabled=0;sc_trace_conditional(s,"retire",0);
+        }
         /* Authored records are not a side effect of visibility: never
          * interpret absence from a render registry as actor destruction.
          * Explicit native node/enable state above still wins. */
@@ -560,6 +657,7 @@ static int sc_candidate(uint32_t model,const void *packet){
     if(sc_wall_key(s->kind)&&(!g_sc_wall_enabled||!g_sc_wall_flags_valid))return 0;
     if(!g_sc_enabled||!s->enabled||
        (s->sign_key&&!sc_sign_allowed(s->sign_key))||
+       (s->conditional_key&&!sc_conditional_allowed(s->conditional_key))||
        (s->seen==g_sc_epoch&&s->submitted))return 0;
     if(s->area==g_sc_current&&(!s->authored||s->seen==g_sc_epoch))return 0;
     return sc_intersects(s,packet);
@@ -1385,7 +1483,7 @@ static void sc_clear(void){
     memset(g_sc_tree_area_offscreen,0,sizeof g_sc_tree_area_offscreen);
     g_sc_authored=g_sc_build_detached=0;g_sc_course_read=-1;
     g_sc_sign_events_valid=0;
-    g_sc_course_sign_seen=0;
+    g_sc_course_sign_seen=g_sc_conditional_course_seen=0;
     g_sc_wall_enabled=g_sc_wall_flags_valid=0;
     g_sc_wall_common=0;g_sc_wall_common_tried=g_sc_wall_common_valid=0;
     g_sc_authored_count=g_sc_authored_areas=g_sc_flagged=g_sc_unsupported_srt=0;
