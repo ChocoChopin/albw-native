@@ -59,7 +59,8 @@ undefined4 func_003308E0(int param_1, uint param_2, int *param_3, uint param_4) 
     enum DvrH3dDrawOrigin origin = DVR_H3D_DRAW_UNKNOWN;
     func_001708A0(param_1, param_3, 1);
     if (U8(param_1 + 0xB0) == 0) {
-        if (param_2 != 0) origin = DVR_H3D_DRAW_FADE_COLOR;
+        if (param_2 != 0 || (F32(model + 0x154) > 0.0f && F32(model + 0x154) < 1.0f))
+            origin = DVR_H3D_DRAW_FADE_COLOR;
         scene = W32(DAT_00330b00);
         if (U8(param_1 + 0xB1) != 0) {
             *param_3 = (int)gr_rec_alphatest((uint)*param_3, 0, 0, 0);
@@ -70,7 +71,7 @@ undefined4 func_003308E0(int param_1, uint param_2, int *param_3, uint param_4) 
                                               VectorFloatToUnsigned(F32(model + 0x154) * 255.0f, 3));
             *param_3 = (int)gr_rec_depth((uint)*param_3, 1, 0, 2 /* equal */, 15);
         }
-    } else if (param_2 != 0) origin = DVR_H3D_DRAW_TRANSLUCENT;
+    } else if (param_2 != 0 || F32(model + 0x154) > 0.0f) origin = DVR_H3D_DRAW_TRANSLUCENT;
     dvr_h3d_draw_item((uint)param_1, (uint *)param_3, arg, param_4, origin);
     return 1;
 }

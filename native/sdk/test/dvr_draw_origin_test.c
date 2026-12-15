@@ -61,13 +61,19 @@ int main(void){
     reset(.5f,1,0,1,1);issue(1,7,0,0,DVR_H3D_DRAW_UNKNOWN,0,0,0,0,0,0,0);
     reset(0,1,0,0,1);issue(1,7,0,0,DVR_H3D_DRAW_UNKNOWN,0,0,0,0,0,0,0);
     reset(1,0,0,0,1);issue(1,7,0,0,DVR_H3D_DRAW_UNKNOWN,0,0,0,0,0,0,0);
-    /* Guards skipped: never claim opaque/fade/translucent authority merely
-     * from the branch body, while preserving its actual original operations. */
+    /* Sorted layer 0 bypasses visibility, but a consistent actual material
+     * and alpha branch still authors its role without re-running the guard. */
+    reset(1,0,0,0,1);issue(0,0,1,1,DVR_H3D_DRAW_OPAQUE,1,0,0,0,0,1,0xabcdefu);
+    reset(.5f,0,0,0,1);issue(0,0,0,1,DVR_H3D_DRAW_ZSURFACE,1,1,0,0,0,0,addr(zs_ctx));
+    reset(.5f,0,1,0,1);issue(0,0,1,1,DVR_H3D_DRAW_DEPTH_ONLY,1,0,1,0,0,1,0xabcdefu);
+    reset(.5f,0,1,0,1);issue(1,0,1,1,DVR_H3D_DRAW_FADE_COLOR,1,0,1,1,1,0x30104,0xabcdefu);
+    reset(1,1,0,0,1);issue(1,0,1,1,DVR_H3D_DRAW_TRANSLUCENT,1,0,0,0,0,1,0xabcdefu);
+    /* Inconsistent material or alpha must remain unknown. */
     reset(1,1,0,1,1);issue(0,0,1,1,DVR_H3D_DRAW_UNKNOWN,1,0,0,0,0,1,0xabcdefu);
-    reset(.5f,0,0,1,1);issue(0,0,0,1,DVR_H3D_DRAW_UNKNOWN,1,1,0,0,0,0,addr(zs_ctx));
-    reset(.5f,0,1,1,1);issue(0,0,1,1,DVR_H3D_DRAW_UNKNOWN,1,0,1,0,0,1,0xabcdefu);
+    reset(.5f,1,0,1,1);issue(0,0,0,1,DVR_H3D_DRAW_UNKNOWN,1,1,0,0,0,0,addr(zs_ctx));
+    reset(.5f,1,1,1,1);issue(0,0,1,1,DVR_H3D_DRAW_UNKNOWN,1,0,1,0,0,1,0xabcdefu);
     reset(1,0,1,1,1);issue(1,0,1,1,DVR_H3D_DRAW_UNKNOWN,1,0,1,1,1,0x30104,0xabcdefu);
     reset(0,1,0,1,1);issue(1,0,1,1,DVR_H3D_DRAW_UNKNOWN,1,0,0,0,0,1,0xabcdefu);
-    puts("original draw-item branch origin: opaque/ZS/depth/fade/translucent and guard-bypass negatives PASS");
+    puts("original draw-item branch origin: opaque/ZS/depth/fade/translucent, sorted layer 0 and inconsistent branch negatives PASS");
     return 0;
 }

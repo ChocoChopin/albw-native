@@ -2,9 +2,11 @@
 #define DVR_H3D_DRAW_ORIGIN_H
 #include <stdint.h>
 
-/* Actual branch taken by the two original model draw-item callers. This
+/* Actual branch taken by the original model draw-item callers. This
  * describes the authoring path, not render-pass membership or eligibility.
- * A skipped visibility/alpha guard never proves an ordinary opaque draw. */
+ * Layer 0 uses the original sorted submission list and bypasses the layer
+ * guard. Its actual material/alpha branch can still author its role, but
+ * visibility and independent-use authority are separate contracts. */
 enum DvrH3dDrawOrigin {
     DVR_H3D_DRAW_UNKNOWN=0,
     DVR_H3D_DRAW_OPAQUE,
