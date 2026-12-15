@@ -857,7 +857,7 @@ static void retained_registry(DvrCmdSource *s,const NormalSurfaces *n,DvrCmdSurf
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=n->b},n->b.key);
     if(root)retained_seed(s,n->b,bottom_writer,bottom_writer==DVR_CMD_CLEAR_FILL?0x0000ffff:0);
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=depth},depth.key);
-    if(root)retained_seed(s,depth,DVR_CMD_CLEAR_FILL,0x00800000);
+    if(root==1)retained_seed(s,depth,DVR_CMD_CLEAR_FILL,0x00800000);
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface={.src=n->img,.dst=n->d}},n->d.key);
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface={.src=n->bottom,.dst=n->e}},n->e.key);
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_TARGET,.flags=DVR_CMD_OBS_EXECUTED|DVR_CMD_OBS_DEPTH_ATTACHED,
@@ -867,7 +867,7 @@ static void retained_registry(DvrCmdSource *s,const NormalSurfaces *n,DvrCmdSurf
 /* Real split fragment writes establish all fields EXCEPT depth range. The
  * retained writer alone must supply it; an actual depth test distinguishes
  * two nondefault ranges rather than merely checking a knowledge flag. */
-static void retained_draw(DvrCmdSource *s,int root,float z,int blue){
+static void retained_draw(DvrCmdSource *s,int root,float z,int blue,int overwrite){
     ROp ops[]={
         {.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}},
         {.type=ROP_SCISSOR},
@@ -885,6 +885,12 @@ static void retained_draw(DvrCmdSource *s,int root,float z,int blue){
         {.type=ROP_ATTRIB,.unit=1,.u.attrib.konst={0,1,0,1}},
         {.type=ROP_DRAW,.u.draw={.count=3,.prim=RPRIM_TRIANGLES}}
     };
+    if(overwrite){
+        ops[4].u.frag.stencil_test=ops[4].u.frag.stencil_func=1;
+        ops[4].u.frag.stencil_mask=ops[4].u.frag.stencil_write=255;
+        ops[4].u.frag.stencil_fail=ops[4].u.frag.stencil_zfail=ops[4].u.frag.stencil_zpass=1;
+        ops[5].u.frag.depth_func=1;
+    }
     if(blue){ops[13].u.attrib.konst[1]=0;ops[13].u.attrib.konst[2]=1;}
     for(unsigned k=0;k<6;k++)ops[9].u.tev.stage[k].src_rgb[0]=ops[9].u.tev.stage[k].src_a[0]=k?15:0;
     unsigned first=root?0:13,n=sizeof ops/sizeof *ops-first;uint32_t raw[30];
@@ -895,8 +901,10 @@ static void retained_draw(DvrCmdSource *s,int root,float z,int blue){
         const ROp *op=&ops[first+i];
         dvr_cmd_source_raw_word(s,i*8,1,raw[2*i]);dvr_cmd_source_marker(s,i*8,raw[2*i],raw[2*i],op);
         if(op->type==ROP_DRAW){
-            const float xyz[]={-.5f,-.5f,z,.5f,-.5f,z,0,.5f,z};
-            source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_STREAM,.source=0x500000},xyz,sizeof xyz);
+            const float small[]={-.5f,-.5f,z,.5f,-.5f,z,0,.5f,z};
+            const float full[]={-1.f,-1.f,z,3.f,-1.f,z,-1.f,3.f,z};
+            const float *xyz=overwrite==1?full:small;
+            source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_STREAM,.source=0x500000},xyz,sizeof small);
             obs(s,issued_draw_observation(req,op),q.u.command.addr);
         }
     }
@@ -939,7 +947,7 @@ static void retained_writer_test(void){
         unsigned writer=mode==HIGH?DVR_CMD_CLEAR_POST_TRANSFER:
             mode==COMPOSED||mode>=COMPOSED_DEPTH?DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED:DVR_CMD_CLEAR_FILL;
         assert(dvr_cmd_source_begin(s,lineage_tick(1)));retained_registry(s,&n,depth,1,zero,writer);
-        retained_draw(s,1,0.f,0);
+        retained_draw(s,1,0.f,0,0);
         observed_transfer(s,n.a,n.img,240,1);observed_transfer(s,n.b,n.bottom,240,1);
         normal_scan(s,n.d,n.img,0,1);normal_scan(s,n.e,n.bottom,1,1);
         DvrCmdPresent p=normal_present(&n);assert(dvr_cmd_source_finish(s,&p,101,1));
@@ -992,7 +1000,7 @@ static void retained_writer_test(void){
                 normal_mark_valid(&n);assert(dvr_cmd_source_begin(s,normal_tick(2)));
                 obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_CONTINUITY,.flags=DVR_CMD_OBS_CONTINUITY_COVERED,
                     .u.continuity={.previous=normal_tick(1),.current=normal_tick(2),.previous_seal_ns=101,.mutation_epoch=19}},0);
-                retained_registry(s,&n,depth,0,0,DVR_CMD_CLEAR_FILL);retained_draw(s,0,.8f,1);
+                retained_registry(s,&n,depth,0,0,DVR_CMD_CLEAR_FILL);retained_draw(s,0,.8f,1,0);
                 observed_transfer(s,n.a,n.img,240,1);normal_scan(s,n.d,n.img,0,1);normal_scan(s,n.e,n.bottom,1,1);
                 assert(dvr_cmd_source_finish(s,&p,201,1)&&dvr_cmd_acquire(j,&l));
                 DvrStreamGlOutput delta={0};r=dvr_stream_gl_endpoint(c,j,l.current,&delta,100,NULL);dvr_cmd_release(j,&l);
@@ -1006,6 +1014,27 @@ static void retained_writer_test(void){
         dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));
     }
     puts("retained root range and exact color/depth clear writers: composed/direct literal RGBA zero, real depth-tested LCD raster, linked depth persistence and malformed seed rejection PASS");
+}
+static void depth_overwrite_test(void){
+    for(int full=1;full<=2;full++){
+        source_token=0;
+        DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);NormalSurfaces n=normal_surfaces();
+        DvrCmdSurfaceDesc depth=observed_desc(0x900000,7,DVR_CMD_SURF_DEPTH);depth.fmt=RDEPTH_D24S8;
+        DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
+        DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);assert(c);
+        assert(dvr_cmd_source_begin(s,lineage_tick(1)));retained_registry(s,&n,depth,2,0,DVR_CMD_CLEAR_FILL);
+        retained_draw(s,1,0.f,0,full);
+        observed_transfer(s,n.a,n.img,240,1);observed_transfer(s,n.b,n.bottom,240,1);
+        normal_scan(s,n.d,n.img,0,1);normal_scan(s,n.e,n.bottom,1,1);
+        DvrCmdPresent p=normal_present(&n);assert(dvr_cmd_source_finish(s,&p,101,1));
+        DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));
+        DvrStreamGlOutput o={0};DvrStreamFrameResult r=dvr_stream_gl_endpoint(c,j,l.current,&o,100,NULL);dvr_cmd_release(j,&l);
+        if(full==1){if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"depth overwrite: %s\n",dvr_stream_gl_error(c));assert(r==DVR_STREAM_FRAME_OK);finish();check(o.texture[0],200,120,0,255,0);dvr_stream_gl_output_release(c,&o);}
+        else assert(r!=DVR_STREAM_FRAME_OK&&!o.fence&&!o.texture[0]&&!o.texture[1]&&strstr(dvr_stream_gl_error(c),"incomplete depth overwrite"));
+        dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));
+    }
+    puts("independent real stencil query: complete depth overwrite accepted, partial rejected PASS");
 }
 /* Fixture authors stable object/pass identities independently of command
  * cursor and holds exact immutable mesh definitions across both ticks.
@@ -1778,6 +1807,7 @@ int main(void){
     observed_draw_test();
     normal_observed_test();
     retained_writer_test();
+    depth_overwrite_test();
     normal_delta_test();
     linked_sample_test();
     linked_pass_inventory_test();

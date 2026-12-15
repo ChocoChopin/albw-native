@@ -290,6 +290,10 @@ int dvr_native_surface_probe_needed(void) {
     if(coverage.color&&!nc_known(&coverage,coverage.color)&&!surface_probes[0].failure.reason)return 1;
     return coverage.depth_attached&&!nc_known(&coverage,coverage.depth)&&!surface_probes[1].failure.reason;
 }
+int dvr_native_depth_overwrite_needed(void) {
+    return dvr_native_closure_active()&&!root_audit.blockers&&coverage.depth_attached&&
+        !nc_known(&coverage,coverage.depth);
+}
 static void dynamic_release(void) {
     if(dynamic_input.stream.ref.generation)dvr_cmd_version_release(dvr_cmd_source_journal(source),dynamic_input.stream.ref);
     if(dynamic_input.index.ref.generation)dvr_cmd_version_release(dvr_cmd_source_journal(source),dynamic_input.index.ref);
@@ -351,14 +355,23 @@ void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
         if(!root_audit.first_blocker){root_audit.first_state=failure.category;root_audit.first_detail=failure.detail;}
         dvr_native_root_block(DVR_NATIVE_ROOT_UNKNOWN_STATE);
     }
-    /* A draw, even an opaque one, is a partial write unless proven otherwise.
-     * Never establish new full coverage from geometry bounds. */
+    /* A depth-independent overwrite can carry a conditional coverage
+     * obligation. The consumer must prove every sample was actually written
+     * before exposing any result; this ledger does not assert raster coverage. */
     if(coverage.registry!=2||!coverage.ready||(!coverage.color&&!coverage.depth))
         surface_block(DVR_NATIVE_SURFACE_TARGET,DVR_CMD_OBS_DRAW_ISSUED,coverage.color?coverage.color:coverage.depth,0);
     else if(coverage.color&&frag->color_mask&&!nc_known(&coverage,coverage.color))
         surface_block(DVR_NATIVE_SURFACE_DRAW_COLOR,DVR_CMD_OBS_DRAW_ISSUED,coverage.color,0);
-    else if(coverage.depth_attached&&(frag->depth_test||frag->depth_write||frag->stencil_test)&&!nc_known(&coverage,coverage.depth))
-        surface_block(DVR_NATIVE_SURFACE_DRAW_DEPTH,DVR_CMD_OBS_DRAW_ISSUED,coverage.depth,0);
+    else if(coverage.depth_attached&&(frag->depth_test||frag->depth_write||frag->stencil_test)&&!nc_known(&coverage,coverage.depth)){
+        DvrNativeSurface *d=nc_surface(&coverage,coverage.depth);
+        if(!root_audit.blockers&&d&&d->desc.fmt==RDEPTH_D24S8&&program!=RPROG_EFT&&
+           dvr_cmd_depth_overwrite(frag)&&applied&&applied->valid&&applied->depth_func_valid&&applied->stencil_valid&&
+           applied->depth_test&&applied->depth_write&&applied->depth_func==0x0207&&
+           applied->stencil_test&&applied->stencil_func==0x0207&&applied->stencil_write==255&&
+           !applied->stencil_fail&&!applied->stencil_zfail&&!applied->stencil_zpass)
+            d->known=2; /* conditional, never a retained clear or a GL result */
+        else surface_block(DVR_NATIVE_SURFACE_DRAW_DEPTH,DVR_CMD_OBS_DRAW_ISSUED,coverage.depth,0);
+    }
     if(applied)capture_surface_probe(program,variant,frag,tex_enable,fog_mode,vsf,bools,palette,draw,applied);
 }
 void dvr_native_recorded_op(const ROp *op) {

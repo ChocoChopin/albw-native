@@ -27,6 +27,11 @@
  X(void,glLogicOp,(GLenum)) \
  X(void,glClearBufferfv,(GLenum,GLint,const GLfloat *)) \
  X(void,glClearBufferfi,(GLenum,GLint,GLfloat,GLint)) \
+ X(void,glGenQueries,(GLsizei,GLuint *)) \
+ X(void,glDeleteQueries,(GLsizei,const GLuint *)) \
+ X(void,glBeginQuery,(GLenum,GLuint)) \
+ X(void,glEndQuery,(GLenum)) \
+ X(void,glGetQueryObjectuiv,(GLuint,GLenum,GLuint *)) \
  X(void,glUniform4iv,(GLint,GLsizei,const GLint *)) \
  X(void,glUniform2i,(GLint,GLint,GLint)) \
  X(void,glUniform4f,(GLint,GLfloat,GLfloat,GLfloat,GLfloat)) \
@@ -154,7 +159,8 @@ struct DvrStreamGl {
     PendingFill pending[16]; unsigned np;
     Program program[RPROG_COUNT][RENDER_PROG_VARIANTS];
     FLEnv light_env; Light lights[8]; FLLutCfg light_in; uint32_t light_bound[24];
-    GLuint vao,combined,scan,scan_fbo,samplers[4],fog,light;
+    GLuint vao,combined,scan,scan_fbo,samplers[4],fog,light,depth_proof_program,depth_proof_query;
+    unsigned depth_proof_reports;
     GLint scan_rot;
     DvrStreamGlOutput staged;
     DvrCmdTick tick; uint64_t generation;
@@ -1073,6 +1079,40 @@ static int draw_closure(DvrStreamGl *c,const DvrStreamState *s,const ROp *op,int
     }
     return 1;
 }
+/* A sentinel is placed ONLY in the independent renderer's unknown depth
+ * attachment. ALWAYS/ZERO makes every actual surviving fragment replace
+ * both depth and stencil regardless of the initial values. Query the
+ * entire physical attachment for any nonzero stencil after the real draw.
+ * No native context work, readback of native pixels or guessed coverage. */
+static int depth_overwrite_begin(DvrStreamGl *c,Target *b){
+    G(BindFramebuffer)(GL_FRAMEBUFFER,b->fbo);clear_masks(c);
+    G(ClearBufferfi)(DEPTH_STENCIL,0,0.f,255);
+    return !errors(c)||fail(c,"depth overwrite sentinel clear");
+}
+static int depth_overwrite_end(DvrStreamGl *c,Target *b){
+    if(!c->depth_proof_program)c->depth_proof_program=link_program(c,
+        "#version 330 core\nvoid main(){vec2 p=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(p,0.,1.);}",
+        "#version 330 core\nvoid main(){}");
+    if(!c->depth_proof_query)G(GenQueries)(1,&c->depth_proof_query);
+    if(!c->depth_proof_program||!c->depth_proof_query)return fail(c,"depth overwrite proof allocation");
+    G(BindFramebuffer)(GL_FRAMEBUFFER,b->fbo);
+    G(Disable)(GL_SCISSOR_TEST);G(Disable)(GL_DEPTH_TEST);G(Disable)(GL_CULL_FACE);
+    G(Disable)(GL_BLEND);G(Disable)(COLOR_LOGIC_OP);G(Disable)(POLYGON_OFFSET_FILL);
+    G(Enable)(STENCIL_TEST);G(StencilFunc)(0x0205,0,255);G(StencilMask)(0);
+    G(StencilOp)(0x1e00,0x1e00,0x1e00);G(DepthMask)(0);G(ColorMask)(0,0,0,0);
+    G(Viewport)(0,0,b->w*c->opt.scale,b->ph*c->opt.scale);
+    G(UseProgram)(c->depth_proof_program);G(BindVertexArray)(c->vao);
+    if(errors(c))return fail(c,"depth overwrite proof state");
+    G(BeginQuery)(0x8914,c->depth_proof_query); /* GL_SAMPLES_PASSED */
+    G(DrawArrays)(GL_TRIANGLES,0,3);G(EndQuery)(0x8914);
+    GLuint holes=UINT_MAX;
+    G(GetQueryObjectuiv)(c->depth_proof_query,0x8866,&holes); /* GL_QUERY_RESULT */
+    if(errors(c))return fail(c,"depth overwrite proof query");
+    if(c->depth_proof_reports++<4)fprintf(stderr,"DVR_DEPTH_OVERWRITE: generation=%llu size=%ux%u uncovered=%u\n",
+        (unsigned long long)b->native_generation,b->w*c->opt.scale,b->ph*c->opt.scale,holes);
+    if(holes)return missing(c,"incomplete depth overwrite coverage",b->key,holes);
+    b->known=1;return 1;
+}
 static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,const ROp *op){
     DvrStreamGl *c=ctx;int ext=op->type==ROP_EXT;unsigned count=ext?op->u.ext.b:op->u.draw.count;
     if(!count)return c->obs.issued_pending||c->obs.instance_at_draw?missing(c,"observed selection on empty draw",locn->source,0):1;
@@ -1098,13 +1138,18 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     if(c->diagnostic&&!draw_closure(c,s,op,issued||instance!=NULL))return 0;
     unsigned off=ext&&s->program==RPROG_EFT?c->opt.eft_frag_mask|16u:0;
     if(s->program==RPROG_EFT)off|=c->opt.eft_frag_mask&2u;
-    Target *a=NULL,*b=NULL;
+    Target *a=NULL,*b=NULL;int depth_overwrite=0;
     if(c->obs.mode){
         if(c->obs.registry!=2||!c->obs.target_ready)return missing(c,"unproved observed draw framebuffer",s->color.key,0);
         a=observed_generation(c,c->obs.color);b=c->obs.depth_attached?observed_generation(c,c->obs.depth):NULL;
         if((c->obs.color&&!a)||(c->obs.depth_attached&&!b)||(!a&&!b)||(a&&!observed_materialize(c,a))||(b&&!observed_materialize(c,b)))return missing(c,"unknown observed attachment allocation",s->color.key,0);
         if(a&&s->frag.color_mask&&!a->known)return missing(c,"unknown color attachment contents",a->key,0);
-        if(b&&(((s->frag.depth_test||s->frag.depth_write)&&!(off&1u))||(s->frag.stencil_test&&!(off&16u)))&&!b->known)return missing(c,"unknown depth/stencil attachment contents",b->key,0);
+        if(b&&(((s->frag.depth_test||s->frag.depth_write)&&!(off&1u))||(s->frag.stencil_test&&!(off&16u)))&&!b->known){
+            if(!issued||b->fmt!=RDEPTH_D24S8||s->program==RPROG_EFT||off||!dvr_cmd_depth_overwrite(&s->frag))
+                return missing(c,"unknown depth/stencil attachment contents",b->key,0);
+            depth_overwrite=1;
+            if(!depth_overwrite_begin(c,b))return 0;
+        }
     }else{
         a=selected_target(c,&s->color,0);b=selected_target(c,&s->depth,1);
         if((s->color.key&&!a)||(s->depth.key&&!b)||(!a&&!b))return fail(c,"draw target");
@@ -1157,6 +1202,11 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
         else G(DrawElementsBaseVertex)(mode,count,type,NULL,ext?0:-(GLint)mn);
     }else G(DrawArrays)(mode,0,count);
     if(errors(c))return fail(c,"draw GL error");
+    if(depth_overwrite){
+        if(!depth_overwrite_end(c,b))return 0;
+        G(BindFramebuffer)(GL_FRAMEBUFFER,f);G(UseProgram)(p->name);fragment(c,s,a?a:b,off);
+        if(errors(c))return fail(c,"depth overwrite state restore");
+    }
     if(c->diagnostic){
         ++c->diagnostic->draws_checked;
         if(issued){++c->diagnostic->issued_draws_checked;if(batch)++c->diagnostic->issued_batches_checked;}
@@ -2043,6 +2093,8 @@ void dvr_stream_gl_destroy(DvrStreamGl *c){
     reset(c);dvr_stream_gl_output_release(c,&c->staged);
     for(unsigned p=0;p<RPROG_COUNT;p++)for(unsigned v=0;v<RENDER_PROG_VARIANTS;v++)if(c->program[p][v].name)G(DeleteProgram)(c->program[p][v].name);
     if(c->scan)G(DeleteProgram)(c->scan);
+    if(c->depth_proof_program)G(DeleteProgram)(c->depth_proof_program);
+    if(c->depth_proof_query)G(DeleteQueries)(1,&c->depth_proof_query);
     if(c->vao)G(DeleteVertexArrays)(1,&c->vao);
     if(c->combined)G(DeleteFramebuffers)(1,&c->combined);
     if(c->scan_fbo)G(DeleteFramebuffers)(1,&c->scan_fbo);

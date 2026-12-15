@@ -6149,7 +6149,7 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
  * used to determine the current original shader's read requirements. */
 void render_dvr_root_draw_state(const DvrCmdDrawIssued *draw) {
     DvrNativeAppliedDraw applied,*receipt=NULL;
-    if(dvr_native_surface_probe_needed()){
+    if(dvr_native_surface_probe_needed()||dvr_native_depth_overwrite_needed()){
         const FragGLShadow *s=&g_frag_gl;
         applied=(DvrNativeAppliedDraw){.valid=s->valid,.scissor_valid=s->scissor_rect_valid,
             .depth_func_valid=s->depth_func_valid,.stencil_valid=s->stencil_params_valid,

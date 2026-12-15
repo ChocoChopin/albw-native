@@ -124,6 +124,7 @@ typedef struct {
     double near_value,far_value;
 } DvrNativeAppliedDraw;
 int dvr_native_surface_probe_needed(void);
+int dvr_native_depth_overwrite_needed(void);
 void render_dvr_root_draw_state(const DvrCmdDrawIssued *draw);
 void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
     unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools,

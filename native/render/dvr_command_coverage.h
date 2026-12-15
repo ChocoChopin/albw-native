@@ -245,7 +245,9 @@ static int nc_font_record(const DvrNativeWriters *w,const float *vsf,unsigned bo
 
 /* Bounded private surface ledger; a generation is not content knowledge.
  * Root registry entries begin unknown, irrespective of native READY/VALID.
- * Only whole clears or full writes from already known sources prove content. */
+ * Whole clears or full writes from already known sources prove content.
+ * known=2 carries a conditional depth overwrite obligation; the consumer
+ * verifies actual complete coverage before admitting a root or descendant. */
 enum { NC_SURFACE_CAP=512 };
 typedef struct { DvrCmdSurfaceDesc desc; uint64_t image; unsigned known,seen; } DvrNativeSurface;
 typedef struct {

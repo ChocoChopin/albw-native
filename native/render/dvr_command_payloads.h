@@ -12,6 +12,15 @@
 #include <string.h>
 #include <math.h>
 
+/* Prior depth/stencil values cannot affect this draw. This is only an
+ * eligibility predicate: the independent GL executor must still prove
+ * complete raster coverage before any endpoint can be used. */
+static inline int dvr_cmd_depth_overwrite(const RFragState *f) {
+    return f->depth_test==1&&f->depth_func==1&&f->depth_write==1&&
+        f->stencil_test==1&&f->stencil_func==1&&f->stencil_write==255&&
+        f->stencil_fail==1&&f->stencil_zfail==1&&f->stencil_zpass==1;
+}
+
 enum DvrCmdRequestKind {
     DVR_CMD_REQ_COMMAND=1, DVR_CMD_REQ_FILL, DVR_CMD_REQ_TRANSFER,
     DVR_CMD_REQ_COPY, DVR_CMD_REQ_DISPLAY_REGISTER, DVR_CMD_REQ_DISPLAY_UNREGISTER

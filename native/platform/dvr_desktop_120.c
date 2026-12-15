@@ -143,6 +143,8 @@ static void *dvr120_worker(void *opaque) {
         }
         if(result==DVR_DESKTOP_NEEDS_ROOT||result==DVR_DESKTOP_REJECTED) {
             if(result==DVR_DESKTOP_NEEDS_ROOT)++c->needs_root;else ++c->rejected;
+            if(c->needs_root+c->rejected<=8)fprintf(stderr,"DVR_DESKTOP120: endpoint rejected: tick=%llu result=%u reason=%s\n",
+                (unsigned long long)offer.ticket.tick.tick,(unsigned)result,dvr_desktop_endpoint_error(endpoint));
             dvr_native_request_root(journal);continue;
         }
         if(result!=DVR_DESKTOP_READY&&result!=DVR_DESKTOP_PENDING)continue;
