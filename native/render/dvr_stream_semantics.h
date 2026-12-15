@@ -167,8 +167,9 @@ void dvr_stream_writer_history_destroy(DvrStreamWriterHistory *);
 void dvr_stream_writer_history_reset(DvrStreamWriterHistory *);
 int dvr_stream_writer_history_begin(DvrStreamWriterHistory *,const DvrCmdJournal *,
     const DvrCmdFrame *,float alpha,DvrStreamWriterPlanAudit *);
-int dvr_stream_writer_history_write(DvrStreamWriterHistory *,const ROp *,const DvrCmdTransformWriter *,
-    const DvrCmdCameraWriter *,const DvrCmdBoneOperands *,unsigned operand_count);
+int dvr_stream_writer_history_request(DvrStreamWriterHistory *,const DvrCmdJournal *,
+    const DvrCmdFrame *,unsigned first,unsigned end);
+void dvr_stream_writer_history_write(DvrStreamWriterHistory *,const ROp *,const DvrCmdTransformWriter *,const DvrCmdCameraWriter *);
 int dvr_stream_writer_history_uniforms(DvrStreamWriterHistory *,const DvrStreamState *,
     const unsigned read_rows[3],float private_vsf[RENDER_VS_FLOATS*4]);
 /* Negative: source history invalid, zero: valid history/no publishable

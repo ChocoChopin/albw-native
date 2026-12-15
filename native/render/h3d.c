@@ -1500,10 +1500,7 @@ static const float *g_dvr_batch_offsets;
 static unsigned g_dvr_batch_count;
 static unsigned dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVtx *v,DvrCmdDrawIssued *issued){
     extern long g_plat_frames;
-    if(!g_dvr_batch_offsets||g_dvr_batch_count<2){
-        if(issued)dvr_native_root_draw_submit(issued);
-        glDrawElements(prim,count,type,0);return 0;
-    }
+    if(!g_dvr_batch_offsets||g_dvr_batch_count<2){glDrawElements(prim,count,type,0);return 0;}
     typedef void (GLPCS *Instanced)(GLenum,GLsizei,GLenum,const void *,GLsizei);
     typedef void (GLPCS *Divisor)(GLuint,GLuint);
     typedef GLint (GLPCS *GetUniform)(GLuint,const char *);
@@ -1539,12 +1536,6 @@ static unsigned dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVt
             .u.buffer={.element_count=g_dvr_batch_count,.stride=3*sizeof(float)}};
         u=dvr_native_upload(&b,g_dvr_batch_offsets);
     }
-    if(issued){
-        issued->instances=g_dvr_batch_count;
-        issued->instance_key=(uintptr_t)g_dvr_batch_offsets;
-        issued->instance_generation=u.ref.generation;
-        dvr_native_root_draw_submit(issued);
-    }
     if(drawi&&divisor){
         glBindBuffer(GL_ARRAY_BUFFER,buffer);
         glBufferData(GL_ARRAY_BUFFER,(GLsizeiptr)(g_dvr_batch_count*3*sizeof(float)),u.bytes,GL_STREAM_DRAW);
@@ -1561,6 +1552,11 @@ static unsigned dvr_draw_batch(GLenum prim,GLsizei count,GLenum type,const H3dVt
             pVertexAttrib4f(12,d[0],d[1],d[2],1);
             glDrawElements(prim,count,type,0);
         }
+    }
+    if(issued){
+        issued->instances=g_dvr_batch_count;
+        issued->instance_key=(uintptr_t)g_dvr_batch_offsets;
+        issued->instance_generation=u.ref.generation;
     }
     if(observe)dvr_native_upload_done(&u);
     pVertexAttrib4f(12,0,0,0,1);
@@ -2023,7 +2019,6 @@ static void draw(const ROp *op) {
     DvrCmdDrawIssued issued;
     if(watching)issued=(DvrCmdDrawIssued){.count=op->u.ext.b,.primitive=op->u.ext.c%3,.indexed=1,.index_u16=!!u16,.ext=1};
     int corrected=dvr_shadow_receiver_draw(op,PRIM[op->u.ext.c % 3],u16?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE,&receiver);
-    if(watching&&(corrected||receiver))dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
     if(!corrected)
         instances=dvr_draw_batch(PRIM[op->u.ext.c % 3], (GLsizei)op->u.ext.b, u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, v,watching?&issued:NULL);
     if(watching) {

@@ -156,8 +156,7 @@ typedef struct {
     unsigned camera_pending,camera_wait_view,camera_draws,camera_event,camera_marker_event;
     DvrCmdTransformWriter transform_marker;
     DvrCmdLocation transform_marker_at;
-    unsigned transform_pending,operand_count;
-    DvrCmdBoneOperands operands[6];
+    unsigned transform_pending;
     Resource *instance_at_draw; /* private dictionary entry, consumed once */
     DvrCmdObservation issued;
     DvrCmdLocation issued_at;
@@ -1512,9 +1511,8 @@ static int transform_op(DvrStreamGl *c,const DvrCmdLocation *loc,const ROp *op,c
      * including writes inside decoded material and retained command lists. */
     if(c->collector)dvr_stream_semantic_writer_write(c->collector,op,w);
     if(c->writer_plan)dvr_stream_writer_plan_write(c->writer_plan,op,w);
-    if(c->resident_active&&!dvr_stream_writer_history_write(c->writer_history,op,w,camera,s->operands,s->operand_count))
-        return fail(c,"invalid original matrix load");
-    s->transform_pending=s->operand_count=0;return 1;
+    if(c->resident_active)dvr_stream_writer_history_write(c->writer_history,op,w,camera);
+    s->transform_pending=0;return 1;
 }
 static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
     DvrStreamGl *c=ctx;
@@ -1952,8 +1950,6 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
            !same_selected_site(locn,&s->transform_marker_at)||locn->source!=s->transform_marker_at.source||
            !dvr_cmd_bone_operands_match(&s->transform_marker,&o->u.bone_operands))
             return missing(c,"invalid original bone operands",locn->source,locn->at.offset);
-        if(s->operand_count==6)return fail(c,"too many original bone operands");
-        s->operands[s->operand_count++]=o->u.bone_operands;
         return 1;
     case DVR_CMD_OBS_CAMERA_WRITER:
         if(s->registry!=2||!s->request_id||s->request.kind!=DVR_CMD_REQ_COMMAND||
@@ -1976,8 +1972,7 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
         camera_invalidate(s);return 1;}
     case DVR_CMD_OBS_DRAW_ISSUED:
         if(s->issued_pending||!s->request_id||s->request.kind!=DVR_CMD_REQ_COMMAND||
-           !locn->occurrence||!locn->source||(o->flags!=DVR_CMD_OBS_EXECUTED&&
-               !(c->resident_active&&o->flags==DVR_CMD_OBS_SUBMITTED))||
+           !locn->occurrence||!locn->source||o->flags!=DVR_CMD_OBS_EXECUTED||
            (locn->at.kind!=DVR_CMD_CURSOR_RAW&&locn->at.kind!=DVR_CMD_CURSOR_DECODED)||
            (locn->at.kind==DVR_CMD_CURSOR_DECODED&&locn->at.segment)||
            !o->u.draw.count||o->u.draw.count>INT_MAX||o->u.draw.primitive>2||
@@ -2298,7 +2293,12 @@ static int end(void *ctx,int success){
     return 1;
 }
 static const DvrStreamInterpreterOps replay_ops={.begin=begin,.event=event,.op=interpret,.end=end};
-static const DvrStreamInterpreterOps resident_ops={.begin=begin,.event=event,.op=interpret,.end=end};
+static int resident_request(void *ctx,const DvrCmdJournal *j,const DvrCmdFrame *f,uint32_t first,uint32_t stop){
+    DvrStreamGl *c=ctx;
+    return dvr_stream_writer_history_request(c->writer_history,j,f,first,stop)||fail(c,"invalid submitted writer recording");
+}
+static const DvrStreamInterpreterOps resident_ops={.begin=begin,.event=event,.op=interpret,.end=end,
+    .prepare_request=resident_request};
 static DvrStreamFrameResult inspect(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdLease *lease,
         size_t budget,DvrStreamWalkStats *stats,DvrStreamCandidateReport *report,int lineage){
     if(report)memset(report,0,sizeof *report);

@@ -1,116 +1,120 @@
 #include "dvr_stream_commands.h"
 #include <string.h>
 
-enum { NEXT_OPERATION, CALL_CHILD, CALL_RETURN };
+typedef struct {
+    const DvrStreamCommandCallbacks *cb;
+    void *context;
+    DvrStreamCommandLocation location;
+    size_t budget;
+    DvrStreamWalkStats stats;
+} Walk;
 
-static uint32_t word(const DvrStreamCommandView *v,size_t at){
-    uint32_t x;memcpy(&x,v->data.raw+at,sizeof x);return x;
+static DvrStreamWalkResult walk(Walk *, const DvrStreamCommandView *);
+
+static DvrStreamWalkResult operation(Walk *w, const ROp *op) {
+    if (op->type >= ROP_COUNT) return DVR_STREAM_WALK_BAD_OP;
+    if (!w->budget) return DVR_STREAM_WALK_LIMIT;
+    --w->budget;
+    ++w->stats.ops;
+    if (!w->cb->op(w->context, &w->location, op)) return DVR_STREAM_WALK_EXECUTION;
+    if (op->type != ROP_CALL) return DVR_STREAM_WALK_OK;
+    ++w->stats.calls;
+    /* render_exec_op suppresses further CALL recursion at depth 8. The
+     * outer raw scanner still processes a CALL's return segment. */
+    if (w->location.depth == DVR_STREAM_CALL_DEPTH) return DVR_STREAM_WALK_OK;
+    DvrStreamCommandView child = {0};
+    if (!w->cb->child(w->context, &w->location, op, &child))
+        return DVR_STREAM_WALK_MISSING_CHILD;
+    ++w->location.depth;
+    DvrStreamWalkResult r = walk(w, &child);
+    --w->location.depth;
+    return r;
 }
-static DvrStreamWalkResult enter(DvrStreamWalkState *w,const DvrStreamCommandView *v,unsigned depth){
-    if(!v||!v->version||v->length>v->extent)return DVR_STREAM_WALK_BAD_VIEW;
-    if(v->kind==DVR_STREAM_DECODED_COMMANDS){
-        if(v->alignment_skip||(v->length&&!v->data.decoded)||v->extent>SIZE_MAX/sizeof(ROp))
-            return DVR_STREAM_WALK_BAD_VIEW;
-    }else if(v->kind!=DVR_STREAM_RAW_COMMANDS||v->alignment_skip>3||(v->extent&&!v->data.raw))
-        return DVR_STREAM_WALK_BAD_VIEW;
-    w->location.depth=depth;
-    w->location.path[depth]=(DvrStreamCommandSite){v->version,0,v->kind};
-    w->level[depth]=(DvrStreamWalkLevel){.view=*v,.at=v->alignment_skip,.call_slot=SIZE_MAX};
-    return DVR_STREAM_WALK_OK;
+
+static uint32_t word(const DvrStreamCommandView *v, size_t at) {
+    uint32_t x;
+    memcpy(&x, v->data.raw + at, sizeof x);
+    return x;
 }
-static void leave(DvrStreamWalkState *w){
-    if(w->location.depth)--w->location.depth;else w->active=0;
-}
-DvrStreamWalkResult dvr_stream_walk_begin(DvrStreamWalkState *w,const DvrStreamCommandView *v,uint64_t request){
-    if(!w)return DVR_STREAM_WALK_BAD_VIEW;
-    memset(w,0,sizeof *w);w->location.request=request;
-    DvrStreamWalkResult r=enter(w,v,0);w->active=r==DVR_STREAM_WALK_OK;return r;
-}
-/* The only command walker: advance the existing original cursor exactly once.
- * An unavailable prefix is neither malformed input nor a completed range. */
-DvrStreamWalkResult dvr_stream_walk_resume(DvrStreamWalkState *w,const DvrStreamCommandCallbacks *cb,
-        void *context,size_t budget,DvrStreamWalkStats *stats){
-    DvrStreamWalkStats total={0};DvrStreamWalkResult result=DVR_STREAM_WALK_OK;
-    if(!w||!cb||!cb->marker||!cb->child||!cb->op)return DVR_STREAM_WALK_BAD_VIEW;
-    while(w->active){
-        unsigned depth=w->location.depth;
-        DvrStreamWalkLevel *level=w->level+depth;
-        DvrStreamCommandSite *site=w->location.path+depth;
-        DvrStreamCommandView *v=&level->view;
-        if(level->phase==CALL_CHILD){
-            DvrStreamCommandView child={0};
-            int r=cb->child(context,&w->location,&level->call,&child);
-            if(r<0){result=DVR_STREAM_WALK_WAIT;break;}
-            if(!r){result=DVR_STREAM_WALK_MISSING_CHILD;break;}
-            level->phase=NEXT_OPERATION;
-            result=enter(w,&child,depth+1);if(result!=DVR_STREAM_WALK_OK)break;
+
+static DvrStreamWalkResult walk(Walk *w, const DvrStreamCommandView *v) {
+    if (!v || !v->version || v->length > v->extent) return DVR_STREAM_WALK_BAD_VIEW;
+    DvrStreamCommandSite *site = &w->location.path[w->location.depth];
+    *site = (DvrStreamCommandSite){v->version, 0, v->kind};
+    if (v->kind == DVR_STREAM_DECODED_COMMANDS) {
+        if (v->alignment_skip || (v->length && !v->data.decoded) ||
+            v->extent > SIZE_MAX / sizeof(ROp)) return DVR_STREAM_WALK_BAD_VIEW;
+        for (size_t i = 0; i < v->length; ++i) {
+            site->offset = i;
+            DvrStreamWalkResult r = operation(w, &v->data.decoded[i]);
+            if (r != DVR_STREAM_WALK_OK) return r;
+        }
+        return DVR_STREAM_WALK_OK;
+    }
+    if (v->kind != DVR_STREAM_RAW_COMMANDS || v->alignment_skip > 3 ||
+        (v->extent && !v->data.raw)) return DVR_STREAM_WALK_BAD_VIEW;
+    if (v->length < 8) return DVR_STREAM_WALK_OK;
+    DvrStreamCommandView span = *v;
+    v = &span;
+    size_t at = v->alignment_skip, end = v->length;
+    for (unsigned segment = 0; ; ++segment) {
+        size_t call_slot = SIZE_MAX;
+        /* Match render_exec_cmds: search every aligned word, skip both
+         * words of a live marker, and leave stale markers unexecuted. */
+        while (at <= end && end - at >= 8) {
+            if (word(v, at + 4) != RENDER_MARK) { at += 4; continue; }
+            site->offset = at;
+            ROp op = {0};
+            DvrStreamMarkerResult m = w->cb->marker(w->context, &w->location, word(v, at), &op);
+            if (m == DVR_STREAM_MARKER_STALE) {
+                ++w->stats.stale_markers;
+                at += 4;
+                continue;
+            }
+            if (m != DVR_STREAM_MARKER_LIVE) return DVR_STREAM_WALK_MISSING_MARKER;
+            DvrStreamWalkResult r = operation(w, &op);
+            if (r != DVR_STREAM_WALK_OK) return r;
+            at += 8;
+            call_slot = op.type == ROP_CALL ? at : SIZE_MAX;
+        }
+        /* A terminal CALL's slot names a native return segment. A full
+         * range already includes its tail; do not replay that tail twice. */
+        if (call_slot == SIZE_MAX || end - call_slot > 8 || segment > 65536)
+            return DVR_STREAM_WALK_OK;
+        if (w->cb->continuation) {
+            site->offset = call_slot - 8;
+            DvrStreamCommandView following = {0};
+            int r = w->cb->continuation(w->context,&w->location,&following);
+            if (r < 0) return DVR_STREAM_WALK_MISSING_CONTINUATION;
+            if (r == 0) return DVR_STREAM_WALK_OK;
+            if (following.kind != DVR_STREAM_RAW_COMMANDS || !following.version ||
+                !following.data.raw || following.length > following.extent ||
+                following.alignment_skip > 3 || following.length < 8)
+                return DVR_STREAM_WALK_BAD_VIEW;
+            span = following;
+            *site = (DvrStreamCommandSite){v->version,0,v->kind};
+            at = v->alignment_skip;
+            end = v->length;
+            ++w->stats.continuations;
             continue;
         }
-        if(level->phase==CALL_RETURN){
-            size_t slot=level->call_slot;
-            if(cb->continuation){
-                site->offset=slot-8;
-                DvrStreamCommandView following={0};
-                int r=cb->continuation(context,&w->location,&following);
-                if(r==-2){result=DVR_STREAM_WALK_WAIT;break;}
-                if(r<0){result=DVR_STREAM_WALK_MISSING_CONTINUATION;break;}
-                if(!r){leave(w);continue;}
-                if(following.kind!=DVR_STREAM_RAW_COMMANDS||!following.version||!following.data.raw||
-                   following.length>following.extent||following.alignment_skip>3||following.length<8){
-                    result=DVR_STREAM_WALK_BAD_VIEW;break;
-                }
-                *v=following;*site=(DvrStreamCommandSite){v->version,0,v->kind};
-                level->at=v->alignment_skip;
-            }else{
-                if(v->extent-slot<4){result=DVR_STREAM_WALK_MISSING_CONTINUATION;break;}
-                uint32_t next=word(v,slot);
-                if(!next||next>(1u<<21)){leave(w);continue;}
-                if(v->extent-slot<8||(size_t)next>(v->extent-slot-8)/8){
-                    result=DVR_STREAM_WALK_MISSING_CONTINUATION;break;
-                }
-                level->at=slot+8;v->length=level->at+(size_t)next*8;
-            }
-            level->call_slot=SIZE_MAX;level->phase=NEXT_OPERATION;++level->segment;
-            ++total.continuations;continue;
-        }
-        ROp op={0};
-        if(v->kind==DVR_STREAM_DECODED_COMMANDS){
-            if(level->at==v->length){leave(w);continue;}
-            site->offset=level->at;
-            if(cb->ready&&!cb->ready(context,&w->location)){result=DVR_STREAM_WALK_WAIT;break;}
-            op=v->data.decoded[level->at++];
-        }else{
-            size_t at=level->at,end=v->length;
-            while(at<=end&&end-at>=8&&word(v,at+4)!=RENDER_MARK)at+=4;
-            level->at=at;
-            if(at>end||end-at<8){
-                if(level->call_slot==SIZE_MAX||end-level->call_slot>8||level->segment>65536){leave(w);continue;}
-                level->phase=CALL_RETURN;continue;
-            }
-            site->offset=at;
-            if(cb->ready&&!cb->ready(context,&w->location)){result=DVR_STREAM_WALK_WAIT;break;}
-            DvrStreamMarkerResult m=cb->marker(context,&w->location,word(v,at),&op);
-            if(m==DVR_STREAM_MARKER_STALE){++total.stale_markers;level->at+=4;continue;}
-            if(m!=DVR_STREAM_MARKER_LIVE){result=DVR_STREAM_WALK_MISSING_MARKER;break;}
-            level->at+=8;
-            level->call_slot=op.type==ROP_CALL?level->at:SIZE_MAX;
-        }
-        if(op.type>=ROP_COUNT){result=DVR_STREAM_WALK_BAD_OP;break;}
-        if(!budget){result=DVR_STREAM_WALK_LIMIT;break;}
-        --budget;++total.ops;
-        if(!cb->op(context,&w->location,&op)){result=DVR_STREAM_WALK_EXECUTION;break;}
-        if(op.type==ROP_CALL){
-            ++total.calls;
-            if(depth<DVR_STREAM_CALL_DEPTH){level->call=op;level->phase=CALL_CHILD;}
-        }
+        if (v->extent - call_slot < 4) return DVR_STREAM_WALK_MISSING_CONTINUATION;
+        uint32_t next = word(v, call_slot);
+        if (!next || next > (1u << 21)) return DVR_STREAM_WALK_OK;
+        if (v->extent - call_slot < 8 || (size_t)next > (v->extent - call_slot - 8) / 8)
+            return DVR_STREAM_WALK_MISSING_CONTINUATION;
+        at = call_slot + 8;
+        end = at + (size_t)next * 8;
+        ++w->stats.continuations;
     }
-    if(stats)*stats=total;
-    return result;
 }
-DvrStreamWalkResult dvr_stream_walk_commands(const DvrStreamCommandView *v,uint64_t request,
-        const DvrStreamCommandCallbacks *cb,void *context,size_t budget,DvrStreamWalkStats *stats){
-    if(stats)*stats=(DvrStreamWalkStats){0};
-    DvrStreamWalkState state;
-    DvrStreamWalkResult r=dvr_stream_walk_begin(&state,v,request);
-    return r==DVR_STREAM_WALK_OK?dvr_stream_walk_resume(&state,cb,context,budget,stats):r;
+
+DvrStreamWalkResult dvr_stream_walk_commands(const DvrStreamCommandView *view, uint64_t request,
+    const DvrStreamCommandCallbacks *cb, void *context, size_t op_budget, DvrStreamWalkStats *stats) {
+    if (stats) *stats = (DvrStreamWalkStats){0};
+    if (!cb || !cb->marker || !cb->child || !cb->op) return DVR_STREAM_WALK_BAD_VIEW;
+    Walk w = {.cb = cb, .context = context, .location = {.request = request}, .budget = op_budget};
+    DvrStreamWalkResult r = walk(&w, view);
+    if (stats) *stats = w.stats;
+    return r;
 }

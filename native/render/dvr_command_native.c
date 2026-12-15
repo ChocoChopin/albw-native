@@ -54,8 +54,7 @@ static unsigned gap_mutations,gap_previous_structure,gap_mutation_union;
 static DvrNativeGapAudit gap_last;
 static DvrNativeRootAudit root_audit,root_last;
 static const ROp *recorded_op;
-static unsigned recorded_issued,recorded_submitted,root_resetting;
-static DvrCmdDrawIssued recorded_input;
+static unsigned recorded_issued,root_resetting;
 static uint64_t root_complete_count,root_blocked_count;
 typedef struct {
     uint64_t normal_roots,normal_deltas,rejected_roots,rejected_deltas;
@@ -124,7 +123,6 @@ static int closure_enabled,normal_previous,request_deferred,submission_enabled;
 /* Owner-only boundary audit. A dispatch is recorded before native request
  * execution; publication is counted only when immutable storage is exposed. */
 static uint64_t submission_dispatches,submission_completions,submission_publications;
-static uint64_t submission_draw_publications;
 static uint64_t submission_roots,submission_dispatch_ns,submission_after_dispatch_ns,submission_max_ns;
 static unsigned closure_fault_serial;
 static DvrCmdGraphicsRequest deferred_request;
@@ -233,7 +231,14 @@ void dvr_native_check_op(const ROp *op) {
     if(!owner_thread()){dvr_native_discontinuity();return;}
     if(active&&dvr_native_root_watching()&&op!=recorded_op)dvr_native_root_block(DVR_NATIVE_ROOT_UNSCOPED);
 }
-static void record_draw_input(const DvrCmdDrawIssued *draw,unsigned flags) {
+void dvr_native_root_draw_issued(const DvrCmdDrawIssued *draw) {
+    if(!owner_thread()){dvr_native_discontinuity();return;}
+    if(!active||!dvr_native_root_watching())return;
+    if(!recorded_op||!draw_op(recorded_op)||recorded_issued++) {
+        dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);return;
+    }
+    ++root_audit.draws_issued;
+    if(executing_pass){if(executing_pass->draws==UINT32_MAX)executing_pass->invalid=1;else ++executing_pass->draws;}
     if(closure_enabled){
         uint64_t p=dvr_native_profile_begin();
         DvrCmdSource *s=dvr_native_source();
@@ -246,7 +251,7 @@ static void record_draw_input(const DvrCmdDrawIssued *draw,unsigned flags) {
         if(!valid)
             dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);
         else if(!(root_audit.blockers&DVR_NATIVE_ROOT_OVERRIDE)){
-            DvrCmdObservation o={.kind=DVR_CMD_OBS_DRAW_ISSUED,.flags=flags,.u.draw=actual};
+            DvrCmdObservation o={.kind=DVR_CMD_OBS_DRAW_ISSUED,.flags=DVR_CMD_OBS_EXECUTED,.u.draw=actual};
             dvr_cmd_source_draw_membership(s,executing_pass&&!executing_pass->invalid?executing_pass->token:0,&o.u.draw);
             if(!root_audit.blockers){
                 p=dvr_native_profile_begin();
@@ -255,34 +260,8 @@ static void record_draw_input(const DvrCmdDrawIssued *draw,unsigned flags) {
                 dvr_native_profile_end(p);
             }
             dvr_native_observation(&o,key);
-            if(flags==DVR_CMD_OBS_SUBMITTED&&!root_audit.blockers&&coverage.registry==2&&
-               dvr_cmd_source_submission_publish(s))++submission_draw_publications;
         }
     }
-}
-void dvr_native_root_draw_submit(const DvrCmdDrawIssued *draw) {
-    if(!submission_enabled||!active||!dvr_native_root_watching())return;
-    if(!owner_thread()){dvr_native_discontinuity();return;}
-    if(!draw||!recorded_op||!draw_op(recorded_op)||recorded_issued||recorded_submitted){
-        dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);return;
-    }
-    recorded_input=*draw;recorded_submitted=1;
-    record_draw_input(draw,DVR_CMD_OBS_SUBMITTED);
-}
-void dvr_native_root_draw_issued(const DvrCmdDrawIssued *draw) {
-    if(!owner_thread()){dvr_native_discontinuity();return;}
-    if(!active||!dvr_native_root_watching())return;
-    if(!recorded_op||!draw_op(recorded_op)||recorded_issued++) {
-        dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);return;
-    }
-    ++root_audit.draws_issued;
-    if(executing_pass){if(executing_pass->draws==UINT32_MAX)executing_pass->invalid=1;else ++executing_pass->draws;}
-    if(recorded_submitted){
-        const DvrCmdDrawIssued *a=&recorded_input;
-        if(!draw||!dvr_cmd_draw_matches(*a,*draw)||a->instances!=draw->instances||
-           a->instance_key!=draw->instance_key||a->instance_generation!=draw->instance_generation)
-            dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);
-    }else record_draw_input(draw,DVR_CMD_OBS_EXECUTED);
 }
 int dvr_native_closure_active(void) {
     return owner_thread()&&active&&closure_enabled&&dvr_native_root_watching();
@@ -448,10 +427,9 @@ unsigned dvr_native_root_draw_state(int program,int variant,const RFragState *fr
 void dvr_native_recorded_op(const ROp *op) {
     if(!dvr_native_root_watching()||!dvr_native_source()){render_exec_op(op);return;}
     const ROp *saved=recorded_op;
-    unsigned issued=recorded_issued,submitted=recorded_submitted;
-    DvrCmdDrawIssued input=recorded_input;
+    unsigned issued=recorded_issued;
     if(saved&&saved->type!=ROP_CALL)dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);
-    recorded_op=op;recorded_issued=recorded_submitted=0;
+    recorded_op=op;recorded_issued=0;
     ++root_audit.operations;
     if(closure_enabled&&(request_kind!=DVR_CMD_REQ_COMMAND||!registry_closed||scanout_seen))
         dvr_native_root_block(DVR_NATIVE_ROOT_REQUEST_ORDER);
@@ -464,7 +442,7 @@ void dvr_native_recorded_op(const ROp *op) {
     render_exec_op(op);
     if(draw&&closure_enabled)dynamic_release();
     if(draw&&!recorded_issued)dvr_native_root_block(DVR_NATIVE_ROOT_DRAW_DROPPED);
-    recorded_op=saved;recorded_issued=issued;recorded_submitted=submitted;recorded_input=input;
+    recorded_op=saved;recorded_issued=issued;
 }
 void dvr_native_root_reset(int begin) {
     if(!owner_thread()){dvr_native_discontinuity();return;}
@@ -484,7 +462,7 @@ void dvr_native_root_reset(int begin) {
      * state has been written. The consumer must still check every read. */
 }
 static void root_begin(int watching) {
-    root_audit=(DvrNativeRootAudit){0};recorded_op=NULL;recorded_issued=recorded_submitted=root_resetting=0;
+    root_audit=(DvrNativeRootAudit){0};recorded_op=NULL;recorded_issued=root_resetting=0;
     recording_pass=executing_pass=NULL;authored_pass_count=0;
     if(watching)__atomic_fetch_or(&dvr_native_gap_watch,DVR_NATIVE_WATCH_ROOT,__ATOMIC_RELEASE);
 }
@@ -1137,9 +1115,9 @@ static void flush_reports(int end) {
     }
     for(unsigned i=0;i<report_n;i++)
         emit_report(reports+i,end&&i+1==report_n&&!report_dropped&&!phase_dropped?"end":"sample");
-    if(end&&submission_enabled)fprintf(stderr,"DVR_COMMAND_SUBMISSION: dispatches=%llu completions=%llu published_at_completion=%llu draw_inputs_at_submission=%llu root_requests=%llu dispatch_to_publication_ns=%llu max_dispatch_to_publication_ns=%llu\n",
+    if(end&&submission_enabled)fprintf(stderr,"DVR_COMMAND_SUBMISSION: dispatches=%llu completions=%llu published_at_completion=%llu root_requests=%llu dispatch_to_publication_ns=%llu max_dispatch_to_publication_ns=%llu\n",
         (unsigned long long)submission_dispatches,(unsigned long long)submission_completions,
-        (unsigned long long)submission_publications,(unsigned long long)submission_draw_publications,(unsigned long long)submission_roots,
+        (unsigned long long)submission_publications,(unsigned long long)submission_roots,
         (unsigned long long)submission_after_dispatch_ns,(unsigned long long)submission_max_ns);
     flush_phases();
     flush_surface_probes();

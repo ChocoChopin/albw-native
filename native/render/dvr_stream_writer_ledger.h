@@ -10,7 +10,7 @@
  * unproved (including a write from an untagged raw command). */
 typedef struct {
     uint64_t lifetime;
-    uint32_t owner,node,resource,skeleton,kind,bone,occurrence;
+    uint32_t owner,node,resource,skeleton,kind,bone;
 } DvrWriterKey;
 typedef struct {
     DvrWriterKey key;
@@ -27,14 +27,13 @@ typedef struct {
 
 static inline int dvr_writer_key_equal(const DvrWriterKey *a,const DvrWriterKey *b){
     return a->lifetime==b->lifetime&&a->owner==b->owner&&a->node==b->node&&a->resource==b->resource&&
-        a->skeleton==b->skeleton&&a->kind==b->kind&&a->bone==b->bone&&a->occurrence==b->occurrence;
+        a->skeleton==b->skeleton&&a->kind==b->kind&&a->bone==b->bone;
 }
 static inline uint64_t dvr_writer_hash(const DvrWriterKey *k){
     uint64_t h=k->lifetime;
     h=(h^k->owner)*UINT64_C(1099511628211);h=(h^k->node)*UINT64_C(1099511628211);
     h=(h^k->resource)*UINT64_C(1099511628211);h=(h^k->skeleton)*UINT64_C(1099511628211);
     h=(h^k->kind)*UINT64_C(1099511628211);h=(h^k->bone)*UINT64_C(1099511628211);
-    h=(h^k->occurrence)*UINT64_C(1099511628211);
     return h^(h>>32);
 }
 static inline int dvr_writer_ledger_init(DvrWriterLedger *l,unsigned capacity){

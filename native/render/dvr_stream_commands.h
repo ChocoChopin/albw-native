@@ -34,46 +34,23 @@ typedef struct {
 typedef enum { DVR_STREAM_MARKER_MISSING, DVR_STREAM_MARKER_LIVE, DVR_STREAM_MARKER_STALE } DvrStreamMarkerResult;
 typedef struct {
     DvrStreamMarkerResult (*marker)(void *, const DvrStreamCommandLocation *, uint32_t token, ROp *);
-    /* A growing immutable source may return -1 before the child is supplied. */
     int (*child)(void *, const DvrStreamCommandLocation *, const ROp *, DvrStreamCommandView *);
     /* CALL is reported for structural context; only the walker expands it. */
     int (*op)(void *, const DvrStreamCommandLocation *, const ROp *);
-    /* Optional explicit journal continuation: -2 not yet supplied,
-     * -1 invalid/missing, 0 proven
+    /* Optional explicit journal continuation: -1 invalid/missing, 0 proven
      * terminal, 1 next independent span. The post-CALL observed slot is
      * authoritative; the child's work can change the initial range bytes. */
     int (*continuation)(void *, const DvrStreamCommandLocation *, DvrStreamCommandView *);
-    /* Called before consuming an operation or its bindings. Zero leaves the
-     * cursor untouched until the producer exposes another immutable prefix. */
-    int (*ready)(void *, const DvrStreamCommandLocation *);
 } DvrStreamCommandCallbacks;
 
 typedef enum {
     DVR_STREAM_WALK_OK, DVR_STREAM_WALK_BAD_VIEW, DVR_STREAM_WALK_MISSING_MARKER,
     DVR_STREAM_WALK_MISSING_CHILD, DVR_STREAM_WALK_MISSING_CONTINUATION,
-    DVR_STREAM_WALK_BAD_OP, DVR_STREAM_WALK_LIMIT, DVR_STREAM_WALK_EXECUTION,
-    DVR_STREAM_WALK_WAIT
+    DVR_STREAM_WALK_BAD_OP, DVR_STREAM_WALK_LIMIT, DVR_STREAM_WALK_EXECUTION
 } DvrStreamWalkResult;
 typedef struct {
     size_t ops, stale_markers, calls, continuations;
 } DvrStreamWalkStats;
-
-/* One traversal state, also used by the complete-frame diagnostic route.
- * Retained pointers remain valid only under the original source lease. */
-typedef struct {
-    DvrStreamCommandView view;
-    size_t at,call_slot;
-    unsigned segment,phase;
-    ROp call;
-} DvrStreamWalkLevel;
-typedef struct {
-    DvrStreamCommandLocation location;
-    DvrStreamWalkLevel level[DVR_STREAM_CALL_DEPTH+1];
-    unsigned active;
-} DvrStreamWalkState;
-DvrStreamWalkResult dvr_stream_walk_begin(DvrStreamWalkState *,const DvrStreamCommandView *,uint64_t request);
-DvrStreamWalkResult dvr_stream_walk_resume(DvrStreamWalkState *,const DvrStreamCommandCallbacks *,void *,
-    size_t op_budget,DvrStreamWalkStats *);
 
 /* A location is frame-local provenance, never sufficient evidence of a
  * match across frames. Consume only adapter-owned bytes/ops. A failure may

@@ -129,11 +129,7 @@ enum {
     DVR_CMD_OBS_LINEAR=8u,DVR_CMD_OBS_DEPTH_ATTACHED=16u,
     DVR_CMD_OBS_CLEAR_DEFAULT=32u,DVR_CMD_OBS_CLEAR_PENDING=64u,
     DVR_CMD_OBS_CLEAR_RANGE=128u,DVR_CMD_OBS_CLEAR_CONTAINING=256u,
-    DVR_CMD_OBS_SKIPPED=512u,DVR_CMD_OBS_CONTINUITY_COVERED=1024u,
-    /* Original command and resource inputs at the native draw submission.
-     * Not a claim of native execution or completion. The producer still
-     * accounts for the actual issued call before sealing the frame. */
-    DVR_CMD_OBS_SUBMITTED=2048u
+    DVR_CMD_OBS_SKIPPED=512u,DVR_CMD_OBS_CONTINUITY_COVERED=1024u
 };
 enum { DVR_CMD_MISSING_OTHER=1,DVR_CMD_MISSING_SELECTED_RESOURCE };
 /* One original logical draw, not one GL call per software instance.

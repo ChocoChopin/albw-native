@@ -6210,10 +6210,6 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
         visual_overlay_trace("arrays",count,routed);
         dvr_original_draw_written(!routed&&!dmp);
-        if(dvr_native_root_watching()) {
-            if(routed||dmp)dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
-            dvr_native_root_draw_submit(&(DvrCmdDrawIssued){.count=count,.primitive=prim%3});
-        }
         glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
         if(dvr_native_root_watching()) {
             if(routed||dmp)dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
@@ -6337,10 +6333,6 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
         visual_overlay_trace("indexed",count,routed);
         dvr_original_draw_written(!routed&&!dmp);
-        if(dvr_native_root_watching()) {
-            if(routed||dmp)dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
-            dvr_native_root_draw_submit(&(DvrCmdDrawIssued){.count=count,.primitive=prim%3,.indexed=1,.index_u16=!!index_u16});
-        }
         rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                   (const void *)(uintptr_t)o, -(GLint)mn);
         if(dvr_native_root_watching()) {

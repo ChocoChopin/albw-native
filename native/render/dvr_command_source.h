@@ -47,8 +47,7 @@ void dvr_cmd_source_draw_membership(const DvrCmdSource *s,uint64_t pass,DvrCmdDr
 uint64_t dvr_cmd_source_invocation(const DvrCmdSource *s);
 int dvr_cmd_source_cursor(const DvrCmdSource *s,DvrCmdLocation *out);
 void dvr_cmd_source_leave(DvrCmdSource *s);
-/* Expose immutable original draw/request submission prefixes; never a
- * display seal. A draw boundary includes its exact command and inputs. */
+/* Expose the immutable completed-request prefix; never a display seal. */
 int dvr_cmd_source_submission_publish(DvrCmdSource *s);
 void dvr_cmd_source_reject(DvrCmdSource *s);
 void dvr_cmd_source_cut(DvrCmdSource *s);

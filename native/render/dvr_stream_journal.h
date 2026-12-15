@@ -15,6 +15,9 @@ typedef struct {
     /* On failure, discard partial unpublished output and invalidate any
      * private delta state. A later independent frame may rebase. */
     int (*end)(void *, int success);
+    /* Optional original request preparation. The range is already immutable
+     * and complete; this is never invoked for a partial request. */
+    int (*prepare_request)(void *,const DvrCmdJournal *,const DvrCmdFrame *,uint32_t first,uint32_t end);
 } DvrStreamInterpreterOps;
 
 typedef enum {
