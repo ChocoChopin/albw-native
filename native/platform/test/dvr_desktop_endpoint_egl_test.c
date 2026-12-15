@@ -21,6 +21,11 @@ static void (*clear)(GLbitfield);
 static GLenum (GLPCS *real_wait)(void*,GLbitfield,uint64_t);
 static int force_pending;
 static unsigned polls;
+static unsigned inventory_calls;
+static int no_inventory(void *ctx,const DvrCmdJournal *j,const DvrCmdFrame *f,DvrDesktopInventory *out){
+    (void)ctx;(void)out;assert(j&&f&&f->tick.tick);++inventory_calls;return 0;
+}
+static uint64_t test_clock(void *ctx){return *(const uint64_t*)ctx;}
 static GLenum GLPCS check_wait(void *f,GLbitfield flags,uint64_t timeout){
     assert(flags==0&&timeout==0);++polls;
     return force_pending?0x911B:real_wait(f,flags,timeout);
@@ -168,6 +173,25 @@ int main(void){
     assert(!dvr_cmd_source_finish(s,&(DvrCmdPresent){0},901,1));
     assert(dvr_desktop_endpoint_current(p,&k)==DVR_DESKTOP_NEEDS_ROOT);
     assert(polls>0);pixel(fbo,1,5,255,0,0);pixel(0,1,1,255,0,255);
+    dvr_desktop_endpoint_destroy(p);assert(dvr_cmd_source_destroy(s));
+    /* Optional inventory rejection must not suppress an exact normal LCD
+     * endpoint or allow a fractional sample into the native framebuffer. */
+    s=dvr_cmd_source_create((DvrCmdLimits){128,65536,256,1<<20},64);assert(s);
+    j=dvr_cmd_source_journal(s);
+    p=dvr_desktop_endpoint_create_observed(j,proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=32<<20,.polyofs_scale=1,.keep_scanout=1},8);assert(p);
+    uint64_t now=1;
+    DvrDesktopSampleOffer offer={.clock=test_clock,.clock_context=&now,.deadline_ns=10,.alpha=.5f,.max_turn_rad=1,.max_translation=2,.op_budget=100};
+    publication(s,a,0xff0000ff,0,0);
+    DvrDesktopEndpointResult r=dvr_desktop_endpoint_prepare_observed(p,&a,100,no_inventory,NULL,&offer);
+    assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish_gl();
+    assert(dvr_desktop_endpoint_current(p,&a)==DVR_DESKTOP_READY);
+    publication(s,b,0x00ff00ff,0,0);
+    r=dvr_desktop_endpoint_prepare_observed(p,&b,100,no_inventory,NULL,&offer);
+    assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish_gl();
+    assert(inventory_calls==2&&dvr_desktop_sample_current(p,&b,test_clock,&now)==DVR_DESKTOP_UNAVAILABLE);
+    assert(dvr_desktop_sample_compose(p,&b,test_clock,&now,fbo,&l,&lc)==DVR_DESKTOP_UNAVAILABLE);
+    assert(dvr_desktop_endpoint_compose(p,&b,fbo,&l,&lc)==DVR_DESKTOP_READY);
+    pixel(fbo,1,5,0,255,0);pixel(fbo,1,1,0,0,255);pixel(0,1,1,255,0,255);
     dvr_desktop_endpoint_destroy(p);assert(dvr_cmd_source_destroy(s));
     delfb(1,&fbo);delfb(1,&empty);deltex(1,&tex);
     eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);eglDestroySurface(d,surf);eglDestroyContext(d,ctx);eglTerminate(d);

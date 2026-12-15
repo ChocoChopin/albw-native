@@ -2,6 +2,7 @@
 #define DVR_DESKTOP_ENDPOINT_H
 #include "dvr_desktop_composite.h"
 #include "../render/dvr_stream_gl.h"
+#include "../render/dvr_stream_semantics.h"
 
 /* Consumer-owned endpoint bridge for the existing desktop window owner.
  * This is not a new window, native swap hook, pacing policy or candidate
@@ -14,11 +15,34 @@ typedef struct {
 } DvrDesktopEndpointTicket;
 typedef enum {
     DVR_DESKTOP_READY, DVR_DESKTOP_PENDING, DVR_DESKTOP_UNAVAILABLE,
-    DVR_DESKTOP_STALE, DVR_DESKTOP_NEEDS_ROOT, DVR_DESKTOP_REJECTED
+    DVR_DESKTOP_STALE, DVR_DESKTOP_NEEDS_ROOT, DVR_DESKTOP_REJECTED,
+    DVR_DESKTOP_EXPIRED
 } DvrDesktopEndpointResult;
+
+/* Production adapter borrows authoritative in-band inventory from THIS
+ * leased frame. The bridge never retains these arrays or infers identities. */
+typedef struct {
+    const DvrStreamSemanticPassReceipt *passes;
+    const DvrStreamSemanticDrawReceipt *draws;
+    unsigned pass_count,draw_count;
+} DvrDesktopInventory;
+typedef int (*DvrDesktopInventoryRead)(void *,const DvrCmdJournal *,
+    const DvrCmdFrame *,DvrDesktopInventory *);
+typedef uint64_t (*DvrDesktopClock)(void *);
+typedef struct {
+    DvrDesktopClock clock;
+    void *clock_context;
+    uint64_t deadline_ns;
+    float alpha,max_turn_rad,max_translation;
+    size_t op_budget;
+} DvrDesktopSampleOffer;
 
 DvrDesktopEndpoint *dvr_desktop_endpoint_create(DvrCmdJournal *,
     void *(*get_proc)(const char *),const DvrStreamGlOptions *);
+/* Optional scratch and bounded semantic sets are consumer-owned. No change
+ * to the native producer or ordinary endpoint constructor. */
+DvrDesktopEndpoint *dvr_desktop_endpoint_create_observed(DvrCmdJournal *,
+    void *(*get_proc)(const char *),const DvrStreamGlOptions *,unsigned capacity);
 void dvr_desktop_endpoint_destroy(DvrDesktopEndpoint *);
 
 /* Execute only the exact expected newest complete publication. Repeated
@@ -26,6 +50,12 @@ void dvr_desktop_endpoint_destroy(DvrDesktopEndpoint *);
  * no producer wait, extra frame queue or retained journal lease. */
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepare(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *,size_t op_budget);
+/* The exact endpoint is always applied once, even when semantic inventory,
+ * scratch eligibility or deadline fails. Optional sample uses the SAME
+ * current/previous lease; no sample may replace the applied normal state. */
+DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_observed(DvrDesktopEndpoint *,
+    const DvrDesktopEndpointTicket *,size_t op_budget,DvrDesktopInventoryRead,void *,
+    const DvrDesktopSampleOffer *);
 
 /* Compose only a fence-ready exact endpoint into a NONZERO private FBO.
  * Check the newest publication both before and after drawing. Any failure
@@ -41,5 +71,12 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_compose(DvrDesktopEndpoint *,
  * and native submission deadline. No fractional sample is admitted here. */
 DvrDesktopEndpointResult dvr_desktop_endpoint_current(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *);
+/* Raster readiness only. The existing window owner must still prove the
+ * actual input/display timeline; no delayed swap policy is implied. */
+DvrDesktopEndpointResult dvr_desktop_sample_current(DvrDesktopEndpoint *,
+    const DvrDesktopEndpointTicket *,DvrDesktopClock,void *);
+DvrDesktopEndpointResult dvr_desktop_sample_compose(DvrDesktopEndpoint *,
+    const DvrDesktopEndpointTicket *,DvrDesktopClock,void *,unsigned private_fbo,
+    const Layout *,const LayoutConfig *);
 const char *dvr_desktop_endpoint_error(const DvrDesktopEndpoint *);
 #endif

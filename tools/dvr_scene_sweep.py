@@ -493,8 +493,8 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
                            not (c["first_blocker"]&~c["blocker_union"]) and
                            not (c["blocker_union"]&~((1<<13)-1)) and
                            (not c["first_blocker"] or c["first_blocker"]&(c["first_blocker"]-1)==0) and
-                           (not attempts or c["last_tick"]>c["last_base"] and c["last_seal_ns"]>0) and
-                           (not c["current_chain"] or not c["first_blocker"]))
+                           (not attempts or c["last_tick"]>c["last_base"]) and
+                           (not c["current_chain"] or not c["first_blocker"] and c["last_seal_ns"]>0))
                     if valid:c["unaccounted_ticks"]=e["tick"]-attempts
             if not valid:failures.append("command_closure_accounting_unproved")
         elif not closure and any(line.startswith("DVR_COMMAND_CLOSURE:") for line in receipts):

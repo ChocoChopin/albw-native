@@ -158,6 +158,8 @@ class CommandCostReceipt(unittest.TestCase):
         self.assertEqual(r["closure_end"]["unaccounted_ticks"],0)
         self.assertEqual(r["closure_end"]["first_b6"],719)
         self.assertEqual(r["phases"][0]["begin_ns"],100)
+        # A rejected final attempt can be discarded before a real seal.
+        self.assertFalse(check(log.replace("last_seal_ns=1000","last_seal_ns=0"))["failures"])
         for broken in (log.replace("normal_deltas=2","normal_deltas=3"),log.replace("first_b6=719","first_b6=718"),log.replace("longest_chain=3","longest_chain=4"),log.replace("first_blocker=40","first_blocker=80"),log.replace("last_tick=722","last_tick=723")):
             self.assertIn("command_closure_accounting_unproved",check(broken)["failures"])
         for broken in (log.replace("receipts=7","receipts=6"),log.replace("begin_ns=100","begin_ns=99"),log.replace("DVR_COMMAND_PHASE: frame=3719 tick=1","DVR_COMMAND_PHASE: frame=3719 tick=2")):
