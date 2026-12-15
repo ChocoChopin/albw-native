@@ -1505,7 +1505,7 @@ static void test_native_range_writer(void) {
         CHECK(render_dvr_test_surface_clear(d,1,&depth)&&depth.writer==DVR_NATIVE_CLEAR_FILL&&depth.value==0x00ffffff);
         render_display_register((void*)(display+0x800),64,4,4,RFMT_RGBA8);
         CHECK(render_transfer((void*)a,8,8,RFMT_RGBA8,(void*)(display+0x800),4,4,RFMT_RGBA8,0,0));
-        CHECK(!render_dvr_test_surface_clear(a,0,&color)); /* partial physical post-clear */
+        CHECK(render_dvr_test_surface_clear(a,0,&color)&&color.writer==DVR_NATIVE_CLEAR_POST_TRANSFER_COMPOSED); /* unchanged complement */
         CHECK(render_fill((void*)a,256,0x12345678,32));
         CHECK(render_dvr_test_surface_clear(a,0,&color));
         CHECK(render_draw_bind());render_draw_done(); /* may issue a partial draw: withdraw both witnesses */
@@ -2083,11 +2083,11 @@ static void closure_egl_close(DvrStreamGl *c);
  * in this root. The recorded fragment operations deliberately omit RANGE;
  * no fill or clear operation in the observed root supplies its initial pixels. */
 static void test_native_retained_root(void) {
-    for(unsigned mode=0;mode<7;mode++){
+    for(unsigned mode=0;mode<10;mode++){
         pid_t pid=fork();CHECK(pid>=0);
         if(pid==0){
             int failures=g_failures;interp_set_enabled(0);
-            int bad=mode==1||mode==2;
+            int composed=mode>=7,bad=mode==1||mode==2||mode==8||mode==9;
             const uintptr_t a=0x35700000u,d=a+0x800,top=a+0x1000,bot=a+0x2000;
             setenv("ALBW_DVR_COMMAND_OBSERVE","1",1);
             setenv("ALBW_DVR_COMMAND_RESOURCE_BOOTSTRAP","1",1);
@@ -2111,6 +2111,28 @@ static void test_native_retained_root(void) {
                 CHECK(render_exec_cmds(raw,bytes)==(int)(bytes/8));
                 unsigned before=g_draws;CHECK(render_exec_cmds(draw,8)==1);CHECK(g_draws==before+1);
             }
+            if(composed){
+                /* Same shared-allocation pattern as the LCD passes: full
+                 * post-transfer writer, bounded ordinary draw, and a transfer
+                 * from an interior memory row. Do not infer a depth clear. */
+                const uintptr_t partial=a+0x3000;
+                DvrNativeSurfaceClearProof color={0},depth={0};
+                CHECK(render_exec_cmds(raw,bytes)==(int)(bytes/8));
+                CHECK(render_transfer((void*)a,8,8,RFMT_RGBA8,(void*)top,8,8,RFMT_RGBA8,0,0));
+                CHECK(render_dvr_test_surface_clear(a,0,&color)&&color.writer==DVR_NATIVE_CLEAR_POST_TRANSFER);
+                ROp dep={.type=ROP_DEPTH,.u.frag={.depth_test=0,.depth_write=mode==9,.depth_func=1,.color_mask=15}};
+                render_exec_op(&dep);
+                render_set_viewport(0,0,8,mode==8?8:4);
+                render_set_scissor(1,0,0,8,mode==8?8:4);
+                unsigned before=g_draws;CHECK(render_exec_cmds(draw,8)==1);CHECK(g_draws==before+1);
+                CHECK(!render_dvr_test_surface_clear(a,0,&color));
+                CHECK(!!render_dvr_test_surface_clear(d,1,&depth)==(mode!=9));
+                render_display_register((void*)partial,128,8,4,RFMT_RGBA8);
+                CHECK(render_transfer((void*)(a+128),8,4,RFMT_RGBA8,(void*)partial,8,4,RFMT_RGBA8,0,0));
+                CHECK(!!render_dvr_test_surface_clear(a,0,&color)==(mode!=8));
+                if(mode!=8)CHECK(color.writer==DVR_NATIVE_CLEAR_POST_TRANSFER_COMPOSED&&color.value==0);
+                CHECK(!!render_dvr_test_surface_clear(d,1,&depth)==(mode!=9));
+            }
             CHECK(dvr_native_window(20));dvr_native_tick_begin(20000,7);
             CHECK(!dvr_native_normal_journal());
             native_closure_command(raw,bytes,bytes/8);native_closure_command(draw,8,1);
@@ -2132,7 +2154,8 @@ static void test_native_retained_root(void) {
             if(bad){
                 CHECK(!dvr_cmd_acquire(j,&l));CHECK(dvr_cmd_acquire_candidate(j,&l));
                 if(mode==1)CHECK(audit.first_blocker==DVR_NATIVE_ROOT_UNKNOWN_STATE&&audit.first_state==DVR_NATIVE_READ_FRAGMENT&&(audit.first_detail&0x80));
-                else CHECK(audit.first_blocker==DVR_NATIVE_ROOT_UNKNOWN_SURFACE&&audit.surface.reason==DVR_NATIVE_SURFACE_DRAW_COLOR&&audit.surface.key==a);
+                else CHECK(audit.first_blocker==DVR_NATIVE_ROOT_UNKNOWN_SURFACE&&
+                    audit.surface.reason==(mode==9?DVR_NATIVE_SURFACE_DRAW_DEPTH:DVR_NATIVE_SURFACE_DRAW_COLOR)&&audit.surface.key==(mode==9?d:a));
             }else CHECK(dvr_cmd_acquire(j,&l));
             if(l.current){
                 unsigned nr=0,nc=0,request=0;
@@ -2145,13 +2168,14 @@ static void test_native_retained_root(void) {
                         CHECK(!request&&!o.request&&o.u.range.writer==DVR_CMD_RANGE_DEPTHMAP&&o.u.range.generation&&o.u.range.near_value==.2f&&o.u.range.far_value==.8f);++nr;
                     }else if(o.kind==DVR_CMD_OBS_RETAINED_CLEAR){
                         const DvrCmdRetainedClear *r=&o.u.retained_clear;
-                        CHECK(!request&&!o.request&&r->epoch==l.current->tick.cut&&r->writer_generation&&r->writer==DVR_CMD_CLEAR_FILL);
-                        CHECK((r->surface.key==a&&r->value==0x123456ff)||(r->surface.key==d&&r->value==0x00ffffff));++nc;
+                        CHECK(!request&&!o.request&&r->epoch==l.current->tick.cut&&r->writer_generation);
+                        CHECK((r->surface.key==a&&r->writer==(composed?DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED:DVR_CMD_CLEAR_FILL)&&r->value==(composed?0u:0x123456ffu))||
+                            (r->surface.key==d&&r->writer==DVR_CMD_CLEAR_FILL&&r->value==0x00ffffff));++nc;
                     }
                 }
-                CHECK(nr==(mode==1?0u:1u)&&nc==(mode==2?0u:2u));
+                CHECK(nr==(mode==1?0u:1u)&&nc==(mode==2?0u:mode==8||mode==9?1u:2u));
 #ifdef DVR_NATIVE_STRICT_EGL
-                if(mode==0){
+                if(mode==0||mode==7){
                     DvrStreamGl *egl=closure_egl_open();CHECK(egl!=NULL);
                     if(egl){
                         DvrStreamGlOutput out={0};DvrStreamWalkStats walk={0};
@@ -2159,7 +2183,7 @@ static void test_native_retained_root(void) {
                         if(result!=DVR_STREAM_FRAME_OK)fprintf(stderr,"native retained strict endpoint result=%d: %s\n",result,dvr_stream_gl_error(egl));
                         CHECK(result==DVR_STREAM_FRAME_OK);
                         if(result==DVR_STREAM_FRAME_OK){
-                            closure_egl_pixel(out.texture[0],25,15,0x12,0x34,0x56);
+                            closure_egl_pixel(out.texture[0],25,15,composed?0:0x12,composed?0:0x34,composed?0:0x56);
                             closure_egl_pixel(out.texture[1],25,15,0,0,0);
                             dvr_stream_gl_output_release(egl,&out);
                         }
@@ -2224,7 +2248,7 @@ static void test_native_retained_root(void) {
                 }
             }
             dvr_native_test_stop();CHECK(!dvr_native_normal_journal());
-            if(g_failures==failures&&mode==6)puts("native retained root: actual pre-window range and clear receipts admit root; unknown writer and prior draw reject; exact normal ticket, foreign reader, pressure, cut, window end, extra present and independently proved requested root PASS");
+            if(g_failures==failures&&mode==9)puts("native retained root: actual pre-window range and clear receipts admit root; composed post-clear admits only contained writes; depth writes not inferred clear; exact normal ticket, foreign reader, pressure, cut, window end, extra present and independently proved requested root PASS");
             fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
         }
         if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}

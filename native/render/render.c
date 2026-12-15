@@ -289,6 +289,8 @@ typedef struct {
     bool allocation_complete; /* existing native allocation result */
     uint64_t dvr_generation;  /* assigned lazily only by the observer */
     DvrNativeSurfaceClearProof dvr_clear;
+    int32_t dvr_dirty[4]; /* union bound [x0,y0,x1,y1] since literal-zero writer */
+    bool dvr_dirty_valid;
 } Surface;
 
 /* ================================================================== widescreen
@@ -2466,6 +2468,7 @@ static DvrCmdSurfaceDesc dvr_surface_desc(Surface *s,unsigned kind) {
  * cut. A consumed fault after its issue poisons the receipt; the existing
  * strict seal also checks any GL error still pending. No extra GL query. */
 static void dvr_surface_clear_written(Surface *s,unsigned writer,uint32_t value,unsigned bits,unsigned fault_before) {
+    s->dvr_dirty_valid=false;
     uint64_t epoch=dvr_native_surface_epoch();
     if(!epoch||!s->allocation_complete||R.replaying||g_dvr_clear_writer_generation==UINT64_MAX||
        fault_before!=__atomic_load_n(&g_dvr_gl_fault_serial,__ATOMIC_RELAXED)){s->dvr_clear=(DvrNativeSurfaceClearProof){0};return;}
@@ -2473,19 +2476,87 @@ static void dvr_surface_clear_written(Surface *s,unsigned writer,uint32_t value,
         .writer_generation=++g_dvr_clear_writer_generation,.fault_serial=fault_before,.writer=writer,.value=value,.bits=bits};
 }
 static void dvr_surface_written(Surface *s) {
-    if(s)s->dvr_clear=(DvrNativeSurfaceClearProof){0};
+    if(s){s->dvr_clear=(DvrNativeSurfaceClearProof){0};s->dvr_dirty_valid=false;}
 }
 static void dvr_draw_targets_written(void) {
     if(dvr_native_resource_observing()){
         dvr_surface_written(R.cur_c);dvr_surface_written(R.cur_d);
     }
 }
-static int dvr_surface_clear_proof(const Surface *s,DvrNativeSurfaceClearProof *out) {
+static int dvr_surface_clear_base(const Surface *s) {
     uint64_t epoch=dvr_native_surface_epoch();
-    if(!s||!out||!epoch||!s->allocation_complete||!s->dvr_clear.writer||
+    if(!s||!epoch||!s->allocation_complete||!s->dvr_clear.writer||
        !s->dvr_generation||!s->dvr_clear.writer_generation||s->dvr_clear.generation!=s->dvr_generation||s->dvr_clear.epoch!=epoch||
        s->dvr_clear.fault_serial!=__atomic_load_n(&g_dvr_gl_fault_serial,__ATOMIC_RELAXED))return 0;
+    return 1;
+}
+static int dvr_surface_zero_base(const Surface *s) {
+    return dvr_surface_clear_base(s)&&!s->depth&&!s->dvr_clear.value&&s->dvr_clear.bits==32&&
+        (s->dvr_clear.writer==DVR_NATIVE_CLEAR_POST_TRANSFER||s->dvr_clear.writer==DVR_NATIVE_CLEAR_POST_TRANSFER_COMPOSED);
+}
+static int dvr_surface_clear_proof(const Surface *s,DvrNativeSurfaceClearProof *out) {
+    if(!out||!dvr_surface_clear_base(s)||s->dvr_dirty_valid)return 0;
     *out=s->dvr_clear;return 1;
+}
+/* Bounds potential writes, not coverage: a clipped triangle cannot write
+ * outside the actual applied viewport and scissor. Preserve the complement
+ * of a previous literal-zero writer, never assume pixels inside were drawn. */
+static void dvr_color_draw_dirty(Surface *s,const FragGLShadow *sh) {
+    if(!s||!s->dvr_clear.writer)return;
+    if(!dvr_surface_zero_base(s)){dvr_surface_written(s);return;}
+    if(sh->vp[2]<0||sh->vp[3]<0||(sh->scissor_en&&(!sh->scissor_rect_valid||sh->sc[2]<0||sh->sc[3]<0))){
+        dvr_surface_written(s);return;
+    }
+    int64_t x0=sh->vp[0],y0=sh->vp[1],x1=x0+sh->vp[2],y1=y0+sh->vp[3];
+    if(sh->scissor_en){
+        int64_t sx=sh->sc[0],sy=sh->sc[1],ex=sx+sh->sc[2],ey=sy+sh->sc[3];
+        if(x0<sx)x0=sx;
+        if(y0<sy)y0=sy;
+        if(x1>ex)x1=ex;
+        if(y1>ey)y1=ey;
+    }
+    int64_t w=(int64_t)s->w*R.scale,h=(int64_t)sph(s)*R.scale;
+    if(w<=0||h<=0||w>INT32_MAX||h>INT32_MAX){dvr_surface_written(s);return;}
+    if(x0<0)x0=0;
+    if(y0<0)y0=0;
+    if(x1>w)x1=w;
+    if(y1>h)y1=h;
+    if(x0>=x1||y0>=y1)return;
+    if(!s->dvr_dirty_valid){s->dvr_dirty[0]=x0;s->dvr_dirty[1]=y0;s->dvr_dirty[2]=x1;s->dvr_dirty[3]=y1;s->dvr_dirty_valid=true;}
+    else{
+        if(x0<s->dvr_dirty[0])s->dvr_dirty[0]=x0;
+        if(y0<s->dvr_dirty[1])s->dvr_dirty[1]=y0;
+        if(x1>s->dvr_dirty[2])s->dvr_dirty[2]=x1;
+        if(y1>s->dvr_dirty[3])s->dvr_dirty[3]=y1;
+    }
+}
+/* Called only at actual original triangle issue. Unknown external GL,
+ * debug rerasterization and panel routing take the conservative path. */
+static void dvr_original_draw_written(int precise) {
+    if(!dvr_native_resource_observing())return;
+    const FragGLShadow *sh=&g_frag_gl;
+    if(!precise||R.replaying||!R.cur_fbo||!g_gl_fbo_valid||g_gl_fbo!=R.cur_fbo||!sh->valid){
+        dvr_draw_targets_written();return;
+    }
+    if(sh->color_mask)dvr_color_draw_dirty(R.cur_c,sh);
+    if(R.cur_d&&(!R.cur_c||(R.cur_c->w==R.cur_d->w&&R.cur_c->h==R.cur_d->h))){
+        int stencil_write=sh->stencil_en&&(!sh->stencil_params_valid||(sh->stencil_write&&
+            (sh->stencil_fail!=GL_KEEP||sh->stencil_zfail!=GL_KEEP||sh->stencil_zpass!=GL_KEEP)));
+        if((sh->depth_test_en&&sh->depth_write)||stencil_write)dvr_surface_written(R.cur_d);
+    }
+}
+/* Exact post-transfer scissor, after the existing literal-zero GL clear.
+ * A partial clear can reconstruct the whole uniform value only when it
+ * covers every potential write since the previous same-value full writer. */
+static void dvr_post_transfer_written(Surface *s,int y,int w,int h,unsigned fault_before) {
+    int64_t sw=(int64_t)s->w*R.scale,sh=(int64_t)sph(s)*R.scale;
+    if(s->depth||y<0||w<=0||h<=0||w>sw||(int64_t)y+h>sh){dvr_surface_written(s);return;}
+    if(!y&&w==sw&&h==sh){dvr_surface_clear_written(s,DVR_NATIVE_CLEAR_POST_TRANSFER,0,32,fault_before);return;}
+    if(dvr_surface_zero_base(s)&&(!s->dvr_dirty_valid||
+       (s->dvr_dirty[0]>=0&&s->dvr_dirty[1]>=y&&s->dvr_dirty[2]<=w&&s->dvr_dirty[3]<=(int64_t)y+h))){
+        dvr_surface_clear_written(s,DVR_NATIVE_CLEAR_POST_TRANSFER_COMPOSED,0,32,fault_before);return;
+    }
+    dvr_surface_written(s);
 }
 #ifdef ALBW_TEST_HOOKS
 int render_dvr_test_surface_clear(uintptr_t addr,int depth,DvrNativeSurfaceClearProof *out) {
@@ -2559,6 +2630,7 @@ static int surface_alloc(Surface *s) {
     s->allocation_complete=false;
     s->dvr_generation=0;
     s->dvr_clear=(DvrNativeSurfaceClearProof){0};
+    s->dvr_dirty_valid=false;
     s->ph = surf_wide_shape(s) ? (int)((long)s->h * g_ws_rows / 400) : s->h;
     int W = s->w * R.scale, H = s->ph * R.scale;
     /* A zero name (glGen* failed) is never bound: binding 0 would re-specify the default texture and set the DEFAULT
@@ -3097,11 +3169,7 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
             glDepthMask(GL_TRUE);
             rglClearBufferfv(GL_COLOR, 0, black);
             rglClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
-            if(track) {
-                dvr_surface_written(s);
-                if(!s->depth&&clear_y==0&&clear_w==s->w*S&&clear_h==sph(s)*S)
-                    dvr_surface_clear_written(s,DVR_NATIVE_CLEAR_POST_TRANSFER,0,32,fault_before);
-            }
+            if(track)dvr_post_transfer_written(s,clear_y,clear_w,clear_h,fault_before);
             glDisable(GL_SCISSOR_TEST);
         }
         /* captured: a rejected blit leaves the display as it was while the capture recorded the copy - the error is
@@ -6034,7 +6102,6 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
     lock();
     if (rrp_guard()) { unlock(); return; }
     dvr_native_gap_write(DVR_NATIVE_GAP_DRAW);
-    dvr_draw_targets_written();
     bool ok = draw_setup(first, first + count - 1);
     if (!ok) g_cap_pending = false;   /* dropped: nothing drawn, nothing captured */
     int routed=ok&&!dumping()?dvr_panel_route_draw():0;
@@ -6048,6 +6115,7 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
         bool dmp = dumping();
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
         visual_overlay_trace("arrays",count,routed);
+        dvr_original_draw_written(!routed&&!dmp);
         glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
         if(dvr_native_root_watching()) {
             if(routed||dmp)dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
@@ -6094,7 +6162,6 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         return;
     }
     dvr_native_gap_write(DVR_NATIVE_GAP_DRAW);
-    dvr_draw_targets_written();
     uint32_t mn = 0xFFFFFFFFu, mx = 0;
     if (vtx_opt()) idx_scan(indices, index_u16, count, &mn, &mx);   /* T2-2: branchless scan */
     else
@@ -6156,6 +6223,7 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         bool dmp = dumping();
         if (dmp) { dump_read(&before); bind_vao(R.vao); }
         visual_overlay_trace("indexed",count,routed);
+        dvr_original_draw_written(!routed&&!dmp);
         rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                   (const void *)(uintptr_t)o, -(GLint)mn);
         if(dvr_native_root_watching()) {

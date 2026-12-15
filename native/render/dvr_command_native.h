@@ -129,7 +129,8 @@ void dvr_native_initial_range(const RFragState *actual);
 int dvr_native_initial_writers(void);
 /* Whole, uniform writes actually issued by the native owner. Never infer
  * depth from a color-only post-transfer clear, or pixels from allocation. */
-enum { DVR_NATIVE_CLEAR_FILL=DVR_CMD_CLEAR_FILL,DVR_NATIVE_CLEAR_POST_TRANSFER=DVR_CMD_CLEAR_POST_TRANSFER };
+enum { DVR_NATIVE_CLEAR_FILL=DVR_CMD_CLEAR_FILL,DVR_NATIVE_CLEAR_POST_TRANSFER=DVR_CMD_CLEAR_POST_TRANSFER,
+    DVR_NATIVE_CLEAR_POST_TRANSFER_COMPOSED=DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED };
 typedef struct {
     uint64_t generation,epoch,writer_generation;
     unsigned fault_serial,writer,value,bits;

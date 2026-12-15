@@ -137,7 +137,10 @@ static inline int dvr_cmd_retained_range_valid(const DvrCmdRetainedRange *r) {
         r->wbuffer<=1&&isfinite(r->near_value)&&isfinite(r->far_value)&&
         (r->writer!=DVR_CMD_RANGE_RESET||(!r->wbuffer&&r->near_value==0.f&&r->far_value==1.f));
 }
-enum { DVR_CMD_CLEAR_FILL=1,DVR_CMD_CLEAR_POST_TRANSFER };
+/* COMPOSED is the same literal RGBA zero as POST_TRANSFER, proved by a
+ * prior whole writer plus exact later clears of every potentially dirty
+ * pixel. It never denotes a raster draw presumed to cover a rectangle. */
+enum { DVR_CMD_CLEAR_FILL=1,DVR_CMD_CLEAR_POST_TRANSFER,DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED };
 typedef struct {
     DvrCmdSurfaceDesc surface;
     uint64_t epoch,writer_generation;
@@ -151,7 +154,8 @@ static inline int dvr_cmd_retained_clear_valid(const DvrCmdRetainedClear *r) {
     if(r->surface.kind==DVR_CMD_SURF_COLOR&&r->surface.fmt>RFMT_RGBA4)return 0;
     if(r->surface.kind==DVR_CMD_SURF_DEPTH&&r->surface.fmt!=RDEPTH_D16&&r->surface.fmt!=RDEPTH_D24&&r->surface.fmt!=RDEPTH_D24S8)return 0;
     return (r->writer==DVR_CMD_CLEAR_FILL&&(r->bits==16||r->bits==24||r->bits==32))||
-        (r->writer==DVR_CMD_CLEAR_POST_TRANSFER&&r->surface.kind==DVR_CMD_SURF_COLOR&&!r->value&&r->bits==32);
+        ((r->writer==DVR_CMD_CLEAR_POST_TRANSFER||r->writer==DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED)&&
+         r->surface.kind==DVR_CMD_SURF_COLOR&&!r->value&&r->bits==32);
 }
 static inline DvrCmdDrawIssued dvr_cmd_draw_shape(const ROp *op) {
     DvrCmdDrawIssued d={0};

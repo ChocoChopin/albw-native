@@ -234,9 +234,9 @@ static void draw_issue_test(void) {
 }
 
 static void retained_writer_test(void) {
-    enum {VALID,RANGE_EARLY,RANGE_DUP,RANGE_KEY,RANGE_REQUEST,RANGE_FLAGS,RANGE_NONFINITE,RANGE_RESET_BAD,
+    enum {VALID,COMPOSED,RANGE_EARLY,RANGE_DUP,RANGE_KEY,RANGE_REQUEST,RANGE_FLAGS,RANGE_NONFINITE,RANGE_RESET_BAD,
         CLEAR_ORPHAN,CLEAR_DUP,CLEAR_EPOCH,CLEAR_GENERATION,CLEAR_SHAPE,CLEAR_WRITER,CLEAR_POST_DEPTH,
-        CLEAR_BITS,CLEAR_LATE,CLEAR_INTERVENING,RANGE_DELTA,MODES};
+        CLEAR_BITS,CLEAR_LATE,CLEAR_INTERVENING,RANGE_DELTA,COMPOSED_DEPTH,COMPOSED_VALUE,COMPOSED_BITS,MODES};
     for(unsigned mode=0;mode<MODES;mode++){
         DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){32,8192,64,32768},32);assert(s);
         DvrCmdJournal *j=dvr_cmd_source_journal(s);
@@ -254,7 +254,8 @@ static void retained_writer_test(void) {
         dvr_cmd_source_observation(s,&range,mode==RANGE_KEY?1:0);
         if(mode==RANGE_DUP)dvr_cmd_source_observation(s,&range,0);
         DvrCmdSurfaceDesc sd={.key=0x4000,.generation=7,.bytes=256,.w=8,.h=8,.physical_h=8,.scale=1,
-            .kind=mode==CLEAR_POST_DEPTH?DVR_CMD_SURF_DEPTH:DVR_CMD_SURF_COLOR,.flags=DVR_CMD_SURF_READY};
+            .kind=(mode==CLEAR_POST_DEPTH||mode==COMPOSED_DEPTH)?DVR_CMD_SURF_DEPTH:DVR_CMD_SURF_COLOR,.flags=DVR_CMD_SURF_READY};
+        if(sd.kind==DVR_CMD_SURF_DEPTH)sd.fmt=RDEPTH_D24S8;
         DvrCmdObservation surface={.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=sd};
         DvrCmdObservation clear={.kind=DVR_CMD_OBS_RETAINED_CLEAR,.flags=DVR_CMD_OBS_EXECUTED,
             .u.retained_clear={.surface=sd,.epoch=1,.writer_generation=9,.writer=DVR_CMD_CLEAR_FILL,.value=0x12345678,.bits=32}};
@@ -264,25 +265,33 @@ static void retained_writer_test(void) {
         if(mode==CLEAR_SHAPE)++clear.u.retained_clear.surface.w;
         if(mode==CLEAR_WRITER)clear.u.retained_clear.writer=0;
         if(mode==CLEAR_POST_DEPTH){clear.u.retained_clear.writer=DVR_CMD_CLEAR_POST_TRANSFER;clear.u.retained_clear.value=0;}
+        if(mode==COMPOSED||mode>=COMPOSED_DEPTH){
+            clear.u.retained_clear.writer=DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED;
+            clear.u.retained_clear.value=mode==COMPOSED_VALUE?1:0;
+            if(mode==COMPOSED_BITS)clear.u.retained_clear.bits=24;
+        }
         if(mode==CLEAR_BITS)clear.u.retained_clear.bits=8;
         if(mode==CLEAR_LATE)dvr_cmd_source_observation(s,&end,0);
         if(mode==CLEAR_INTERVENING){DvrCmdObservation target={.kind=DVR_CMD_OBS_TARGET};dvr_cmd_source_observation(s,&target,0);}
         dvr_cmd_source_observation(s,&clear,sd.key);
         if(mode==CLEAR_DUP)dvr_cmd_source_observation(s,&clear,sd.key);
         if(mode!=CLEAR_LATE)dvr_cmd_source_observation(s,&end,0);
-        assert(!!dvr_cmd_source_stats(s).rejected==!!mode);
-        assert(!!dvr_cmd_source_finish(s,&present,n*1000+100,1)==!mode);
-        if(!mode){
+        int valid=mode==VALID||mode==COMPOSED;
+        assert(!!dvr_cmd_source_stats(s).rejected==!valid);
+        assert(!!dvr_cmd_source_finish(s,&present,n*1000+100,1)==valid);
+        if(valid){
             DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));assert(l.current->event_count==6);
             DvrCmdObservation got;memcpy(&got,l.current->bytes+l.current->events[1].offset,sizeof got);
             assert(got.kind==DVR_CMD_OBS_RETAINED_RANGE&&got.u.range.near_value==.2f);
             memcpy(&got,l.current->bytes+l.current->events[3].offset,sizeof got);
-            assert(got.kind==DVR_CMD_OBS_RETAINED_CLEAR&&got.u.retained_clear.writer_generation==9&&got.u.retained_clear.value==0x12345678);
+            assert(got.kind==DVR_CMD_OBS_RETAINED_CLEAR&&got.u.retained_clear.writer_generation==9&&
+                got.u.retained_clear.writer==(mode==COMPOSED?DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED:DVR_CMD_CLEAR_FILL)&&
+                got.u.retained_clear.value==(mode==COMPOSED?0u:0x12345678u));
             dvr_cmd_release(j,&l);
         }
         assert(dvr_cmd_source_destroy(s));
     }
-    puts("source: retained root range/clear writer receipts, exact registry ordering and 18 negative provenance cases PASS");
+    puts("source: retained root range/clear/composed writer receipts, exact registry ordering and 21 negative provenance cases PASS");
 }
 
 int main(void) {
