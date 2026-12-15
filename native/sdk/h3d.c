@@ -162,6 +162,28 @@ static void ctx_floats(uint32_t *ctx, int reg, const float *v, int count) {
     uint32_t *p = GPTR_TO(uint32_t, ctx[0]);
     ctx[0] = GPTR_OF(rec_floats(p, reg, v, count));
 }
+/* Same original uniform commands and chunking. The sidecar describes the
+ * original writer; it does not copy matrix values or add guest operations. */
+extern int albw_dvr_writer_group(uint32_t,DvrCmdWriterGroup *) __attribute__((weak));
+static void ctx_transform_floats(uint32_t *ctx,int reg,const float *v,int count,const DvrCmdTransformWriter *writer){
+    if(!writer||reg<0||reg>=96||count<=0||count>96-reg||writer->base_register!=(unsigned)reg||
+       ((writer->kind==DVR_CMD_WRITER_MODEL||writer->kind==DVR_CMD_WRITER_SHADOW)?count!=3:(unsigned)count!=3*writer->palette_count)){
+        ctx_floats(ctx,reg,v,count);return;
+    }
+    uint32_t *p=GPTR_TO(uint32_t,ctx[0]);
+    DvrCmdTransformWriter w=*writer;
+    if(dvr_cmd_writer_group_empty(&w.group)&&albw_dvr_writer_group)
+        albw_dvr_writer_group(w.kind==DVR_CMD_WRITER_SHADOW?w.node:w.owner,&w.group);
+    for(int off=0;off<count;){
+        int n=count-off>16?16:count-off;
+        ROp op=op_new(ROP_VS_FLOAT);op.unit=(uint8_t)n;op.u.vsf.reg=(uint8_t)(reg+off);
+        memcpy(op.u.vsf.v,v+4*off,(size_t)n*16);
+        w.row_offset=(uint32_t)off;w.row_count=(uint32_t)n;
+        p=dvr_cmd_transform_writer_valid(&w)?render_rec_transform_writer(p,&op,&w):render_rec(p,&op);
+        off+=n;
+    }
+    ctx[0]=GPTR_OF(p);
+}
 static void ctx_bools(uint32_t *ctx, uint16_t mask) {
     ROp op = op_new(ROP_VS_BOOL);
     op.u.vsb.mask = mask;
@@ -2254,6 +2276,21 @@ static void dvr_correct_matrix(const float *delta,float m[12]){
 /* 3x4 matrix (12 floats) -> 3 registers */
 static void ctx_mtx34(uint32_t *ctx, int reg, const float *m) { ctx_floats(ctx, reg, m, 3); }
 
+static void ctx_model_matrix(uint32_t *ctx,int reg,const float *m,uint32_t model,uint32_t resource,const float *correction){
+    if(dvr_native_observing()&&dvr_native_author_epoch()&&!correction&&model&&resource&&G8(model,0x30)){
+        uint32_t node=G32(model,0x4C),wrapper=G32(model,0x50);
+        if(node&&G32(node,0)==model&&!G8(node,4)&&wrapper&&G32(wrapper,8)==resource){
+            uint64_t lifetime=interp_model_lifetime(node,model);
+            if(lifetime){
+                DvrCmdTransformWriter w={.lifetime=lifetime,.owner=model,.node=node,.resource=resource,
+                    .kind=DVR_CMD_WRITER_MODEL,.base_register=(uint32_t)reg};
+                ctx_transform_floats(ctx,reg,m,3,&w);return;
+            }
+        }
+    }
+    ctx_mtx34(ctx,reg,m);
+}
+
 /* mesh -> its culling entry (model +0x68, 0x1C bytes per mesh, mesh index = (mesh - model+0x40) / 0x38) */
 static uint32_t mesh_cull(uint32_t mesh) {
     uint32_t model = G32(mesh, 0x2C);
@@ -2288,7 +2325,12 @@ static void dvr_mesh_list_skin(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint
     float m[12];
     read_mtx(G32(skel, 0x14) + (uint32_t)G16(cull, 0x1A) * 0x30, m, 12);
     dvr_correct_matrix(delta,m);
-    ctx_mtx34(ctx, G8(loc, 2), m);
+    if(author&&!delta&&!(author->flags&DVR_CMD_AUTHOR_CORRECTED)&&G32(author->owner,0x24)==skel){
+        DvrCmdTransformWriter w={.lifetime=author->lifetime,.owner=author->owner,.node=author->node,
+            .resource=author->resource,.skeleton=skel,.kind=DVR_CMD_WRITER_BONE_WORLD,
+            .base_register=G8(loc,2),.palette_count=1,.bone={G16(cull,0x1A)}};
+        ctx_transform_floats(ctx,G8(loc,2),m,3,&w);
+    }else ctx_mtx34(ctx, G8(loc, 2), m);
     ctx_bools(ctx, G16(cull, 0x18));
     if (snapshot){
         DvrCmdAuthoredRange r;
@@ -2332,7 +2374,7 @@ static int dvr_registered_mesh_identity(uint32_t model,uint32_t mesh,uint32_t in
     uint64_t lifetime=interp_model_lifetime(node,model);
     if(!lifetime)return 0;
     *out=(DvrCmdAuthoredCall){.lifetime=lifetime,.owner=model,.node=node,
-        .mesh=mesh,.material=material,.kind=kind,.branch=(uint32_t)origin};
+        .mesh=mesh,.material=material,.kind=kind,.branch=(uint32_t)origin,.resource=res};
     return 1;
 }
 
@@ -2433,7 +2475,14 @@ static void dvr_mesh_skin(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc
             }
         }
         if(delta)for(uint32_t i=0;i<nb;i++)dvr_correct_matrix(delta,pal+12*i);
-        if (nb) ctx_floats(ctx, reg, pal, (int)nb * 3);
+        if(nb&&author&&!(evidence.flags&(DVR_CMD_AUTHOR_CORRECTED|DVR_CMD_AUTHOR_PALETTE_CLAMPED))&&
+           G32(author->owner,0x24)==skel){
+            DvrCmdTransformWriter w={.lifetime=author->lifetime,.owner=author->owner,.node=author->node,
+                .resource=G32(mesh,0x2C),.skeleton=skel,.kind=(kind&1)?DVR_CMD_WRITER_BONE_BIND:DVR_CMD_WRITER_BONE_WORLD,
+                .base_register=(uint32_t)reg,.palette_count=nb};
+            memcpy(w.bone,evidence.bone,nb*sizeof w.bone[0]);
+            ctx_transform_floats(ctx,reg,pal,(int)nb*3,&w);
+        }else if(nb)ctx_floats(ctx, reg, pal, (int)nb * 3);
         uint32_t blob = G32(sm, 0x2C);
         if (blob) {
             uint32_t bytes=G32(sm,0x30)<<2;
@@ -2661,7 +2710,7 @@ void dvr_h3d_draw_item(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y,
             ctx_mtx34(ctx, G8(loc, 0x0A), data_007AF2A4);
         } else {
             dvr_correct_matrix(correction,instance);
-            ctx_mtx34(ctx, G8(loc, 0x1A), instance);
+            ctx_model_matrix(ctx,G8(loc,0x1A),instance,model,G32(G32(elem,0x90),0x2C),correction);
         }
     }
     uint32_t mesh = G32(elem, 0x90);
@@ -2756,7 +2805,7 @@ void dvr_h3d_draw_item(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y,
         else dvr_record_rigid_mesh(elem,model,mesh,loc,ctx,y,bn<=1&&!gateway&&!correction,origin);
         if(gateway){
             uint32_t after=ctx[0];
-            ctx_mtx34(ctx,G8(loc,0x1A),gate_base);
+            ctx_model_matrix(ctx,G8(loc,0x1A),gate_base,model,G32(mesh,0x2C),correction);
             /* Receipt proves a selected corrected index-list producer,
              * not rasterized pixels or the original culling bounds. */
             unsigned positive=0;
@@ -2808,7 +2857,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
             dvr_zelda_pose_receipt(modelres,first+i*0x38,model,G32(model,0x24),m,2u,correction);}
     if (!G8(model, 0x16B)) {
         dvr_correct_matrix(correction,m);
-        ctx_mtx34(ctx, G8(loc, 0x1A), m);
+        ctx_model_matrix(ctx,G8(loc,0x1A),m,model,modelres,correction);
     } else {
         if (!(data_007270F4 & 1) && func_00100174(&data_007270F4)) {
             static const float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
@@ -2836,7 +2885,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
             int armed=known&&!gateway&&!correction&&dvr_rigid_submesh_author(mesh,loc,&author)&&dvr_native_author_arm(&author);
             func_005681C0(mesh, ctx, 0, 0);
             if(armed)dvr_native_author_end();
-            if(gateway){uint32_t after=ctx[0];ctx_mtx34(ctx,G8(loc,0x1A),m);
+            if(gateway){uint32_t after=ctx[0];ctx_model_matrix(ctx,G8(loc,0x1A),m,model,modelres,correction);
                 dvr_gateway_receipt(gateway,ratio,2,model,mesh,before,after,0,m,gate_world);}
         } else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction,known?&author:NULL);
         if(temporal)interp_temporal_record_end();
@@ -2869,10 +2918,22 @@ int32_t func_002C3870(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t res) {
     read_mtx(obj + 0x34, m, 12);
     dvr_sweep_trace(G32(res,8),G32(G32(res,8),0x40),obj,m,0);
     float delta[12];
-    if(dvr_model_incline(G32(res,8),m,delta))dvr_correct_matrix(delta,m);
-    ctx_mtx34(ctx, G8(loc, 0x1A), m);
+    int corrected=dvr_model_incline(G32(res,8),m,delta);
+    if(corrected)dvr_correct_matrix(delta,m);
+    DvrCmdWriterGroup group={0};
+    int owned=!corrected&&dvr_native_observing()&&albw_dvr_writer_group&&albw_dvr_writer_group(obj,&group)&&group.volume==obj;
+    if(owned){
+        DvrCmdTransformWriter w={.lifetime=group.shadow_lifetime,.owner=group.shadow,.node=obj,.resource=G32(res,8),
+            .kind=DVR_CMD_WRITER_SHADOW,.base_register=G8(loc,0x1a),.group=group};
+        ctx_transform_floats(ctx,G8(loc,0x1a),m,3,&w);
+    }else ctx_mtx34(ctx, G8(loc, 0x1A), m);
     int temporal=temporal_scope(obj,G32(G32(res,8),0x40),0,3,m,G32(res,8),0);
-    func_005681C0(G32(G32(res, 8), 0x40), ctx, 0, 0);
+    uint32_t mesh=G32(G32(res,8),0x40);
+    DvrCmdAuthoredCall author={.lifetime=group.shadow_lifetime,.owner=group.shadow,.node=obj,.mesh=mesh,.kind=4,
+        .branch=DVR_CMD_BRANCH_OTHER_WORLD,.resource=G32(res,8)};
+    int armed=owned&&dvr_rigid_submesh_author(mesh,loc,&author)&&dvr_native_author_arm(&author);
+    func_005681C0(mesh, ctx, 0, 0);
+    if(armed)dvr_native_author_end();
     if(temporal)interp_temporal_record_end();
     return 0;
 }

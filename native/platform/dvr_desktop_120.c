@@ -141,6 +141,7 @@ static void *dvr120_worker(void *opaque) {
     unsigned scale=0,wide_rows=0;
     float polyofs_scale=0.f;
     uint64_t recovered=0;
+    DvrStreamWriterAudit writer_audit={0};
     Dvr120NormalTrace normal_trace={0};
     Dvr120InventoryTrace inventory_trace={.inventory=inventory};
     fprintf(stderr,"DVR_DESKTOP120: independent consumer ready, capacity=%u\n",(unsigned)DVR_RIGID_MATCH_MAX);
@@ -152,6 +153,7 @@ static void *dvr120_worker(void *opaque) {
         if(!dvr120_take(&c->inbox,&offer)){SDL_DelayNS(250000);continue;}
         if(!endpoint||journal!=offer.journal||scale!=offer.scale||wide_rows!=offer.wide_rows||polyofs_scale!=offer.polyofs_scale) {
             recovered+=dvr_desktop_endpoint_recovered(endpoint);
+            dvr_desktop_endpoint_writer_audit(endpoint,&writer_audit);
             dvr_desktop_endpoint_destroy(endpoint);endpoint=NULL;
             journal=offer.journal;scale=offer.scale;wide_rows=offer.wide_rows;
             polyofs_scale=offer.polyofs_scale;
@@ -215,6 +217,12 @@ static void *dvr120_worker(void *opaque) {
     dvr120_observe_normal(endpoint,&normal_trace,1);
     fprintf(stderr,"DVR120_CONTINUITY: recovered_predecessors=%llu\n",
         (unsigned long long)(recovered+dvr_desktop_endpoint_recovered(endpoint)));
+    dvr_desktop_endpoint_writer_audit(endpoint,&writer_audit);
+#define W(field) (unsigned long long)writer_audit.field
+    fprintf(stderr,"DVR120_WRITER frames=%llu markers=%llu values=%llu used=%llu grouped=%llu blocked=%llu conflicts=%llu proved_draws=%llu unknown_draws=%llu sealed=%llu invalid=%llu clone_attempts=%llu cloned=%llu sample_attempts=%llu sample_rasters=%llu sample_timely=%llu\n",
+        W(frames),W(markers),W(values),W(used),W(grouped),W(blocked),W(conflicts),W(proved_draws),W(unknown_draws),
+        W(sealed),W(invalid),W(clone_attempts),W(cloned),W(sample_attempts),W(sample_rasters),W(sample_timely));
+#undef W
     fprintf(stderr,"DVR120_INVENTORY frames=%llu failed=%llu issued=%llu authored=%llu closed=%llu stable=%llu unproved=%llu stable_passes=%llu paired=%llu branches=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
         (unsigned long long)inventory_trace.frames,(unsigned long long)inventory_trace.failed,
         (unsigned long long)inventory_trace.issued,(unsigned long long)inventory_trace.authored,

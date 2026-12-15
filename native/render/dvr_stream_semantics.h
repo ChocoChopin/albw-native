@@ -7,6 +7,8 @@
 #include "dvr_stream_state.h"
 #include "dvr_command_payloads.h"
 
+typedef struct DvrStreamWriterPlan DvrStreamWriterPlan;
+
 typedef struct {
     DvrRigidId id;
     uint64_t palette_layout; /* authoritative bone-to-slot identity, 0 unknown */
@@ -124,6 +126,29 @@ int dvr_stream_semantic_replay_draw(const DvrStreamSemanticSet *,DvrStreamSemant
     const DvrCmdLocation *,const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrStreamUVProof [DVR_STREAM_UV],
     const DvrCmdDrawIssued *issued);
 int dvr_stream_semantic_replay_end(const DvrStreamSemanticSet *,const DvrStreamSemanticReplay *);
+/* Original-writer closure is independent of the legacy full-pass matcher.
+ * Every actual write invalidates/establishes its exact register destinations.
+ * All actual shader reads are checked, including unknown and nonworld draws. */
+void dvr_stream_semantic_writer_write(DvrStreamSemanticSet *,const ROp *,const DvrCmdTransformWriter *);
+void dvr_stream_semantic_writer_draw(DvrStreamSemanticSet *,const DvrCmdFrame *,const DvrCmdLocation *,
+    const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrCmdObservation *,
+    const unsigned nonpalette[3],unsigned palette);
+/* Consumer-only cumulative observations. No producer trace or GPU readback. */
+typedef struct {
+    uint64_t frames,markers,values,used,grouped,blocked,conflicts,proved_draws,unknown_draws,sealed,invalid;
+    uint64_t clone_attempts,cloned,sample_attempts,sample_rasters,sample_timely;
+} DvrStreamWriterAudit;
+void dvr_stream_semantic_writer_audit(const DvrStreamSemanticSet *,DvrStreamWriterAudit *);
+int dvr_stream_semantic_has_writer(const DvrStreamSemanticSet *);
+DvrStreamWriterPlan *dvr_stream_writer_plan(const DvrStreamSemanticSet *,const DvrStreamSemanticSet *,
+    const DvrCmdJournal *,const DvrCmdLease *,float turn,float translation,float alpha);
+void dvr_stream_writer_plan_release(DvrStreamWriterPlan *);
+void dvr_stream_writer_plan_write(DvrStreamWriterPlan *,const ROp *,const DvrCmdTransformWriter *);
+/* -1: replay mismatch, 0: unchanged, 1: sampled uniform destination(s). */
+int dvr_stream_writer_plan_draw(DvrStreamWriterPlan *,const DvrCmdFrame *,const DvrCmdLocation *,
+    const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrCmdObservation *,
+    const unsigned nonpalette[3],unsigned palette,float private_vsf[RENDER_VS_FLOATS*4]);
+int dvr_stream_writer_plan_end(const DvrStreamWriterPlan *);
 /* Camera preparation is deliberately separate from per-draw substitutions.
  * Only complete strict passes, exact leased lineage and identical projection
  * admit math. This does not apply it; the executor must still reproduce all

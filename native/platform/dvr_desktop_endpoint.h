@@ -24,7 +24,7 @@ typedef enum {
 typedef struct {
     const DvrStreamSemanticPassReceipt *passes;
     const DvrStreamSemanticDrawReceipt *draws;
-    unsigned pass_count,draw_count;
+    unsigned pass_count,draw_count,transform_writers;
 } DvrDesktopInventory;
 typedef int (*DvrDesktopInventoryRead)(void *,const DvrCmdJournal *,
     const DvrCmdFrame *,DvrDesktopInventory *);
@@ -59,6 +59,7 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_observed(DvrDesktopEndpoin
     const DvrDesktopSampleOffer *);
 /* Actual complete private predecessor executions, not presented frames. */
 uint64_t dvr_desktop_endpoint_recovered(const DvrDesktopEndpoint *);
+void dvr_desktop_endpoint_writer_audit(const DvrDesktopEndpoint *,DvrStreamWriterAudit *);
 
 /* Compose only a fence-ready exact endpoint into a NONZERO private FBO.
  * Check the newest publication both before and after drawing. Any failure

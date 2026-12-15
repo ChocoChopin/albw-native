@@ -3,6 +3,7 @@
  * No game, stage or GPU is needed. */
 #include <assert.h>
 #include "../native/compilefix/func_004BFD14.c"
+#include "../native/render/dvr_model_lifetime.h"
 
 static unsigned char arena[0x90000];
 static unsigned char *a=arena+0x1000,*m=arena+0x2000,*second=arena+0x2200;
@@ -15,6 +16,8 @@ static unsigned char *render_manager=arena+0x60000,*node=arena+0x65000,*node2=ar
 uint32_t data_0070C8E0,data_00709DF8[1],data_00706E20[1],data_0070BCD0;
 char data_00727C28[2000],data_0070B960[4];
 long g_plat_frames=100;
+unsigned dvr_native_observer_enabled;
+static DvrModelLifetime lifetime_registry;
 static int native_visible,room_ok=1,full,registrations,shadow_updates,live_actor=1,shadow_legacy;
 int func_004BC7BC(uint32_t actor);
 void func_004BCAD8(int actor);
@@ -32,8 +35,12 @@ int func_001300D4(int mgr,uint32_t model){
     assert(model==GPTR_OF(m)||model==GPTR_OF(second));
     return (int)GPTR_OF(model==GPTR_OF(m)?node:node2);
 }
-void interp_model_register(uint32_t n,uint32_t owner){assert((n==GPTR_OF(node)&&owner==GPTR_OF(m))||(n==GPTR_OF(node2)&&owner==GPTR_OF(second)));}
-void interp_model_retire(uint32_t n){assert(n==GPTR_OF(node)||n==GPTR_OF(node2));}
+void interp_model_register(uint32_t n,uint32_t owner){
+    assert((n==GPTR_OF(node)&&owner==GPTR_OF(m))||(n==GPTR_OF(node2)&&owner==GPTR_OF(second))||(n==GPTR_OF(volume)&&owner==n));
+    assert(dvr_model_lifetime_register(&lifetime_registry,n,owner));
+}
+void interp_model_retire(uint32_t n){assert(n==GPTR_OF(node)||n==GPTR_OF(node2)||n==GPTR_OF(volume));dvr_model_lifetime_retire(&lifetime_registry,n);}
+uint64_t interp_model_lifetime(uint32_t n,uint32_t owner){return dvr_model_lifetime_lookup(&lifetime_registry,n,owner);}
 int func_002C34A4(int object,int listed){
     assert((uint32_t)object==GPTR_OF(volume)||(uint32_t)object==GPTR_OF(arena+0x3b00));
     RF(GPTR_TO(char,object),0xa1,uint8_t)=listed;++shadow_updates;return 0;
@@ -47,6 +54,23 @@ int albw_neighbour_full_course_active(void){return full;}
 int albw_neighbour_local_bounds(float box[6]){(void)box;return full;}
 int albw_dvr_shadow_range_legacy(void){return shadow_legacy;}
 int dvr_visual_trace_frame(long frame){(void)frame;return 0;}
+
+/* Link the actual original shadow constructor/destructor overrides. The
+ * stubs implement only their allocator, list and constant dependencies. */
+static uint32_t volume_constants[12],rng_word;
+uint32_t DAT_002c3ac0,DAT_002c3ac4,DAT_002c3ac8,DAT_002c3b44;
+uint32_t *DAT_002c3acc=volume_constants,*DAT_002c3ad0=volume_constants,
+    *DAT_002c3ad4=volume_constants,*DAT_002c3ad8=volume_constants,*DAT_002c3adc=&rng_word;
+static int volume_manager_word;
+int *DAT_002c3ae0=&volume_manager_word,*DAT_002c3b48=&volume_manager_word;
+uint32_t *func_002C3980(uint32_t *,unsigned);
+uint32_t *func_002C3B08(uint32_t *);
+int func_0010DA7C(uint32_t *p,uint32_t ignored,int type){assert(type==3);(void)ignored;return (int)(uintptr_t)p;}
+int func_001119F4(uint32_t *p,uint32_t *q){memcpy(p,q,48);return 0;}
+int func_00111A64(uint32_t *p){assert(p==&rng_word);return 0;}
+int func_0010F1DC(int *list,int *link){assert(list==(int *)(shadow_manager+0x118)&&link==(int *)(volume+0x10));link[0]=1;return 0;}
+void func_0010F1F8(int *link,float ignored){assert(link==(int *)(volume+0x10));(void)ignored;link[0]=link[1]=0;}
+int func_004A1520(uint32_t *p){assert(p==(uint32_t *)volume&&!interp_model_lifetime(GPTR_OF(p),GPTR_OF(p)));return (int)(uintptr_t)p;}
 
 static int draw(unsigned char *model,int optical){return albw_dvr_indoor_actor_draw(GPTR_OF(model),optical);}
 static int enabled(unsigned char *model){return RF(model,0x30,uint8_t);}
@@ -257,5 +281,40 @@ int main(void){
     assert(indoor_owned_buckets[indoor_hash(one)]==1&&albw_dvr_model_override_count==1);
     albw_dvr_model_draw_state_write(one);
     assert(!indoor_owned_buckets[indoor_hash(one)]&&!albw_dvr_model_override_count);
+    /* The constructor inserts before any visibility setter. Its generation
+     * survives idempotent and ordinary list toggles, not destruction/reuse. */
+    volume_manager_word=(int)GPTR_OF(shadow_manager);
+    RF(shadow_manager,0x124,int)=0x10;
+    rng_word=GPTR_OF(&rng_word);
+    memset(volume,0,0xa8);
+    assert(func_002C3980((uint32_t *)volume,7)==(uint32_t *)volume);
+    uint64_t vgen=interp_model_lifetime(GPTR_OF(volume),GPTR_OF(volume));
+    assert(vgen&&RF(volume,0xa1,uint8_t)==1&&RF(shadow_manager,0x120,int)==1);
+    func_00151148(GPTR_OF(shadow),0);func_00151148(GPTR_OF(shadow),1);
+    assert(interp_model_lifetime(GPTR_OF(volume),GPTR_OF(volume))==vgen);
+    /* An exact actor relation is admitted only after the common gate and
+     * requires the current handle, registered models and constructed volume. */
+    full=0;room_ok=1;native_visible=1;
+    RF(a,0x915,uint8_t)=0;RF(a,0x860,uint8_t)=RF(a,0x85e,uint8_t)=0;
+    RF(m,0x30,uint8_t)=RF(second,0x30,uint8_t)=1;
+    RF(node,0,uint32_t)=GPTR_OF(m);RF(node2,0,uint32_t)=GPTR_OF(second);
+    RF(node,4,uint8_t)=RF(node2,4,uint8_t)=0;
+    interp_model_register(GPTR_OF(node),GPTR_OF(m));interp_model_register(GPTR_OF(node2),GPTR_OF(second));
+    dvr_native_observer_enabled=1;DvrCmdWriterGroup group;
+    ++g_plat_frames;assert(!albw_dvr_writer_group(GPTR_OF(m),&group));
+    gate();assert(albw_dvr_writer_group(GPTR_OF(m),&group));
+    assert(group.shadow_lifetime==vgen&&group.primary==GPTR_OF(m)&&group.secondary==GPTR_OF(second));
+    assert(albw_dvr_writer_group(GPTR_OF(volume),&group));
+    live_actor=0;assert(!albw_dvr_writer_group(GPTR_OF(volume),&group));live_actor=1;
+    func_00151148(GPTR_OF(shadow),0);assert(!albw_dvr_writer_group(GPTR_OF(m),&group));
+    func_00151148(GPTR_OF(shadow),1);assert(albw_dvr_writer_group(GPTR_OF(volume),&group));
+    assert(func_002C3B08((uint32_t *)volume)==(uint32_t *)volume);
+    assert(!interp_model_lifetime(GPTR_OF(volume),GPTR_OF(volume))&&!albw_dvr_writer_group(GPTR_OF(m),&group));
+    assert(!RF(shadow_manager,0x120,int));
+    assert(func_002C3980((uint32_t *)volume,7)==(uint32_t *)volume);
+    assert(interp_model_lifetime(GPTR_OF(volume),GPTR_OF(volume))>vgen);
+    ++g_plat_frames;assert(!albw_dvr_writer_group(GPTR_OF(volume),&group));
+    gate();assert(albw_dvr_writer_group(GPTR_OF(volume),&group)&&group.shadow_lifetime>vgen);
+    puts("original volume construction/destruction and actor writer group generations: pass");
     puts("indoor and full-course native actor gate: pass");return 0;
 }

@@ -16,6 +16,7 @@
 #include "../runtime/dvr_visual_trace.h"
 #include "../runtime/dvr_npc_trace.h"
 #include "../runtime/dvr_indoor_actor_view.h"
+#include "../render/dvr_command_authored.h"
 #include <pthread.h>
 
 int func_00324A1C(int actor);
@@ -105,6 +106,78 @@ static uint32_t indoor_actor_lookup(uint32_t handle){
     uint32_t mgr=data_00706E20[0];
     if(!mgr||!dvr_npc_read(mgr,0x3dbcc))return 0;
     return (uint32_t)func_0052FBA0((int)(mgr+0x3dbbc),handle);
+}
+
+/* The common gate is the actual producer of these model/volume relations.
+ * Cache only this tick's relation, under the existing native-only lock.
+ * The lookup rechecks guest membership and registration generations; no
+ * consumer thread ever dereferences a guest actor or takes this lock. */
+extern unsigned dvr_native_observer_enabled __attribute__((weak));
+extern uint64_t interp_model_lifetime(uint32_t,uint32_t) __attribute__((weak));
+typedef struct {uint32_t key,actor,handle;long frame;unsigned conflict;} WriterOwner;
+static WriterOwner writer_owner[INDOOR_MODEL_SLOTS];
+static void writer_owner_record(uint32_t key,uint32_t actor,uint32_t handle){
+    if(!key)return;
+    unsigned first=((key>>4)*2654435761u)&(INDOOR_MODEL_SLOTS-1);
+    WriterOwner *spare=NULL;
+    for(unsigned i=0;i<INDOOR_MODEL_PROBES;i++){
+        WriterOwner *p=&writer_owner[(first+i)&(INDOOR_MODEL_SLOTS-1)];
+        if(p->key==key&&p->frame==g_plat_frames){
+            if(p->actor!=actor||p->handle!=handle)p->conflict=1;
+            return;
+        }
+        if(!spare&&(!p->key||p->frame!=g_plat_frames))spare=p;
+    }
+    if(spare)*spare=(WriterOwner){key,actor,handle,g_plat_frames,0};
+}
+static void writer_group_record(uint32_t actor,const uint8_t *a){
+    if(!&dvr_native_observer_enabled||!__atomic_load_n(&dvr_native_observer_enabled,__ATOMIC_RELAXED)||!interp_model_lifetime)return;
+    uint32_t handle=dvr_npc_u32(a,0x2cc);
+    if(!handle||!a[0x2d6]||a[0x2d7])return;
+    uint32_t primary=dvr_npc_u32(a,0x7a0),secondary=dvr_npc_u32(a,0x7a4),shadow=dvr_npc_u32(a,0x78c);
+    const uint8_t *s=dvr_npc_read(shadow,0x20);uint32_t volume=s?dvr_npc_u32(s,0x1c):0;
+    pthread_mutex_lock(&indoor_lock);
+    writer_owner_record(primary,actor,handle);writer_owner_record(secondary,actor,handle);writer_owner_record(volume,actor,handle);
+    pthread_mutex_unlock(&indoor_lock);
+}
+static uint64_t writer_model_generation(uint32_t actor,const uint8_t *a,uint32_t model,uint32_t *node_out){
+    DvrIndoorModelKey k;
+    const uint8_t *m=dvr_npc_read(model,0x16c);
+    if(!m||!m[0x30]||!indoor_model_key(actor,a,model,&k))return 0;
+    uint32_t node=dvr_npc_u32(m,0x4c);
+    const uint8_t *n=dvr_npc_read(node,5);
+    if(!n||dvr_npc_u32(n,0)!=model||n[4])return 0;
+    uint64_t lifetime=interp_model_lifetime(node,model);
+    if(lifetime)*node_out=node;
+    return lifetime;
+}
+int albw_dvr_writer_group(uint32_t key,DvrCmdWriterGroup *out){
+    if(!key||!out||!interp_model_lifetime)return 0;
+    WriterOwner owner={0};unsigned first=((key>>4)*2654435761u)&(INDOOR_MODEL_SLOTS-1);
+    pthread_mutex_lock(&indoor_lock);
+    for(unsigned i=0;i<INDOOR_MODEL_PROBES;i++){
+        const WriterOwner *p=&writer_owner[(first+i)&(INDOOR_MODEL_SLOTS-1)];
+        if(p->key==key&&p->frame==g_plat_frames){owner=*p;break;}
+    }
+    pthread_mutex_unlock(&indoor_lock);
+    if(!owner.actor||owner.conflict||indoor_actor_lookup(owner.handle)!=owner.actor)return 0;
+    const uint8_t *a=dvr_npc_read(owner.actor,0x7a8);
+    if(!a||!a[0x2d6]||a[0x2d7]||dvr_npc_u32(a,0x2cc)!=owner.handle)return 0;
+    DvrCmdWriterGroup g={.actor=owner.actor,.handle=owner.handle,.primary=dvr_npc_u32(a,0x7a0),
+        .secondary=dvr_npc_u32(a,0x7a4),.shadow=dvr_npc_u32(a,0x78c)};
+    g.primary_lifetime=writer_model_generation(owner.actor,a,g.primary,&g.primary_node);
+    if(g.secondary)g.secondary_lifetime=writer_model_generation(owner.actor,a,g.secondary,&g.secondary_node);
+    if(g.shadow){
+        const uint8_t *s=dvr_npc_read(g.shadow,0x20);g.volume=s?dvr_npc_u32(s,0x1c):0;
+        const uint8_t *v=dvr_npc_read(g.volume,0xa3);
+        /* 002C3980 constructs and initially lists the volume itself;
+         * 002C3B08 retires it before destruction. The wrapper/actor
+         * relationship is established separately by this original gate.
+         * A list toggle or manager migration is not a construction. */
+        if(v&&v[0xa1]==1&&v[0xa2]<2)g.shadow_lifetime=interp_model_lifetime(g.volume,g.volume);
+    }
+    if((key!=g.primary&&key!=g.secondary&&key!=g.volume)||!dvr_cmd_writer_group_valid(&g))return 0;
+    *out=g;return 1;
 }
 
 /* The shadow override skips exactly one native list unlink. Track that
@@ -382,6 +455,7 @@ int func_004BFD14(int actor)
         if(actor!=-0x410)RF(a,0x471,uint8_t)=0;
         if(actor!=-0x410)dvr_shadow_gate_trace(a,result!=0,0,0,0);
         if(actor!=-0x410)albw_dvr_npc_trace((uint32_t)actor,"gate",result!=0,0);
+        if(actor!=-0x410)writer_group_record((uint32_t)actor,(const uint8_t *)a);
         return result;
     }
 
@@ -487,5 +561,6 @@ int func_004BFD14(int actor)
     }
     dvr_shadow_gate_trace(a,native_visible,render_visible,native_changed,held);
     albw_dvr_npc_trace((uint32_t)actor,"gate",native_visible,render_visible);
+    if(actor!=-0x410)writer_group_record((uint32_t)actor,(const uint8_t *)a);
     return result;
 }

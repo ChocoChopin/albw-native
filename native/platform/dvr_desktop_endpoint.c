@@ -15,6 +15,7 @@ struct DvrDesktopEndpoint {
     DvrDesktopEndpointTicket prepared;
     DvrCmdTick applied;
     uint64_t recovered_predecessors;
+    DvrStreamWriterAudit writer_audit;
     int requires_root;
     const char *error;
 };
@@ -158,10 +159,19 @@ static int desktop_apply(DvrDesktopEndpoint *p,const DvrCmdFrame *f,size_t budge
     p->applied=f->tick;p->prepared=(DvrDesktopEndpointTicket){f->tick,f->seal_ns};p->requires_root=0;
     p->semantic_index=next;p->has_inventory=has&&
         dvr_stream_semantic_ready(p->semantic[next],p->journal,&f->tick,f->seal_ns);
+    if(has)dvr_stream_semantic_writer_audit(p->semantic[next],&p->writer_audit);
     return 1;
 }
 uint64_t dvr_desktop_endpoint_recovered(const DvrDesktopEndpoint *p) {
     return p?p->recovered_predecessors:0;
+}
+void dvr_desktop_endpoint_writer_audit(const DvrDesktopEndpoint *p,DvrStreamWriterAudit *a){
+    if(!p||!a)return;
+#define ADD(field) a->field+=p->writer_audit.field
+    ADD(frames);ADD(markers);ADD(values);ADD(used);ADD(grouped);ADD(blocked);ADD(conflicts);
+    ADD(proved_draws);ADD(unknown_draws);ADD(sealed);ADD(invalid);
+    ADD(clone_attempts);ADD(cloned);ADD(sample_attempts);ADD(sample_rasters);ADD(sample_timely);
+#undef ADD
 }
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepared_output(const DvrDesktopEndpoint *p,
         const DvrDesktopEndpointTicket *expected,const DvrStreamGlOutput **borrowed) {
@@ -217,9 +227,11 @@ static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
     int has=desktop_inventory(p,l.current,read,read_context,&inventory);
     /* Clone only BEFORE advancing the private normal executor. This work
      * belongs entirely to the consumer; no native producer or swap waits. */
-    int cloned=has&&inventory.pass_count&&p->has_inventory&&l.previous&&
-        dvr_stream_semantic_ready(p->semantic[prior],p->journal,&l.previous->tick,l.previous->seal_ns)&&sample_before_deadline(offer)&&
-        dvr_stream_gl_prepare_linked_scratch(p->scratch,p->gl,p->journal,&l);
+    int clone_eligible=has&&(inventory.pass_count||inventory.transform_writers)&&p->has_inventory&&l.previous&&
+        dvr_stream_semantic_ready(p->semantic[prior],p->journal,&l.previous->tick,l.previous->seal_ns)&&sample_before_deadline(offer);
+    if(clone_eligible)++p->writer_audit.clone_attempts;
+    int cloned=clone_eligible&&dvr_stream_gl_prepare_linked_scratch(p->scratch,p->gl,p->journal,&l);
+    if(cloned)++p->writer_audit.cloned;
     if(!desktop_apply(p,l.current,budget,&inventory,has,NULL)) {
         const char *why=dvr_stream_gl_error(p->gl);
         dvr_cmd_release(p->journal,&l);
@@ -227,12 +239,16 @@ static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
         return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,why&&*why?why:"complete endpoint execution failed");
     }
     if(cloned&&p->has_inventory&&sample_before_deadline(offer)) {
+        ++p->writer_audit.sample_attempts;
         DvrStreamFrameResult sampled=dvr_stream_gl_sample_observed(p->scratch,p->gl,p->journal,&l,
             p->semantic[prior],p->semantic[next],offer->max_turn_rad,offer->max_translation,offer->alpha,
             &p->sample,offer->op_budget,NULL);
-        if(sampled==DVR_STREAM_FRAME_OK&&complete_output(&p->sample,&expected->tick)&&
-           p->sample.previous_tick==l.previous->tick.tick&&p->sample.alpha==offer->alpha&&sample_before_deadline(offer))
-            p->sample_deadline=offer->deadline_ns;
+        int raster=sampled==DVR_STREAM_FRAME_OK&&complete_output(&p->sample,&expected->tick)&&
+           p->sample.previous_tick==l.previous->tick.tick&&p->sample.alpha==offer->alpha;
+        if(raster)++p->writer_audit.sample_rasters;
+        if(raster&&sample_before_deadline(offer)){
+            ++p->writer_audit.sample_timely;p->sample_deadline=offer->deadline_ns;
+        }
         else desktop_sample_drop(p);
     } else if(cloned)dvr_stream_gl_discard_linked_scratch(p->scratch);
     dvr_cmd_release(p->journal,&l);

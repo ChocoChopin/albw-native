@@ -121,7 +121,7 @@ enum DvrCmdObservationKind {
     DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END,
     DVR_CMD_OBS_AUTHORED_CALL,DVR_CMD_OBS_CONTINUITY,DVR_CMD_OBS_DRAW_ISSUED,
     DVR_CMD_OBS_RETAINED_RANGE,DVR_CMD_OBS_RETAINED_CLEAR,
-    DVR_CMD_OBS_CAMERA_WRITER,DVR_CMD_OBS_PASS_END,DVR_CMD_OBS_AUTHORED_RANGE
+    DVR_CMD_OBS_CAMERA_WRITER,DVR_CMD_OBS_PASS_END,DVR_CMD_OBS_AUTHORED_RANGE,DVR_CMD_OBS_TRANSFORM_WRITER
 };
 enum {
     DVR_CMD_OBS_EXECUTED=1u,DVR_CMD_OBS_FULL_DST=2u,DVR_CMD_OBS_POST_CLEAR=4u,
@@ -216,6 +216,10 @@ static inline int dvr_cmd_authored_range_matches(const DvrCmdAuthoredRange *a,co
         !op->flags&&!op->unit&&op->u.ext.c==RPRIM_TRIANGLES&&
         op->u.ext.a==a->index_word&&op->u.ext.b==a->index_count;
 }
+static inline int dvr_cmd_transform_writer_matches(const DvrCmdTransformWriter *w,const ROp *op){
+    return dvr_cmd_transform_writer_valid(w)&&op&&op->type==ROP_VS_FLOAT&&
+        op->u.vsf.reg==w->base_register+w->row_offset&&op->unit==w->row_count;
+}
 typedef struct {
     uint32_t kind,flags;
     /* Exact originating REQUEST occurrence, or zero for a direct operation.
@@ -241,6 +245,7 @@ typedef struct {
         DvrCmdRetainedRange range;
         DvrCmdRetainedClear retained_clear;
         DvrCmdCameraWriter camera_writer;
+        DvrCmdTransformWriter transform_writer;
         DvrCmdPassEnd pass_end;
         /* First root event of a linked diagnostic candidate (both base=0)
          * or strict observed normal delta (current.base_tick=previous.tick,
