@@ -2007,7 +2007,7 @@ static void writer_mesh_frame(DvrCmdSource *s,const NormalSurfaces *n,const Link
     for(unsigned k=0;k<3;k++){
         if(k==2&&tick==1)continue;
         if(k==1&&tick==2&&mode==WRITER_RELATED_MISSING)continue;
-        h3d_regs(vs,k==0?(tick==1?-.75f:-.25f):k==1?(tick==1?.25f:.75f):0,1);
+        h3d_regs(vs,k==0?(tick%2?-.75f:-.25f):k==1?(tick%2?.25f:.75f):0,1);
         writes[k]=count;rows(&ops[count++],25,3,vs+25*4);
         if(k==1&&tick==2&&mode==WRITER_OVERWRITE)rows(&ops[count++],25,3,vs+25*4);
         layouts[k]=count;ops[count++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_VTX,.ptr=0x610000}};
@@ -2092,7 +2092,26 @@ static void writer_first_test(void){
         finish();check(a.texture[0],200,30,0,255,0);check(a.texture[0],200,150,0,255,0);
         if(mode!=WRITER_CHANGED_CAMERA){check(b.texture[0],200,90,0,255,0);check(b.texture[0],200,120,0,255,0);}
         check(a.texture[1],160,120,0,0,255);check(b.texture[1],160,120,0,0,255);
-        dvr_cmd_release(j,&l);dvr_stream_gl_output_release(normal,&a);dvr_stream_gl_output_release(normal,&b);
+        dvr_cmd_release(j,&l);
+        if(mode==WRITER_GOOD){
+            /* Reuse the same scratch executor after the prior fractional
+             * render. Its old selection/pixel claims are gone; the next
+             * clone must come from the actual tick-2 normal endpoint. */
+            DvrStreamGlOutput third={0};normal_mark_valid(&n);
+            writer_mesh_frame(s,&n,&mesh,&replacement,3,mode);assert(dvr_cmd_acquire(j,&l));
+            assert(dvr_stream_gl_prepare_linked_scratch(scratch,normal,j,&l));
+            dvr_stream_gl_discard_linked_scratch(scratch);
+            assert(dvr_stream_gl_prepare_linked_scratch(scratch,normal,j,&l));
+            DvrDesktopInventory i={0};assert(dvr_stream_inventory_read(inv,j,l.current,&i));
+            assert(dvr_stream_gl_endpoint_collect_observed(normal,j,l.current,&third,512,NULL,p,i.passes,i.pass_count,i.draws,i.draw_count)==DVR_STREAM_FRAME_OK);
+            assert(dvr_stream_gl_sample_observed(scratch,normal,j,&l,q,p,1,2,.5f,&middle,512,NULL)==DVR_STREAM_FRAME_OK);
+            assert(middle.tick==3&&middle.previous_tick==2&&middle.alpha==.5f);finish();
+            check(middle.texture[0],200,60,0,255,0);check(middle.texture[0],200,180,0,255,0);
+            check(third.texture[0],200,30,0,255,0);check(third.texture[0],200,150,0,255,0);
+            check(b.texture[0],200,90,0,255,0);check(b.texture[1],160,120,0,0,255);
+            dvr_stream_gl_output_release(scratch,&middle);dvr_stream_gl_output_release(normal,&third);dvr_cmd_release(j,&l);
+        }
+        dvr_stream_gl_output_release(normal,&a);dvr_stream_gl_output_release(normal,&b);
         dvr_stream_inventory_destroy(inv);dvr_stream_semantic_destroy(p);dvr_stream_semantic_destroy(q);dvr_stream_gl_destroy(scratch);dvr_stream_gl_destroy(normal);
         for(unsigned i=0;i<3;i++){assert(dvr_cmd_version_release(j,mesh.ref[i]));if(replacement.ref[i].generation)assert(dvr_cmd_version_release(j,replacement.ref[i]));}
         assert(dvr_cmd_source_destroy(s));

@@ -93,7 +93,8 @@ DvrStreamFrameResult dvr_stream_gl_sample(DvrStreamGl *,const DvrCmdJournal *,
  * endpoint, clone only its proven contents and persistent state into scratch.
  * The caller then executes/collects current normally and requests an explicit
  * fractional sample using both completed strict sets and the SAME lease.
- * The scratch clone is single-use; abort/reset drops it. No native work,
+ * The scratch clone is single-use; discard withdraws all authority but can
+ * retain private allocation storage within the same source/cut. No native work,
  * retained lease, waiting, implicit alpha, or ordinary endpoint advancement. */
 int dvr_stream_gl_prepare_linked_scratch(DvrStreamGl *scratch,const DvrStreamGl *normal,
     const DvrCmdJournal *,const DvrCmdLease *);

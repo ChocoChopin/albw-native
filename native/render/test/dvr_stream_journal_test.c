@@ -122,6 +122,15 @@ int main(void) {
     units=0; append(j,raw(10,0x1008,DVR_CMD_RETURN,0),&units,sizeof units,DVR_CMD_NO_REF);
     assert(dvr_cmd_commit(j,510));
     assert(apply(j,i,&f,&s)==DVR_STREAM_FRAME_OK&&s.ops==3&&s.continuations==0);
+    /* An old live token must not survive strict checked delta reset,
+     * even though the preceding legacy delta was allowed to reuse it. */
+    const uint32_t old[]={2,RENDER_MARK};
+    assert(dvr_cmd_begin(j,(DvrCmdTick){.tick=6,.scene=4,.cut=5,.time_ns=600,.base_tick=5}));
+    append(j,raw(10,0x1000,DVR_CMD_RANGE,0),old,sizeof old,DVR_CMD_NO_REF);
+    assert(dvr_cmd_commit(j,610));
+    DvrCmdLease l=DVR_CMD_LEASE_INIT;DvrStreamReadCursor cursor={0};assert(dvr_cmd_acquire(j,&l));
+    assert(dvr_stream_interpreter_apply_checked(i,j,l.current,&ops,&f,100,&s,&cursor)==DVR_STREAM_FRAME_WALK);
+    assert(!dvr_stream_interpreter_applied(i));dvr_cmd_release(j,&l);
     assert(dvr_cmd_version_release(j,call)&&dvr_cmd_version_release(j,dec));
     dvr_stream_interpreter_destroy(i); assert(dvr_cmd_destroy(j));
     puts("actual journal -> consumer: cursor order, resource versions, disjoint return, stale, delta/rebase PASS");

@@ -5,7 +5,8 @@
 
 typedef struct {
     uint32_t token;
-    uint8_t occupied, live;
+    uint32_t epoch;
+    uint8_t live;
     uint64_t generation;
     ROp op;
 } Token;
@@ -13,6 +14,7 @@ typedef struct {
 struct DvrStreamInterpreter {
     Token *tokens;
     size_t capacity;
+    uint32_t epoch;
     DvrCmdTick applied;
 };
 
@@ -23,6 +25,7 @@ DvrStreamInterpreter *dvr_stream_interpreter_create(size_t n) {
     i->tokens = calloc(n,sizeof *i->tokens);
     if (!i->tokens) { free(i); return NULL; }
     i->capacity = n;
+    i->epoch = 1;
     return i;
 }
 
@@ -32,7 +35,13 @@ void dvr_stream_interpreter_destroy(DvrStreamInterpreter *i) {
 
 void dvr_stream_interpreter_invalidate(DvrStreamInterpreter *i) {
     if (!i) return;
-    memset(i->tokens,0,i->capacity*sizeof *i->tokens);
+    /* Strict observed ticks withdraw all old token definitions. An epoch
+     * changes their authority in O(1), without clearing the ROp storage.
+     * Wrap is the only case that needs a physical clear. */
+    if (!++i->epoch) {
+        memset(i->tokens,0,i->capacity*sizeof *i->tokens);
+        i->epoch=1;
+    }
     i->applied = (DvrCmdTick){0};
 }
 
@@ -50,12 +59,12 @@ static Token *find_token(DvrStreamInterpreter *i, uint32_t token, int create) {
     Token *vacant = NULL;
     for (size_t probe=0; probe<i->capacity; ++probe) {
         Token *t = &i->tokens[(h+probe)&(i->capacity-1)];
-        if (t->occupied && t->token==token) return t;
+        if (t->epoch!=i->epoch) {if(!vacant)vacant=t;break;}
+        if (t->token==token) return t;
         if (!t->live && !vacant) vacant=t;
-        if (!t->occupied) break;
     }
     if (!create || !vacant) return NULL;
-    *vacant=(Token){.token=token,.occupied=1};
+    *vacant=(Token){.token=token,.epoch=i->epoch};
     return vacant;
 }
 

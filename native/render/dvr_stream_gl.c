@@ -193,6 +193,9 @@ struct DvrStreamGl {
     unsigned sample_applied; uint64_t sample_previous; float sample_alpha;
     unsigned scratch_only,linked_sample;
     const DvrStreamGl *scratch_owner;
+    const DvrStreamGl *scratch_storage_owner;
+    const DvrCmdJournal *scratch_storage_journal;
+    uint64_t scratch_storage_scene,scratch_storage_cut;
     const DvrStreamSemanticSet *sample_set;
     DvrStreamSemanticReplay sample_replay;
     DvrStreamWriterPlan *writer_plan;
@@ -2004,10 +2007,8 @@ static void reset_resources(DvrStreamGl *c){
     for(unsigned i=0;i<c->nt;i++)texture_drop(c,&c->textures[i]);
     c->nt=0;
 }
-static void reset(DvrStreamGl *c){
-    reset_resources(c);
-    for(unsigned i=0;i<c->ns;i++)target_drop(c,&c->targets[i]);
-    c->ns=0;c->np=0;c->resource_bytes=0;
+static void reset_state(DvrStreamGl *c){
+    c->np=0;
     memset(c->pending,0,sizeof c->pending);dvr_stream_state_reset(&c->state);
     memset(&c->closure,0,sizeof c->closure);
     memset(&c->obs,0,sizeof c->obs);
@@ -2015,14 +2016,15 @@ static void reset(DvrStreamGl *c){
     memset(&c->light_env,0,sizeof c->light_env);memset(c->lights,0,sizeof c->lights);memset(&c->light_in,0,sizeof c->light_in);memset(c->light_bound,0,sizeof c->light_bound);
     c->light_in.abs=(1u<<FLI_COUNT)-1;
 }
-static void begin_linked(DvrStreamGl *c){
-    /* The native observer reemits selected immutable definitions per tick.
-     * Do not treat last tick's bytes or mip selection as a current binding.
-     * Preserve only actual surface contents and explicit persistent state
-     * writes (including their known masks); command tokens reset separately. */
-    /* The exact same journal has proved continuity. Keep immutable private
-     * buffers/layouts and texture levels resident, but withdraw EVERY old
-     * definition/selection. Only this tick's exact version can reselect. */
+static void reset(DvrStreamGl *c){
+    reset_resources(c);
+    for(unsigned i=0;i<c->ns;i++)target_drop(c,&c->targets[i]);
+    c->ns=0;c->resource_bytes=0;
+    c->scratch_storage_owner=NULL;c->scratch_storage_journal=NULL;
+    c->scratch_storage_scene=c->scratch_storage_cut=0;
+    reset_state(c);
+}
+static void withdraw_resources(DvrStreamGl *c){
     for(unsigned i=0;i<c->nr;i++){c->res[i].selected=0;c->res[i].selected_at=(DvrCmdLocation){0};}
     for(unsigned i=0;i<c->nt;i++){
         Texture *t=&c->textures[i];t->touched=0;
@@ -2030,6 +2032,10 @@ static void begin_linked(DvrStreamGl *c){
             TextureLevel *v=&t->level[f][l];v->defined=v->uploaded_levels=v->selected_mask=0;
         }
     }
+}
+static void begin_linked(DvrStreamGl *c){
+    /* Current-tick receipts alone can select resident immutable storage. */
+    withdraw_resources(c);
     memset(&c->obs,0,sizeof c->obs);
     c->obs.max_generation=c->predecessor.max_generation;
     for(unsigned i=0;i<c->ns;i++){
@@ -2246,11 +2252,43 @@ DvrStreamFrameResult dvr_stream_gl_sample(DvrStreamGl *c,const DvrCmdJournal *j,
 /* The scratch and ordinary executors have separate GL objects in the same
  * current context. Never copy undefined contents or borrow mutable images.
  * Copy only the proven full surface or exact proved subrectangles. */
-static int scratch_copy_targets(DvrStreamGl *c,const DvrStreamGl *source){
+static int scratch_copy_targets(DvrStreamGl *c,const DvrStreamGl *source,const DvrCmdFrame *current){
     if(source->ns>c->opt.max_surfaces)return 0;
+    /* Only omit a predecessor copy for an exact whole-surface clear in
+     * the prefix before any possible read. This prepass grants no pixel
+     * authority: obs_clear must still execute and prove those contents. */
+    unsigned char cleared[4096]={0};
+    for(unsigned i=0;i<current->event_count;i++){
+        const DvrCmdEvent *e=current->events+i;
+        if(e->location.kind==DVR_CMD_PRESENT)break;
+        if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+        DvrCmdObservation o;
+        if(e->size!=sizeof o||e->offset>current->byte_count||e->size>current->byte_count-e->offset)break;
+        memcpy(&o,current->bytes+e->offset,sizeof o);
+        if(o.kind==DVR_CMD_OBS_DRAW_ISSUED||o.kind==DVR_CMD_OBS_RTT||o.kind==DVR_CMD_OBS_TRANSFER||
+           o.kind==DVR_CMD_OBS_COPY||o.kind==DVR_CMD_OBS_SCANOUT||o.kind==DVR_CMD_OBS_MISSING)break;
+        if(o.kind!=DVR_CMD_OBS_CLEAR||!(o.flags&DVR_CMD_OBS_EXECUTED))continue;
+        const DvrCmdSurfaceDesc *d=&o.u.surface.dst;
+        for(unsigned k=0;k<source->ns;k++){
+            const Target *t=source->targets+k;
+            if(t->native_generation&&t->native_generation==d->generation&&t->key==d->key&&t->w==d->w&&
+               t->h==d->h&&t->ph==d->physical_h&&t->fmt==d->fmt&&t->native_kind==d->kind&&!t->display)
+                cleared[k]=1;
+        }
+    }
+    unsigned old_ns=c->ns;
+    for(unsigned i=source->ns;i<old_ns;i++)target_drop(c,&c->targets[i]);
+    c->ns=source->ns;
     for(unsigned i=0;i<source->ns;i++){
-        const Target *a=source->targets+i;Target *b=c->targets+c->ns++;
-        *b=*a;b->tex=b->fbo=0;b->gpu_bytes=0;
+        const Target *a=source->targets+i;Target *b=c->targets+i;
+        /* Reuse private allocation only, never its previous fractional
+         * pixels or proof. Exact predecessor metadata replaces all state. */
+        if(i<old_ns&&(!a->native_generation||a->native_generation!=b->native_generation||
+           a->key!=b->key||a->w!=b->w||a->h!=b->h||a->ph!=b->ph||a->fmt!=b->fmt||
+           a->depth!=b->depth||a->display!=b->display||a->native_kind!=b->native_kind))target_drop(c,b);
+        GLuint tex=b->tex,fbo=b->fbo;size_t gpu_bytes=b->gpu_bytes;
+        *b=*a;b->tex=tex;b->fbo=fbo;b->gpu_bytes=gpu_bytes;
+        if(cleared[i]){b->known=b->nrect=0;continue;}
         if(!a->key||(!a->known&&!a->nrect))continue;
         if(!a->native_generation||!a->tex||!a->fbo||a->nrect>sizeof a->rect/sizeof *a->rect||!observed_materialize(c,b))return 0;
         KnownRect full=rect_full(c,b);
@@ -2279,7 +2317,13 @@ static int exact_normal(const DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmd
 }
 void dvr_stream_gl_discard_linked_scratch(DvrStreamGl *c){
     if(c&&c->scratch_only&&!c->active&&!c->diagnostic&&!c->linked_sample){
-        reset(c);dvr_stream_interpreter_invalidate(c->interpreter);c->scratch_owner=NULL;
+        /* Only allocation residency survives. There is no applied tick,
+         * selected resource, known pixel, or retained source lease. */
+        withdraw_resources(c);
+        for(unsigned i=0;i<c->ns;i++){
+            Target *t=c->targets+i;t->known=t->nrect=t->valid=t->registry_seen=0;
+        }
+        reset_state(c);dvr_stream_interpreter_invalidate(c->interpreter);c->scratch_owner=NULL;
     }
 }
 int dvr_stream_gl_prepare_linked_scratch(DvrStreamGl *c,const DvrStreamGl *source,const DvrCmdJournal *j,const DvrCmdLease *lease){
@@ -2289,12 +2333,17 @@ int dvr_stream_gl_prepare_linked_scratch(DvrStreamGl *c,const DvrStreamGl *sourc
     if(!lease||!lease->previous||!lease->current||!lease->previous_slot||!lease->current_slot||lease->held_after_loss||
        !exact_normal(source,j,lease->previous)||lease->current->flags||!same_options(&c->opt,&source->opt)||
        !dvr_cmd_can_apply(lease->current,&source->predecessor.tick)||!lease->current->tick.base_tick)return 0;
+    if(c->scratch_storage_owner!=source||c->scratch_storage_journal!=j||
+       c->scratch_storage_scene!=lease->current->tick.scene||c->scratch_storage_cut!=lease->current->tick.cut){
+        reset(c);c->scratch_storage_owner=source;c->scratch_storage_journal=j;
+        c->scratch_storage_scene=lease->current->tick.scene;c->scratch_storage_cut=lease->current->tick.cut;
+    }
     c->predecessor=source->predecessor;
     DvrStreamCandidateReport report={0};c->diagnostic=&report;c->normal_observed=1;c->inspection_journal=j;
     int linked=preflight_link(c,lease->current)&&c->linked;
     c->diagnostic=NULL;c->normal_observed=0;c->inspection_journal=NULL;c->linked=c->boundary_seen=0;c->boundary_epoch=0;
-    if(!linked||errors(c)||!scratch_copy_targets(c,source)||!dvr_stream_interpreter_clone_observed_base(c->interpreter,source->interpreter)){
-        dvr_stream_gl_discard_linked_scratch(c);return fail(c,"unproved scratch predecessor clone");
+    if(!linked||errors(c)||!scratch_copy_targets(c,source,lease->current)||!dvr_stream_interpreter_clone_observed_base(c->interpreter,source->interpreter)){
+        reset(c);dvr_stream_interpreter_invalidate(c->interpreter);return fail(c,"unproved scratch predecessor clone");
     }
     c->state=source->state;c->closure=source->closure;c->np=source->np;memcpy(c->pending,source->pending,sizeof c->pending);
     c->light_env=source->light_env;memcpy(c->lights,source->lights,sizeof c->lights);c->light_in=source->light_in;
@@ -2335,6 +2384,13 @@ done:
     free(scratch);free(map);dvr_stream_semantic_matches_release(&matches);dvr_stream_gl_discard_linked_scratch(c);return result;
 }
 const char *dvr_stream_gl_error(const DvrStreamGl *c){return c&&c->error?c->error:"";}
+void dvr_stream_gl_audit_writer_pair(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdLease *lease,
+        const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *q,float turn,float translation,float alpha){
+    if(!c||!p||!q||!lease||!lease->previous||!lease->current||c->active||c->writer_plan||
+       !dvr_stream_semantic_has_writer(p)||!dvr_stream_semantic_has_writer(q))return;
+    DvrStreamWriterPlan *plan=dvr_stream_writer_plan(p,q,j,lease,turn,translation,alpha,&c->writer_plan_audit);
+    dvr_stream_writer_plan_release(plan);
+}
 void dvr_stream_gl_writer_plan_audit(const DvrStreamGl *c,DvrStreamWriterPlanAudit *a){
     if(!c||!a)return;
     a->pairs+=c->writer_plan_audit.pairs;a->pair_rejected+=c->writer_plan_audit.pair_rejected;

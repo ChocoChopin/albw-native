@@ -45,7 +45,7 @@ static void desktop_endpoint_drop(DvrDesktopEndpoint *p) {
 static void desktop_endpoint_need_root(DvrDesktopEndpoint *p) {
     desktop_endpoint_drop(p);
     dvr_stream_gl_endpoint_invalidate(p->gl);
-    if(p->scratch)dvr_stream_gl_discard_linked_scratch(p->scratch);
+    if(p->scratch)dvr_stream_gl_endpoint_invalidate(p->scratch);
     p->has_inventory=0;
     p->applied=(DvrCmdTick){0};
     p->requires_root=1;
@@ -251,7 +251,14 @@ static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
             ++p->writer_audit.sample_timely;p->sample_deadline=offer->deadline_ns;
         }
         else desktop_sample_drop(p);
-    } else if(cloned)dvr_stream_gl_discard_linked_scratch(p->scratch);
+    } else if(cloned){
+        /* Bounded audit, not a late render. Distinguish semantic rejection
+         * from the measured deadline without adding native work. */
+        if(p->has_inventory&&p->writer_audit.cloned%32==1)
+            dvr_stream_gl_audit_writer_pair(p->scratch,p->journal,&l,p->semantic[prior],p->semantic[next],
+                offer->max_turn_rad,offer->max_translation,offer->alpha);
+        dvr_stream_gl_discard_linked_scratch(p->scratch);
+    }
     dvr_cmd_release(p->journal,&l);
     return dvr_desktop_endpoint_current(p,expected);
 }

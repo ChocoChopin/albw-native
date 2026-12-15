@@ -144,6 +144,10 @@ typedef struct {
     uint64_t pairs,pair_rejected,allocation_failed,groups;
     uint64_t outcome[DVR_WRITER_REJECT_COUNT];
 } DvrStreamWriterPlanAudit;
+/* CPU-only eligibility audit for an expired offer. It cannot render or
+ * authorize presentation and uses the same sealed-pair planner. */
+void dvr_stream_gl_audit_writer_pair(DvrStreamGl *,const DvrCmdJournal *,const DvrCmdLease *,
+    const DvrStreamSemanticSet *,const DvrStreamSemanticSet *,float,float,float);
 typedef struct {
     uint64_t frames,markers,values,used,grouped,blocked,conflicts,proved_draws,unknown_draws,sealed,invalid;
     uint64_t clone_attempts,cloned,sample_attempts,sample_rasters,sample_timely;
