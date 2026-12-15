@@ -1046,9 +1046,11 @@ static const void *dvr_vertex_upload(const H3dVtx *v,int nb,int k,uint32_t verts
     DvrCmdResourceBinding b=dvr_vertex_binding(v,nb,k,verts,off);
     return dvr_native_cache_upload(&b,src,(uintptr_t)v,v->vbo,0);
 }
+static void dvr_layout_selected(const H3dVtx *v,int upload);
 static void dvr_selected_geometry(const H3dVtx *v,const Ibuf *ib) {
     /* ib is the actual selected Ibuf, including index_addr's relocation
      * fallback. Never try to reconstruct it from a PICA index word. */
+    if(dvr_native_closure_tracking())dvr_layout_selected(v,0);
     DvrCmdResourceBinding index=dvr_index_binding(ib,(uintptr_t)v);
     dvr_native_select_resource(&index,(uintptr_t)ib,0);
     int nb=h3d_vtx_ext(v)&&v->nbuffers>1?(v->nbuffers<H3D_MAX_VBUF?v->nbuffers:H3D_MAX_VBUF):1;
@@ -1061,7 +1063,7 @@ static void dvr_selected_geometry(const H3dVtx *v,const Ibuf *ib) {
         off+=(size_t)b.bytes;
     }
 }
-static void dvr_layout_selected(const H3dVtx *v) {
+static void dvr_layout_selected(const H3dVtx *v,int upload) {
     if (!v || v->nattr>12) { dvr_native_unproven(); return; }
     DvrCmdH3dLayout l={.base=v->base,.addr=v->addr,.stride=v->stride,.nattr=v->nattr,.nbuffers=1};
     memcpy(l.attr,v->attr,v->nattr*sizeof v->attr[0]);
@@ -1070,8 +1072,15 @@ static void dvr_layout_selected(const H3dVtx *v) {
         memcpy(l.baddr,v->baddr,sizeof l.baddr); memcpy(l.bstride,v->bstride,sizeof l.bstride);
     } else { l.baddr[0]=v->addr; l.bstride[0]=v->stride; }
     DvrCmdResourceBinding b={.kind=DVR_CMD_RES_H3D_LAYOUT,.source=(uintptr_t)v,.bytes=sizeof l};
-    (void)dvr_native_cache_upload(&b,&l,(uintptr_t)v,0,1);
-    dvr_native_select_resource(&b,(uintptr_t)v,0);
+    if(dvr_native_closure_tracking()) {
+        /* Establish the exact layout at its VAO upload, not by copying
+         * the potentially changed guest layout at each selection. */
+        if(upload)(void)dvr_native_cache_upload(&b,&l,(uintptr_t)v,v->vao,1);
+        else dvr_native_select_layout(&b,&l,(uintptr_t)v,v->vao);
+    } else {
+        (void)dvr_native_cache_upload(&b,&l,(uintptr_t)v,0,1);
+        dvr_native_select_resource(&b,(uintptr_t)v,0);
+    }
 }
 
 static void ibuf_upload(Ibuf *b) {
@@ -1211,6 +1220,7 @@ static int vtx_upload(H3dVtx *v, uint32_t verts) {
     glBindVertexArray(0);
     v->verts = verts;
     v->dirty = 0;
+    if(dvr_native_resource_observing()&&dvr_native_closure_tracking())dvr_layout_selected(v,1);
     g_st.vbo_uploads++;
     return 1;
 }
@@ -2144,7 +2154,7 @@ static void ext_op(const ROp *op) {
     switch (op->u.ext.kind) {
     case H3D_VTX:
         g_cur = (H3dVtx *)op->u.ext.ptr;
-        if (dvr_native_observing()) dvr_layout_selected(g_cur);
+        if (dvr_native_observing()&&!dvr_native_closure_tracking()) dvr_layout_selected(g_cur,0);
         g_cur_dvr_foliage = g_cur && (op->flags & H3D_VTX_DVR_FOLIAGE);
         { /* debug: ALBW_H3D_VTXTRACE=1: each vertex layout once (buffers, attributes, constants) */
             static int vt = -1;

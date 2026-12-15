@@ -40,7 +40,7 @@ enum {
     DVR_NATIVE_GAP_STATE=1u<<6, DVR_NATIVE_GAP_DRAW=1u<<7,
     DVR_NATIVE_GAP_MUTABLE_ACCESS=1u<<8, DVR_NATIVE_GAP_REPLAY=1u<<9,
     DVR_NATIVE_GAP_CUT=1u<<10, DVR_NATIVE_GAP_PRESENT=1u<<11,
-    DVR_NATIVE_GAP_LINEAGE=1u<<12
+    DVR_NATIVE_GAP_LINEAGE=1u<<12,DVR_NATIVE_GAP_GL_FAULT=1u<<13
 };
 typedef struct {
     DvrCmdTick previous,current;
@@ -52,7 +52,9 @@ enum { DVR_NATIVE_WATCH_GAP=1u,DVR_NATIVE_WATCH_ROOT=2u };
 enum {
     DVR_NATIVE_ROOT_UNSCOPED=1u<<0,DVR_NATIVE_ROOT_DRAW_DROPPED=1u<<1,
     DVR_NATIVE_ROOT_OVERRIDE=1u<<2,DVR_NATIVE_ROOT_BAD_SCOPE=1u<<3,
-    DVR_NATIVE_ROOT_REPLAY=1u<<4,DVR_NATIVE_ROOT_RESET=1u<<5
+    DVR_NATIVE_ROOT_REPLAY=1u<<4,DVR_NATIVE_ROOT_RESET=1u<<5,
+    DVR_NATIVE_ROOT_UNKNOWN_STATE=1u<<6,DVR_NATIVE_ROOT_UNKNOWN_SURFACE=1u<<7,
+    DVR_NATIVE_ROOT_GL_FAULT=1u<<8,DVR_NATIVE_ROOT_REQUEST_ORDER=1u<<9
 };
 typedef struct {
     uint64_t operations,draw_operations,draws_issued;
@@ -68,6 +70,13 @@ void dvr_native_recorded_op(const ROp *op);
 void dvr_native_check_op(const ROp *op);
 void dvr_native_root_block(unsigned reason);
 void dvr_native_root_draw_issued(void);
+/* Invoked at the actual issued draw by render.c. Only the existing logical
+ * state is read transiently, solely to prove explicit source writer masks. */
+void render_dvr_root_draw_state(void);
+void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
+    unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools);
+int dvr_native_closure_active(void);
+int dvr_native_closure_tracking(void);
 void dvr_native_root_reset(int begin);
 static inline int dvr_native_root_watching(void) {
     return !!(__atomic_load_n(&dvr_native_gap_watch,__ATOMIC_RELAXED)&DVR_NATIVE_WATCH_ROOT);
@@ -107,6 +116,8 @@ void dvr_native_upload_done(DvrNativeUpload *upload);
 const void *dvr_native_cache_upload(const DvrCmdResourceBinding *binding,const void *bytes,
                                     uintptr_t owner_id,uint32_t name,int reuse_identical);
 void dvr_native_select_resource(const DvrCmdResourceBinding *binding,uintptr_t owner_id,uint32_t name);
+void dvr_native_select_layout(const DvrCmdResourceBinding *binding,const DvrCmdH3dLayout *layout,
+                              uintptr_t owner_id,uint32_t vao);
 void dvr_native_texture_invalidate(uint32_t name);
 /* Sparse profiling brackets exclusively surround observer work, not native
  * draw/GL execution. Sampled elapsed includes clock-call/preemption cost. */
@@ -125,6 +136,7 @@ DvrCmdJournal *dvr_native_test_journal(void);
 DvrCmdSourceStats dvr_native_test_stats(void);
 DvrNativeGapAudit dvr_native_test_gap(void);
 void dvr_native_test_root_watch(void);
+void dvr_native_test_enable_closure(void);
 DvrNativeRootAudit dvr_native_test_root(void);
 void dvr_native_test_stop(void);
 #endif

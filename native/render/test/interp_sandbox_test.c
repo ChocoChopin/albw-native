@@ -83,6 +83,10 @@
 #include "../fraglight.h"
 #include "../h3d.h"
 #include "../dvr_command_native.h"
+#ifdef DVR_NATIVE_STRICT_EGL
+#include "../dvr_stream_gl.h"
+#include <EGL/egl.h>
+#endif
 #include "../interp.h"
 #include "../prog_cache.h"
 #include "../../platform/gl.h"
@@ -1853,6 +1857,193 @@ static void test_native_root_coverage(void) {
  * switch permits inspection of ownership, not an assertion of a full
  * independent renderer state. Ordinary production observation never seals
  * an unproven source window. Isolate all mutations from the legacy suite. */
+/* Actual native source execution and normal journal admission. All values
+ * below enter through ordinary recorded state, gfx request, draw, transfer
+ * and scanout boundaries. No test-only closure assertion is used. */
+static void native_closure_command(uint32_t *raw,uint32_t bytes,unsigned ops) {
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={(uintptr_t)raw,bytes}};
+    uint64_t id=dvr_native_request(&q);
+    CHECK(id&&render_exec_cmds(raw,bytes)==(int)ops);
+    dvr_native_request_end(id);
+}
+static void native_closure_fill(uintptr_t a,uintptr_t d,unsigned w) {
+    unsigned bytes=w*8*4;
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_FILL,.u.fill={.start={a,d},.size={bytes,bytes},
+        .value={0x123456ff,0x00ffffff},.bits={32,32}}};
+    uint64_t id=dvr_native_request(&q);CHECK(id);
+    CHECK(render_fill((void*)a,bytes,0x123456ff,32));
+    CHECK(render_fill((void*)d,bytes,0x00ffffff,32));
+    dvr_native_request_end(id);
+}
+static void native_closure_transfer(uintptr_t a,uintptr_t dst,unsigned w) {
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_TRANSFER,.u.transfer={
+        .src=a,.dst=dst,.sw=w,.sh=8,.dw=8,.dh=8,.sfmt=RFMT_RGBA8,.dfmt=RFMT_RGBA8}};
+    uint64_t id=dvr_native_request(&q);CHECK(id);
+    CHECK(render_transfer((void*)a,w,8,RFMT_RGBA8,(void*)dst,8,8,RFMT_RGBA8,0,0));
+    dvr_native_request_end(id);
+}
+static unsigned native_closure_state(uint32_t *raw,uintptr_t a,uintptr_t d,unsigned w) {
+    uint32_t *p=raw;
+    ROp op={.type=ROP_TARGET,.u.target={.color=a,.depth=d,.w=w,.h=8,
+        .cfmt=RFMT_RGBA8,.dfmt=RDEPTH_D24S8,.has_color=1,.has_depth=1}};p=render_rec(p,&op);
+    op=(ROp){.type=ROP_VIEWPORT,.u.rect={.w=w,.h=8}};p=render_rec(p,&op);
+    op=(ROp){.type=ROP_SCISSOR,.u.rect={.w=w,.h=8}};p=render_rec(p,&op);
+    op=(ROp){.type=ROP_FRAG,.u.frag={.color_mask=15,.depth_test=1,.depth_write=1,.depth_func=1,.alpha_func=1,
+        .stencil_func=1,.src_rgb=1,.src_a=1,.depth_far=1.f}};p=render_rec(p,&op);
+    op=(ROp){.type=ROP_TEXCONFIG};p=render_rec(p,&op);
+    op=(ROp){.type=ROP_TEV};for(unsigned i=0;i<6;i++)op.u.tev.stage[i].src_rgb[0]=op.u.tev.stage[i].src_a[0]=i?15:0;
+    p=render_rec(p,&op);
+    op=(ROp){.type=ROP_PROGRAM,.u.program.id=RPROG_CLIP};p=render_rec(p,&op);
+    op=(ROp){.type=ROP_VS_BOOL};p=render_rec(p,&op);
+    op=(ROp){.type=ROP_FOG};p=render_rec(p,&op);
+    FLEnv fl={0};op=fraglight_op(FL_ENV,&fl,sizeof fl);p=render_rec(p,&op);
+    for(unsigned i=0;i<12;i++){
+        op=(ROp){.type=ROP_ATTRIB,.unit=i,.u.attrib.konst={0,0,0,1}};
+        if(i==0){op.u.attrib.ptr=(uintptr_t)g_pos;op.u.attrib.type=RATTR_FLOAT;op.u.attrib.count=3;op.u.attrib.stride=12;}
+        if(i==1){op.u.attrib.konst[0]=1;op.u.attrib.konst[1]=.25f;}
+        p=render_rec(p,&op);
+    }
+    return (unsigned)((uint8_t*)p-(uint8_t*)raw);
+}
+#ifdef DVR_NATIVE_STRICT_EGL
+/* The original native executor above remains the mock. This independent
+ * context receives only its immutable production journal and renders real
+ * pixels using llvmpipe, never borrowing a native GL handle. */
+static void *native_egl_proc(const char *name){return (void*)eglGetProcAddress(name);}
+static EGLDisplay closure_egl_display;
+static EGLSurface closure_egl_surface;
+static EGLContext closure_egl_context;
+static DvrStreamGl *closure_egl_open(void){
+    EGLDisplay d=closure_egl_display=eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if(d==EGL_NO_DISPLAY||!eglInitialize(d,NULL,NULL)||!eglBindAPI(EGL_OPENGL_API))return NULL;
+    EGLint a[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_BIT,EGL_NONE},n=0;
+    EGLConfig cfg;
+    if(!eglChooseConfig(d,a,&cfg,1,&n)||n!=1)return NULL;
+    EGLint p[]={EGL_WIDTH,8,EGL_HEIGHT,8,EGL_NONE};
+    EGLint c[]={EGL_CONTEXT_MAJOR_VERSION,3,EGL_CONTEXT_MINOR_VERSION,3,EGL_CONTEXT_OPENGL_PROFILE_MASK,EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,EGL_NONE};
+    closure_egl_surface=eglCreatePbufferSurface(d,cfg,p);closure_egl_context=eglCreateContext(d,cfg,EGL_NO_CONTEXT,c);
+    if(closure_egl_surface==EGL_NO_SURFACE||closure_egl_context==EGL_NO_CONTEXT||!eglMakeCurrent(d,closure_egl_surface,closure_egl_surface,closure_egl_context))return NULL;
+    DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=256,.max_surfaces=64,.max_resource_bytes=4u<<20,.polyofs_scale=1,.require_observed=1};
+    return dvr_stream_gl_create(native_egl_proc,&opt);
+}
+static void closure_egl_pixel(unsigned tex,int x,int y,unsigned r,unsigned g,unsigned b){
+    void (*gen)(GLsizei,GLuint*)=native_egl_proc("glGenFramebuffers");
+    void (*bind)(GLenum,GLuint)=native_egl_proc("glBindFramebuffer");
+    void (*attach)(GLenum,GLenum,GLenum,GLuint,GLint)=native_egl_proc("glFramebufferTexture2D");
+    GLenum (*status)(GLenum)=native_egl_proc("glCheckFramebufferStatus");
+    void (*read)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*)=native_egl_proc("glReadPixels");
+    void (*del)(GLsizei,const GLuint*)=native_egl_proc("glDeleteFramebuffers");
+    GLuint fb=0;unsigned char p[4]={0};gen(1,&fb);bind(GL_FRAMEBUFFER,fb);
+    attach(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex,0);CHECK(status(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE);
+    read(x,y,1,1,GL_RGBA,GL_UNSIGNED_BYTE,p);bind(GL_FRAMEBUFFER,0);del(1,&fb);
+    if(p[0]!=r||p[1]!=g||p[2]!=b||p[3]!=255)fprintf(stderr,"native strict pixel (%d,%d): %u %u %u %u expected %u %u %u 255\n",x,y,p[0],p[1],p[2],p[3],r,g,b);
+    CHECK(p[0]==r&&p[1]==g&&p[2]==b&&p[3]==255);
+}
+static void closure_egl_close(DvrStreamGl *c){
+    dvr_stream_gl_destroy(c);eglMakeCurrent(closure_egl_display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
+    eglDestroyContext(closure_egl_display,closure_egl_context);eglDestroySurface(closure_egl_display,closure_egl_surface);eglTerminate(closure_egl_display);
+}
+#endif
+static void test_native_closure_lineage(void) {
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid==0){
+        int failures=g_failures;
+        interp_set_enabled(0);
+        const uintptr_t a=0x35400000u,d=a+0x800,top=a+0x1000,bot=a+0x2000;
+        DvrCmdLimits limits={2048,262144,1024,4u<<20};
+        dvr_native_test_enable_closure();
+#ifdef DVR_NATIVE_STRICT_EGL
+        DvrStreamGl *egl=closure_egl_open();CHECK(egl!=NULL);if(!egl)_exit(1);
+#endif
+        uint32_t *raw=NULL,*draw=NULL;
+        for(unsigned t=1;t<=13;t++){
+            if(t==7)render_set_vs_bool(7); /* dirty gap, prior normal root cannot be reused */
+            if(t==13)render_set_target(a,RFMT_RGBA8,d,RDEPTH_D24S8,8,8);
+            CHECK(dvr_native_test_begin(limits,t));
+            if(t==1){CHECK(render_ready());h3d_fixture_init();if(!g_h3d_on)_exit(1);
+                raw=(uint32_t *)(void *)(g_low+0x2000);draw=raw+128;}
+            unsigned w=t==9?16:8;
+            unsigned root=t==1||t==6||t==8||t==10||t==12;
+            if(root||t==9){
+                unsigned bytes=native_closure_state(raw,a,d,w);
+                /* The first original request precedes the native locked
+                 * registry. The published registry must precede that request. */
+                native_closure_command(raw,bytes,bytes/8);
+            }
+            if(t==1){
+                render_display_register((void*)top,256,8,8,RFMT_RGBA8);
+                render_display_register((void*)bot,256,8,8,RFMT_RGBA8);
+                ROp op={.type=ROP_DRAW,.u.draw={.count=3,.prim=RPRIM_TRIANGLES}};
+                render_rec(draw,&op);
+            }
+            if(root)native_closure_fill(a,d,w);
+            if(t==4)render_set_target(a,RFMT_RGBA8,d,RDEPTH_D24S8,w,8); /* unrecorded TARGET */
+            native_closure_command(draw,8,1);
+            native_closure_transfer(a,top,w);
+            if(root)native_closure_transfer(a,bot,w);
+            CHECK(render_scanout(0,(void*)top));CHECK(render_scanout(1,(void*)bot));
+            if(t==11){g_gl_error=0x0502;CHECK(gl_err_take()==0x0502);} /* already consumed native GL fault */
+            DvrCmdPresent p={.display={top,bot},.valid_mask=3};
+            dvr_native_present(&p,t*1000+100);
+            DvrNativeRootAudit audit=dvr_native_test_root();
+            DvrCmdJournal *j=dvr_native_test_journal();
+            DvrCmdLease l=DVR_CMD_LEASE_INIT;
+            int normal=root||t==2||t==3;
+            int aborted=t==4||t==9||t==11;
+            CHECK(!!audit.source_complete==normal);
+            if(normal){
+                CHECK(!dvr_cmd_acquire_candidate(j,&l));CHECK(dvr_cmd_acquire(j,&l));
+                if(l.current){
+                    CHECK(!l.current->flags&&l.current->tick.tick==t&&!l.held_after_loss);
+                    CHECK(l.current->tick.base_tick==((t==2||t==3)?t-1:0));
+                    unsigned first=t==2||t==3?1:0;
+                    CHECK(l.current->event_count>first+1);
+                    DvrCmdObservation o;const DvrCmdEvent *e=l.current->events+first;
+                    memcpy(&o,l.current->bytes+e->offset,sizeof o);
+                    CHECK(e->location.kind==DVR_CMD_OBSERVATION&&o.kind==DVR_CMD_OBS_REGISTRY_BEGIN&&!o.request);
+                    if(first){e=l.current->events;memcpy(&o,l.current->bytes+e->offset,sizeof o);
+                        CHECK(o.kind==DVR_CMD_OBS_CONTINUITY&&o.u.continuity.previous.tick==t-1&&
+                            o.u.continuity.current.base_tick==t-1&&o.u.continuity.previous_seal_ns==(t-1)*1000+100&&
+                            o.u.continuity.mutation_epoch);
+                        CHECK(l.previous&&dvr_cmd_can_apply(l.current,&l.previous->tick));}
+#ifdef DVR_NATIVE_STRICT_EGL
+                    DvrStreamGlOutput out={0};DvrStreamWalkStats walk={0};
+                    DvrStreamFrameResult result=dvr_stream_gl_endpoint(egl,j,l.current,&out,1024,&walk);
+                    if(result!=DVR_STREAM_FRAME_OK)fprintf(stderr,"native strict endpoint t=%u result=%d: %s\n",t,result,dvr_stream_gl_error(egl));
+                    CHECK(result==DVR_STREAM_FRAME_OK);
+                    if(result==DVR_STREAM_FRAME_OK){
+                        closure_egl_pixel(out.texture[0],25,15,root?0x12:0,root?0x34:0,root?0x56:0);
+                        closure_egl_pixel(out.texture[1],25,15,0,0,0);
+                        dvr_stream_gl_output_release(egl,&out);
+                    }
+#endif
+                    dvr_cmd_release(j,&l);
+                }
+            }else if(aborted){
+                CHECK(!dvr_cmd_acquire_candidate(j,&l));
+                if(dvr_cmd_acquire(j,&l)){CHECK(l.held_after_loss&&l.current->tick.tick<t);dvr_cmd_release(j,&l);}
+                unsigned why=t==4?DVR_NATIVE_ROOT_UNSCOPED:t==9?DVR_NATIVE_ROOT_UNKNOWN_SURFACE:DVR_NATIVE_ROOT_GL_FAULT;
+                CHECK(audit.blockers&why);
+            }else{
+                CHECK(!dvr_cmd_acquire(j,&l));CHECK(dvr_cmd_acquire_candidate(j,&l));
+                if(l.current){CHECK(l.current->tick.tick==t&&!l.current->tick.base_tick&&l.current->flags==DVR_CMD_FRAME_CANDIDATE);dvr_cmd_release(j,&l);}
+                CHECK(audit.blockers&DVR_NATIVE_ROOT_UNKNOWN_STATE);
+                if(t==7)CHECK(dvr_native_test_gap().mutations&DVR_NATIVE_GAP_STATE);
+                if(t==13)CHECK(dvr_native_test_gap().mutations&DVR_NATIVE_GAP_TARGET);
+            }
+        }
+        DvrCmdStats s=dvr_cmd_stats(dvr_native_test_journal());
+        CHECK(s.published==7&&s.candidates==3&&s.lost>=3);
+#ifdef DVR_NATIVE_STRICT_EGL
+        closure_egl_close(egl);
+#endif
+        dvr_native_test_stop();
+        if(g_failures==failures)puts("native strict closure: original root/delta/delta, deferred registry, retained bottom, dirty gap, unknown state/shape, direct target and consumed GL fault PASS");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
 static void test_native_command_observer(void) {
     if (!g_h3d_on) return;
     pid_t pid=fork(); CHECK(pid>=0);
@@ -5780,6 +5971,7 @@ static int run_suite(void) {
     init_mock_gl();
     test_native_resource_bootstrap();
     test_native_root_coverage();
+    test_native_closure_lineage();
     CHECK(render_ready() == 1);
     CHECK(interp_enabled());
     h3d_init();   /* the real render/h3d.c extension: model blob CALLs, H3D_VTX / H3D_DRAW */
@@ -6296,6 +6488,10 @@ static int run_persist_suite(void) {
 }
 
 int main(void) {
+#ifdef DVR_NATIVE_STRICT_EGL
+    setenv("ALBW_NO_PREWARM","1",1);unsetenv("ALBW_INTERP");
+    init_mock_gl();test_native_closure_lineage();return !!g_failures;
+#endif
     /* the persistent-stream profile and the GLES profile each in a child (renderer statics start clean), then
        desktop core here */
     fflush(stdout); fflush(stderr);

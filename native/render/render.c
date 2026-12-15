@@ -2427,6 +2427,7 @@ int render_ready(void) {
 #ifndef GL_NO_ERROR
 #define GL_NO_ERROR 0
 #endif
+unsigned g_dvr_gl_fault_serial;
 /* Every glGetError of the renderer goes through gl.h's gl_err_take / gl_err_drain (nothing here reads the error
  * queue directly). The frame-interpolation capture window (render_cap_entry .. render_cap_end) is the whole canonical
  * submission: any error taken inside it - by a canonical check (texture pack upload, the shader binary cache in
@@ -5984,6 +5985,13 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
     }
     if (glshadow_disabled()) { glBindVertexArray(0); g_gl_vao_valid = false; }
     unlock();
+}
+
+/* Called only by the opted-in native source proof at an actual issued draw.
+ * No resolved state is copied or published; these are the logical values
+ * used to determine the current original shader's read requirements. */
+void render_dvr_root_draw_state(void) {
+    dvr_native_root_draw_state(R.prog_id,R.prog_variant,&R.frag,R.tex_enable,R.unit,R.fog.mode,R.vsf,R.vsb);
 }
 
 void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t count) {

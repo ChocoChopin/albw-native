@@ -1,6 +1,8 @@
 #include "dvr_command_native.h"
 #include "h3d.h"
+#include "dvr_command_coverage.h"
 #include "../platform/platform.h"
+#include "../platform/gl.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,7 +44,15 @@ static DvrNativeRootAudit root_audit,root_last;
 static const ROp *recorded_op;
 static unsigned recorded_issued,root_resetting;
 static uint64_t root_complete_count,root_blocked_count;
-static uint64_t request_occurrence;
+static DvrNativeCoverage coverage;
+typedef struct { DvrCmdRef ref; DvrCmdResourceBinding binding; } NativeSelected;
+static struct { NativeSelected layout,index,vertex[H3D_MAX_VBUF]; } selected;
+typedef struct { uint64_t generations[2+H3D_MAX_VBUF]; unsigned mode,mask; } PaletteProof;
+static PaletteProof palette_proofs[256];
+static int closure_enabled,normal_previous,request_deferred;
+static unsigned closure_fault_serial;
+static DvrCmdGraphicsRequest deferred_request;
+static uint64_t request_occurrence,request_ticket;
 static uint32_t request_kind;
 static long window_first,window_last=119,platform_frame;
 static int window_configured,window_invalid,window_ended;
@@ -59,15 +69,18 @@ void dvr_native_gap_note(unsigned mutations) {
     if(watch&DVR_NATIVE_WATCH_GAP)gap_mutations|=mutations;
     if((watch&DVR_NATIVE_WATCH_ROOT)&&active) {
         if(mutations&DVR_NATIVE_GAP_REPLAY)dvr_native_root_block(DVR_NATIVE_ROOT_REPLAY);
+        if((mutations&DVR_NATIVE_GAP_TARGET)&&!root_resetting&&(!recorded_op||recorded_op->type!=ROP_TARGET))
+            dvr_native_root_block(DVR_NATIVE_ROOT_UNSCOPED);
         if(!recorded_op&&!root_resetting&&(mutations&(DVR_NATIVE_GAP_COMMAND|DVR_NATIVE_GAP_STATE|
-            DVR_NATIVE_GAP_DRAW|DVR_NATIVE_GAP_MUTABLE_ACCESS)))dvr_native_root_block(DVR_NATIVE_ROOT_UNSCOPED);
+            DVR_NATIVE_GAP_DRAW|DVR_NATIVE_GAP_MUTABLE_ACCESS|DVR_NATIVE_GAP_TARGET)))dvr_native_root_block(DVR_NATIVE_ROOT_UNSCOPED);
     }
 }
 void dvr_native_root_block(unsigned reason) {
     if(!owner_thread()){dvr_native_discontinuity();return;}
     if(!active||!dvr_native_root_watching())return;
-    if(!(root_audit.blockers&reason))dvr_native_unproven();
+    unsigned first=!(root_audit.blockers&reason);
     root_audit.blockers|=reason;
+    if(first)dvr_native_unproven();
 }
 static int draw_op(const ROp *op) {
     return op->type==ROP_DRAW||(op->type==ROP_EXT&&op->u.ext.kind==H3D_DRAW);
@@ -83,6 +96,26 @@ void dvr_native_root_draw_issued(void) {
         dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);return;
     }
     ++root_audit.draws_issued;
+    if(closure_enabled&&!root_audit.blockers)render_dvr_root_draw_state();
+}
+int dvr_native_closure_active(void) {
+    return owner_thread()&&active&&closure_enabled&&dvr_native_root_watching();
+}
+int dvr_native_closure_tracking(void) { return closure_enabled&&owner_thread(); }
+static unsigned selected_palette(unsigned variant,unsigned bools);
+void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
+    unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools) {
+    if(!dvr_native_closure_active()||!recorded_op)return;
+    unsigned palette=program==RPROG_H3D_DEFAULT?selected_palette((unsigned)variant,bools):0;
+    if(!nc_draw(&coverage.writes,recorded_op,program,variant,tex_enable,units,fog_mode,vsf,bools,fraglight_env(),palette))
+        dvr_native_root_block(DVR_NATIVE_ROOT_UNKNOWN_STATE);
+    /* A draw, even an opaque one, is a partial write unless proven otherwise.
+     * Never establish new full coverage from geometry bounds. */
+    if(coverage.registry!=2||!coverage.ready||(!coverage.color&&!coverage.depth)||
+       (coverage.color&&frag->color_mask&&!nc_known(&coverage,coverage.color))||
+       (coverage.depth_attached&&(frag->depth_test||frag->depth_write||frag->stencil_test)&&
+        !nc_known(&coverage,coverage.depth)))
+        dvr_native_root_block(DVR_NATIVE_ROOT_UNKNOWN_SURFACE);
 }
 void dvr_native_recorded_op(const ROp *op) {
     if(!dvr_native_root_watching()||!dvr_native_source()){render_exec_op(op);return;}
@@ -91,7 +124,10 @@ void dvr_native_recorded_op(const ROp *op) {
     if(saved&&saved->type!=ROP_CALL)dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);
     recorded_op=op;recorded_issued=0;
     ++root_audit.operations;
-    int draw=draw_op(op);if(draw)++root_audit.draw_operations;
+    if(closure_enabled&&(request_kind!=DVR_CMD_REQ_COMMAND||!registry_closed||scanout_seen))
+        dvr_native_root_block(DVR_NATIVE_ROOT_REQUEST_ORDER);
+    if(closure_enabled&&!root_audit.blockers)nc_write(&coverage.writes,op);
+    int draw=draw_op(op);if(draw){++root_audit.draw_operations;if(closure_enabled)memset(&selected,0,sizeof selected);}
     render_exec_op(op);
     if(draw&&!recorded_issued)dvr_native_root_block(DVR_NATIVE_ROOT_DRAW_DROPPED);
     recorded_op=saved;recorded_issued=issued;
@@ -103,6 +139,9 @@ void dvr_native_root_reset(int begin) {
         if(root_resetting||recorded_op||root_audit.operations||root_audit.reset_seen)
             dvr_native_root_block(DVR_NATIVE_ROOT_RESET);
         root_resetting=1;
+        /* Initial reset may be observed inside the first root, but its
+         * unstated fields are never seeded into the independent proof. */
+        if(closure_enabled&&coverage.linked)dvr_native_root_block(DVR_NATIVE_ROOT_RESET);
     } else {
         if(!root_resetting)dvr_native_root_block(DVR_NATIVE_ROOT_RESET);
         root_resetting=0;root_audit.reset_seen=1;
@@ -114,11 +153,14 @@ static void root_begin(int watching) {
     root_audit=(DvrNativeRootAudit){0};recorded_op=NULL;recorded_issued=root_resetting=0;
     if(watching)__atomic_fetch_or(&dvr_native_gap_watch,DVR_NATIVE_WATCH_ROOT,__ATOMIC_RELEASE);
 }
-static void root_close(int ok,const DvrCmdPresent *present) {
-    if(!(__atomic_fetch_and(&dvr_native_gap_watch,~DVR_NATIVE_WATCH_ROOT,__ATOMIC_ACQ_REL)&DVR_NATIVE_WATCH_ROOT))return;
-    root_audit.source_complete=ok&&present&&!incomplete&&!root_audit.blockers&&!recorded_op&&!root_resetting&&
+static int root_complete(const DvrCmdPresent *present) {
+    return present&&!incomplete&&!root_audit.blockers&&!recorded_op&&!root_resetting&&!request_ticket&&
         registry_started&&registry_closed&&scanout_seen==3&&!scanout_bad&&scanout_valid==3&&present->valid_mask==3&&
         root_audit.draw_operations==root_audit.draws_issued;
+}
+static void root_close(int ok,const DvrCmdPresent *present) {
+    if(!(__atomic_fetch_and(&dvr_native_gap_watch,~DVR_NATIVE_WATCH_ROOT,__ATOMIC_ACQ_REL)&DVR_NATIVE_WATCH_ROOT))return;
+    root_audit.source_complete=ok&&root_complete(present);
     root_last=root_audit;
     if(root_audit.source_complete)++root_complete_count;else ++root_blocked_count;
 }
@@ -129,7 +171,7 @@ static void gap_close(DvrCmdTick current,int begun) {
     if(!begun||gap_previous.tick==UINT64_MAX||current.tick!=gap_previous.tick+1||
        current.scene!=gap_previous.scene||current.cut!=gap_previous.cut||
        gap_previous.time_ns>gap_seal||gap_seal>current.time_ns||
-       current.time_ns<=gap_previous.time_ns||gap_previous.base_tick||current.base_tick)
+       current.time_ns<=gap_previous.time_ns||(!normal_previous&&gap_previous.base_tick)||current.base_tick)
         dirty|=DVR_NATIVE_GAP_LINEAGE;
     if(dirty||!gap_previous_structure) {
         if(gap_epoch!=UINT64_MAX)++gap_epoch;
@@ -139,9 +181,8 @@ static void gap_close(DvrCmdTick current,int begun) {
     gap_last=(DvrNativeGapAudit){.previous=gap_previous,.current=current,
         .previous_seal_ns=gap_seal,.epoch=gap_epoch,.mutations=dirty,
         .previous_structure=gap_previous_structure,.clean=!dirty&&gap_previous_structure};
-    /* Diagnostic only. Even a clean interval cannot prove the predecessor's
-     * initial state, native draw outcomes or persistent contents. Do not
-     * emit OBS_CONTINUITY or a display-ready frame from this witness. */
+    /* Only a successfully published, independently rooted NORMAL predecessor
+     * can give this gap witness a persistent-state meaning. */
 }
 static void gap_open(int ok,const DvrCmdPresent *present,uint64_t seal) {
     gap_previous=current_identity;gap_seal=seal;gap_mutations=0;
@@ -203,7 +244,7 @@ static void sync_discontinuity(void) {
         dvr_native_gap_write(DVR_NATIVE_GAP_CUT);
         root_close(0,NULL);
         if(!dvr_native_observing())++startup_cuts;
-        dvr_cmd_source_cut(source); clear_resources(); ++cut; active=0;
+        dvr_cmd_source_cut(source); clear_resources(); ++cut; active=0;normal_previous=0;
     }
 }
 DvrCmdSource *dvr_native_source(void) {
@@ -217,10 +258,23 @@ DvrCmdJournal *dvr_native_candidate_journal(void) {
 void dvr_native_discontinuity(void) {
     if (dvr_native_resource_observing()) __atomic_store_n(&discontinuity,1,__ATOMIC_RELEASE);
 }
+static void flush_deferred_request(DvrCmdSource *s) {
+    if(!request_deferred)return;
+    request_deferred=0;
+    request_occurrence=dvr_cmd_source_request(s,&deferred_request);
+    if(!request_occurrence)dvr_cmd_source_reject(s);
+}
 void dvr_native_observation(const DvrCmdObservation *o,uint64_t key) {
     uint64_t p=dvr_native_profile_begin();
     DvrCmdSource *s=dvr_native_source();
     if(s) {
+        /* The strict root registry is its own initial snapshot. The original
+         * first gfx request has been declared but has not executed; append
+         * its descriptor immediately after the existing locked registry. */
+        if(request_deferred&&!registry_started) {
+            flush_deferred_request(s);
+            dvr_native_root_block(DVR_NATIVE_ROOT_REQUEST_ORDER);
+        }
         /* Surface effects require the actual enclosing graphics request,
          * not a synthetic request inferred from a later GL mutation. */
         if(dvr_native_root_watching()&&
@@ -231,7 +285,11 @@ void dvr_native_observation(const DvrCmdObservation *o,uint64_t key) {
         DvrCmdObservation copy=*o;
         copy.request=request_occurrence;
         dvr_cmd_source_observation(s,&copy,key);
-        if(copy.kind==DVR_CMD_OBS_REGISTRY_END)registry_closed=1;
+        if(closure_enabled&&dvr_native_root_watching()&&!root_audit.blockers&&
+           !nc_observation(&coverage,&copy))dvr_native_root_block(DVR_NATIVE_ROOT_UNKNOWN_SURFACE);
+        if(copy.kind==DVR_CMD_OBS_REGISTRY_END){
+            registry_closed=1;flush_deferred_request(s);
+        }
         if(copy.kind==DVR_CMD_OBS_SCANOUT) {
             unsigned slot=copy.u.surface.slot;
             if(slot>=2||(scanout_seen&(1u<<slot)))scanout_bad=1;
@@ -259,7 +317,38 @@ static void missing_dependency(const DvrCmdResourceBinding *b) {
 }
 void dvr_native_unproven(void) { missing_dependency(NULL); }
 static void discard(void) {
-    if (active) { root_close(0,NULL);dvr_cmd_source_cut(source); active=0; ++cut; }
+    if (active) { root_close(0,NULL);dvr_cmd_source_cut(source); active=0; ++cut;normal_previous=0; }
+}
+static void begin_source(DvrCmdTick identity,int watching) {
+    current_identity=identity;
+    if(closure_enabled){
+        /* Decide the base before opening a journal slot. A failed delta
+         * cannot become a candidate or be re-labelled as a root. */
+        unsigned faults=__atomic_load_n(&g_dvr_gl_fault_serial,__ATOMIC_RELAXED);
+        if(normal_previous&&faults!=closure_fault_serial)gap_mutations|=DVR_NATIVE_GAP_GL_FAULT;
+        closure_fault_serial=faults;
+        gap_close(identity,1);
+        int linked=normal_previous&&gap_last.clean&&gap_epoch!=UINT64_MAX;
+        if(linked)current_identity.base_tick=gap_previous.tick;
+        gap_last.current=current_identity;
+        normal_previous=0;
+        nc_begin(&coverage,linked);
+        active=dvr_cmd_source_begin(source,current_identity);
+        root_begin(active);
+        if(active){
+            dvr_cmd_source_scope(source,current_identity.scene,0,0);
+            if(linked){
+                DvrCmdObservation o={.kind=DVR_CMD_OBS_CONTINUITY,.flags=DVR_CMD_OBS_CONTINUITY_COVERED,
+                    .u.continuity={.previous=gap_previous,.current=current_identity,
+                        .previous_seal_ns=gap_seal,.mutation_epoch=gap_epoch}};
+                dvr_native_observation(&o,0);
+            }
+        }
+    }else{
+        active=dvr_cmd_source_begin(source,current_identity);
+        gap_close(current_identity,active);root_begin(active&&watching);
+        if(active&&watching)dvr_cmd_source_scope(source,current_identity.scene,0,0);
+    }
 }
 static void report_window(const char *kind);
 static void configure_window(void) {
@@ -290,6 +379,8 @@ void dvr_native_resource_bootstrap(void) {
     if(!boot||strcmp(boot,"1"))return;
     const char *observe=getenv("ALBW_DVR_COMMAND_OBSERVE");
     if(!observe||strcmp(observe,"1"))return;
+    const char *close=getenv("ALBW_DVR_COMMAND_CLOSURE");
+    closure_enabled=close&&!strcmp(close,"1");
     configure_window();
     if(window_invalid||window_ended)return;
     uint64_t t=plat_ticks_ns();
@@ -321,6 +412,8 @@ void dvr_native_tick_begin(uint64_t time_ns,int32_t area) {
             uint64_t t=plat_ticks_ns(); int ok=start(observer_limits());
             if(!bootstrap_enabled)init_ns=plat_ticks_ns()-t;
             if(ok) {
+                const char *close=getenv("ALBW_DVR_COMMAND_CLOSURE");
+                closure_enabled=close&&!strcmp(close,"1");
                 sync_discontinuity();
                 DvrCmdStats b=dvr_cmd_stats(dvr_cmd_source_journal(source));
                 if(bootstrap_enabled)fprintf(stderr,"DVR_COMMAND_BOOTSTRAP: window_start uploads=%llu bytes=%llu retained_bytes=%zu peak_bytes=%zu cuts=%llu copy_failures=%llu\n",
@@ -328,8 +421,9 @@ void dvr_native_tick_begin(uint64_t time_ns,int32_t area) {
                     (unsigned long long)startup_cuts,(unsigned long long)resource_copy_failures);
                 __atomic_store_n(&dvr_native_observer_enabled,1,__ATOMIC_RELEASE);
             }
-            fprintf(stderr,"DVR_COMMAND: source observer %s range=%ld-%ld profile_every=%u init_ns=%llu; candidates only\n",
-                ok?"enabled":"unavailable",window_first,window_last,profile_every,(unsigned long long)init_ns);
+            fprintf(stderr,"DVR_COMMAND: source observer %s range=%ld-%ld profile_every=%u init_ns=%llu; %s\n",
+                ok?"enabled":"unavailable",window_first,window_last,profile_every,(unsigned long long)init_ns,
+                closure_enabled?"strict native closure enabled":"candidates only");
         }
     }
     if (!dvr_native_observing() || !owner_thread() || depth++!=0) return;
@@ -339,18 +433,14 @@ void dvr_native_tick_begin(uint64_t time_ns,int32_t area) {
     start_ns=time_ns;
     incomplete=registry_started=missing_recorded=0;
     registry_closed=scanout_seen=scanout_valid=scanout_bad=0;
-    request_occurrence=0; request_kind=0;
+    request_occurrence=request_ticket=0;request_kind=0;request_deferred=0;
     author_armed=0; ++author_epoch;
     profile_ns=profile_hooks=0;
     int sample=profile_every&&(tick%profile_every==0);
     __atomic_store_n(&dvr_native_profile_active,!!sample,__ATOMIC_RELAXED);
     if(sample)profile_before=dvr_cmd_stats(dvr_cmd_source_journal(source));
     uint64_t p=dvr_native_profile_begin();
-    current_identity=(DvrCmdTick){++tick,scene,cut,time_ns,0};
-    active=dvr_cmd_source_begin(source,current_identity);
-    gap_close(current_identity,active);
-    root_begin(active);
-    if (active) dvr_cmd_source_scope(source,scene,0,0);
+    begin_source((DvrCmdTick){++tick,scene,cut,time_ns,0},1);
     dvr_native_profile_end(p);
 }
 void dvr_native_tick_end(void) { if (owner_thread()&&depth) --depth; }
@@ -392,10 +482,21 @@ void dvr_native_present(const DvrCmdPresent *present,uint64_t seal_ns) {
     uint64_t p=dvr_native_profile_begin();
     DvrCmdSource *s=dvr_native_source();
     if (!s) { dvr_native_gap_write(DVR_NATIVE_GAP_PRESENT); dvr_native_profile_end(p); return; }
-    if(request_occurrence)dvr_cmd_source_reject(s);
-    /* Persistent render state/surface lineage is not yet independently
-     * established. Never label this source-observation window complete. */
-    int ok=dvr_cmd_source_finish_candidate(s,present,seal_ns);
+    if(request_ticket)dvr_cmd_source_reject(s);
+    if(closure_enabled){
+        /* Only the explicit proof mode checks undrained canonical GL errors
+         * at this already-existing seal; no GPU fence or wait is introduced. */
+        unsigned err=gl_err_drain();
+        unsigned faults=__atomic_load_n(&g_dvr_gl_fault_serial,__ATOMIC_RELAXED);
+        if(err||faults!=closure_fault_serial)dvr_native_root_block(DVR_NATIVE_ROOT_GL_FAULT);
+        closure_fault_serial=faults;
+    }
+    int complete=closure_enabled&&dvr_native_root_watching()&&coverage.registry==2&&root_complete(present);
+    /* Only this original seal can publish a proved source. A committed
+     * candidate never enters the normal lineage; a failed delta aborts. */
+    int ok=complete||current_identity.base_tick?dvr_cmd_source_finish(s,present,seal_ns,complete):
+        dvr_cmd_source_finish_candidate(s,present,seal_ns);
+    normal_previous=ok&&complete;
     root_close(ok,present);
     active=0; last_seal_ns=seal_ns;
     gap_open(ok,present,seal_ns);
@@ -406,7 +507,7 @@ void dvr_native_present(const DvrCmdPresent *present,uint64_t seal_ns) {
             platform_frame,(unsigned long long)tick,(unsigned long long)profile_ns,(unsigned long long)profile_hooks,
             (unsigned long long)(b.range_bytes_copied-profile_before.range_bytes_copied),
             (unsigned long long)(b.version_bytes_copied-profile_before.version_bytes_copied),
-            (unsigned long long)(b.version_bytes_adopted-profile_before.version_bytes_adopted),ok);
+            (unsigned long long)(b.version_bytes_adopted-profile_before.version_bytes_adopted),ok&&!normal_previous);
     }
     if (++report_count==1 || report_count%120==0 || platform_frame==window_last) report_window("sample");
 }
@@ -415,11 +516,14 @@ uint64_t dvr_native_request(const DvrCmdGraphicsRequest *r) {
     DvrCmdSource *s=dvr_native_source();
     uint64_t observed=0;
     if (s) {
-        if(request_occurrence)dvr_cmd_source_reject(s);
+        if(request_ticket||!r)dvr_cmd_source_reject(s);
         else {
-            request_occurrence=dvr_cmd_source_request(s,r);
-            request_kind=request_occurrence?r->kind:0;
-            observed=request_occurrence;
+            if(closure_enabled&&scanout_seen)dvr_native_root_block(DVR_NATIVE_ROOT_REQUEST_ORDER);
+            if(closure_enabled&&!registry_started){
+                deferred_request=*r;request_deferred=1;request_ticket=UINT64_MAX;
+            }else request_ticket=request_occurrence=dvr_cmd_source_request(s,r);
+            request_kind=request_ticket?r->kind:0;
+            observed=request_ticket;
         }
     }
     else if (dvr_native_observing()&&!owner_thread()) dvr_native_discontinuity();
@@ -429,10 +533,11 @@ uint64_t dvr_native_request(const DvrCmdGraphicsRequest *r) {
 void dvr_native_request_end(uint64_t request) {
     if(!request)return;
     DvrCmdSource *s=dvr_native_source(); if(!s)return;
-    if(request!=request_occurrence) { dvr_cmd_source_reject(s); return; }
+    if(request!=request_ticket) { dvr_cmd_source_reject(s); return; }
+    if(request_deferred){flush_deferred_request(s);dvr_native_root_block(DVR_NATIVE_ROOT_REQUEST_ORDER);}
     DvrCmdObservation o={.kind=DVR_CMD_OBS_REQUEST_END,.u.surface.value=request_kind};
     dvr_native_observation(&o,0);
-    request_occurrence=0;request_kind=0;
+    request_occurrence=request_ticket=0;request_kind=0;
 }
 static void blob_enter(uintptr_t address,const ROp *ops,uint32_t count,uint64_t revision) {
     DvrCmdSource *s=dvr_native_source(); if (!s) return;
@@ -600,6 +705,11 @@ static void select_resource(const DvrCmdResourceBinding *b,uintptr_t owner_id,ui
          * selected generation. The first missing receipt fails closed. */
         missing_dependency(b); return;
     }
+    if(closure_enabled&&recorded_op&&recorded_op->type==ROP_EXT&&recorded_op->u.ext.kind==H3D_DRAW){
+        NativeSelected *d=b->kind==DVR_CMD_RES_H3D_LAYOUT?&selected.layout:b->kind==DVR_CMD_RES_INDEX?&selected.index:
+            b->kind==DVR_CMD_RES_VERTEX&&b->u.buffer.buffer<H3D_MAX_VBUF?&selected.vertex[b->u.buffer.buffer]:NULL;
+        if(d)*d=(NativeSelected){c->ref,*b};
+    }
     /* A texture level is keyed by the complete original descriptor. Once
      * defined in this independently rooted candidate, repeated sampling of
      * the same immutable level does not need another definition event. */
@@ -616,6 +726,76 @@ static void select_resource(const DvrCmdResourceBinding *b,uintptr_t owner_id,ui
 }
 void dvr_native_select_resource(const DvrCmdResourceBinding *b,uintptr_t owner_id,uint32_t name) {
     uint64_t p=dvr_native_profile_begin(); select_resource(b,owner_id,name); dvr_native_profile_end(p);
+}
+void dvr_native_select_layout(const DvrCmdResourceBinding *b,const DvrCmdH3dLayout *l,uintptr_t owner_id,uint32_t vao) {
+    if(!dvr_native_source())return;
+    ResourceCache *c=resource_slot(b,owner_id,0);
+    const DvrCmdVersion *v=c?dvr_cmd_version_owned(dvr_cmd_source_journal(source),c->ref):NULL;
+    if(!v||c->name!=vao||v->size!=sizeof *l||memcmp(v->data,l,sizeof *l)){
+        missing_dependency(b);return;
+    }
+    dvr_native_select_resource(b,owner_id,vao);
+}
+static const DvrCmdVersion *selected_version(const NativeSelected *s) {
+    const DvrCmdVersion *v=dvr_cmd_version_owned(dvr_cmd_source_journal(source),s->ref);
+    return v&&v->size==s->binding.bytes&&v->key==s->binding.source?v:NULL;
+}
+static int palette_attribute(const DvrCmdH3dLayout *l,const DvrCmdVersion *const *vv,unsigned reg,unsigned vertex,float out[4]) {
+    const H3dAttr *a=NULL;
+    for(unsigned i=0;i<l->nattr;i++)if(l->attr[i].reg==reg){if(a)return 0;a=&l->attr[i];}
+    out[0]=out[1]=out[2]=0;out[3]=1;
+    if(!a)return 1;
+    if(a->fixed){memcpy(out,a->value,sizeof(float)*4);return 1;}
+    const unsigned sz[]={1,1,2,4};
+    unsigned b=l->nbuffers>1&&a->buf<l->nbuffers?a->buf:0;
+    unsigned stride=l->nbuffers>1?l->bstride[b]:l->stride;
+    if(a->type>3||!a->comps||a->comps>4||!stride||b>=H3D_MAX_VBUF||!vv[b])return 0;
+    uint64_t off=(uint64_t)vertex*stride+a->offset;
+    if(off>vv[b]->size||(uint64_t)a->comps*sz[a->type]>vv[b]->size-off)return 0;
+    const unsigned char *p=(const unsigned char*)vv[b]->data+(size_t)off;
+    for(unsigned i=0;i<a->comps;i++,p+=sz[a->type]){
+        if(a->type==RATTR_BYTE){int8_t x;memcpy(&x,p,1);out[i]=x;}
+        else if(a->type==RATTR_UBYTE)out[i]=*p;
+        else if(a->type==RATTR_SHORT){int16_t x;memcpy(&x,p,2);out[i]=x;}
+        else memcpy(out+i,p,4);
+    }
+    return 1;
+}
+static int palette_bone(float x,unsigned *mask) {
+    float row=x*3.f;
+    if(!isfinite(row)||row<0||row>57||truncf(row)!=row||(unsigned)row%3)return 0;
+    *mask|=1u<<((unsigned)row/3);return 1;
+}
+static unsigned selected_palette(unsigned variant,unsigned bools) {
+    unsigned skin=variant&7u;
+    int smooth=skin==H3D_SKIN_SS||skin==H3D_SKIN_S2||((skin==H3D_SKIN_ANY||skin==H3D_SKIN_U2)&&(bools&2));
+    if(!smooth&&!(bools&4))return 1;
+    const DvrCmdVersion *layout=selected_version(&selected.layout),*index=selected_version(&selected.index),*vv[H3D_MAX_VBUF]={0};
+    if(!layout||layout->size!=sizeof(DvrCmdH3dLayout)||!index)return 0;
+    const DvrCmdH3dLayout *l=layout->data;
+    if(l->nattr>RENDER_MAX_ATTRIBS||l->nbuffers>H3D_MAX_VBUF)return 0;
+    unsigned nb=l->nbuffers>1?l->nbuffers:1;
+    PaletteProof key={.generations={layout->generation,index->generation},.mode=skin|(bools&(2u|4u|256u))<<3};
+    uint64_t hash=layout->generation*2654435761u+index->generation+key.mode;
+    for(unsigned b=0;b<nb;b++){
+        vv[b]=selected_version(&selected.vertex[b]);if(!vv[b])return 0;
+        key.generations[b+2]=vv[b]->generation;hash=(hash^vv[b]->generation)*UINT64_C(1099511628211);
+    }
+    PaletteProof *cached=&palette_proofs[hash%256];
+    if(cached->mask&&cached->mode==key.mode&&!memcmp(cached->generations,key.generations,sizeof key.generations))return cached->mask;
+    unsigned n=selected.index.binding.u.buffer.element_count,u16=selected.index.binding.u.buffer.index_u16!=0,mask=0;
+    if(!n||n>(1u<<20)||(uint64_t)n*(u16?2:1)!=index->size)return 0;
+    const unsigned char *ix=index->data;
+    int four=skin==H3D_SKIN_SS||skin==H3D_SKIN_ANY;
+    for(unsigned i=0;i<n;i++){
+        unsigned vi=u16?(unsigned)ix[2*i]|(unsigned)ix[2*i+1]<<8:ix[i];float bones[4],w[4];
+        if(!palette_attribute(l,vv,7,vi,bones)||!palette_bone(bones[0],&mask))return 0;
+        if(!smooth)continue;
+        if(!palette_attribute(l,vv,8,vi,w)||!isfinite(w[0])||!isfinite(w[1])||!isfinite(w[2])||!isfinite(w[3])||!palette_bone(bones[1],&mask))return 0;
+        if(four&&w[2]!=0&&!palette_bone(bones[2],&mask))return 0;
+        if(four&&(bools&256u)&&w[3]!=0&&!palette_bone(bones[3],&mask))return 0;
+    }
+    key.mask=mask;*cached=key;return mask;
 }
 void dvr_native_texture_invalidate(uint32_t name) {
     if (!owner_thread()) { dvr_native_discontinuity(); return; }
@@ -644,12 +824,9 @@ int dvr_native_test_begin(DvrCmdLimits limits,uint64_t t) {
     attempted=1; tick=t; scene=1;
     incomplete=registry_started=missing_recorded=0;
     registry_closed=scanout_seen=scanout_valid=scanout_bad=0;
-    request_occurrence=0;request_kind=0;
+    request_occurrence=request_ticket=0;request_kind=0;request_deferred=0;
     author_armed=0; ++author_epoch;
-    current_identity=(DvrCmdTick){t,scene,cut,t*1000,0};
-    active=dvr_cmd_source_begin(source,current_identity);
-    gap_close(current_identity,active);
-    root_begin(0);
+    begin_source((DvrCmdTick){t,scene,cut,t*1000,0},0);
     return active;
 }
 int dvr_native_test_finish(uint64_t seal,int closure_proven) {
@@ -661,6 +838,7 @@ DvrCmdJournal *dvr_native_test_journal(void) { return dvr_cmd_source_journal(sou
 DvrCmdSourceStats dvr_native_test_stats(void) { return dvr_cmd_source_stats(source); }
 DvrNativeGapAudit dvr_native_test_gap(void) { return gap_last; }
 void dvr_native_test_root_watch(void) { if(active&&owner_thread())root_begin(1); }
+void dvr_native_test_enable_closure(void) { if(!active)closure_enabled=1; }
 DvrNativeRootAudit dvr_native_test_root(void) { return root_last; }
 void dvr_native_test_stop(void) {
     if(!owner_thread())return;
@@ -669,7 +847,8 @@ void dvr_native_test_stop(void) {
     free(blobs); blobs=NULL; blob_slots=0;
     free(resources); resources=NULL; resource_slots=0;
     free(definitions); definitions=NULL;
-    source=NULL; active=0; attempted=0; depth=0;
+    source=NULL; active=0; attempted=0; depth=0;closure_enabled=normal_previous=0;
+    memset(palette_proofs,0,sizeof palette_proofs);
     __atomic_store_n(&dvr_native_gap_watch,0,__ATOMIC_RELEASE);
     __atomic_store_n(&dvr_native_observer_enabled,0,__ATOMIC_RELEASE);
     __atomic_store_n(&dvr_native_resource_enabled,0,__ATOMIC_RELEASE);

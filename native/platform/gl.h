@@ -166,8 +166,12 @@ extern int g_gl_es;
  * gl_err_take() / gl_err_drain() after. Both variables are defined next to g_gl_es (platform.c, host-test mocks). */
 extern int g_gl_err_window;
 extern unsigned g_gl_err_seen;
+/* Monotonic fault receipt for the original GL owner. Defined by render.c;
+ * independent GL dispatch does not use this native error accounting. */
+extern unsigned g_dvr_gl_fault_serial;
 static inline void gl_fault_note(void) {
     if (g_gl_err_window) g_gl_err_seen = 1;
+    __atomic_fetch_add(&g_dvr_gl_fault_serial,1,__ATOMIC_RELAXED);
 }
 /* the next pending error (0: none) */
 static inline GLenum gl_err_take(void) {
