@@ -848,14 +848,14 @@ static void retained_seed(DvrCmdSource *s,DvrCmdSurfaceDesc d,unsigned writer,ui
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_RETAINED_CLEAR,.flags=DVR_CMD_OBS_EXECUTED,
         .u.retained_clear={.surface=d,.epoch=7,.writer_generation=d.generation+100,.writer=writer,.value=value,.bits=32}},d.key);
 }
-static void retained_registry(DvrCmdSource *s,const NormalSurfaces *n,DvrCmdSurfaceDesc depth,int root,int high){
+static void retained_registry(DvrCmdSource *s,const NormalSurfaces *n,DvrCmdSurfaceDesc depth,int root,int high,unsigned bottom_writer){
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_REGISTRY_BEGIN,.u.surface={.count=3,.value=2}},0);
     if(root)obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_RETAINED_RANGE,.flags=DVR_CMD_OBS_EXECUTED,
         .u.range={.generation=89,.writer=DVR_CMD_RANGE_DEPTHMAP,.near_value=high?.7f:.1f,.far_value=high?.9f:.3f}},0);
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=n->a},n->a.key);
     if(root)retained_seed(s,n->a,DVR_CMD_CLEAR_FILL,0xff0000ff);
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=n->b},n->b.key);
-    if(root)retained_seed(s,n->b,high?DVR_CMD_CLEAR_POST_TRANSFER:DVR_CMD_CLEAR_FILL,high?0:0x0000ffff);
+    if(root)retained_seed(s,n->b,bottom_writer,bottom_writer==DVR_CMD_CLEAR_FILL?0x0000ffff:0);
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=depth},depth.key);
     if(root)retained_seed(s,depth,DVR_CMD_CLEAR_FILL,0x00800000);
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface={.src=n->img,.dst=n->d}},n->d.key);
@@ -902,17 +902,43 @@ static void retained_draw(DvrCmdSource *s,int root,float z,int blue){
     }
     dvr_cmd_source_leave(s);obs_end(s,req,q.kind);
 }
+/* LCD scanout deliberately forces alpha=1. Observe the actual private
+ * RGBA attachment immediately after the second initial color clear, before
+ * any draw, blit, or scanout can obscure a nonzero seed channel. */
+static void (*retained_real_clear)(GLenum,GLint,const GLfloat *);
+static unsigned retained_color_clears,retained_zero_checked;
+static void retained_check_clear(GLenum buffer,GLint drawbuffer,const GLfloat *v){
+    retained_real_clear(buffer,drawbuffer,v);
+    if(buffer==0x1800&&++retained_color_clears==2){ /* GL_COLOR */
+        unsigned char a[4]={255,255,255,255},b[4]={255,255,255,255};
+        assert(drawbuffer==0&&!v[0]&&!v[1]&&!v[2]&&!v[3]);
+        readpixel(0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,a);
+        readpixel(239,319,1,1,GL_RGBA,GL_UNSIGNED_BYTE,b);
+        for(unsigned i=0;i<4;i++)assert(!a[i]&&!b[i]);
+        ++retained_zero_checked;
+    }
+}
+static void *retained_clear_proc(const char *n){
+    if(strcmp(n,"glClearBufferfv"))return proc(n);
+    retained_real_clear=(__typeof__(retained_real_clear))proc(n);assert(retained_real_clear);
+    return (void*)retained_check_clear;
+}
 static void retained_writer_test(void){
-    enum { LOW,HIGH,NO_RANGE,NO_COLOR,NO_DEPTH,DUP_RANGE,BAD_RANGE,WRONG_RANGE_KEY,
-        WRONG_EPOCH,WRONG_SHAPE,WRONG_WRITER,WRONG_CLEAR_KEY,NONADJACENT,DUP_CLEAR,MODES };
+    enum { LOW,HIGH,COMPOSED,NO_RANGE,NO_COLOR,NO_DEPTH,DUP_RANGE,BAD_RANGE,WRONG_RANGE_KEY,
+        WRONG_EPOCH,WRONG_SHAPE,WRONG_WRITER,WRONG_CLEAR_KEY,NONADJACENT,DUP_CLEAR,
+        COMPOSED_DEPTH,COMPOSED_VALUE,COMPOSED_BITS,COMPOSED_RESERVED,COMPOSED_GENERATION,COMPOSED_EPOCH,MODES };
     for(unsigned mode=0;mode<MODES;mode++){
         source_token=0;
         DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
         DvrCmdJournal *j=dvr_cmd_source_journal(s);NormalSurfaces n=normal_surfaces();
         DvrCmdSurfaceDesc depth=observed_desc(0x900000,7,DVR_CMD_SURF_DEPTH);depth.fmt=RDEPTH_D24S8;
         DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
-        DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);assert(c);
-        assert(dvr_cmd_source_begin(s,lineage_tick(1)));retained_registry(s,&n,depth,1,mode==HIGH);
+        int zero=mode==HIGH||mode==COMPOSED;
+        retained_color_clears=retained_zero_checked=0;
+        DvrStreamGl *c=dvr_stream_gl_create(zero?retained_clear_proc:proc,&opt);assert(c);
+        unsigned writer=mode==HIGH?DVR_CMD_CLEAR_POST_TRANSFER:
+            mode==COMPOSED||mode>=COMPOSED_DEPTH?DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED:DVR_CMD_CLEAR_FILL;
+        assert(dvr_cmd_source_begin(s,lineage_tick(1)));retained_registry(s,&n,depth,1,zero,writer);
         retained_draw(s,1,0.f,0);
         observed_transfer(s,n.a,n.img,240,1);observed_transfer(s,n.b,n.bottom,240,1);
         normal_scan(s,n.d,n.img,0,1);normal_scan(s,n.e,n.bottom,1,1);
@@ -926,7 +952,8 @@ static void retained_writer_test(void){
             for(size_t i=0;i<f.event_count;i++)if(events[i].location.kind==DVR_CMD_OBSERVATION&&events[i].size==sizeof q){
                 memcpy(&q,bytes+events[i].offset,sizeof q);
                 if((mode==NO_RANGE||mode==DUP_RANGE||mode==BAD_RANGE||mode==WRONG_RANGE_KEY)?q.kind==DVR_CMD_OBS_RETAINED_RANGE:
-                   q.kind==DVR_CMD_OBS_RETAINED_CLEAR&&q.u.retained_clear.surface.key==((mode==NO_DEPTH||mode==WRONG_WRITER)?depth.key:n.a.key)){at=i;break;}
+                   q.kind==DVR_CMD_OBS_RETAINED_CLEAR&&q.u.retained_clear.surface.key==
+                     ((mode==NO_DEPTH||mode==WRONG_WRITER||mode==COMPOSED_DEPTH)?depth.key:mode>=COMPOSED_VALUE?n.b.key:n.a.key)){at=i;break;}
             }
             assert(at!=SIZE_MAX);
             if(mode==NO_RANGE||mode==NO_COLOR||mode==NO_DEPTH){memmove(events+at,events+at+1,(f.event_count-at-1)*sizeof *events);--f.event_count;}
@@ -939,6 +966,12 @@ static void retained_writer_test(void){
                 else if(mode==WRONG_SHAPE)++q.u.retained_clear.surface.physical_h;
                 else if(mode==WRONG_WRITER){q.u.retained_clear.writer=DVR_CMD_CLEAR_POST_TRANSFER;q.u.retained_clear.value=0;}
                 else if(mode==WRONG_CLEAR_KEY)++events[at].location.source;
+                else if(mode==COMPOSED_DEPTH){q.u.retained_clear.writer=DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED;q.u.retained_clear.value=0;}
+                else if(mode==COMPOSED_VALUE)q.u.retained_clear.value=1;
+                else if(mode==COMPOSED_BITS)q.u.retained_clear.bits=24;
+                else if(mode==COMPOSED_RESERVED)q.u.retained_clear.reserved=1;
+                else if(mode==COMPOSED_GENERATION)q.u.retained_clear.writer_generation=0;
+                else if(mode==COMPOSED_EPOCH)++q.u.retained_clear.epoch;
                 else assert(0);
                 memcpy(bytes+events[at].offset,&q,sizeof q);
             }
@@ -949,8 +982,9 @@ static void retained_writer_test(void){
         else{
             if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"retained writer mode %u: %s\n",mode,dvr_stream_gl_error(c));
             assert(r==DVR_STREAM_FRAME_OK);finish();
-            check(o.texture[0],200,120,mode==HIGH?255:0,mode==HIGH?0:255,0);
-            check(o.texture[0],10,10,255,0,0);check(o.texture[1],160,120,0,0,mode==HIGH?0:255);
+            if(zero)assert(retained_zero_checked==1);
+            check(o.texture[0],200,120,zero?255:0,zero?0:255,0);
+            check(o.texture[0],10,10,255,0,0);check(o.texture[1],160,120,0,0,zero?0:255);
             /* No new range or depth writer in the linked tick. The previous
              * successful green triangle wrote nearer depth; a farther blue
              * triangle must fail against the retained private depth. */
@@ -958,7 +992,7 @@ static void retained_writer_test(void){
                 normal_mark_valid(&n);assert(dvr_cmd_source_begin(s,normal_tick(2)));
                 obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_CONTINUITY,.flags=DVR_CMD_OBS_CONTINUITY_COVERED,
                     .u.continuity={.previous=normal_tick(1),.current=normal_tick(2),.previous_seal_ns=101,.mutation_epoch=19}},0);
-                retained_registry(s,&n,depth,0,0);retained_draw(s,0,.8f,1);
+                retained_registry(s,&n,depth,0,0,DVR_CMD_CLEAR_FILL);retained_draw(s,0,.8f,1);
                 observed_transfer(s,n.a,n.img,240,1);normal_scan(s,n.d,n.img,0,1);normal_scan(s,n.e,n.bottom,1,1);
                 assert(dvr_cmd_source_finish(s,&p,201,1)&&dvr_cmd_acquire(j,&l));
                 DvrStreamGlOutput delta={0};r=dvr_stream_gl_endpoint(c,j,l.current,&delta,100,NULL);dvr_cmd_release(j,&l);
@@ -971,7 +1005,7 @@ static void retained_writer_test(void){
         }
         dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));
     }
-    puts("retained root range and exact color/depth clear writers: real depth-tested LCD raster, linked depth persistence and malformed seed rejection PASS");
+    puts("retained root range and exact color/depth clear writers: composed/direct literal RGBA zero, real depth-tested LCD raster, linked depth persistence and malformed seed rejection PASS");
 }
 /* Fixture authors stable object/pass identities independently of command
  * cursor and holds exact immutable mesh definitions across both ticks.

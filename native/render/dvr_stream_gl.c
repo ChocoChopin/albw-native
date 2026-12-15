@@ -1490,12 +1490,17 @@ static int retained_clear(DvrStreamGl *c,const DvrCmdLocation *l,const DvrCmdObs
     Target *t=observed_lookup(c,d);
     if(!t||!t->registry_seen||t->native_flags!=d->flags||t->display||t->known||t->nrect||
        !observed_materialize(c,t))return missing(c,"retained clear allocation mismatch",d->key,0);
-    if(r->writer==DVR_CMD_CLEAR_FILL)clear_target(c,t,r->value);
-    else{
-        /* The original post-transfer operation writes literal RGBA zero,
-         * not the format-specific decoded memory fill value. */
+    switch(r->writer){
+    case DVR_CMD_CLEAR_FILL:clear_target(c,t,r->value);break;
+    case DVR_CMD_CLEAR_POST_TRANSFER:
+    case DVR_CMD_CLEAR_POST_TRANSFER_COMPOSED:{
+        /* A composed producer proof certifies the same whole-surface
+         * literal RGBA zero as a single original post-transfer clear.
+         * It is not a format-specific decoded fill or a guessed rectangle. */
         const float black[4]={0};G(BindFramebuffer)(GL_FRAMEBUFFER,t->fbo);clear_masks(c);
         G(ClearBufferfv)(COLOR,0,black);
+        break;}
+    default:return fail(c,"unknown retained clear writer");
     }
     if(errors(c))return fail(c,"retained clear GL error");
     t->known=1;t->nrect=0;c->obs.seed_surface=0;return 1;
