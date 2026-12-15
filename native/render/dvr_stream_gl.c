@@ -695,7 +695,7 @@ static int same_selected_site(const DvrCmdLocation *a,const DvrCmdLocation *b){
         a->flags==b->flags&&a->caller.kind==b->caller.kind&&a->caller.segment==b->caller.segment&&a->caller.offset==b->caller.offset;
 }
 typedef struct {GLuint texture;unsigned unit;} DrawBinding;
-static int bind_unit(DvrStreamGl *c,unsigned i,const DvrStreamState *s,const DvrCmdLocation *locn,DvrStreamUVProof *proof,DrawBinding *bound){
+static int stream_bind_unit(DvrStreamGl *c,unsigned i,const DvrStreamState *s,const DvrCmdLocation *locn,DvrStreamUVProof *proof,DrawBinding *bound){
     const RTexUnit *u=&s->unit[i];
     int cube=u->type==1||u->type==4;
     if(c->obs.mode&&c->obs.rtt[i]&&(!(s->tex_enable&(1u<<i))||cube||!u->addr||!u->w||!u->h||u->type==5))return missing(c,"unexpected observed RTT selection",u->addr,i);
@@ -1099,7 +1099,7 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     const float *vsf=sample_rows(c,locn,s,private_vsf);
     if(!vsf||!uniforms(c,p,s,vsf,fy,off,batch,0,bools))return 0;
     DvrStreamUVProof uv[3]={0};DvrStreamGeometryView geo={0};DrawBinding bound[3]={0};
-    for(unsigned i=0;i<3;i++)if(!bind_unit(c,i,s,locn,(c->collector||c->sample_set)?uv+i:NULL,bound+i))return 0;
+    for(unsigned i=0;i<3;i++)if(!stream_bind_unit(c,i,s,locn,(c->collector||c->sample_set)?uv+i:NULL,bound+i))return 0;
     /* Native writes sampler parameters on the shared texture object in
      * ascending texture-unit order. If two units select the same object,
      * the last binding determines sampling for BOTH; do not preserve two
