@@ -42,6 +42,7 @@ FIELDS = {
     "END": ("v", "owner_overflow", "worker_overflow"),
     "OFFER": ("frame", *TICKET, "offer_ns", "deadline_ns", "accepted"),
     "NORMAL": ("frame", *TICKET, "kind", "prev_tick", "result", "ready_ns"),
+    "ADVANCE": ("frame", *TICKET, "result", "begin_ns", "end_ns"),
     "SAMPLE": ("frame", "tick", "seal_ns", "prev_tick", "alpha_q16", "ready_ns", "deadline_ns", "result"),
     "SWAP": ("seq", "frame", "kind", "tick", "seal_ns", "prev_tick", "alpha_q16",
              "input_ns", "submit_ns", "return_ns", "deadline_ns", "interval", "ok"),
@@ -201,6 +202,15 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
     all_offers = unique(r["OFFER"], lambda x: x["frame"])
     offers = {f: x for f, x in all_offers.items() if lo - 1 <= f < hi}
     normal = unique((x for x in r["NORMAL"] if x["result"] == "executed"), lambda x: x["frame"])
+    advance = unique((x for x in r["ADVANCE"] if x["result"] == "executed"), lambda x: x["frame"])
+    require(not (r["NORMAL"] and r["ADVANCE"]), "mixed production and exact validation execution")
+    require(all(x["result"] in ("executed", "pending", "rejected", "needs_root", "duplicate",
+                                "ready", "stale", "unavailable") for x in r["ADVANCE"]), "unknown resident result")
+    for f, a in advance.items():
+        o = all_offers.get(f)
+        require(o and o["accepted"] == 1 and ticket(a) == ticket(o) and
+                0 < a["time_ns"] <= a["seal_ns"] <= o["offer_ns"] <= a["begin_ns"] <= a["end_ns"],
+                "resident advance differs from original offer")
     samples = unique((x for x in r["SAMPLE"] if x["result"] == "ready"), lambda x: x["frame"])
     require(all(x["result"] in ("executed", "pending", "rejected", "needs_root", "duplicate",
                                 "ready", "stale", "unavailable") for x in r["NORMAL"]), "unknown normal result")
@@ -218,7 +228,7 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
     require(set(exact) == set(range(lo - 1, hi)), "missing native swap")
     require(all(x["ok"] for x in exact.values()), "native swap failed")
     if mode != "on":
-        require(not mids and not normal and not samples, "disabled control executed independent presentation")
+        require(not mids and not normal and not advance and not samples, "disabled control executed independent presentation")
     else:
         require(set(offers) == set(range(lo - 1, hi)), "missing complete offer ledger")
     # Producer totals are intentionally kept separate from actual independent execution.
@@ -254,13 +264,16 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
     for f, x in samples.items():
         if not lo <= f < hi:
             continue
-        n, o = normal.get(f), offers.get(f)
-        prev = normal.get(f - 1)
+        execution = advance if r["ADVANCE"] else normal
+        n, o = execution.get(f), offers.get(f)
+        prev = execution.get(f - 1)
         require(n and prev and o and x["tick"] == n["tick"] and x["seal_ns"] == n["seal_ns"] and
                 x["prev_tick"] == prev["tick"] and n["tick"] == prev["tick"] + 1 and
                 n["scene"] == prev["scene"] and n["cut"] == prev["cut"] and
                 x["alpha_q16"] == 32768 and x["deadline_ns"] == o["deadline_ns"] and
-                n["ready_ns"] <= x["ready_ns"] < x["deadline_ns"], "unproved/late fractional output")
+                (n["begin_ns"] <= x["ready_ns"] <= n["end_ns"] and n["base_tick"] == prev["tick"]
+                 if r["ADVANCE"] else n["ready_ns"] <= x["ready_ns"]) and
+                x["ready_ns"] < x["deadline_ns"], "unproved/late fractional output")
     native_gaps, all_gaps, pad_submit, pad_return = [], [], [], []
     split_gaps, opportunity_ms, seal_age_ms, ready_slack_ms, midpoint_pad_ms = [], [], [], [], []
     actual_midpoints = []
@@ -345,6 +358,8 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
                 busy_ms=stats([p[f]["busy_ms"] for f in range(lo, hi)]),
                 producer_closure=producer, independent_execution=dict(counts),
                 independent_execution_total=dict(total_counts), worker=worker,
+                resident_advances=len(advance),
+                resident_execution_ms=stats([(x["end_ns"]-x["begin_ns"])/1e6 for f,x in advance.items() if lo <= f < hi]),
                 normal_statuses=dict(Counter(x["result"] for x in r["NORMAL"] if lo <= x["frame"] < hi)),
                 early_opportunities=early, admitted_early_offers=accepted,
                 fractional_ready=sum(lo <= f < hi for f in samples),
@@ -593,6 +608,7 @@ def environment(inherited, profile, mode, camera=False, surface_probe=False):
                    ALBW_DVR_COMMAND_CLOSURE="1")
     if mode == "raster":
         env["ALBW_DVR_DESKTOP120_RASTER_AT"] = CAMERA_RASTER_AT if camera else RASTER_AT
+        env["ALBW_DVR_DESKTOP120_VALIDATE_EXACT"] = "1"
     if surface_probe:
         env["ALBW_DVR_COMMAND_SURFACE_PROBE"] = "1"
     if camera:

@@ -8,6 +8,7 @@
 #include "dvr_command_payloads.h"
 
 typedef struct DvrStreamWriterPlan DvrStreamWriterPlan;
+typedef struct DvrStreamWriterHistory DvrStreamWriterHistory;
 
 typedef struct {
     DvrRigidId id;
@@ -154,6 +155,22 @@ typedef struct {
     DvrStreamWriterPlanAudit plan;
 } DvrStreamWriterAudit;
 void dvr_stream_gl_writer_plan_audit(const DvrStreamGl *,DvrStreamWriterPlanAudit *);
+/* Production counterpart of Shipwright's previous/current authored matrix
+ * recordings and replacement map. Draws are NOT the temporal identity.
+ * The current execution checks every actual affected read, not an old draw
+ * multiset. History stores original values only, never sampled values. */
+DvrStreamWriterHistory *dvr_stream_writer_history_create(unsigned capacity);
+void dvr_stream_writer_history_destroy(DvrStreamWriterHistory *);
+void dvr_stream_writer_history_reset(DvrStreamWriterHistory *);
+int dvr_stream_writer_history_begin(DvrStreamWriterHistory *,const DvrCmdJournal *,
+    const DvrCmdFrame *,float alpha,DvrStreamWriterPlanAudit *);
+void dvr_stream_writer_history_write(DvrStreamWriterHistory *,const ROp *,const DvrCmdTransformWriter *);
+int dvr_stream_writer_history_draw(DvrStreamWriterHistory *,const DvrCmdFrame *,const DvrCmdLocation *,
+    const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrCmdObservation *,
+    const unsigned nonpalette[3],unsigned palette,float private_vsf[RENDER_VS_FLOATS*4]);
+/* Negative: source history invalid, zero: valid history/no publishable
+ * substitution, positive: changed, fully checked current substitution. */
+int dvr_stream_writer_history_end(DvrStreamWriterHistory *,int executed);
 void dvr_stream_semantic_writer_audit(const DvrStreamSemanticSet *,DvrStreamWriterAudit *);
 int dvr_stream_semantic_has_writer(const DvrStreamSemanticSet *);
 DvrStreamWriterPlan *dvr_stream_writer_plan(const DvrStreamSemanticSet *,const DvrStreamSemanticSet *,

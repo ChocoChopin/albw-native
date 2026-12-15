@@ -16,7 +16,7 @@ struct DvrDesktopEndpoint {
     DvrCmdTick applied;
     uint64_t recovered_predecessors;
     DvrStreamWriterAudit writer_audit;
-    int requires_root;
+    int requires_root,resident;
     const char *error;
 };
 
@@ -78,6 +78,15 @@ DvrDesktopEndpoint *dvr_desktop_endpoint_create_observed(DvrCmdJournal *j,
     p->semantic[0]=dvr_stream_semantic_create_observed(capacity);
     p->semantic[1]=dvr_stream_semantic_create_observed(capacity);
     if(!p->scratch||!p->semantic[0]||!p->semantic[1]){dvr_desktop_endpoint_destroy(p);return NULL;}
+    return p;
+}
+DvrDesktopEndpoint *dvr_desktop_endpoint_create_resident(DvrCmdJournal *j,
+        void *(*get_proc)(const char *),const DvrStreamGlOptions *options){
+    if(!j||!get_proc||!options)return NULL;
+    DvrDesktopEndpoint *p=calloc(1,sizeof *p);if(!p)return NULL;
+    DvrStreamGlOptions strict=*options;strict.require_observed=1;
+    p->journal=j;p->requires_root=1;p->resident=1;p->gl=dvr_stream_gl_create(get_proc,&strict);
+    if(!p->gl){dvr_desktop_endpoint_destroy(p);return NULL;}
     return p;
 }
 void dvr_desktop_endpoint_destroy(DvrDesktopEndpoint *p) {
@@ -172,7 +181,10 @@ void dvr_desktop_endpoint_writer_audit(const DvrDesktopEndpoint *p,DvrStreamWrit
     ADD(proved_draws);ADD(unknown_draws);ADD(sealed);ADD(invalid);
     ADD(clone_attempts);ADD(cloned);ADD(sample_attempts);ADD(sample_rasters);ADD(sample_timely);
 #undef ADD
-    dvr_stream_gl_writer_plan_audit(p->scratch,&a->plan);
+    dvr_stream_gl_writer_plan_audit(p->resident?p->gl:p->scratch,&a->plan);
+}
+void dvr_desktop_endpoint_resident_audit(const DvrDesktopEndpoint *p,DvrStreamResidentAudit *a){
+    if(p&&p->resident)dvr_stream_gl_resident_audit(p->gl,a);
 }
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepared_output(const DvrDesktopEndpoint *p,
         const DvrDesktopEndpointTicket *expected,const DvrStreamGlOutput **borrowed) {
@@ -190,7 +202,7 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_prepared_output(const DvrDesktopEn
 static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
         const DvrDesktopEndpointTicket *expected,size_t budget,DvrDesktopInventoryRead read,void *read_context,
         const DvrDesktopSampleOffer *offer) {
-    if(!p||!desktop_ticket_valid(expected)||!budget)
+    if(!p||p->resident||!desktop_ticket_valid(expected)||!budget)
         return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,"invalid endpoint offer");
     if(!p->requires_root&&p->output.fence&&desktop_ticket_equal(&p->prepared,expected))
         return dvr_desktop_endpoint_current(p,expected);
@@ -290,6 +302,43 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_observed(DvrDesktopEndpoin
         const DvrDesktopEndpointTicket *expected,size_t budget,DvrDesktopInventoryRead read,void *context,
         const DvrDesktopSampleOffer *offer) {
     return desktop_prepare(p,expected,budget,read,context,offer);
+}
+static int resident_apply(DvrDesktopEndpoint *p,const DvrCmdFrame *f,size_t budget,const DvrDesktopSampleOffer *offer){
+    DvrStreamGlOutput out={0};
+    float alpha=offer&&offer->publish&&sample_before_deadline(offer)?offer->alpha:0.f;
+    DvrStreamFrameResult r=dvr_stream_gl_resident(p->gl,p->journal,f,alpha,&out,budget);
+    if(r!=DVR_STREAM_FRAME_OK)return 0;
+    p->applied=f->tick;p->prepared=(DvrDesktopEndpointTicket){f->tick,f->seal_ns};p->requires_root=0;
+    if(out.fence){
+        ++p->writer_audit.sample_rasters;
+        if(alpha>0&&complete_output(&out,&f->tick)&&out.previous_tick==f->tick.base_tick&&out.alpha==alpha&&
+           sample_before_deadline(offer)&&offer->publish(offer->publish_context,&out))++p->writer_audit.sample_timely;
+        dvr_stream_gl_output_release(p->gl,&out);
+    }
+    return 1;
+}
+DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_resident(DvrDesktopEndpoint *p,
+        const DvrDesktopEndpointTicket *expected,size_t budget,const DvrDesktopSampleOffer *offer){
+    if(!p||!p->resident||!desktop_ticket_valid(expected)||!budget)
+        return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,"invalid resident offer");
+    if(!p->requires_root&&desktop_ticket_equal(&p->prepared,expected))return DVR_DESKTOP_ADVANCED;
+    DvrCmdLease l=DVR_CMD_LEASE_INIT;
+    DvrDesktopEndpointResult r=desktop_endpoint_acquire(p,expected,&l);
+    if(r!=DVR_DESKTOP_READY)return r;
+    if(!desktop_can_apply(p,l.current)){
+        if(!l.previous||!l.previous_slot||!desktop_can_apply(p,l.previous)||!desktop_adjacent(&l.previous->tick,&l.current->tick)||
+           l.previous->seal_ns>l.current->tick.time_ns||!resident_apply(p,l.previous,budget,NULL)){
+            dvr_cmd_release(p->journal,&l);desktop_endpoint_need_root(p);
+            return desktop_endpoint_fail(p,DVR_DESKTOP_NEEDS_ROOT,"resident original predecessor unavailable");
+        }
+        ++p->recovered_predecessors;
+    }
+    if(!resident_apply(p,l.current,budget,offer)){
+        const char *why=dvr_stream_gl_error(p->gl);
+        dvr_cmd_release(p->journal,&l);desktop_endpoint_need_root(p);
+        return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,why&&*why?why:"resident command execution failed");
+    }
+    dvr_cmd_release(p->journal,&l);p->error=NULL;return DVR_DESKTOP_ADVANCED;
 }
 DvrDesktopEndpointResult dvr_desktop_endpoint_compose(DvrDesktopEndpoint *p,
         const DvrDesktopEndpointTicket *expected,unsigned private_fbo,

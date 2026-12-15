@@ -16,7 +16,7 @@ typedef struct {
 typedef enum {
     DVR_DESKTOP_READY, DVR_DESKTOP_PENDING, DVR_DESKTOP_UNAVAILABLE,
     DVR_DESKTOP_STALE, DVR_DESKTOP_NEEDS_ROOT, DVR_DESKTOP_REJECTED,
-    DVR_DESKTOP_EXPIRED
+    DVR_DESKTOP_EXPIRED, DVR_DESKTOP_ADVANCED
 } DvrDesktopEndpointResult;
 
 /* Production adapter borrows authoritative in-band inventory from THIS
@@ -35,20 +35,25 @@ typedef struct {
     uint64_t deadline_ns;
     float alpha,max_turn_rad,max_translation;
     size_t op_budget;
-    /* Optional production transfer of a fully replay-verified fractional
-     * raster before the redundant current normal raster. Callback owns
-     * fence/deadline checks; on success it consumes output. No lease or
-     * producer wait is transferred. */
+    /* Transfer a completed fractional raster. Callback owns fence/deadline
+     * checks; on success it consumes output. No lease or producer wait is
+     * transferred. */
     int (*publish)(void *,DvrStreamGlOutput *);
     void *publish_context;
 } DvrDesktopSampleOffer;
 
 DvrDesktopEndpoint *dvr_desktop_endpoint_create(DvrCmdJournal *,
     void *(*get_proc)(const char *),const DvrStreamGlOptions *);
-/* Optional scratch and bounded semantic sets are consumer-owned. No change
- * to the native producer or ordinary endpoint constructor. */
+/* Legacy scratch/semantic validation fixture, not production scheduling. */
 DvrDesktopEndpoint *dvr_desktop_endpoint_create_observed(DvrCmdJournal *,
     void *(*get_proc)(const char *),const DvrStreamGlOptions *,unsigned capacity);
+/* Production resident renderer. No diagnostic normal executor or scratch
+ * clone. ADVANCED acknowledges logical state, NOT an exact endpoint raster. */
+DvrDesktopEndpoint *dvr_desktop_endpoint_create_resident(DvrCmdJournal *,
+    void *(*get_proc)(const char *),const DvrStreamGlOptions *);
+DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_resident(DvrDesktopEndpoint *,
+    const DvrDesktopEndpointTicket *,size_t op_budget,const DvrDesktopSampleOffer *);
+void dvr_desktop_endpoint_resident_audit(const DvrDesktopEndpoint *,DvrStreamResidentAudit *);
 void dvr_desktop_endpoint_destroy(DvrDesktopEndpoint *);
 
 /* Execute the exact expected newest complete publication, optionally applying
@@ -57,7 +62,7 @@ void dvr_desktop_endpoint_destroy(DvrDesktopEndpoint *);
  * no producer wait, extra frame queue or retained journal lease. */
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepare(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *,size_t op_budget);
-/* The exact endpoint is always applied once, even when semantic inventory,
+/* Legacy validation only: the exact endpoint is always applied once, even when semantic inventory,
  * scratch eligibility or deadline fails. Optional sample uses the SAME
  * current/previous lease; no sample may replace the applied normal state. */
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_observed(DvrDesktopEndpoint *,

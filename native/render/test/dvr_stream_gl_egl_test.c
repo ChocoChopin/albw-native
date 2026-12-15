@@ -2162,6 +2162,71 @@ static void writer_first_test(void){
     }
     puts("writer-first real linked GL: atomic related model midpoints, unmatched authored draw preserved, missing whole-pass receipt admitted, overwrite/group/camera/geometry/unknown/omitted related-use negatives PASS");
 }
+typedef struct {DvrStreamGl *release;unsigned published;} ResidentBridgeFixture;
+static int resident_bridge_publish(void *opaque,DvrStreamGlOutput *out){
+    ResidentBridgeFixture *f=opaque;
+    finish();assert(out->tick==2&&out->previous_tick==1&&out->alpha==.5f);
+    assert(dvr_stream_gl_output_ready(f->release,out)==1);
+    check(out->texture[0],200,60,0,255,0);check(out->texture[0],200,180,0,255,0);
+    check(out->texture[1],160,120,0,0,255);
+    dvr_stream_gl_output_release(f->release,out);++f->published;return 1;
+}
+static void resident_writer_test(void){
+    const unsigned modes[]={WRITER_GOOD,WRITER_RELATED_MISSING,WRITER_RELATED_UNKNOWN,WRITER_CHANGED_GROUP,
+        WRITER_OVERWRITE,WRITER_CHANGED_GEOMETRY,WRITER_MEMBER_NOT_ISSUED,WRITER_REPEATED_TOKEN};
+    for(unsigned test=0;test<sizeof modes/sizeof *modes;test++){
+        unsigned mode=modes[test];source_token=0;
+        DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){512,262144,1024,4<<20},1024);assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);LinkedMesh mesh=linked_mesh(j),replacement={0};NormalSurfaces n=normal_surfaces();
+        if(mode==WRITER_CHANGED_GEOMETRY)replacement=linked_mesh(j);
+        DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
+        DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);assert(c);
+        DvrDesktopEndpoint *bridge=mode==WRITER_GOOD?dvr_desktop_endpoint_create_resident(j,proc,&opt):NULL;
+        ResidentBridgeFixture pub={.release=c};BridgeFixtureClock clock={.now=100,.deadline=1000};
+        DvrDesktopSampleOffer offer={.clock=bridge_fixture_clock,.clock_context=&clock,.deadline_ns=clock.deadline,
+            .alpha=.5f,.max_turn_rad=1,.max_translation=2,.op_budget=512,.publish=resident_bridge_publish,.publish_context=&pub};
+        if(mode==WRITER_GOOD)assert(bridge);
+        int good=mode==WRITER_GOOD||mode==WRITER_RELATED_MISSING||mode==WRITER_CHANGED_GEOMETRY||mode==WRITER_MEMBER_NOT_ISSUED||mode==WRITER_REPEATED_TOKEN;
+        unsigned ticks=mode==WRITER_GOOD?3:2;
+        for(unsigned tick=1;tick<=ticks;tick++){
+            writer_mesh_frame(s,&n,&mesh,&replacement,tick,mode);
+            DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));DvrStreamGlOutput out={0};
+            DvrStreamFrameResult r=dvr_stream_gl_resident(c,j,l.current,tick==1?0.f:.5f,&out,512);
+            if(r!=DVR_STREAM_FRAME_OK&&mode!=WRITER_CHANGED_GROUP)fprintf(stderr,"resident mode %u tick %u: %s\n",mode,tick,dvr_stream_gl_error(c));
+            if(mode!=WRITER_CHANGED_GROUP||tick==1)assert(r==DVR_STREAM_FRAME_OK);
+            if(tick>1&&good){
+                assert(out.fence&&out.tick==tick&&out.previous_tick==tick-1&&out.alpha==.5f);finish();
+                check(out.texture[0],200,60,0,255,0);check(out.texture[0],200,180,
+                    mode==WRITER_RELATED_MISSING||mode==WRITER_MEMBER_NOT_ISSUED?255:0,
+                    mode==WRITER_RELATED_MISSING||mode==WRITER_MEMBER_NOT_ISSUED?0:255,0);
+                check(out.texture[1],160,120,0,0,255);
+            }else assert(!out.fence&&!out.texture[0]&&!out.texture[1]);
+            dvr_stream_gl_output_release(c,&out);
+            if(bridge){
+                DvrDesktopEndpointTicket ticket={l.current->tick,l.current->seal_ns};
+                const DvrStreamGlOutput *normal=NULL;
+                if(tick==3)clock.now=clock.deadline;
+                assert(dvr_desktop_endpoint_prepare_resident(bridge,&ticket,512,tick==1?NULL:&offer)==DVR_DESKTOP_ADVANCED);
+                assert(dvr_desktop_endpoint_prepared_output(bridge,&ticket,&normal)!=DVR_DESKTOP_READY&&!normal);
+                assert(pub.published==(tick>=2));
+            }
+            dvr_cmd_release(j,&l);normal_mark_valid(&n);
+        }
+        DvrStreamResidentAudit audit={0};dvr_stream_gl_resident_audit(c,&audit);
+        assert(audit.skipped_draws&&audit.raster_frames==(good?ticks-1:0));
+        if(mode==WRITER_GOOD)assert(audit.advanced==3&&audit.raster_draws==6&&audit.skipped_draws==2);
+        if(bridge){DvrStreamResidentAudit a={0};DvrStreamWriterAudit w={0};
+            dvr_desktop_endpoint_resident_audit(bridge,&a);dvr_desktop_endpoint_writer_audit(bridge,&w);
+            assert(a.advanced==3&&a.raster_frames==1&&a.raster_draws==3&&a.skipped_draws==5);
+            assert(w.sample_rasters==1&&w.sample_timely==1&&!w.clone_attempts&&!w.cloned);
+            dvr_desktop_endpoint_destroy(bridge);
+        }
+        dvr_stream_gl_destroy(c);
+        for(unsigned i=0;i<3;i++){assert(dvr_cmd_version_release(j,mesh.ref[i]));if(replacement.ref[i].generation)assert(dvr_cmd_version_release(j,replacement.ref[i]));}
+        assert(dvr_cmd_source_destroy(s));
+    }
+    puts("resident source histories: consecutive direct fractional EGL rasters, changed current draw membership/generation, unmatched current writer, invalid affected-use rejection, no normal output PASS");
+}
 static void sampler_alias_test(void){
     DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){128,65536,256,1<<20},1024);assert(s);
     DvrCmdJournal *j=dvr_cmd_source_journal(s);DvrStreamGl *c=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);
@@ -2231,6 +2296,7 @@ int main(void){
     candidate_lineage_test();
     authored_call_test();
     writer_first_test();
+    resident_writer_test();
     sampler_alias_test();
     DvrCmdJournal *j=dvr_cmd_create((DvrCmdLimits){128,65536,256,1<<20});assert(j);
     DvrStreamGl *c=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=128,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(c);

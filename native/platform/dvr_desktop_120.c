@@ -4,8 +4,6 @@
  * owns only private command execution and immutable fractional LCD output. */
 #include "dvr_desktop_120.h"
 #include "../render/dvr_command_native.h"
-#include "../render/dvr_stream_inventory.h"
-#include "../render/dvr_rigid_correspondence.h"
 #include <float.h>
 #include <limits.h>
 #include <pthread.h>
@@ -21,7 +19,7 @@ typedef struct {
     DvrDesktopComposite *compositor;
     Dvr120Mailbox inbox;
     Dvr120Sample sample;
-    unsigned stop,ready,normal,needs_root,rejected,samples,expired,dropped;
+    unsigned stop,ready,normal,advanced,needs_root,rejected,samples,expired,dropped;
     GLenum (GLPCS *wait_sync)(void *,GLbitfield,uint64_t);
     void (GLPCS *delete_sync)(void *);
     void (GLPCS *delete_textures)(GLsizei,const GLuint *);
@@ -117,33 +115,6 @@ static void dvr120_observe_normal(DvrDesktopEndpoint *endpoint,Dvr120NormalTrace
         n->state=0;
     }
 }
-typedef struct {
-    DvrStreamInventory *inventory;
-    uint64_t frames,failed,issued,authored,closed,stable,unproved,passes,paired;
-    uint64_t branch[7];
-    uint64_t authored_closed,rect_layout,rect_in_camera,unknown[2][2];
-    uint64_t pass_missing_author,pass_missing_lifetime,pass_other_eye,pass_empty,pass_membership,pass_duplicate;
-} Dvr120InventoryTrace;
-
-static int dvr120_inventory_read(void *opaque,const DvrCmdJournal *journal,
-    const DvrCmdFrame *frame,DvrDesktopInventory *out) {
-    Dvr120InventoryTrace *t=opaque;
-    DvrStreamInventoryAudit a;
-    ++t->frames;
-    if(!dvr_stream_inventory_read(t->inventory,journal,frame,out)||
-       !dvr_stream_inventory_audit(t->inventory,&a)){++t->failed;return 0;}
-    t->issued+=a.issued;t->authored+=a.authored_draws;t->closed+=a.closed_draws;
-    t->stable+=a.stable_draws;t->unproved+=a.unproved_draws;
-    t->passes+=a.stable_passes;t->paired+=a.paired_cameras;
-    for(unsigned i=0;i<7;++i)t->branch[i]+=a.branch[i];
-    t->authored_closed+=a.authored_closed_draws;t->rect_layout+=a.rect_layout;t->rect_in_camera+=a.rect_in_camera;
-    for(unsigned i=0;i<2;i++)for(unsigned k=0;k<2;k++)t->unknown[i][k]+=a.unknown[i][k];
-    t->pass_missing_author+=a.pass_missing_author;t->pass_missing_lifetime+=a.pass_missing_lifetime;
-    t->pass_other_eye+=a.pass_other_eye;t->pass_empty+=a.pass_empty;
-    t->pass_membership+=a.pass_membership;t->pass_duplicate+=a.pass_duplicate;
-    return 1;
-}
-
 static void *dvr120_worker(void *opaque) {
     Dvr120Consumer *c=opaque;
     if(!SDL_GL_MakeCurrent(win,c->context)) {
@@ -152,11 +123,12 @@ static void *dvr120_worker(void *opaque) {
     }
     c->delete_sync=(void (GLPCS *)(void *))dvr120_proc("glDeleteSync");
     c->delete_textures=(void (GLPCS *)(GLsizei,const GLuint *))dvr120_proc("glDeleteTextures");
-    DvrStreamInventory *inventory=dvr_stream_inventory_create(DVR_RIGID_MATCH_MAX);
-    if(!inventory||!c->delete_sync||!c->delete_textures) {
-        fprintf(stderr,"DVR_DESKTOP120: worker startup failed: inventory=%d sync=%d textures=%d\n",
-            !!inventory,!!c->delete_sync,!!c->delete_textures);
-        dvr_stream_inventory_destroy(inventory);SDL_GL_MakeCurrent(NULL,NULL);return (void *)(uintptr_t)1;
+    const char *validate_env=getenv("ALBW_DVR_DESKTOP120_VALIDATE_EXACT");
+    const int validate=validate_env&&!strcmp(validate_env,"1");
+    if(!c->delete_sync||!c->delete_textures) {
+        fprintf(stderr,"DVR_DESKTOP120: worker startup failed: sync=%d textures=%d\n",
+            !!c->delete_sync,!!c->delete_textures);
+        SDL_GL_MakeCurrent(NULL,NULL);return (void *)(uintptr_t)1;
     }
     DvrDesktopEndpoint *endpoint=NULL;
     DvrCmdJournal *journal=NULL;
@@ -164,9 +136,9 @@ static void *dvr120_worker(void *opaque) {
     float polyofs_scale=0.f;
     uint64_t recovered=0;
     DvrStreamWriterAudit writer_audit={0};
+    DvrStreamResidentAudit resident_audit={0};
     Dvr120NormalTrace normal_trace={0};
-    Dvr120InventoryTrace inventory_trace={.inventory=inventory};
-    fprintf(stderr,"DVR_DESKTOP120: independent consumer ready, capacity=%u\n",(unsigned)DVR_RIGID_MATCH_MAX);
+    fprintf(stderr,"DVR_DESKTOP120: independent consumer ready, route=%s\n",validate?"exact-validation":"resident-writer");
     __atomic_store_n(&c->ready,1,__ATOMIC_RELEASE);
     while(!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE)) {
         dvr120_reap(c);
@@ -176,22 +148,27 @@ static void *dvr120_worker(void *opaque) {
         if(!endpoint||journal!=offer.journal||scale!=offer.scale||wide_rows!=offer.wide_rows||polyofs_scale!=offer.polyofs_scale) {
             recovered+=dvr_desktop_endpoint_recovered(endpoint);
             dvr_desktop_endpoint_writer_audit(endpoint,&writer_audit);
+            dvr_desktop_endpoint_resident_audit(endpoint,&resident_audit);
             dvr_desktop_endpoint_destroy(endpoint);endpoint=NULL;
             journal=offer.journal;scale=offer.scale;wide_rows=offer.wide_rows;
             polyofs_scale=offer.polyofs_scale;
             DvrStreamGlOptions options={.scale=scale,.wide_rows=wide_rows,.max_resources=8192,
                 .max_surfaces=256,.max_resource_bytes=(size_t)128<<20,.polyofs_scale=polyofs_scale,
                 .keep_scanout=1,.require_observed=1};
-            endpoint=dvr_desktop_endpoint_create_observed(journal,dvr120_proc,&options,DVR_RIGID_MATCH_MAX);
-            if(!endpoint){++c->rejected;dvr120_trace_normal(&offer,T120_REJECTED,0);continue;}
+            endpoint=validate?dvr_desktop_endpoint_create(journal,dvr120_proc,&options):
+                dvr_desktop_endpoint_create_resident(journal,dvr120_proc,&options);
+            if(!endpoint){++c->rejected;if(validate)dvr120_trace_normal(&offer,T120_REJECTED,0);
+                else dvr120_trace_advance(&offer,DVR_DESKTOP_REJECTED,plat_ticks_ns(),plat_ticks_ns());continue;}
         }
         Dvr120EarlyPublish publication={.consumer=c,.offer=&offer};
         DvrDesktopSampleOffer sample={.clock=dvr120_clock,.deadline_ns=offer.deadline_ns,
             .alpha=.5f,.max_turn_rad=3.14159265f,.max_translation=FLT_MAX,.op_budget=4000000,
             .publish=dvr120_publish_early,.publish_context=&publication};
-        DvrDesktopEndpointResult result=dvr_desktop_endpoint_prepare_observed(endpoint,&offer.ticket,
-            4000000,dvr120_inventory_read,&inventory_trace,offer.deadline_ns?&sample:NULL);
-        if(dvr120_trace_ticket(offer.platform_frame+1,&offer.ticket)) {
+        uint64_t begin_ns=plat_ticks_ns();
+        DvrDesktopEndpointResult result=validate?dvr_desktop_endpoint_prepare(endpoint,&offer.ticket,4000000):
+            dvr_desktop_endpoint_prepare_resident(endpoint,&offer.ticket,4000000,offer.deadline_ns?&sample:NULL);
+        if(!validate)dvr120_trace_advance(&offer,result,begin_ns,plat_ticks_ns());
+        if(validate&&dvr120_trace_ticket(offer.platform_frame+1,&offer.ticket)) {
             normal_trace.offer=offer;normal_trace.state=0;
             if(result==DVR_DESKTOP_READY)dvr120_confirm_normal(&normal_trace,plat_ticks_ns());
             else {
@@ -205,10 +182,13 @@ static void *dvr120_worker(void *opaque) {
                 (unsigned long long)offer.ticket.tick.tick,(unsigned)result,dvr_desktop_endpoint_error(endpoint));
             dvr_native_request_root(journal);continue;
         }
+        if(!validate){
+            if(result==DVR_DESKTOP_ADVANCED)++c->advanced;
+            if(offer.deadline_ns&&!publication.attempted)dvr120_trace_sample(&offer,T120_UNAVAILABLE,0,0);
+            continue;
+        }
         if(result!=DVR_DESKTOP_READY&&result!=DVR_DESKTOP_PENDING)continue;
         ++c->normal;
-        if(!offer.deadline_ns){dvr120_observe_normal(endpoint,&normal_trace,1);continue;}
-        if(!publication.attempted)dvr120_trace_sample(&offer,T120_UNAVAILABLE,0,0);
         dvr120_observe_normal(endpoint,&normal_trace,1);
     }
     /* Main joins only at shutdown, with no outstanding window-side claim. */
@@ -216,6 +196,11 @@ static void *dvr120_worker(void *opaque) {
     fprintf(stderr,"DVR120_CONTINUITY: recovered_predecessors=%llu\n",
         (unsigned long long)(recovered+dvr_desktop_endpoint_recovered(endpoint)));
     dvr_desktop_endpoint_writer_audit(endpoint,&writer_audit);
+    dvr_desktop_endpoint_resident_audit(endpoint,&resident_audit);
+    fprintf(stderr,"DVR120_RESIDENT advanced=%llu raster_frames=%llu raster_draws=%llu skipped_draws=%llu retained_blockers=%llu dependency_rejections=%llu\n",
+        (unsigned long long)resident_audit.advanced,(unsigned long long)resident_audit.raster_frames,
+        (unsigned long long)resident_audit.raster_draws,(unsigned long long)resident_audit.skipped_draws,
+        (unsigned long long)resident_audit.retained_blockers,(unsigned long long)resident_audit.dependency_rejections);
 #define W(field) (unsigned long long)writer_audit.field
     fprintf(stderr,"DVR120_WRITER frames=%llu markers=%llu values=%llu used=%llu grouped=%llu blocked=%llu conflicts=%llu proved_draws=%llu unknown_draws=%llu sealed=%llu invalid=%llu clone_attempts=%llu cloned=%llu sample_attempts=%llu sample_rasters=%llu sample_timely=%llu\n",
         W(frames),W(markers),W(values),W(used),W(grouped),W(blocked),W(conflicts),W(proved_draws),W(unknown_draws),
@@ -227,25 +212,8 @@ static void *dvr120_worker(void *opaque) {
         W(plan.outcome[DVR_WRITER_DRAW_VIEW]),W(plan.outcome[DVR_WRITER_DRAW_PALETTE]),W(plan.outcome[DVR_WRITER_MEMBER]),
         W(plan.outcome[DVR_WRITER_VALUE]),W(plan.outcome[DVR_WRITER_MATH]),W(plan.outcome[DVR_WRITER_COMPOSITION]),W(plan.outcome[DVR_WRITER_UNCHANGED]));
 #undef W
-    fprintf(stderr,"DVR120_INVENTORY frames=%llu failed=%llu issued=%llu authored=%llu closed=%llu stable=%llu unproved=%llu stable_passes=%llu paired=%llu branches=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
-        (unsigned long long)inventory_trace.frames,(unsigned long long)inventory_trace.failed,
-        (unsigned long long)inventory_trace.issued,(unsigned long long)inventory_trace.authored,
-        (unsigned long long)inventory_trace.closed,(unsigned long long)inventory_trace.stable,
-        (unsigned long long)inventory_trace.unproved,(unsigned long long)inventory_trace.passes,
-        (unsigned long long)inventory_trace.paired,(unsigned long long)inventory_trace.branch[0],
-        (unsigned long long)inventory_trace.branch[1],(unsigned long long)inventory_trace.branch[2],
-        (unsigned long long)inventory_trace.branch[3],(unsigned long long)inventory_trace.branch[4],
-        (unsigned long long)inventory_trace.branch[5],(unsigned long long)inventory_trace.branch[6]);
-    fprintf(stderr,"DVR120_AUTHOR_GAPS authored_closed=%llu layout=%llu layout_in_camera=%llu unknown_outside_generic=%llu unknown_outside_h3d=%llu unknown_inside_generic=%llu unknown_inside_h3d=%llu pass_missing_author=%llu pass_missing_lifetime=%llu pass_other_eye=%llu pass_empty=%llu pass_membership=%llu pass_duplicate=%llu\n",
-        (unsigned long long)inventory_trace.authored_closed,(unsigned long long)inventory_trace.rect_layout,
-        (unsigned long long)inventory_trace.rect_in_camera,(unsigned long long)inventory_trace.unknown[0][0],
-        (unsigned long long)inventory_trace.unknown[0][1],(unsigned long long)inventory_trace.unknown[1][0],
-        (unsigned long long)inventory_trace.unknown[1][1],(unsigned long long)inventory_trace.pass_missing_author,
-        (unsigned long long)inventory_trace.pass_missing_lifetime,(unsigned long long)inventory_trace.pass_other_eye,
-        (unsigned long long)inventory_trace.pass_empty,(unsigned long long)inventory_trace.pass_membership,
-        (unsigned long long)inventory_trace.pass_duplicate);
     dvr120_release_output(c,&c->sample.output);
-    dvr_desktop_endpoint_destroy(endpoint);dvr_stream_inventory_destroy(inventory);
+    dvr_desktop_endpoint_destroy(endpoint);
     SDL_GL_MakeCurrent(NULL,NULL);return NULL;
 }
 
@@ -308,8 +276,8 @@ static __attribute__((noinline)) void dvr_desktop120_stop(void) {
     }
     SDL_GL_MakeCurrent(win,ctx);SDL_GL_DestroyContext(c->context);c->context=NULL;
     dvr_desktop_composite_destroy(c->compositor);c->compositor=NULL;
-    fprintf(stderr,"DVR_DESKTOP120: worker_exit=%d native=%u offers=%u early=%u normal_prepared=%u root=%u rejected=%u sample_ready=%u sample_expired=%u dropped=%u midpoint_presented=%u late=%u missed_deadline=%u swap_fail=%u restore_fail=%u\n",
-        (int)(uintptr_t)result,dvr120_native_frames,dvr120_offers,dvr120_early,c->normal,c->needs_root,c->rejected,c->samples,c->expired,c->dropped,
+    fprintf(stderr,"DVR_DESKTOP120: worker_exit=%d native=%u offers=%u early=%u normal_prepared=%u advanced=%u root=%u rejected=%u sample_ready=%u sample_expired=%u dropped=%u midpoint_presented=%u late=%u missed_deadline=%u swap_fail=%u restore_fail=%u\n",
+        (int)(uintptr_t)result,dvr120_native_frames,dvr120_offers,dvr120_early,c->normal,c->advanced,c->needs_root,c->rejected,c->samples,c->expired,c->dropped,
         dvr120_presented,dvr120_late,dvr120_missed_deadline,dvr120_swap_fail,dvr120_restore_fail);
     dvr120_enabled=0;
     dvr120_trace_finish(1);
@@ -394,12 +362,7 @@ static __attribute__((noinline)) void dvr_desktop120_intermediate(SDL_Window *la
     if(!dvr120_enabled||last!=win||!dvr120_native_offer.deadline_ns||!dvr120_locked()||!dvr120_simple_layout())return;
     Dvr120Consumer *c=&dvr120_consumer;
     Dvr120Offer *o=&dvr120_native_offer;
-    /* Fixed first-refresh decision point inside the already reserved
-     * two-refresh vblank wait, after releasing the app core. It is NOT
-     * a wait on the worker and never moves the native second-refresh
-     * target. Reserve time for compositing and the exact fallback. */
-    uint64_t now=plat_ticks_ns();
-    if(o->deadline_ns>750000&&now<o->deadline_ns-750000)pace_sleep_until(o->deadline_ns-750000);
+    /* An optional sample cannot delay native submission. */
     if(plat_ticks_ns()>=o->deadline_ns){++dvr120_late;return;}
     if(!dvr120_claim(&c->sample.state,DVR120_READY,DVR120_READING))return;
     Dvr120Sample *s=&c->sample;

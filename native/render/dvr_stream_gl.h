@@ -44,6 +44,16 @@ DvrStreamGl *dvr_stream_gl_create(void *(*get_proc)(const char *),const DvrStrea
 void dvr_stream_gl_destroy(DvrStreamGl *);
 DvrStreamFrameResult dvr_stream_gl_endpoint(DvrStreamGl *,const DvrCmdJournal *,
     const DvrCmdFrame *,DvrStreamGlOutput *,size_t op_budget,DvrStreamWalkStats *);
+/* Resident production executor: alpha=0 advances original commands without
+ * a presentation raster. A successful apply may have no output. Only a
+ * complete, changed fractional execution returns an immutable output.
+ * Never use this executor as an exact independent endpoint validator. */
+typedef struct {
+    uint64_t advanced,raster_frames,raster_draws,skipped_draws,retained_blockers,dependency_rejections;
+} DvrStreamResidentAudit;
+DvrStreamFrameResult dvr_stream_gl_resident(DvrStreamGl *,const DvrCmdJournal *,
+    const DvrCmdFrame *,float alpha,DvrStreamGlOutput *,size_t op_budget);
+void dvr_stream_gl_resident_audit(const DvrStreamGl *,DvrStreamResidentAudit *);
 /* Invalidate private endpoint state on source loss/cut or journal change.
  * Already returned output textures remain independently owned and valid. */
 void dvr_stream_gl_endpoint_invalidate(DvrStreamGl *);
