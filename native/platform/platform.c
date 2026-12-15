@@ -27,6 +27,8 @@ __attribute__((weak)) void prof_frame(void) {}
 #ifdef ALBW_WINDOWS
 void dvr_live_inspector_start(unsigned,unsigned) __attribute__((weak));
 void dvr_live_inspector_stop(void) __attribute__((weak));
+static int dvr_desktop120_start(void);
+static void dvr_desktop120_stop(void);
 #endif
 #ifndef ALBW_WINDOWS
 #include "video_driver.h"   /* plat_init's second SDL_Init: SDL's own environment copy (GitHub #81) */
@@ -1185,6 +1187,7 @@ sdl_ok:
     perf_init();      /* perf metrics: settings, the main thread, the clock origin (GL renderer known) */
     plat_qol_init();
 #ifdef ALBW_WINDOWS
+    if(dvr_desktop120_start()<0)return -1;
     if(dvr_live_inspector_start)
         dvr_live_inspector_start(cfg.render_scale,g_layout_cfg.widescreen?LAYOUT_WIDE_TOP_W:400);
 #endif
@@ -1198,6 +1201,7 @@ static __attribute__((noinline)) void ui_gl_reset(void);
 static void dvr_panel_flush(void);
 void plat_shutdown(void) {
 #ifdef ALBW_WINDOWS
+    dvr_desktop120_stop();
     if(dvr_live_inspector_stop) dvr_live_inspector_stop();
 #endif
     dvr_panel_flush();
@@ -3714,7 +3718,10 @@ static __attribute__((noinline)) void frame_pace(uint64_t now, uint64_t swap_ret
 #include "perf.c"      /* perf metrics: the summary line, ALBW_FRAME_MS, the total line */
 #ifndef ALBW_ANDROID
 #include "dvr_desktop_composite.c" /* independent LCD composition; no native call sites */
-#include "dvr_desktop_endpoint.c" /* consumer-owned exact endpoint bridge; no native call sites */
+#include "dvr_desktop_endpoint.c" /* consumer-owned exact endpoint bridge */
+#ifdef ALBW_WINDOWS
+#include "dvr_desktop_120.c" /* opt-in independent sample worker, existing window owner */
+#endif
 #endif
 #ifdef ALBW_ANDROID
 #include "vpad.c"   /* on-screen controls */
@@ -3752,6 +3759,9 @@ void plat_end_frame(void) {
             g_title_msg = until > 0 ? shown : NULL;
         }
     }
+#ifdef ALBW_WINDOWS
+    dvr_desktop120_offer();
+#endif
     shot_maybe();
     prof_frame();
     SDL_Window *last;   /* presented after the block below starts: may wait for vsync */
@@ -3803,10 +3813,20 @@ void plat_end_frame(void) {
     albw_sched_block_begin();
     uint64_t swap_ret = 0;   /* the primary swap's return: the pacer's fast-swap test (pace_to) */
     if (last) {   /* the primary present: a frame ends here (perf metrics) */
+#ifdef ALBW_WINDOWS
+        dvr_desktop120_intermediate(last);
+#endif
         perf_present_begin();
+#ifdef ALBW_WINDOWS
+        dvr120_native_swap_ok = SDL_GL_SwapWindow(last);
+#else
         SDL_GL_SwapWindow(last);
+#endif
         swap_ret = plat_ticks_ns();
         perf_present_end(swap_ret);
+#ifdef ALBW_WINDOWS
+        dvr_desktop120_presented(swap_ret);
+#endif
     }
     if (g_want_render_scale && render_ready()) {   /* the start scale, once the renderer is up */
         if (g_want_render_scale != render_get_scale()) plat_apply_render_scale(g_want_render_scale);

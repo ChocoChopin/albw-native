@@ -224,6 +224,18 @@ DvrDesktopEndpointResult dvr_desktop_sample_compose(DvrDesktopEndpoint *p,
         return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,"private sample composition failed");
     return dvr_desktop_sample_current(p,expected,clock,context);
 }
+DvrDesktopEndpointResult dvr_desktop_sample_take(DvrDesktopEndpoint *p,
+        const DvrDesktopEndpointTicket *expected,DvrDesktopClock clock,void *context,
+        DvrStreamGlOutput *out) {
+    if(!out||out->fence||out->texture[0]||out->texture[1])
+        return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,"empty sample destination required");
+    DvrDesktopEndpointResult r=dvr_desktop_sample_current(p,expected,clock,context);
+    if(r!=DVR_DESKTOP_READY)return r;
+    *out=p->sample;
+    p->sample=(DvrStreamGlOutput){0};
+    p->sample_deadline=0;
+    return DVR_DESKTOP_READY;
+}
 const char *dvr_desktop_endpoint_error(const DvrDesktopEndpoint *p) {
     return p?p->error:"no endpoint bridge";
 }

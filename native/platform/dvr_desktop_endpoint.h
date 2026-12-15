@@ -78,5 +78,10 @@ DvrDesktopEndpointResult dvr_desktop_sample_current(DvrDesktopEndpoint *,
 DvrDesktopEndpointResult dvr_desktop_sample_compose(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *,DvrDesktopClock,void *,unsigned private_fbo,
     const Layout *,const LayoutConfig *);
+/* Transfer an already fence-ready fractional raster to the window owner.
+ * The caller owns its immutable textures and sync until the last window use;
+ * release in a context in the same GL share group. No lease is transferred. */
+DvrDesktopEndpointResult dvr_desktop_sample_take(DvrDesktopEndpoint *,
+    const DvrDesktopEndpointTicket *,DvrDesktopClock,void *,DvrStreamGlOutput *);
 const char *dvr_desktop_endpoint_error(const DvrDesktopEndpoint *);
 #endif
