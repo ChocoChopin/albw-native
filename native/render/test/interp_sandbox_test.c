@@ -2507,7 +2507,8 @@ static void test_native_h3d_issue(void){
  * initially not selected. Changing just the original index list introduces
  * a genuinely unknown shader row and must abort the covered delta. */
 static void test_native_dynamic_reads(void){
-    for(unsigned font=0;font<2;font++){
+    for(unsigned mode=0;mode<3;mode++){
+        unsigned font=mode!=0;
         pid_t pid=fork();CHECK(pid>=0);
         if(pid==0){
             int failures=g_failures;interp_set_enabled(0);
@@ -2529,13 +2530,23 @@ static void test_native_dynamic_reads(void){
                     op=(ROp){.type=ROP_ATTRIB,.unit=0,.u.attrib={.ptr=(uintptr_t)vertices,.stride=12,.type=RATTR_FLOAT,.count=3}};p=render_rec(p,&op);
                     const unsigned start[]={font?0:1,font?9:82,32},count[]={font?5:10,font?1:11,3};
                     for(unsigned i=0;i<(font?3u:2u);i++){
-                        op=(ROp){.type=ROP_VS_FLOAT,.unit=count[i],.u.vsf.reg=start[i]};p=render_rec(p,&op);
+                        op=(ROp){.type=ROP_VS_FLOAT,.unit=count[i],.u.vsf.reg=start[i]};
+                        /* The pane's unused texture coordinates address
+                         * unwritten c67..c69. With no enabled textures
+                         * they cannot contribute to position or colour. */
+                        if(font&&i==1)op.u.vsf.v[1]=35.f;
+                        p=render_rec(p,&op);
                     }
                     bytes=(unsigned)((uint8_t*)p-(uint8_t*)raw);native_closure_command(raw,bytes,bytes/8);
                     render_display_register((void*)top,256,8,8,RFMT_RGBA8);render_display_register((void*)bot,256,8,8,RFMT_RGBA8);
                     native_closure_fill(a,d,8);
                     op=(ROp){.type=ROP_DRAW,.u.draw={.indices=(uintptr_t)indices,.count=3,.prim=RPRIM_TRIANGLES,.indexed=1,.index_u16=1}};
                     render_rec(draw,&op);
+                }else if(mode==2){
+                    ROp unit={.type=ROP_TEXUNIT,.unit=2};
+                    ROp config={.type=ROP_TEXCONFIG,.u.texcfg.enable_mask=4};
+                    render_rec(draw+4,&unit);render_rec(draw+6,&config);
+                    native_closure_command(draw+4,16,2);
                 }else indices[1]=1;
                 unsigned before=g_draws;native_closure_command(draw,8,1);CHECK(g_draws==before+1);
                 native_closure_transfer(a,top,8);if(t==1)native_closure_transfer(a,bot,8);
@@ -2548,7 +2559,7 @@ static void test_native_dynamic_reads(void){
                     if(l.current)dvr_cmd_release(j,&l);
                 }else{
                     CHECK(!audit.source_complete&&audit.first_blocker==DVR_NATIVE_ROOT_UNKNOWN_STATE&&
-                        audit.first_state==DVR_NATIVE_READ_ROW&&audit.first_detail==(font?31u:23u));
+                        audit.first_state==DVR_NATIVE_READ_ROW&&audit.first_detail==(mode==2?69u:font?31u:23u));
                     CHECK(!dvr_cmd_acquire_candidate(j,&l));
                     if(dvr_cmd_acquire(j,&l)){CHECK(l.held_after_loss&&l.current->tick.tick==1);dvr_cmd_release(j,&l);}
                 }

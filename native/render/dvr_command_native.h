@@ -127,7 +127,7 @@ int dvr_native_surface_probe_needed(void);
 int dvr_native_depth_overwrite_needed(void);
 void render_dvr_root_draw_state(const DvrCmdDrawIssued *draw);
 void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
-    unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools,
+    unsigned tex_enable,unsigned tex2_tc1,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools,
     const DvrCmdDrawIssued *draw,const DvrNativeAppliedDraw *applied);
 int dvr_native_closure_active(void);
 int dvr_native_closure_tracking(void);

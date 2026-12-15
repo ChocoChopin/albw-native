@@ -172,9 +172,10 @@ static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
         p->semantic[next],inventory.passes,inventory.pass_count,inventory.draws,inventory.draw_count):
         dvr_stream_gl_endpoint(p->gl,p->journal,l.current,&p->output,budget,NULL);
     if(executed!=DVR_STREAM_FRAME_OK||!complete_output(&p->output,&expected->tick)||p->output.previous_tick||p->output.alpha!=1.f) {
+        const char *why=dvr_stream_gl_error(p->gl);
         dvr_cmd_release(p->journal,&l);
         desktop_endpoint_need_root(p);
-        return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,"complete endpoint execution failed");
+        return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,why&&*why?why:"complete endpoint execution failed");
     }
     p->applied=expected->tick;p->prepared=*expected;p->requires_root=0;
     p->semantic_index=next;p->has_inventory=has&&

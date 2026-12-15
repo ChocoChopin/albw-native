@@ -21,6 +21,14 @@ static inline int dvr_cmd_depth_overwrite(const RFragState *f) {
         f->stencil_fail==1&&f->stencil_zfail==1&&f->stencil_zpass==1;
 }
 
+/* FS_TEV samples only enabled units, and unit 2 may select tc1. The
+ * RectDrawer computes other varyings too, but none of their values can
+ * influence a surviving fragment. Keep every selected coordinate's
+ * actual row proof; do not require dead varying inputs. */
+static inline unsigned dvr_cmd_font_texcoord_mask(unsigned enabled,unsigned tex2_tc1) {
+    return (enabled&3u)|((enabled&4u)?(tex2_tc1?2u:4u):0u);
+}
+
 enum DvrCmdRequestKind {
     DVR_CMD_REQ_COMMAND=1, DVR_CMD_REQ_FILL, DVR_CMD_REQ_TRANSFER,
     DVR_CMD_REQ_COPY, DVR_CMD_REQ_DISPLAY_REGISTER, DVR_CMD_REQ_DISPLAY_UNREGISTER

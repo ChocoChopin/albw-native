@@ -6163,7 +6163,7 @@ void render_dvr_root_draw_state(const DvrCmdDrawIssued *draw) {
         memcpy(applied.vp,s->vp,sizeof applied.vp);memcpy(applied.sc,s->sc,sizeof applied.sc);
         receipt=&applied;
     }
-    dvr_native_root_draw_state(R.prog_id,R.prog_variant,&R.frag,R.tex_enable,R.unit,R.fog.mode,R.vsf,R.vsb,draw,receipt);
+    dvr_native_root_draw_state(R.prog_id,R.prog_variant,&R.frag,R.tex_enable,R.tex2_tc1,R.unit,R.fog.mode,R.vsf,R.vsb,draw,receipt);
 }
 
 void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t count) {

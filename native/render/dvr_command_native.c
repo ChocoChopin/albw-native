@@ -97,6 +97,18 @@ typedef struct {
 } SurfaceProbe;
 static SurfaceProbe surface_probes[2];
 static int surface_probe_enabled;
+/* First distinct failures only; no live uniform values, GL queries or
+ * measured-window logging. These identify the actual original draw. */
+typedef struct {
+    DvrNativeReadFailure failure;
+    DvrCmdLocation at;
+    long frame;
+    uint64_t tick;
+    int program,variant;
+    unsigned bools,tex_enable,tex2_tc1;
+} NativeReadProbe;
+static NativeReadProbe read_probes[8];
+static unsigned read_probe_count;
 static struct {
     NativeSelected stream,index;
     uintptr_t key;
@@ -281,7 +293,7 @@ void dvr_native_initial_clear(const DvrCmdSurfaceDesc *surface,const DvrNativeSu
     if(dvr_cmd_retained_clear_valid(&o.u.retained_clear))dvr_native_observation(&o,surface->key);
 }
 static unsigned selected_palette(unsigned variant,unsigned bools);
-static int selected_dynamic(int program,unsigned bools,const float *vsf,DvrNativeReadFailure *failure);
+static int selected_dynamic(int program,unsigned bools,unsigned coordinates,const float *vsf,DvrNativeReadFailure *failure);
 static void capture_surface_probe(int program,int variant,const RFragState *frag,unsigned tex_enable,
     unsigned fog_mode,const float *vsf,unsigned bools,unsigned palette,const DvrCmdDrawIssued *draw,
     const DvrNativeAppliedDraw *applied);
@@ -341,7 +353,7 @@ static void surface_observation_block(const DvrCmdObservation *o) {
     surface_block(reason,o->kind,d->generation,d->key);
 }
 void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
-    unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools,
+    unsigned tex_enable,unsigned tex2_tc1,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools,
     const DvrCmdDrawIssued *draw,const DvrNativeAppliedDraw *applied) {
     if(!dvr_native_closure_active()||!recorded_op)return;
     unsigned palette=program==RPROG_H3D_DEFAULT?selected_palette((unsigned)variant,bools):0;
@@ -351,8 +363,22 @@ void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
         if(!dvr_native_range_proof(frag,&proof))coverage.writes.frag&=~NF_RANGE;
     }
     if(!nc_draw(&coverage.writes,recorded_op,program,variant,tex_enable,units,fog_mode,vsf,bools,fraglight_env(),palette,&failure)||
-       !selected_dynamic(program,bools,vsf,&failure)){
-        if(!root_audit.first_blocker){root_audit.first_state=failure.category;root_audit.first_detail=failure.detail;}
+       !selected_dynamic(program,bools,dvr_cmd_font_texcoord_mask(tex_enable,tex2_tc1),vsf,&failure)){
+        if(!root_audit.first_blocker){
+            root_audit.first_state=failure.category;root_audit.first_detail=failure.detail;
+            unsigned i=0;
+            for(;i<read_probe_count;i++){
+                const NativeReadProbe *p=read_probes+i;
+                if(p->failure.category==failure.category&&p->failure.detail==failure.detail&&
+                   p->program==program&&p->variant==variant&&p->tex_enable==tex_enable&&p->tex2_tc1==tex2_tc1)break;
+            }
+            if(i==read_probe_count&&i<sizeof read_probes/sizeof *read_probes){
+                NativeReadProbe *p=read_probes+read_probe_count++;
+                *p=(NativeReadProbe){.failure=failure,.frame=platform_frame,.tick=tick,.program=program,
+                    .variant=variant,.bools=bools,.tex_enable=tex_enable,.tex2_tc1=tex2_tc1};
+                dvr_cmd_source_cursor(source,&p->at);
+            }
+        }
         dvr_native_root_block(DVR_NATIVE_ROOT_UNKNOWN_STATE);
     }
     /* A depth-independent overwrite can carry a conditional coverage
@@ -959,6 +985,14 @@ static void flush_reports(int end) {
         emit_report(reports+i,end&&i+1==report_n&&!report_dropped&&!phase_dropped?"end":"sample");
     flush_phases();
     flush_surface_probes();
+    for(unsigned i=0;i<read_probe_count;i++){
+        const NativeReadProbe *p=read_probes+i;
+        fprintf(stderr,"DVR_COMMAND_READ_FAILURE: frame=%ld tick=%llu category=%u detail=%u program=%d variant=%d bools=%x tex=%x tex2_tc1=%u source=%llx occurrence=%llu segment=%u offset=%u\n",
+            p->frame,(unsigned long long)p->tick,p->failure.category,p->failure.detail,p->program,p->variant,
+            p->bools,p->tex_enable,p->tex2_tc1,(unsigned long long)p->at.source,(unsigned long long)p->at.occurrence,
+            p->at.at.segment,p->at.at.offset);
+    }
+    read_probe_count=0;
     if(start_receipt||bootstrap_receipt)
         fprintf(stderr,"DVR_COMMAND: kind=diagnostics deferred=1 dropped_reports=%llu dropped_profiles=%llu discarded_profiles=%llu flush_ns=%llu\n",
             (unsigned long long)report_dropped,(unsigned long long)phase_dropped,(unsigned long long)phase_discarded,
@@ -1386,7 +1420,7 @@ static void capture_surface_probe(int program,int variant,const RFragState *frag
     p->geometry_complete=p->n==draw->count;
     for(unsigned i=0;i<p->n;i++)if(p->attributes[i]!=(l?7u:1u))p->geometry_complete=0;
 }
-static int selected_dynamic(int program,unsigned bools,const float *vsf,DvrNativeReadFailure *failure) {
+static int selected_dynamic(int program,unsigned bools,unsigned coordinates,const float *vsf,DvrNativeReadFailure *failure) {
     int font=program==RPROG_FONT_RECT,ext=recorded_op->type==ROP_EXT;
     if(!font&&(program!=RPROG_EFT||!(bools&16u)))return 1;
     DvrCmdDrawIssued shape=dvr_cmd_draw_shape(recorded_op);
@@ -1424,7 +1458,7 @@ static int selected_dynamic(int program,unsigned bools,const float *vsf,DvrNativ
         unsigned slot=(unsigned)x,bit=1u<<(slot%32);
         if(seen[slot/32]&bit)continue;
         seen[slot/32]|=bit;
-        if(font){if(!nc_font_record(&coverage.writes,vsf,bools,slot,failure))return 0;}
+        if(font){if(!nc_font_record(&coverage.writes,vsf,bools,coordinates,slot,failure))return 0;}
         else if(!nc_rows(&coverage.writes,1+slot,10,failure))return 0;
     }
     return 1;

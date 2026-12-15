@@ -936,6 +936,7 @@ static int font_record(DvrStreamGl *c,const DvrStreamState *s,unsigned slot){
     if(!known_rows(c,s,row,1))return 0;
     const float *r=s->vsf+row*4; /* M(row) = register.wzyx */
     float x=r[3],y=r[2],z=r[1],w=r[0];int ia,ib,ix,ic;
+    unsigned coordinates=dvr_cmd_font_texcoord_mask(s->tex_enable,s->tex2_tc1);
     if(!font_index(x,&ia)||!font_index(y,&ib)||!font_index(z,&ix)||!isfinite(w))
         return missing(c,"unproved font pool index",0,row);
     if(!font_rows(c,s,32+ib,1)||!font_rows(c,s,32+ia,3))return 0;
@@ -943,7 +944,7 @@ static int font_record(DvrStreamGl *c,const DvrStreamState *s,unsigned slot){
         if(!font_rows(c,s,35+ia,2))return 0;
         if(s->bools&4u)ic=ia+5;
         else if(!font_index(w,&ic))return missing(c,"unproved font color index",0,row);
-        return font_rows(c,s,32+ix,1)&&font_rows(c,s,32+ic,2);
+        return (!coordinates||font_rows(c,s,32+ix,1))&&font_rows(c,s,32+ic,2);
     }
     if(w>1.f){
         if(!font_index(w,&ic))return missing(c,"unproved font color index",0,row);
@@ -956,9 +957,11 @@ static int font_record(DvrStreamGl *c,const DvrStreamState *s,unsigned slot){
     for(unsigned u=0;u<3;u++){
         float fy=2.f*fractf_(f),fx=2.f*fractf_(2.f*f);
         unsigned n=fy<1.f?1u:2u;
-        if(!font_index(t,&ix))return missing(c,"unproved font texture index",0,row);
-        if(fit&&(!known_rows(c,s,6,1)||((fy<1.f||fx<1.f)&&!known_rows(c,s,6+u,1))))return 0;
-        if(!font_rows(c,s,32+ix,n))return 0;
+        if(coordinates&(1u<<u)){
+            if(!font_index(t,&ix))return missing(c,"unproved font texture index",0,row);
+            if(fit&&(!known_rows(c,s,6,1)||((fy<1.f||fx<1.f)&&!known_rows(c,s,6+u,1))))return 0;
+            if(!font_rows(c,s,32+ix,n))return 0;
+        }
         t+=(float)n;f=fx;
     }
     return 1;

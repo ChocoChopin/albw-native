@@ -385,8 +385,8 @@ static void dynamic_uniform_test(void){
     DvrCmdJournal *j=dvr_cmd_create((DvrCmdLimits){128,65536,256,1<<20});assert(j);
     DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=8,.max_resource_bytes=64<<20,.polyofs_scale=1};
     DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);assert(c);
-    for(unsigned mode=0;mode<4;mode++){
-        unsigned tick=mode+1,font=mode<2,omit=mode&1;
+    for(unsigned mode=0;mode<6;mode++){
+        unsigned tick=mode+1,font=mode<4,omit=mode==1||mode==5;
         assert(dvr_cmd_begin(j,(DvrCmdTick){.tick=tick,.scene=1,.cut=1,.time_ns=tick*100}));
         DvrCmdGraphicsRequest f={.kind=DVR_CMD_REQ_FILL,.u.fill={.start={0x100000},.size={240*400*4},.value={0x000000ff},.bits={32}}};
         ROp t={.type=ROP_TARGET,.u.target={.color=0x100000,.w=240,.h=400,.cfmt=RFMT_RGBA8,.has_color=1}};
@@ -399,7 +399,8 @@ static void dynamic_uniform_test(void){
         ops[n++]=(ROp){.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}};
         ops[n++]=(ROp){.type=ROP_SCISSOR};
         ops[n++]=(ROp){.type=ROP_FRAG,.u.frag={.color_mask=15,.depth_far=1}};
-        ops[n++]=(ROp){.type=ROP_TEXCONFIG};
+        ops[n++]=(ROp){.type=ROP_TEXCONFIG,.u.texcfg={.enable_mask=font&&mode?4:0,.tex2_from_tc1=font&&mode==2}};
+        if(font&&mode)ops[n++]=(ROp){.type=ROP_TEXUNIT,.unit=2};
         ROp tev={.type=ROP_TEV};for(unsigned i=1;i<6;i++)tev.u.tev.stage[i].src_rgb[0]=tev.u.tev.stage[i].src_a[0]=15;
         ops[n++]=tev;
         ops[n++]=(ROp){.type=ROP_PROGRAM,.u.program.id=font?RPROG_FONT_RECT:RPROG_EFT};
@@ -417,7 +418,7 @@ static void dynamic_uniform_test(void){
             vs[32*4+3]=vs[33*4+2]=vs[34*4+1]=1;
             vs[35*4+3]=vs[35*4+2]=1;
             rows(&ops[n++],0,5,vs);rows(&ops[n++],11,1,vs+44);
-            rows(&ops[n++],32,omit?6:7,vs+128);
+            rows(&ops[n++],32,mode==3?7:6,vs+128);
         }else{
             /* Effect instance offset 20: only its particle block and
              * emitter/camera rows are known, never instance zero. */

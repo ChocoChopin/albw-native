@@ -211,7 +211,7 @@ static float nc_fract(float x){return x-floorf(x);}
 /* Shader-authored FONT_RECT record layout. Branches depend only on rows
  * already proved written, so unknown reset/default values never select a
  * smaller read set. Keep the exact clamp semantics of M(r). */
-static int nc_font_record(const DvrNativeWriters *w,const float *vsf,unsigned bools,unsigned slot,DvrNativeReadFailure *f){
+static int nc_font_record(const DvrNativeWriters *w,const float *vsf,unsigned bools,unsigned coordinates,unsigned slot,DvrNativeReadFailure *f){
     unsigned row=9+slot;
     if(row>31)return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,slot);
     if(!nc_rows(w,row,1,f))return 0;
@@ -224,7 +224,7 @@ static int nc_font_record(const DvrNativeWriters *w,const float *vsf,unsigned bo
         if(!nc_font_rows(w,35+ia,2,f))return 0;
         if(bools&4u)ic=ia+5;
         else if(!nc_font_index(a,&ic))return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,row);
-        return nc_font_rows(w,32+ix,1,f)&&nc_font_rows(w,32+ic,2,f);
+        return (!coordinates||nc_font_rows(w,32+ix,1,f))&&nc_font_rows(w,32+ic,2,f);
     }
     if(a>1.f){
         if(!nc_font_index(a,&ic))return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,row);
@@ -235,9 +235,11 @@ static int nc_font_record(const DvrNativeWriters *w,const float *vsf,unsigned bo
     for(unsigned u=0;u<3;u++){
         float fy=2.f*nc_fract(flags),fx=2.f*nc_fract(2.f*flags);
         unsigned n=fy<1.f?1u:2u;
-        if(!nc_font_index(t,&ix))return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,row);
-        if(fit&&(!nc_rows(w,6,1,f)||((fy<1.f||fx<1.f)&&!nc_rows(w,6+u,1,f))))return 0;
-        if(!nc_font_rows(w,32+ix,n,f))return 0;
+        if(coordinates&(1u<<u)){
+            if(!nc_font_index(t,&ix))return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,row);
+            if(fit&&(!nc_rows(w,6,1,f)||((fy<1.f||fx<1.f)&&!nc_rows(w,6+u,1,f))))return 0;
+            if(!nc_font_rows(w,32+ix,n,f))return 0;
+        }
         t+=(float)n;flags=fx;
     }
     return 1;
