@@ -288,6 +288,7 @@ typedef struct {
     int ph;              /* physical rows (logical units): h, or wider for top-screen buffers in widescreen */
     bool allocation_complete; /* existing native allocation result */
     uint64_t dvr_generation;  /* assigned lazily only by the observer */
+    DvrNativeSurfaceClearProof dvr_clear;
 } Surface;
 
 /* ================================================================== widescreen
@@ -2417,6 +2418,9 @@ int render_ready(void) {
     if(dvr_native_root_watching())dvr_native_root_reset(0);
     R.ready = true;
     dvr_native_resource_bootstrap();
+    /* Under the original init lock, immediately after the actual reset and
+     * after optional ownership tracking has started. No inferred defaults. */
+    if(dvr_native_resource_observing())dvr_native_range_write(DVR_NATIVE_RANGE_RESET,&R.frag);
     rlog("OpenGL renderer ready (internal scale %d, polyofs scale %.3f)", R.scale, (double)g_polyofs_unit_scale);
     unlock();
     return 1;
@@ -2443,6 +2447,7 @@ unsigned g_dvr_gl_fault_serial;
  * journal. The existing render lock protects these fields. Registration
  * and allocation identities are deliberately separate. */
 static uint64_t g_dvr_surface_generation;
+static uint64_t g_dvr_clear_writer_generation;
 static uint64_t dvr_surface_generation(uint64_t *generation) {
     if (!*generation) {
         if (g_dvr_surface_generation==UINT64_MAX) { dvr_native_unproven(); return 0; }
@@ -2457,6 +2462,38 @@ static DvrCmdSurfaceDesc dvr_surface_desc(Surface *s,unsigned kind) {
         .kind=kind?kind:s->depth?DVR_CMD_SURF_DEPTH:DVR_CMD_SURF_COLOR,
         .flags=s->allocation_complete?DVR_CMD_SURF_READY:0};
 }
+/* Retain only a reproducible whole clear, tied to the exact allocation and
+ * cut. A consumed fault after its issue poisons the receipt; the existing
+ * strict seal also checks any GL error still pending. No extra GL query. */
+static void dvr_surface_clear_written(Surface *s,unsigned writer,uint32_t value,unsigned bits,unsigned fault_before) {
+    uint64_t epoch=dvr_native_surface_epoch();
+    if(!epoch||!s->allocation_complete||R.replaying||g_dvr_clear_writer_generation==UINT64_MAX||
+       fault_before!=__atomic_load_n(&g_dvr_gl_fault_serial,__ATOMIC_RELAXED)){s->dvr_clear=(DvrNativeSurfaceClearProof){0};return;}
+    s->dvr_clear=(DvrNativeSurfaceClearProof){.generation=dvr_surface_generation(&s->dvr_generation),.epoch=epoch,
+        .writer_generation=++g_dvr_clear_writer_generation,.fault_serial=fault_before,.writer=writer,.value=value,.bits=bits};
+}
+static void dvr_surface_written(Surface *s) {
+    if(s)s->dvr_clear=(DvrNativeSurfaceClearProof){0};
+}
+static void dvr_draw_targets_written(void) {
+    if(dvr_native_resource_observing()){
+        dvr_surface_written(R.cur_c);dvr_surface_written(R.cur_d);
+    }
+}
+static int dvr_surface_clear_proof(const Surface *s,DvrNativeSurfaceClearProof *out) {
+    uint64_t epoch=dvr_native_surface_epoch();
+    if(!s||!out||!epoch||!s->allocation_complete||!s->dvr_clear.writer||
+       !s->dvr_generation||!s->dvr_clear.writer_generation||s->dvr_clear.generation!=s->dvr_generation||s->dvr_clear.epoch!=epoch||
+       s->dvr_clear.fault_serial!=__atomic_load_n(&g_dvr_gl_fault_serial,__ATOMIC_RELAXED))return 0;
+    *out=s->dvr_clear;return 1;
+}
+#ifdef ALBW_TEST_HOOKS
+int render_dvr_test_surface_clear(uintptr_t addr,int depth,DvrNativeSurfaceClearProof *out) {
+    for(size_t i=0;i<R.nsurf;i++)if(R.surf[i]->addr==addr&&R.surf[i]->depth==!!depth)
+        return dvr_surface_clear_proof(R.surf[i],out);
+    return 0;
+}
+#endif
 static DvrCmdSurfaceDesc dvr_display_desc(Display *d) {
     if(!d)return (DvrCmdSurfaceDesc){0};
     return (DvrCmdSurfaceDesc){.key=d->mem,.generation=dvr_surface_generation(&d->dvr_generation),
@@ -2496,7 +2533,17 @@ static void dvr_surface_registry(void) {
         .u.surface={.slot=R.pend_next,.count=(uint32_t)R.nsurf}};
     o.u.surface.value=(uint32_t)R.ndisp;
     dvr_native_observation(&o,0);
-    for(size_t i=0;i<R.nsurf;i++)dvr_surface_event(DVR_CMD_OBS_SURFACE,R.surf[i],0);
+    const int retained=dvr_native_initial_writers();
+    if(retained)dvr_native_initial_range(&R.frag);
+    for(size_t i=0;i<R.nsurf;i++){
+        Surface *s=R.surf[i];
+        dvr_surface_event(DVR_CMD_OBS_SURFACE,s,0);
+        DvrNativeSurfaceClearProof proof;
+        if(retained&&dvr_surface_clear_proof(s,&proof)){
+            DvrCmdSurfaceDesc desc=dvr_surface_desc(s,0);
+            dvr_native_initial_clear(&desc,&proof);
+        }
+    }
     for(size_t i=0;i<R.ndisp;i++)dvr_display_event(DVR_CMD_OBS_SURFACE,&R.disp[i]);
     for(unsigned i=0;i<16;i++) {
         const PendingFill *f=&R.pend[i];
@@ -2511,6 +2558,7 @@ static void dvr_surface_registry(void) {
 static int surface_alloc(Surface *s) {
     s->allocation_complete=false;
     s->dvr_generation=0;
+    s->dvr_clear=(DvrNativeSurfaceClearProof){0};
     s->ph = surf_wide_shape(s) ? (int)((long)s->h * g_ws_rows / 400) : s->h;
     int W = s->w * R.scale, H = s->ph * R.scale;
     /* A zero name (glGen* failed) is never bound: binding 0 would re-specify the default texture and set the DEFAULT
@@ -2707,6 +2755,9 @@ static void fill_color(int fmt, uint32_t v, int bits, float c[4]) {
 }
 
 static void clear_surface(Surface *s, uint32_t value, int bits) {
+    const int track=dvr_native_resource_observing();
+    unsigned fault_before=0;
+    if(track){dvr_surface_written(s);fault_before=__atomic_load_n(&g_dvr_gl_fault_serial,__ATOMIC_RELAXED);}
     if (interp_capturing()) {   /* a whole-surface clear: a new version with no load */
         InterpFill f = {rcap_touch(s, 0, INTERP_TOUCH_FULL), value, bits};
         interp_cap_fill(&f);
@@ -2742,6 +2793,7 @@ static void clear_surface(Surface *s, uint32_t value, int bits) {
         g_frag_gl.color_mask = 15;
         rglClearBufferfv(GL_COLOR, 0, c);
     }
+    if(track)dvr_surface_clear_written(s,DVR_NATIVE_CLEAR_FILL,value,(unsigned)bits,fault_before);
     bind_fbo(R.cur_fbo);
     R.frag_dirty = true; /* masks / scissor changed */
     R.st.fills++;
@@ -3005,6 +3057,7 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
            display's image again next time) */
         bool copied = s->fbo && t->fbo;
         if (copied) {
+            if(dvr_native_resource_observing())dvr_surface_written(t);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
             invalidate_fbo();
@@ -3030,6 +3083,8 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
         }
         if (d && copied && !keep_scanout) {
             static const float black[4] = {0, 0, 0, 0};
+            const int track=dvr_native_resource_observing();
+            unsigned fault_before=track?__atomic_load_n(&g_dvr_gl_fault_serial,__ATOMIC_RELAXED):0;
             bind_fbo(s->fbo);
             glEnable(GL_SCISSOR_TEST);
             const int clear_y=(int)(sy0f*S), clear_w=bw*S, clear_h=(int)((sy1f-sy0f)*S);
@@ -3042,6 +3097,11 @@ int render_transfer(const void *src, int sw, int sh, int sfmt, void *dst, int dw
             glDepthMask(GL_TRUE);
             rglClearBufferfv(GL_COLOR, 0, black);
             rglClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+            if(track) {
+                dvr_surface_written(s);
+                if(!s->depth&&clear_y==0&&clear_w==s->w*S&&clear_h==sph(s)*S)
+                    dvr_surface_clear_written(s,DVR_NATIVE_CLEAR_POST_TRANSFER,0,32,fault_before);
+            }
             glDisable(GL_SCISSOR_TEST);
         }
         /* captured: a rejected blit leaves the display as it was while the capture recorded the copy - the error is
@@ -3108,6 +3168,7 @@ void render_block_copy(const void *src, void *dst, uint32_t size) {
         Surface *t = d ? display_image(d, s->w, s->h, s->fmt) : surface_get((uintptr_t)dst, s->w, s->h, s->fmt, false);
         if(observe)observation.u.surface.dst=dvr_surface_desc(t,d?DVR_CMD_SURF_DISPLAY_IMAGE:0);
         if (t && t != s && s->fbo && t->fbo) {   /* framebuffer 0 is the window's (surface_alloc failed) */
+            if(dvr_native_resource_observing())dvr_surface_written(t);
             if (interp_capturing()) {
                 InterpBlit b;
                 memset(&b, 0, sizeof b);
@@ -4625,7 +4686,25 @@ void render_set_scissor(int enable, int x, int y, int w, int h) {
     R.frag_dirty = true;
 }
 
-RFragState *render_frag_state(void) { dvr_native_gap_write(DVR_NATIVE_GAP_MUTABLE_ACCESS); return &R.frag; }
+RFragState *render_frag_state(void) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_MUTABLE_ACCESS);
+    if(dvr_native_resource_observing())dvr_native_range_invalidate();
+    return &R.frag;
+}
+const RFragState *render_frag_state_read(void) { return &R.frag; }
+void render_frag_set_alpha_test(unsigned enable) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_MUTABLE_ACCESS);R.frag.alpha_test=enable;render_frag_dirty();
+}
+void render_frag_set_cull(unsigned cull) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_MUTABLE_ACCESS);R.frag.cull=cull;render_frag_dirty();
+}
+void render_frag_set_blend_color(const void *rgba) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_MUTABLE_ACCESS);memcpy(R.frag.blend_color,rgba,4);render_frag_dirty();
+}
+void render_frag_set_poly_offset(unsigned enable,float units) {
+    dvr_native_gap_write(DVR_NATIVE_GAP_MUTABLE_ACCESS);
+    R.frag.poly_offset_enable=enable;R.frag.poly_offset_units=units;render_frag_dirty();
+}
 void render_frag_dirty(void) {
     dvr_native_gap_write(DVR_NATIVE_GAP_STATE);
     R.frag_dirty = true;
@@ -4832,6 +4911,7 @@ static int render_draw_bind_external(bool tracked_attributes) {
     g_gl_rvao_enabled_valid = false;
     if (!R.cur_fbo) { WARN_ONCE("draw without a render target (dropped)"); unlock(); return 0; }
     dvr_native_gap_write(DVR_NATIVE_GAP_DRAW);
+    dvr_draw_targets_written();
     bool cap = interp_capturing();
     if (cap) rcap_pre_draw();   /* first touches (seed snapshots) before any of this draw's state is applied */
     if (glshadow_disabled()) { gl_shadow_invalidate_all(); g_gl_rvao_enabled_valid = false; }
@@ -5954,6 +6034,7 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
     lock();
     if (rrp_guard()) { unlock(); return; }
     dvr_native_gap_write(DVR_NATIVE_GAP_DRAW);
+    dvr_draw_targets_written();
     bool ok = draw_setup(first, first + count - 1);
     if (!ok) g_cap_pending = false;   /* dropped: nothing drawn, nothing captured */
     int routed=ok&&!dumping()?dvr_panel_route_draw():0;
@@ -6013,6 +6094,7 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         return;
     }
     dvr_native_gap_write(DVR_NATIVE_GAP_DRAW);
+    dvr_draw_targets_written();
     uint32_t mn = 0xFFFFFFFFu, mx = 0;
     if (vtx_opt()) idx_scan(indices, index_u16, count, &mn, &mx);   /* T2-2: branchless scan */
     else
@@ -6748,6 +6830,7 @@ void render_exec_op(const ROp *op) {
     case ROP_SCISSOR: render_set_scissor(op->u.rect.enable, op->u.rect.x, op->u.rect.y, op->u.rect.w, op->u.rect.h); break;
     case ROP_FRAG: {
         R.frag = op->u.frag;
+        if(dvr_native_resource_observing())dvr_native_range_write(DVR_NATIVE_RANGE_FRAG,&R.frag);
         R.frag_dirty = true;
         break;
     }
@@ -6802,6 +6885,7 @@ void render_exec_op(const ROp *op) {
         R.frag.poly_offset_enable = op->u.frag.poly_offset_enable;
         R.frag.poly_offset_units = op->u.frag.poly_offset_units;
         R.frag.wbuffer = op->u.frag.wbuffer;
+        if(dvr_native_resource_observing())dvr_native_range_write(DVR_NATIVE_RANGE_DEPTHMAP,&R.frag);
         R.frag_dirty = true;
         break;
     case ROP_TEXUNIT: render_set_texunit(op->unit, &op->u.tex); break;
@@ -7970,6 +8054,7 @@ __attribute__((noinline)) int render_replay_begin(void) {
         return 0;
     if (R.replaying) { unlock(); return 0; }
     dvr_native_gap_write(DVR_NATIVE_GAP_REPLAY);
+    if(dvr_native_resource_observing()){dvr_native_range_invalidate();dvr_native_surface_invalidate();}
     /* canonical errors before the replay are not its own (no capture window is open): taken BEFORE any GL work of
        the replay, so the final drain (render_replay_end) judges every error the replay raised - its allocations too */
     (void)gl_err_drain();

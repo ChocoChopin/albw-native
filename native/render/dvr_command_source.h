@@ -40,6 +40,7 @@ void dvr_cmd_source_unbind(DvrCmdSource *s, const DvrCmdResourceBinding *b, uint
 void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key);
 /* Exact active invocation key, never derived from a guest op pointer. */
 uint64_t dvr_cmd_source_invocation(const DvrCmdSource *s);
+int dvr_cmd_source_cursor(const DvrCmdSource *s,DvrCmdLocation *out);
 void dvr_cmd_source_leave(DvrCmdSource *s);
 void dvr_cmd_source_reject(DvrCmdSource *s);
 void dvr_cmd_source_cut(DvrCmdSource *s);

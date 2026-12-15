@@ -460,10 +460,7 @@ void fraglight_exec(const ROp *op) {
     case FL_POLYOFFSET: {
         FLPoly p;
         memcpy(&p, d, sizeof p);
-        RFragState *f = render_frag_state();
-        f->poly_offset_enable = p.enable;
-        f->poly_offset_units = p.units;
-        render_frag_dirty();
+        render_frag_set_poly_offset(p.enable,p.units);
         break;
     }
     default: return;

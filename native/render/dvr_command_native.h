@@ -20,6 +20,23 @@ DvrCmdSource *dvr_native_source(void);
 /* For private closure diagnostics only; only acquire_candidate can read
  * native unproved observations. No consumer/presentation is started here. */
 DvrCmdJournal *dvr_native_candidate_journal(void);
+/* Production consumer access: only an actual successful strict normal seal
+ * publishes this handle. It is retained for process lifetime; NULL means no
+ * current normal offer. Borrow for normal acquire/read/release only. The
+ * caller must revalidate its exact ticket before presentation. No wait. */
+DvrCmdJournal *dvr_native_normal_journal(void);
+/* Any thread, one try-once normal lease. Outputs are zero on failure;
+ * identity.time_ns and seal_ns use the original plat_ticks_ns() clock.
+ * A snapshot may be superseded immediately; check it again before use. */
+int dvr_native_normal_ticket(DvrCmdJournal *journal,DvrCmdTick *identity,uint64_t *seal_ns);
+/* Original GL owner only, immediately after the actual present seal. The
+ * platform frame must match this exact successful normal publication; a
+ * new tick, failed/extra present, cut or end of window invalidates it. */
+int dvr_native_normal_present_ticket(long platform_frame,DvrCmdTick *identity,uint64_t *seal_ns);
+/* Consumer missed an exact delta base: ask the owner to try an independent
+ * root at its next begin. One atomic latch, no producer wait or guarantee
+ * that the next original operations prove a complete root. */
+int dvr_native_request_root(DvrCmdJournal *journal);
 /* Inclusive platform-frame window, checked before clocks/area queries or
  * allocating observer state unless startup tracking was explicitly enabled. */
 int dvr_native_window(long platform_frame);
@@ -58,10 +75,21 @@ enum {
     DVR_NATIVE_ROOT_RESOURCE=1u<<10,DVR_NATIVE_ROOT_TERMINAL=1u<<11,
     DVR_NATIVE_ROOT_PUBLICATION=1u<<12
 };
+enum {
+    DVR_NATIVE_SURFACE_TARGET=1,DVR_NATIVE_SURFACE_DRAW_COLOR,DVR_NATIVE_SURFACE_DRAW_DEPTH,
+    DVR_NATIVE_SURFACE_BLIT_SOURCE,DVR_NATIVE_SURFACE_BLIT_DEST,DVR_NATIVE_SURFACE_RTT,
+    DVR_NATIVE_SURFACE_SCANOUT,DVR_NATIVE_SURFACE_REGISTRY_EFFECT,DVR_NATIVE_SURFACE_REASON_COUNT
+};
+typedef struct {
+    uint64_t generation,key,request,source,occurrence;
+    DvrCmdCursor at;
+    unsigned reason,observation;
+} DvrNativeSurfaceFailure;
 typedef struct {
     uint64_t operations,draw_operations,draws_issued;
     unsigned blockers,reset_seen,source_complete,first_blocker;
     unsigned first_state,first_detail;
+    DvrNativeSurfaceFailure surface;
 } DvrNativeRootAudit;
 /* Stable aggregate first_state codes. first_detail is a mask, unit, row,
  * program, or vertex according to the category. Zero means not a state read. */
@@ -89,6 +117,29 @@ void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
     unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools);
 int dvr_native_closure_active(void);
 int dvr_native_closure_tracking(void);
+/* Retained provenance of only the three canonical depth-range writers.
+ * This is logical renderer state, not an assumed default or a predecessor
+ * pixel/state lease. A raw mutable accessor or replay invalidates it. */
+enum { DVR_NATIVE_RANGE_RESET=DVR_CMD_RANGE_RESET,DVR_NATIVE_RANGE_FRAG=DVR_CMD_RANGE_FRAG,DVR_NATIVE_RANGE_DEPTHMAP=DVR_CMD_RANGE_DEPTHMAP };
+typedef DvrCmdRetainedRange DvrNativeRangeProof;
+void dvr_native_range_write(unsigned writer,const RFragState *frag);
+void dvr_native_range_invalidate(void);
+int dvr_native_range_proof(const RFragState *actual,DvrNativeRangeProof *proof);
+void dvr_native_initial_range(const RFragState *actual);
+int dvr_native_initial_writers(void);
+/* Whole, uniform writes actually issued by the native owner. Never infer
+ * depth from a color-only post-transfer clear, or pixels from allocation. */
+enum { DVR_NATIVE_CLEAR_FILL=DVR_CMD_CLEAR_FILL,DVR_NATIVE_CLEAR_POST_TRANSFER=DVR_CMD_CLEAR_POST_TRANSFER };
+typedef struct {
+    uint64_t generation,epoch,writer_generation;
+    unsigned fault_serial,writer,value,bits;
+} DvrNativeSurfaceClearProof;
+uint64_t dvr_native_surface_epoch(void);
+void dvr_native_surface_invalidate(void);
+void dvr_native_initial_clear(const DvrCmdSurfaceDesc *surface,const DvrNativeSurfaceClearProof *proof);
+#ifdef ALBW_TEST_HOOKS
+int render_dvr_test_surface_clear(uintptr_t addr,int depth,DvrNativeSurfaceClearProof *out);
+#endif
 void dvr_native_root_reset(int begin);
 static inline int dvr_native_root_watching(void) {
     return !!(__atomic_load_n(&dvr_native_gap_watch,__ATOMIC_RELAXED)&DVR_NATIVE_WATCH_ROOT);

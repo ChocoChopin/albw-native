@@ -10,6 +10,7 @@
 #include "h3d.h"
 #include "texdecode.h"
 #include <string.h>
+#include <math.h>
 
 enum DvrCmdRequestKind {
     DVR_CMD_REQ_COMMAND=1, DVR_CMD_REQ_FILL, DVR_CMD_REQ_TRANSFER,
@@ -101,7 +102,8 @@ enum DvrCmdObservationKind {
     DVR_CMD_OBS_FILL_PENDING,DVR_CMD_OBS_FILL_END,DVR_CMD_OBS_TRANSFER,DVR_CMD_OBS_COPY,
     DVR_CMD_OBS_DISPLAY_REGISTER,DVR_CMD_OBS_DISPLAY_UNREGISTER,DVR_CMD_OBS_SCANOUT,
     DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END,
-    DVR_CMD_OBS_AUTHORED_CALL,DVR_CMD_OBS_CONTINUITY,DVR_CMD_OBS_DRAW_ISSUED
+    DVR_CMD_OBS_AUTHORED_CALL,DVR_CMD_OBS_CONTINUITY,DVR_CMD_OBS_DRAW_ISSUED,
+    DVR_CMD_OBS_RETAINED_RANGE,DVR_CMD_OBS_RETAINED_CLEAR
 };
 enum {
     DVR_CMD_OBS_EXECUTED=1u,DVR_CMD_OBS_FULL_DST=2u,DVR_CMD_OBS_POST_CLEAR=4u,
@@ -120,6 +122,37 @@ typedef struct {
     uint32_t count,instances,primitive,indexed,index_u16,ext;
 } DvrCmdDrawIssued;
 _Static_assert(sizeof(DvrCmdDrawIssued)==40,"draw receipt ABI");
+/* Explicit initial writers, not default state inferred from absent commands.
+ * Both are root-registry-only receipts, independently validated by the
+ * consumer before the first original request. */
+enum { DVR_CMD_RANGE_RESET=1,DVR_CMD_RANGE_FRAG,DVR_CMD_RANGE_DEPTHMAP };
+typedef struct {
+    uint64_t generation;
+    uint32_t writer,wbuffer;
+    float near_value,far_value;
+} DvrCmdRetainedRange;
+_Static_assert(sizeof(DvrCmdRetainedRange)==24,"range writer receipt ABI");
+static inline int dvr_cmd_retained_range_valid(const DvrCmdRetainedRange *r) {
+    return r&&r->generation&&r->writer>=DVR_CMD_RANGE_RESET&&r->writer<=DVR_CMD_RANGE_DEPTHMAP&&
+        r->wbuffer<=1&&isfinite(r->near_value)&&isfinite(r->far_value)&&
+        (r->writer!=DVR_CMD_RANGE_RESET||(!r->wbuffer&&r->near_value==0.f&&r->far_value==1.f));
+}
+enum { DVR_CMD_CLEAR_FILL=1,DVR_CMD_CLEAR_POST_TRANSFER };
+typedef struct {
+    DvrCmdSurfaceDesc surface;
+    uint64_t epoch,writer_generation;
+    uint32_t writer,value,bits,reserved;
+} DvrCmdRetainedClear;
+static inline int dvr_cmd_retained_clear_valid(const DvrCmdRetainedClear *r) {
+    if(!r||!r->epoch||!r->writer_generation||r->reserved||!r->surface.key||!r->surface.generation||
+       !r->surface.bytes||!r->surface.w||!r->surface.h||!r->surface.physical_h||!r->surface.scale||
+       r->surface.flags!=DVR_CMD_SURF_READY)return 0;
+    if(r->surface.kind!=DVR_CMD_SURF_COLOR&&r->surface.kind!=DVR_CMD_SURF_DEPTH)return 0;
+    if(r->surface.kind==DVR_CMD_SURF_COLOR&&r->surface.fmt>RFMT_RGBA4)return 0;
+    if(r->surface.kind==DVR_CMD_SURF_DEPTH&&r->surface.fmt!=RDEPTH_D16&&r->surface.fmt!=RDEPTH_D24&&r->surface.fmt!=RDEPTH_D24S8)return 0;
+    return (r->writer==DVR_CMD_CLEAR_FILL&&(r->bits==16||r->bits==24||r->bits==32))||
+        (r->writer==DVR_CMD_CLEAR_POST_TRANSFER&&r->surface.kind==DVR_CMD_SURF_COLOR&&!r->value&&r->bits==32);
+}
 static inline DvrCmdDrawIssued dvr_cmd_draw_shape(const ROp *op) {
     DvrCmdDrawIssued d={0};
     if(op->type==ROP_DRAW){
@@ -158,6 +191,8 @@ typedef struct {
         struct { uint32_t reason; DvrCmdResourceBinding binding; } missing;
         DvrCmdAuthoredCall authored;
         DvrCmdDrawIssued draw;
+        DvrCmdRetainedRange range;
+        DvrCmdRetainedClear retained_clear;
         /* First root event of a linked diagnostic candidate (both base=0)
          * or strict observed normal delta (current.base_tick=previous.tick,
          * previous may itself be a normal delta). Never cross the modes.

@@ -296,6 +296,11 @@ void render_set_target(uintptr_t color, int cfmt, uintptr_t depth, int dfmt, int
 void render_set_viewport(int x, int y, int w, int h);
 void render_set_scissor(int enable, int x, int y, int w, int h);
 RFragState *render_frag_state(void);     /* modify, then render_frag_dirty() */
+const RFragState *render_frag_state_read(void);
+void render_frag_set_alpha_test(unsigned enable);
+void render_frag_set_cull(unsigned cull);
+void render_frag_set_blend_color(const void *rgba);
+void render_frag_set_poly_offset(unsigned enable,float units);
 void render_frag_dirty(void);
 void render_set_texunit(int unit, const RTexUnit *t);
 void render_set_texconfig(int enable_mask, int tex2_from_tc1);

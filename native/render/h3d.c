@@ -1341,7 +1341,7 @@ static void dump_draw(const H3dVtx *v, const Ibuf *ib, const ROp *op, const uint
     if (getenv("ALBW_H3D_DUMP_ALL")) {
         for (int r = 0; r < 96; r++)
             fprintf(stderr, "h3d-dump:   C%d = %g %g %g %g\n", r, c[4 * r], c[4 * r + 1], c[4 * r + 2], c[4 * r + 3]);
-        const RFragState *f = render_frag_state();
+        const RFragState *f = render_frag_state_read();
         fprintf(stderr, "h3d-dump:   frag blend %u logic %u/%u atest %u/%u/%u depth %u/%u/%u cmask %x stencil %u cull %u range %g %g poly %u %g\n",
                 f->blend_enable, f->logic_enable, f->logic_op, f->alpha_test, f->alpha_func, f->alpha_ref, f->depth_test,
                 f->depth_func, f->depth_write, f->color_mask, f->stencil_test, f->cull, f->depth_near, f->depth_far,
@@ -1581,7 +1581,7 @@ static int dvr_shadow_receiver_draw(const ROp *op,GLenum prim,GLenum type,int *c
     if(prim!=GL_TRIANGLES||op->u.ext.b!=6||g_dvr_batch_count>=2||
        !render_dvr_shadow_receiver_allowed()){
         if(probe){
-            const RFragState *f=render_frag_state();
+            const RFragState *f=render_frag_state_read();
             int variant;int program=render_current_program(&variant);
             fprintf(stderr,"DVR_SHADOW_RECEIVER_REJECT: f=%ld ordinal=%u prog=%d/%d indices=%u stencil=%u/%u/%u/%u/%u/%u depth=%u/%u blend=%u/%u/%u cull=%u\n",
                 g_plat_frames,probe_count++,program,variant,op->u.ext.b,
@@ -1760,7 +1760,7 @@ static void draw(const ROp *op) {
     if (noat >= 0) { /* debug: alpha test off for one variant */
         int wv = 0;
         int pr = render_current_program(&wv);
-        if (pr == RPROG_H3D_DEFAULT && wv == noat) { dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);render_frag_state()->alpha_test = 0; render_frag_dirty(); }
+        if (pr == RPROG_H3D_DEFAULT && wv == noat) { dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);render_frag_set_alpha_test(0); }
         (void)pr;
     }
     /* eft non-instanced programs (Fire / Tornado Rod rings and cones, BOOT_LOG 162 / 202): since 162 their meshes
@@ -1805,14 +1805,14 @@ static void draw(const ROp *op) {
     int two_sided=g_cur_dvr_foliage&&!(op->flags&2u)&&
         op->u.ext.c==RPRIM_TRIANGLES&&albw_neighbour_full_course_active&&
         albw_neighbour_full_course_active()&&render_dvr_tree_twosided_allowed();
-    if(two_sided){dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);render_frag_state()->cull=0;render_frag_dirty();}
+    if(two_sided){dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);render_frag_set_cull(0);}
     /* Ordinary H3D draws use only the model VAO's declared arrays (the
      * instanced path additionally uses register 12, outside the PICA
      * shadow). Keep the conservative external interface for live effects
      * and fog extensions, which may use a separate layout. */
     int tracked_attrs=!(op->flags&14u);
     int bound=tracked_attrs?render_draw_bind_h3d():render_draw_bind();
-    if(two_sided){render_frag_state()->cull=2;render_frag_dirty();}
+    if(two_sided){render_frag_set_cull(2);}
     if (!bound) {
         if (eft_prim) render_set_vs_bool(eft_vsb);
         if (getenv("ALBW_H3D_DROPTRACE")) fprintf(stderr, "h3d-drop: render_draw_bind failed\n");
@@ -1879,7 +1879,7 @@ static void draw(const ROp *op) {
         int wv = 0;
         render_current_program(&wv);
         int sk = wv == skipv;
-        const RFragState *ff = render_frag_state();
+        const RFragState *ff = render_frag_state_read();
         const char *only = getenv("ALBW_H3D_SKIPKIND"); /* dome: depth always+write; stencil: stencil test; fade: blend 6/7 no depth */
         if (sk && only) {
             if (!strcmp(only, "dome")) sk = ff->depth_test && ff->depth_func == 1 && ff->depth_write;
@@ -2104,7 +2104,7 @@ static void draw(const ROp *op) {
         pGetQ(qid, 0x8866 /* GL_QUERY_RESULT */, &r);
         uint16_t bb;
         const float *cc = render_vs_floats(&bb);
-        const RFragState *ff = render_frag_state();
+        const RFragState *ff = render_frag_state_read();
         fprintf(stderr, "h3d-query: draw %u count %u samples %u atest %u/%u/%u depth %u/%u stencil %u cull %u blend %u logic %u cmask %x\n",
                 g_st.draws, op->u.ext.b, r, ff->alpha_test, ff->alpha_func, ff->alpha_ref, ff->depth_test, ff->depth_func,
                 ff->stencil_test, ff->cull, ff->blend_enable, ff->logic_enable, ff->color_mask);
@@ -2215,7 +2215,7 @@ static void ext_op(const ROp *op) {
         g_mat_variant = (int)a;
         render_set_program_variant(RPROG_H3D_DEFAULT, (int)a);
         break;
-    case H3D_BLENDCOLOR: memcpy(render_frag_state()->blend_color, &a, 4); render_frag_dirty(); break;
+    case H3D_BLENDCOLOR: render_frag_set_blend_color(&a); break;
     case H3D_TEXBORDER: memcpy(render_texunit(op->unit)->border, &a, 4); break;
     case H3D_FRAGLIGHT_UNUSED: case H3D_DVR_FOG_TAG: break;
     default: dvr_native_root_unsupported(DVR_NATIVE_ROOT_OVERRIDE);break;

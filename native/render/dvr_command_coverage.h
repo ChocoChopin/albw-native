@@ -251,7 +251,7 @@ typedef struct { DvrCmdSurfaceDesc desc; uint64_t image; unsigned known,seen; } 
 typedef struct {
     DvrNativeWriters writes;
     DvrNativeSurface surfaces[NC_SURFACE_CAP];
-    unsigned n,registry,ready,depth_attached,linked;
+    unsigned n,registry,ready,depth_attached,linked,range_seed;
     uint64_t color,depth;
 } DvrNativeCoverage;
 static DvrNativeSurface *nc_surface(DvrNativeCoverage *c,uint64_t g) {
@@ -287,6 +287,15 @@ static int nc_observation(DvrNativeCoverage *c,const DvrCmdObservation *o) {
     DvrNativeSurface *s,*d;
     switch(o->kind){
     case DVR_CMD_OBS_REGISTRY_BEGIN:if(c->registry)return 0;c->registry=1;return 1;
+    case DVR_CMD_OBS_RETAINED_RANGE:
+        if(c->registry!=1||c->linked||c->range_seed||!dvr_cmd_retained_range_valid(&o->u.range))return 0;
+        c->range_seed=1;c->writes.frag|=NF_RANGE;return 1;
+    case DVR_CMD_OBS_RETAINED_CLEAR:{
+        const DvrCmdRetainedClear *r=&o->u.retained_clear;
+        if(c->registry!=1||c->linked||!dvr_cmd_retained_clear_valid(r)||
+           !(d=nc_surface(c,r->surface.generation))||d->known||!nc_same_shape(&d->desc,&r->surface)||
+           d->desc.flags!=r->surface.flags)return 0;
+        d->known=1;return 1;}
     case DVR_CMD_OBS_SURFACE:
         if(c->registry!=1||!(d=nc_entry(c,dd,1)))return 0;
         if(dd->kind==DVR_CMD_SURF_DISPLAY_REG){
