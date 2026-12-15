@@ -3870,17 +3870,18 @@ void plat_end_frame(void) {
     if (last) {   /* the primary present: a frame ends here (perf metrics) */
 #ifdef ALBW_WINDOWS
         dvr_desktop120_intermediate(last);
+        int dvr120_interval = dvr_desktop120_swap_interval();
 #endif
         perf_present_begin();
 #ifdef ALBW_WINDOWS
-        dvr120_native_swap_ok = SDL_GL_SwapWindow(last);
+        int dvr120_ok = SDL_GL_SwapWindow(last);
 #else
         SDL_GL_SwapWindow(last);
 #endif
         swap_ret = plat_ticks_ns();
         perf_present_end(swap_ret);
 #ifdef ALBW_WINDOWS
-        dvr_desktop120_presented(swap_ret);
+        dvr_desktop120_presented(g_plat_frames,g_pad_timing.snap_ns,g_perf.t_pres,swap_ret,dvr120_interval,dvr120_ok);
 #endif
     }
     if (g_want_render_scale && render_ready()) {   /* the start scale, once the renderer is up */
