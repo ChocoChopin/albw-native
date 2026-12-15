@@ -231,6 +231,7 @@ uint32_t *font_rec_bind(uint32_t *p, const void *vtx, int pinned) {
 
 uint32_t *font_rec_draw(uint32_t *p, int rects) {
     ROp op = op_new(ROP_DRAW);
+    op.flags = R_DRAW_RECT_LAYOUT;
     op.u.draw.prim = RPRIM_TRIANGLES;
     op.u.draw.first = 0;
     op.u.draw.count = (uint32_t)rects * 6u;

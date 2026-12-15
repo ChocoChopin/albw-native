@@ -11,6 +11,7 @@ typedef struct {
     uint64_t deadline_ns;
     long platform_frame; /* source owner frame BEFORE shot_maybe increments it */
     unsigned scale, wide_rows;
+    float polyofs_scale; /* native owner's calibrated value, not a guess */
 } Dvr120Offer;
 typedef struct { unsigned state; Dvr120Offer value; } Dvr120Mailbox;
 static inline int dvr120_claim(unsigned *s,unsigned from,unsigned to) {

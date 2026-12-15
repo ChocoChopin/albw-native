@@ -101,6 +101,9 @@ typedef struct {
 /* vertex attribute array: type 0 s8, 1 u8, 2 s16, 3 f32; 1-4 components */
 enum { RATTR_BYTE = 0, RATTR_UBYTE = 1, RATTR_SHORT = 2, RATTR_FLOAT = 3 };
 enum { RPRIM_TRIANGLES = 0, RPRIM_STRIP = 1, RPRIM_FAN = 2 };
+/* ROP_DRAW only: original RectDrawer pane/glyph command producer. This
+ * provenance travels with cached commands, not inferred shader state. */
+enum { R_DRAW_RECT_LAYOUT = 1u };
 #define RENDER_MAX_ATTRIBS 12   /* PICA vertex shader input registers v0..v11 */
 #define RENDER_VS_FLOATS 96     /* PICA float uniforms c0..c95 */
 
@@ -283,6 +286,8 @@ typedef struct {
 int render_pool_repair_texaddrs(const RTexAddrRepair *repairs, int nrepairs);
 /* internal resolution: multiples of the 3DS screens (1..8, ALBW_RENDER_SCALE at start), changeable between frames */
 int render_get_scale(void);
+/* Native GL owner: measured depth-offset units for the current driver. */
+float render_get_polyofs_scale(void);
 void render_set_scale(int scale);
 void render_set_widescreen(int rows);   /* top screen long side: 400 = off, 427 = 16:9 */
 float albw_ws_factor(void);             /* rows / 400: the game widens its projections by it */

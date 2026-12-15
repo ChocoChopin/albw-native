@@ -149,8 +149,9 @@ typedef struct {
     /* Original native closure already proves the precise selected palette
      * read set. Publish it once, not a second per-draw geometry scan. Zero
      * is absent (legacy fixtures/non-H3D), never proof of an empty palette. */
-    uint32_t palette_mask,reserved;
+    uint32_t palette_mask,domain;
 } DvrCmdDrawIssued;
+enum { DVR_CMD_DRAW_UNKNOWN=0, DVR_CMD_DRAW_RECT_LAYOUT=1 };
 _Static_assert(sizeof(DvrCmdDrawIssued)==88,"draw receipt ABI");
 _Static_assert(sizeof(DvrCmdCameraWriter)==80,"camera writer ABI");
 _Static_assert(sizeof(DvrCmdPassEnd)==56,"pass end ABI");
@@ -194,6 +195,8 @@ static inline DvrCmdDrawIssued dvr_cmd_draw_shape(const ROp *op) {
     if(op->type==ROP_DRAW){
         d.count=op->u.draw.count;d.primitive=op->u.draw.prim%3;
         d.indexed=!!op->u.draw.indexed;d.index_u16=d.indexed&&op->u.draw.index_u16;
+        if(op->flags==R_DRAW_RECT_LAYOUT&&!op->u.draw.indexed&&!op->u.draw.first&&
+           op->u.draw.prim==RPRIM_TRIANGLES&&d.count&&!(d.count%6))d.domain=DVR_CMD_DRAW_RECT_LAYOUT;
     }else if(op->type==ROP_EXT&&op->u.ext.kind==H3D_DRAW){
         d.ext=d.indexed=1;d.count=op->u.ext.b;d.primitive=op->u.ext.c%3;
         d.index_u16=!!((op->flags&1)?op->unit:op->u.ext.a>>31);
@@ -203,7 +206,8 @@ static inline DvrCmdDrawIssued dvr_cmd_draw_shape(const ROp *op) {
 static inline int dvr_cmd_draw_matches(DvrCmdDrawIssued expected,DvrCmdDrawIssued actual) {
     return expected.count&&expected.count<=0x7fffffffu&&actual.count==expected.count&&actual.primitive==expected.primitive&&
         actual.indexed==expected.indexed&&actual.index_u16==expected.index_u16&&actual.ext==expected.ext&&
-        !actual.reserved&&!(actual.palette_mask>>20)&&(!actual.palette_mask||actual.ext)&&
+        actual.domain==expected.domain&&actual.domain<=DVR_CMD_DRAW_RECT_LAYOUT&&
+        !(actual.palette_mask>>20)&&(!actual.palette_mask||actual.ext)&&
         ((!actual.instances&&!actual.instance_key&&!actual.instance_generation)||
         (actual.ext&&actual.instances>=2&&actual.instances<=0x7fffffffu&&actual.instance_key&&actual.instance_generation));
 }

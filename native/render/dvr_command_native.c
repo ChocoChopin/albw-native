@@ -239,13 +239,15 @@ void dvr_native_root_draw_issued(const DvrCmdDrawIssued *draw) {
         uint64_t p=dvr_native_profile_begin();
         DvrCmdSource *s=dvr_native_source();
         uint64_t key=dvr_cmd_source_invocation(s);
+        DvrCmdDrawIssued shape=dvr_cmd_draw_shape(recorded_op), actual={0};
+        if(draw){actual=*draw;actual.domain=shape.domain;}
         int valid=draw&&key&&request_kind==DVR_CMD_REQ_COMMAND&&
-            dvr_cmd_draw_matches(dvr_cmd_draw_shape(recorded_op),*draw);
+            dvr_cmd_draw_matches(shape,actual);
         dvr_native_profile_end(p);
         if(!valid)
             dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);
         else if(!(root_audit.blockers&DVR_NATIVE_ROOT_OVERRIDE)){
-            DvrCmdObservation o={.kind=DVR_CMD_OBS_DRAW_ISSUED,.flags=DVR_CMD_OBS_EXECUTED,.u.draw=*draw};
+            DvrCmdObservation o={.kind=DVR_CMD_OBS_DRAW_ISSUED,.flags=DVR_CMD_OBS_EXECUTED,.u.draw=actual};
             dvr_cmd_source_draw_membership(s,executing_pass&&!executing_pass->invalid?executing_pass->token:0,&o.u.draw);
             if(!root_audit.blockers){
                 p=dvr_native_profile_begin();

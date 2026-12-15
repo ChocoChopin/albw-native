@@ -17,6 +17,12 @@ typedef struct {
     unsigned issued, paired_cameras, closed_passes, closed_draws;
     unsigned authored_draws, authored_closed_draws, branch[7];
     unsigned stable_passes,stable_draws,unproved_draws;
+    /* Unknown non-layout draws: [camera membership][indexed H3D form]. */
+    unsigned unknown[2][2],rect_layout,rect_in_camera;
+    /* Overlapping reasons: missing author, lifetime, other eye, empty,
+     * incompatible membership, repeated stable pass identity. */
+    unsigned pass_missing_author,pass_missing_lifetime,pass_other_eye;
+    unsigned pass_empty,pass_membership,pass_duplicate;
 } DvrStreamInventoryAudit;
 int dvr_stream_inventory_audit(const DvrStreamInventory *,DvrStreamInventoryAudit *);
 /* Try once; copy only the newest complete normal ticket, then release.

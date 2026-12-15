@@ -118,7 +118,7 @@ int dvr_stream_selected_palette(const DvrStreamState *s,const DvrStreamGeometryV
     if(!issued||!issued->palette_mask)return dvr_stream_palette_mask(s,g,out);
     unsigned mask=issued->palette_mask,skin=(unsigned)s->variant&7u;
     int smooth=skin==H3D_SKIN_SS||skin==H3D_SKIN_S2||((skin==H3D_SKIN_ANY||skin==H3D_SKIN_U2)&&(s->bools&2));
-    if(issued->reserved||!issued->ext||s->program!=RPROG_H3D_DEFAULT||mask>>DVR_STREAM_BONES||
+    if(issued->domain||!issued->ext||s->program!=RPROG_H3D_DEFAULT||mask>>DVR_STREAM_BONES||
        !g||!g->layout.generation||!g->index.generation||(!smooth&&!(s->bools&4)&&mask!=1))return 0;
     *out=mask;return 1;
 }
@@ -268,13 +268,18 @@ int dvr_stream_inventory_read(void *context,const DvrCmdJournal *j,const DvrCmdF
                p->renderer_lifetime!=group.renderer_lifetime||p->pass_lifetime!=group.pass_lifetime||
                p->camera_lifetime!=group.camera_lifetime||p->projection_lifetime!=group.projection_lifetime)return 0;
             ++audit.closed_passes;audit.closed_draws+=draws;audit.authored_closed_draws+=authors;
+            audit.pass_missing_author+=draws!=authors;
+            audit.pass_missing_lifetime+=!group.renderer_lifetime||!group.pass_lifetime||
+                !group.camera_lifetime||!group.projection_lifetime;
+            audit.pass_other_eye+=group.eye!=0;
+            audit.pass_empty+=!draws;
             /* All actual draws of this stable pass must have authored
              * membership. Partial pass authority cannot hide unknown draws. */
             int stable=draws&&draws==authors&&group.renderer_lifetime&&group.pass_lifetime&&
                 group.camera_lifetime&&group.projection_lifetime&&!group.eye&&f->tick.scene&&np<a->capacity;
             for(unsigned k=first;k<n&&stable;k++)if(a->draw[k].branch==DVR_SEM_UNPROVED||
-                a->draw[k].at.world!=f->tick.scene)stable=0;
-            for(unsigned k=0;k<np&&stable;k++)if(a->pass[k].pass==group.pass_lifetime)stable=0;
+                a->draw[k].at.world!=f->tick.scene){++audit.pass_membership;stable=0;}
+            for(unsigned k=0;k<np&&stable;k++)if(a->pass[k].pass==group.pass_lifetime){++audit.pass_duplicate;stable=0;}
             if(stable){
                 a->pass[np++]=(DvrStreamSemanticPassReceipt){.world=f->tick.scene,.pass=group.pass_lifetime,
                     .camera=group.camera_lifetime,.projection_space=group.projection_lifetime,.draw_count=draws};
@@ -291,7 +296,8 @@ int dvr_stream_inventory_read(void *context,const DvrCmdJournal *j,const DvrCmdF
         if(!request||request_kind!=DVR_CMD_REQ_COMMAND||n==a->capacity||!l->occurrence||!l->source||
            o.flags!=DVR_CMD_OBS_EXECUTED||!d->count||d->count>INT_MAX||d->primitive>2||
            d->ext>1||d->indexed>1||d->index_u16>1||(d->ext&&!d->indexed)||
-           (!d->indexed&&d->index_u16)||
+           (!d->indexed&&d->index_u16)||d->domain>DVR_CMD_DRAW_RECT_LAYOUT||
+           (d->domain&&(d->ext||d->indexed||d->primitive!=RPRIM_TRIANGLES||d->count%6||d->branch))||
            (d->instances?(!d->ext||d->instances<2||d->instances>INT_MAX||!d->instance_key||!d->instance_generation):
                (d->instance_key||d->instance_generation)))return 0;
         DvrCmdLocation at=*l;
@@ -319,6 +325,8 @@ int dvr_stream_inventory_read(void *context,const DvrCmdJournal *j,const DvrCmdF
             active_camera=0;draws=authors=camera_event=0;
         }
         ++audit.branch[d->branch];if(d->branch)++audit.authored_draws;
+        if(d->domain==DVR_CMD_DRAW_RECT_LAYOUT){++audit.rect_layout;audit.rect_in_camera+=!!d->camera_writer;}
+        else if(!d->branch)++audit.unknown[!!d->camera_writer][d->ext];
         a->key[n]=at;
         a->draw[n++]=receipt;
     }
@@ -374,7 +382,7 @@ static int same_issued(const DvrCmdDrawIssued *a,const DvrCmdDrawIssued *b){
         a->indexed==b->indexed&&a->index_u16==b->index_u16&&a->ext==b->ext&&
         a->camera_writer==b->camera_writer&&a->author_occurrence==b->author_occurrence&&
         a->author_event==b->author_event&&a->camera_event==b->camera_event&&
-        a->palette_mask==b->palette_mask&&a->reserved==b->reserved&&
+        a->palette_mask==b->palette_mask&&a->domain==b->domain&&
         cursor_equal(a->author_at,b->author_at)&&a->branch==b->branch;
 }
 int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdFrame *f,

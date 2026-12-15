@@ -2321,25 +2321,28 @@ void func_00568798(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x) {
  * The model wrapper at +0x50 owns the ResModel (+8), whose actual mesh array
  * and element index must agree. Do not treat a recycled address as a lifetime.
  * Called only while the optional command observer is active on its owner. */
-static int dvr_registered_mesh_author(uint32_t elem,uint32_t model,uint32_t mesh,
-        enum DvrH3dDrawOrigin origin,DvrCmdAuthoredCall *out) {
-    if(!dvr_native_observing()||!dvr_native_author_epoch()||!elem||!model||!mesh||
-       G32(elem,0x8C)!=model||G32(elem,0x90)!=mesh||!G8(model,0x30))return 0;
+static int dvr_registered_mesh_identity(uint32_t model,uint32_t mesh,uint32_t index,
+        uint32_t material,unsigned kind,enum DvrH3dDrawOrigin origin,DvrCmdAuthoredCall *out) {
+    if(!dvr_native_observing()||!dvr_native_author_epoch()||!model||!mesh||!G8(model,0x30))return 0;
     uint32_t node=G32(model,0x4C),wrapper=G32(model,0x50);
     if(!node||G32(node,0)!=model||G8(node,4)||!wrapper)return 0;
-    uint32_t res=G32(wrapper,8),index=G32(elem,0xA0);
+    uint32_t res=G32(wrapper,8);
     if(!res||G32(mesh,0x2C)!=res||index>=G32(res,0x44)||
        (uint64_t)G32(res,0x40)+(uint64_t)index*0x38!=mesh)return 0;
     uint64_t lifetime=interp_model_lifetime(node,model);
     if(!lifetime)return 0;
     *out=(DvrCmdAuthoredCall){.lifetime=lifetime,.owner=model,.node=node,
-        .mesh=mesh,.material=G32(elem,0x94),.kind=1,.branch=(uint32_t)origin};
+        .mesh=mesh,.material=material,.kind=kind,.branch=(uint32_t)origin};
     return 1;
 }
 
-static int dvr_registered_rigid_author(uint32_t elem,uint32_t model,uint32_t mesh,
-        uint32_t loc,enum DvrH3dDrawOrigin origin,DvrCmdAuthoredCall *out) {
-    if(!loc||!dvr_registered_mesh_author(elem,model,mesh,origin,out))return 0;
+static int dvr_registered_mesh_author(uint32_t elem,uint32_t model,uint32_t mesh,
+        enum DvrH3dDrawOrigin origin,DvrCmdAuthoredCall *out) {
+    return elem&&G32(elem,0x8C)==model&&G32(elem,0x90)==mesh&&
+        dvr_registered_mesh_identity(model,mesh,G32(elem,0xA0),G32(elem,0x94),1,origin,out);
+}
+static int dvr_rigid_submesh_author(uint32_t mesh,uint32_t loc,DvrCmdAuthoredCall *out) {
+    if(!loc)return 0;
     /* Original 005681C0 calls enable, the first submesh, then disable.
      * Arm only a single real submesh, and only when neither surrounding
      * CALL could consume the same target/size evidence. Leave all other
@@ -2355,6 +2358,11 @@ static int dvr_registered_rigid_author(uint32_t elem,uint32_t model,uint32_t mes
     out->submesh=1;out->submesh_key=sm;out->blob=blob;
     out->bytes=words*4u;out->first_register=reg;
     return 1;
+}
+
+static int dvr_registered_rigid_author(uint32_t elem,uint32_t model,uint32_t mesh,
+        uint32_t loc,enum DvrH3dDrawOrigin origin,DvrCmdAuthoredCall *out) {
+    return dvr_registered_mesh_author(elem,model,mesh,origin,out)&&dvr_rigid_submesh_author(mesh,loc,out);
 }
 
 static void dvr_record_rigid_mesh(uint32_t elem,uint32_t model,uint32_t mesh,uint32_t loc,
@@ -2814,15 +2822,23 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
     for (int32_t i = 0; i < n; i++) {
         uint32_t mesh = G32(meshes, 0) + (uint32_t)i * 0x38;
         int temporal=temporal_scope(model,mesh,0,2,m,modelres,0);
+        /* This original whole-model path includes stencil shadow models.
+         * Its own registered mesh identity does not prove actor dependency
+         * or opaque semantics. Keep a distinct identity kind and OTHER_WORLD. */
+        DvrCmdAuthoredCall author={0};
+        int known=dvr_native_observing()&&dvr_registered_mesh_identity(model,mesh,(uint32_t)i,0,3,
+            DVR_H3D_DRAW_OTHER_WORLD,&author);
         if (!G8(model, 0x16B)) {
             float gate_local[12],gate_world[12],ratio=1.f;
             const DvrGatewaySpec *gateway=dvr_gateway_local(model,modelres,mesh,gate_local,&ratio);
             if(gateway){dvr_mtx34_mul(m,gate_local,gate_world);ctx_mtx34(ctx,G8(loc,0x1A),gate_world);}
             uint32_t before=ctx[0];
+            int armed=known&&!gateway&&!correction&&dvr_rigid_submesh_author(mesh,loc,&author)&&dvr_native_author_arm(&author);
             func_005681C0(mesh, ctx, 0, 0);
+            if(armed)dvr_native_author_end();
             if(gateway){uint32_t after=ctx[0];ctx_mtx34(ctx,G8(loc,0x1A),m);
                 dvr_gateway_receipt(gateway,ratio,2,model,mesh,before,after,0,m,gate_world);}
-        } else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction,NULL);
+        } else dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction,known?&author:NULL);
         if(temporal)interp_temporal_record_end();
     }
 }

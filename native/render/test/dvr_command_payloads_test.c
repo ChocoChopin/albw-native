@@ -44,4 +44,15 @@ static void resources(void) {
     printf("resource sizes: exact original texture levels, index widths, immutable layout PASS (binding=%zu request=%zu)\n",
            sizeof(DvrCmdResourceBinding),sizeof(DvrCmdGraphicsRequest));
 }
-int main(void) { tokens(); resources(); return 0; }
+static void draw_domain(void) {
+    ROp op={.type=ROP_DRAW,.flags=R_DRAW_RECT_LAYOUT,.u.draw={.count=12,.prim=RPRIM_TRIANGLES}};
+    DvrCmdDrawIssued d=dvr_cmd_draw_shape(&op);
+    assert(d.domain==DVR_CMD_DRAW_RECT_LAYOUT&&dvr_cmd_draw_matches(d,d));
+    DvrCmdDrawIssued forged=d;forged.domain=0;assert(!dvr_cmd_draw_matches(d,forged));
+    op.flags=0;assert(!dvr_cmd_draw_matches(dvr_cmd_draw_shape(&op),d));
+    op.flags=R_DRAW_RECT_LAYOUT;op.u.draw.first=1;assert(!dvr_cmd_draw_shape(&op).domain);
+    op.u.draw.first=0;op.u.draw.count=7;assert(!dvr_cmd_draw_shape(&op).domain);
+    op.u.draw.count=12;op.u.draw.indexed=1;assert(!dvr_cmd_draw_shape(&op).domain);
+    puts("original RectDrawer command provenance PASS");
+}
+int main(void) { tokens(); resources(); draw_domain(); return 0; }

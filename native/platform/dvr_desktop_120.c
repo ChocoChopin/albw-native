@@ -99,6 +99,8 @@ typedef struct {
     DvrStreamInventory *inventory;
     uint64_t frames,failed,issued,authored,closed,stable,unproved,passes,paired;
     uint64_t branch[7];
+    uint64_t authored_closed,rect_layout,rect_in_camera,unknown[2][2];
+    uint64_t pass_missing_author,pass_missing_lifetime,pass_other_eye,pass_empty,pass_membership,pass_duplicate;
 } Dvr120InventoryTrace;
 
 static int dvr120_inventory_read(void *opaque,const DvrCmdJournal *journal,
@@ -112,6 +114,11 @@ static int dvr120_inventory_read(void *opaque,const DvrCmdJournal *journal,
     t->stable+=a.stable_draws;t->unproved+=a.unproved_draws;
     t->passes+=a.stable_passes;t->paired+=a.paired_cameras;
     for(unsigned i=0;i<7;++i)t->branch[i]+=a.branch[i];
+    t->authored_closed+=a.authored_closed_draws;t->rect_layout+=a.rect_layout;t->rect_in_camera+=a.rect_in_camera;
+    for(unsigned i=0;i<2;i++)for(unsigned k=0;k<2;k++)t->unknown[i][k]+=a.unknown[i][k];
+    t->pass_missing_author+=a.pass_missing_author;t->pass_missing_lifetime+=a.pass_missing_lifetime;
+    t->pass_other_eye+=a.pass_other_eye;t->pass_empty+=a.pass_empty;
+    t->pass_membership+=a.pass_membership;t->pass_duplicate+=a.pass_duplicate;
     return 1;
 }
 
@@ -132,6 +139,7 @@ static void *dvr120_worker(void *opaque) {
     DvrDesktopEndpoint *endpoint=NULL;
     DvrCmdJournal *journal=NULL;
     unsigned scale=0,wide_rows=0;
+    float polyofs_scale=0.f;
     uint64_t recovered=0;
     Dvr120NormalTrace normal_trace={0};
     Dvr120InventoryTrace inventory_trace={.inventory=inventory};
@@ -142,12 +150,13 @@ static void *dvr120_worker(void *opaque) {
         dvr120_observe_normal(endpoint,&normal_trace,1);
         Dvr120Offer offer;
         if(!dvr120_take(&c->inbox,&offer)){SDL_DelayNS(250000);continue;}
-        if(!endpoint||journal!=offer.journal||scale!=offer.scale||wide_rows!=offer.wide_rows) {
+        if(!endpoint||journal!=offer.journal||scale!=offer.scale||wide_rows!=offer.wide_rows||polyofs_scale!=offer.polyofs_scale) {
             recovered+=dvr_desktop_endpoint_recovered(endpoint);
             dvr_desktop_endpoint_destroy(endpoint);endpoint=NULL;
             journal=offer.journal;scale=offer.scale;wide_rows=offer.wide_rows;
+            polyofs_scale=offer.polyofs_scale;
             DvrStreamGlOptions options={.scale=scale,.wide_rows=wide_rows,.max_resources=8192,
-                .max_surfaces=256,.max_resource_bytes=(size_t)128<<20,.polyofs_scale=1,
+                .max_surfaces=256,.max_resource_bytes=(size_t)128<<20,.polyofs_scale=polyofs_scale,
                 .keep_scanout=1,.require_observed=1};
             endpoint=dvr_desktop_endpoint_create_observed(journal,dvr120_proc,&options,DVR_RIGID_MATCH_MAX);
             if(!endpoint){++c->rejected;dvr120_trace_normal(&offer,T120_REJECTED,0);continue;}
@@ -215,6 +224,14 @@ static void *dvr120_worker(void *opaque) {
         (unsigned long long)inventory_trace.branch[1],(unsigned long long)inventory_trace.branch[2],
         (unsigned long long)inventory_trace.branch[3],(unsigned long long)inventory_trace.branch[4],
         (unsigned long long)inventory_trace.branch[5],(unsigned long long)inventory_trace.branch[6]);
+    fprintf(stderr,"DVR120_AUTHOR_GAPS authored_closed=%llu layout=%llu layout_in_camera=%llu unknown_outside_generic=%llu unknown_outside_h3d=%llu unknown_inside_generic=%llu unknown_inside_h3d=%llu pass_missing_author=%llu pass_missing_lifetime=%llu pass_other_eye=%llu pass_empty=%llu pass_membership=%llu pass_duplicate=%llu\n",
+        (unsigned long long)inventory_trace.authored_closed,(unsigned long long)inventory_trace.rect_layout,
+        (unsigned long long)inventory_trace.rect_in_camera,(unsigned long long)inventory_trace.unknown[0][0],
+        (unsigned long long)inventory_trace.unknown[0][1],(unsigned long long)inventory_trace.unknown[1][0],
+        (unsigned long long)inventory_trace.unknown[1][1],(unsigned long long)inventory_trace.pass_missing_author,
+        (unsigned long long)inventory_trace.pass_missing_lifetime,(unsigned long long)inventory_trace.pass_other_eye,
+        (unsigned long long)inventory_trace.pass_empty,(unsigned long long)inventory_trace.pass_membership,
+        (unsigned long long)inventory_trace.pass_duplicate);
     dvr120_release_output(c,&c->sample.output);
     dvr_desktop_endpoint_destroy(endpoint);dvr_stream_inventory_destroy(inventory);
     SDL_GL_MakeCurrent(NULL,NULL);return NULL;
@@ -313,6 +330,7 @@ static __attribute__((noinline)) void dvr_desktop120_offer(void) {
         o->platform_frame=g_plat_frames;
         if(o->journal&&dvr_native_normal_present_ticket(o->platform_frame,&o->ticket.tick,&o->ticket.seal_ns)) {
             o->scale=(unsigned)render_get_scale();o->wide_rows=(unsigned)TOP_W;
+            o->polyofs_scale=render_get_polyofs_scale();
             if(dvr120_locked()&&dvr120_simple_layout()) {
                 uint64_t period=(uint64_t)(1e9/(double)g_vsync_hz+.5);
                 offer_ns=plat_ticks_ns();

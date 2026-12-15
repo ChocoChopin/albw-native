@@ -2260,6 +2260,7 @@ static long g_dump_frame = -1, g_dump_last = -1;   /* ALBW_RENDER_DUMP=<frame>[-
  * GPUREG_DEPTHMAP_OFFSET (0x4E) shifts in 1-step 24-bit increments. Measure r once at GL start-up
  * so polygon-offset units always map 1:1 to 24-bit depth steps across drivers. */
 static float g_polyofs_unit_scale = 1.0f;
+float render_get_polyofs_scale(void) { return g_polyofs_unit_scale; }
 
 static void calibrate_poly_offset(void) {
     if (g_gl_es) return;   /* ES3 forbids glReadPixels(GL_DEPTH_COMPONENT); keep 1.0x fallback */

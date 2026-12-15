@@ -2545,7 +2545,7 @@ static void test_native_h3d_issue(void){
                         CHECK(e->location.source==g_h3d_blob&&e->location.at.kind==DVR_CMD_CURSOR_DECODED&&e->location.at.offset==1);
                         CHECK(o.request&&o.flags==DVR_CMD_OBS_EXECUTED&&o.u.draw.ext==1&&o.u.draw.indexed==1&&o.u.draw.index_u16==1&&
                             o.u.draw.count==6&&o.u.draw.primitive==RPRIM_TRIANGLES);
-                        CHECK(o.u.draw.palette_mask==1&&!o.u.draw.reserved);
+                        CHECK(o.u.draw.palette_mask==1&&!o.u.draw.domain);
                         if(t==2||t==3){CHECK(gen&&gen!=last_instance&&o.u.draw.instances==2&&
                             o.u.draw.instance_key==(uintptr_t)offsets&&o.u.draw.instance_generation==gen);last_instance=gen;}
                         else CHECK(!gen&&!o.u.draw.instances&&!o.u.draw.instance_key&&!o.u.draw.instance_generation);
