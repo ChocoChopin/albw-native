@@ -328,10 +328,10 @@ int dvr_cmd_submission_publish(DvrCmdJournal *j) {
     if(!j||!j->building||j->poisoned)return 0;
     FrameSlot *f=slot(j,j->building);
     const DvrCmdEvent *e=last_event(f);
-    if(!e||e->location.at.kind!=DVR_CMD_CURSOR_NONE||e->location.parent||
-       f->frame.event_count>SUB_COUNT)return 0;
-    /* Only the source's completed request hook calls this. The event and
-     * version storage below the released count will never be edited. */
+    if(!e||((e->location.at.kind!=DVR_CMD_CURSOR_NONE||e->location.parent)&&
+       e->location.kind!=DVR_CMD_OBSERVATION)||f->frame.event_count>SUB_COUNT)return 0;
+    /* The source supplies an original submission boundary. All event and
+     * version storage below the released count is immutable. */
     uint32_t prior=__atomic_load_n(&f->submission,__ATOMIC_RELAXED);
     __atomic_store_n(&f->submission,f->frame.event_count,__ATOMIC_RELEASE);
     if(!prior)__atomic_fetch_or(&j->state,j->building<<OPEN_SHIFT,__ATOMIC_RELEASE);

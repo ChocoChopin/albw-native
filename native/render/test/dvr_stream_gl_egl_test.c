@@ -2075,7 +2075,10 @@ static void writer_mesh_submissions(DvrCmdSource *s,const NormalSurfaces *n,cons
                     dvr_cmd_source_decoded(s,0);dvr_cmd_source_resource(s,selected->b,selected->b[0].source,selected->ref[0]);
                     dvr_cmd_source_decoded(s,1);for(unsigned z=1;z<3;z++)dvr_cmd_source_resource(s,selected->b+z,selected->b[z].source,selected->ref[z]);
                     DvrCmdObservation issue=issued_draw_observation(req,child+1);issue.u.draw.palette_mask=1;
-                    dvr_cmd_source_draw_membership(s,1,&issue.u.draw);obs(s,issue,0x600000);dvr_cmd_source_leave(s);continue;
+                    if(hook)issue.flags=DVR_CMD_OBS_SUBMITTED;
+                    dvr_cmd_source_draw_membership(s,1,&issue.u.draw);obs(s,issue,0x600000);
+                    if(hook)hook(s,context);
+                    dvr_cmd_source_leave(s);continue;
                 }
                 DvrCmdAuthoredRange a={.lifetime=40+k,.owner=20+k,.node=30+k,.mesh=60+k,.material=70+k,.resource=50+k,
                     .index_word=ops[i].u.ext.a,.index_count=3,.first_register=25,.branch=DVR_CMD_BRANCH_OPAQUE};
@@ -2084,7 +2087,9 @@ static void writer_mesh_submissions(DvrCmdSource *s,const NormalSurfaces *n,cons
                     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_AUTHORED_RANGE,.request=req,.u.range_author=a},q.u.command.addr+i*8);
                 for(unsigned z=1;z<3;z++)dvr_cmd_source_resource(s,selected->b+z,selected->b[z].source,selected->ref[z]);
                 DvrCmdObservation issue=issued_draw_observation(req,ops+i);issue.u.draw.palette_mask=1;
+                if(hook)issue.flags=DVR_CMD_OBS_SUBMITTED;
                 dvr_cmd_source_draw_membership(s,1,&issue.u.draw);obs(s,issue,q.u.command.addr);
+                if(hook)hook(s,context);
             }
         }
     }
@@ -2233,7 +2238,9 @@ static void resident_submission_hook(DvrCmdSource *source,void *opaque){
     assert(t.tick==2&&t.prefixes==++f->prefixes&&t.events&&t.last_ns>=t.first_ns&&!f->publication->published);
     DvrStreamResidentAudit a={0};dvr_desktop_endpoint_resident_audit(f->endpoint,&a);
     assert(a.advanced==1&&!a.raster_frames);
-    if(f->prefixes>=2)assert(a.raster_draws==3);
+    /* First prefix is the fill. Subsequent prefixes expose exactly one
+     * original draw, before its enclosing request has finished. */
+    assert(a.raster_draws==(f->prefixes<4?f->prefixes-1:3));
     /* No replay on a repeated poll or future publication. */
     assert(dvr_desktop_endpoint_poll_submission(f->endpoint,&prior,512,.5f,submission_clock,f)==DVR_DESKTOP_PENDING);
     DvrDesktopSubmissionTiming same=dvr_desktop_endpoint_submission_timing(f->endpoint);
@@ -2250,13 +2257,13 @@ static void resident_writer_test(void){
         if(mode==WRITER_CHANGED_GEOMETRY)replacement=linked_mesh(j);
         DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
         DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);assert(c);
-        DvrDesktopEndpoint *bridge=mode==WRITER_GOOD?dvr_desktop_endpoint_create_resident(j,proc,&opt):NULL;
+        DvrDesktopEndpoint *bridge=(mode==WRITER_GOOD||mode==WRITER_SHARED_BONE)?dvr_desktop_endpoint_create_resident(j,proc,&opt):NULL;
         ResidentBridgeFixture pub={.release=c};BridgeFixtureClock clock={.now=100,.deadline=1000};
         DvrDesktopSampleOffer offer={.clock=bridge_fixture_clock,.clock_context=&clock,.deadline_ns=clock.deadline,
             .alpha=.5f,.max_turn_rad=1,.max_translation=2,.op_budget=512,.publish=resident_bridge_publish,.publish_context=&pub};
-        if(mode==WRITER_GOOD)assert(bridge);
+        if(mode==WRITER_GOOD||mode==WRITER_SHARED_BONE)assert(bridge);
         int good=mode==WRITER_GOOD||mode==WRITER_RELATED_MISSING||mode==WRITER_RELATED_UNKNOWN||mode==WRITER_OVERWRITE||mode==WRITER_CHANGED_GEOMETRY||mode==WRITER_MEMBER_NOT_ISSUED||mode==WRITER_REPEATED_TOKEN||mode==WRITER_CHANGED_GROUP||
-            mode==WRITER_PRIOR_GROUP_ABSENT||mode==WRITER_PRIOR_GROUP_CHANGED||mode==WRITER_NEW_MEMBER||mode==WRITER_SHARED_BONE||mode==WRITER_CAMERA_DIRECT;
+            mode==WRITER_PRIOR_GROUP_ABSENT||mode==WRITER_PRIOR_GROUP_CHANGED||mode==WRITER_NEW_MEMBER||mode==WRITER_SHARED_BONE||mode==WRITER_CHANGED_BIND||mode==WRITER_CAMERA_DIRECT;
         unsigned ticks=mode==WRITER_GOOD?3:2;
         for(unsigned tick=1;tick<=ticks;tick++){
             SubmissionFixture submission={.endpoint=bridge,.publication=&pub,.clock=100};
@@ -2269,7 +2276,7 @@ static void resident_writer_test(void){
             if(tick>1&&good){
                 assert(out.fence&&out.tick==tick&&out.previous_tick==tick-1&&out.alpha==.5f);finish();
                 unsigned shift=mode==WRITER_CAMERA_DIRECT?30:0;
-                check(out.texture[0],200,60+shift,0,255,0);check(out.texture[0],200,180+shift,
+                check(out.texture[0],200,60+shift,0,255,0);check(out.texture[0],200,180+shift+(mode==WRITER_CHANGED_BIND?15:0),
                     mode==WRITER_RELATED_MISSING||mode==WRITER_MEMBER_NOT_ISSUED||mode==WRITER_NEW_MEMBER||mode==WRITER_OVERWRITE?255:0,
                     mode==WRITER_RELATED_MISSING||mode==WRITER_MEMBER_NOT_ISSUED||mode==WRITER_NEW_MEMBER||mode==WRITER_OVERWRITE?0:255,0);
                 if(mode==WRITER_NEW_MEMBER||mode==WRITER_OVERWRITE)check(out.texture[0],200,210,0,255,0);
@@ -2286,7 +2293,7 @@ static void resident_writer_test(void){
                 assert(dvr_desktop_endpoint_prepare_resident(bridge,&ticket,512,tick==1?NULL:&offer)==DVR_DESKTOP_ADVANCED);
                 if(tick==2){
                     DvrDesktopSubmissionTiming t=dvr_desktop_endpoint_submission_timing(bridge);
-                    assert(t.tick==2&&t.prefixes==5&&t.first_ns<ticket.seal_ns&&t.last_ns<ticket.seal_ns);
+                    assert(t.tick==2&&t.prefixes==8&&t.first_ns<ticket.seal_ns&&t.last_ns<ticket.seal_ns);
                     assert(dvr_desktop_endpoint_prepare_resident(bridge,&ticket,512,&offer)==DVR_DESKTOP_ADVANCED);
                 }
                 assert(dvr_desktop_endpoint_prepared_output(bridge,&ticket,&normal)!=DVR_DESKTOP_READY&&!normal);
@@ -2299,13 +2306,13 @@ static void resident_writer_test(void){
         if(mode==WRITER_PRIOR_GROUP_ABSENT||mode==WRITER_PRIOR_GROUP_CHANGED||mode==WRITER_CHANGED_GROUP)assert(history.matched_operations==2);
         if(mode==WRITER_NEW_MEMBER)assert(history.matched_operations==1&&history.unmatched_operations==1);
         if(mode==WRITER_SHARED_BONE)assert(history.matched_operations==2&&history.outcome[DVR_WRITER_ADMITTED]==2);
-        if(mode==WRITER_CHANGED_BIND)assert(history.outcome[DVR_WRITER_COMPOSITION]==1&&!audit.raster_frames);
+        if(mode==WRITER_CHANGED_BIND)assert(history.matched_operations==2&&history.outcome[DVR_WRITER_ADMITTED]==2&&audit.raster_frames==1);
         if(mode==WRITER_CAMERA_DIRECT)assert(history.camera_matched==2&&history.camera_admitted==1);
         assert(audit.skipped_draws&&audit.raster_frames==(good?ticks-1:0));
         if(mode==WRITER_GOOD)assert(audit.advanced==3&&audit.raster_draws==6&&audit.skipped_draws==2);
         if(bridge){DvrStreamResidentAudit a={0};DvrStreamWriterAudit w={0};
             dvr_desktop_endpoint_resident_audit(bridge,&a);dvr_desktop_endpoint_writer_audit(bridge,&w);
-            assert(a.advanced==3&&a.raster_frames==1&&a.raster_draws==3&&a.skipped_draws==5);
+            assert(a.advanced==ticks&&a.raster_frames==1&&a.raster_draws==3&&a.skipped_draws==(ticks==3?5:2));
             assert(w.sample_rasters==1&&w.sample_timely==1&&!w.clone_attempts&&!w.cloned);
             dvr_desktop_endpoint_destroy(bridge);
         }

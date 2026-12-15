@@ -116,6 +116,7 @@ void dvr_native_recorded_op(const ROp *op);
 void dvr_native_check_op(const ROp *op);
 void dvr_native_root_block(unsigned reason);
 void dvr_native_root_draw_issued(const DvrCmdDrawIssued *draw);
+void dvr_native_root_draw_submit(const DvrCmdDrawIssued *draw);
 /* Invoked at the actual issued draw by render.c. Only the existing logical
  * state is read transiently, solely to prove explicit source writer masks. */
 /* Optional bounded first-blocker receipt. These are the applied shadow
