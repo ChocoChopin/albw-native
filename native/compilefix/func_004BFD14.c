@@ -16,6 +16,7 @@
 #include "../runtime/dvr_visual_trace.h"
 #include "../runtime/dvr_npc_trace.h"
 #include "../runtime/dvr_indoor_actor_view.h"
+#include "../runtime/dvr_terrain_draw_trace.h"
 #include "../render/dvr_command_authored.h"
 #include <pthread.h>
 
@@ -29,6 +30,7 @@ extern uint32_t data_0070C8E0;
 extern uint32_t data_00709DF8[];
 extern uint32_t data_00706E20[];
 extern uint32_t data_0070BCD0;
+extern uint32_t data_0070FB60;
 int func_0052FBA0(int,uint32_t);
 extern long g_plat_frames;
 
@@ -151,8 +153,43 @@ static uint64_t writer_model_generation(uint32_t actor,const uint8_t *a,uint32_t
     if(lifetime)*node_out=node;
     return lifetime;
 }
+/* Player_SyncModel (001DC9C8) writes the dedicated controller at +600
+ * and the shadow wrapper at +60c. Neither is the common range gate's
+ * +7a0/+7a4/+78c. Read the original live PlayerData binding under the
+ * render owner, rather than guessing a player from a model name. */
+static int writer_player_group(uint32_t key,DvrCmdWriterGroup *out){
+    const uint8_t *root=dvr_npc_read(data_0070FB60,0x14);
+    uint32_t actor=root?dvr_npc_u32(root,0x10):0;
+    const uint8_t *a=dvr_npc_read(actor,0x610);
+    if(!a)return 0;
+    DvrTerrainPlayerModels models=dvr_terrain_player_models(a,dvr_npc_read);
+    uint32_t shadow=dvr_npc_u32(a,0x60c);
+    const uint8_t *s=dvr_npc_read(shadow,0x20);
+    uint32_t volume=s?dvr_npc_u32(s,0x1c):0;
+    if(key!=models.models[0]&&key!=models.models[1]&&key!=volume)return 0;
+    uint32_t handle=dvr_npc_u32(a,0x2cc);
+    if(!models.valid||!handle||a[0x2d7]||indoor_actor_lookup(handle)!=actor)return -1;
+    DvrCmdWriterGroup g={.actor=actor,.handle=handle,.primary=models.models[0],.secondary=models.models[1],
+        .shadow=shadow,.volume=volume};
+    g.primary_lifetime=writer_model_generation(actor,a,g.primary,&g.primary_node);
+    if(g.secondary){
+        const uint8_t *m=dvr_npc_read(g.secondary,0x16c);DvrIndoorModelKey k;
+        /* The alternate player model may exist without ever having been
+         * submitted to TaskRender. Only that exact inactive state can be
+         * omitted. An active or ambiguously registered part must be proven. */
+        if(m&&!m[0x30]&&!dvr_npc_u32(m,0x4c)&&indoor_model_key(actor,a,g.secondary,&k))g.secondary=0;
+        else g.secondary_lifetime=writer_model_generation(actor,a,g.secondary,&g.secondary_node);
+    }
+    const uint8_t *v=dvr_npc_read(volume,0xa3);
+    if(s&&dvr_npc_u32(s,0)==actor&&v&&v[0xa1]==1&&v[0xa2]<2)
+        g.shadow_lifetime=interp_model_lifetime(volume,volume);
+    if((key!=g.primary&&key!=g.secondary&&key!=g.volume)||!dvr_cmd_writer_group_valid(&g))return -1;
+    *out=g;return 1;
+}
 int albw_dvr_writer_group(uint32_t key,DvrCmdWriterGroup *out){
     if(!key||!out||!interp_model_lifetime)return 0;
+    int player=writer_player_group(key,out);
+    if(player)return player>0;
     WriterOwner owner={0};unsigned first=((key>>4)*2654435761u)&(INDOOR_MODEL_SLOTS-1);
     pthread_mutex_lock(&indoor_lock);
     for(unsigned i=0;i<INDOOR_MODEL_PROBES;i++){

@@ -14,6 +14,7 @@ static unsigned char *shadow=arena+0x3200;
 static unsigned char *volume=arena+0x3700,*shadow_manager=arena+0x3900;
 static unsigned char *render_manager=arena+0x60000,*node=arena+0x65000,*node2=arena+0x65010;
 uint32_t data_0070C8E0,data_00709DF8[1],data_00706E20[1],data_0070BCD0;
+uint32_t data_0070FB60;
 char data_00727C28[2000],data_0070B960[4];
 long g_plat_frames=100;
 unsigned dvr_native_observer_enabled;
@@ -315,6 +316,29 @@ int main(void){
     assert(interp_model_lifetime(GPTR_OF(volume),GPTR_OF(volume))>vgen);
     ++g_plat_frames;assert(!albw_dvr_writer_group(GPTR_OF(volume),&group));
     gate();assert(albw_dvr_writer_group(GPTR_OF(volume),&group)&&group.shadow_lifetime>vgen);
+    /* Player_SyncModel has a separate controller and shadow. The old
+     * common slots deliberately contain no usable player binding. */
+    unsigned char *player_data=arena+0x3c00,*controller=arena+0x3d00;
+    data_0070FB60=GPTR_OF(player_data);RF(player_data,0x10,uint32_t)=GPTR_OF(a);
+    RF(a,0x600,uint32_t)=GPTR_OF(controller);RF(a,0x60c,uint32_t)=GPTR_OF(shadow);
+    RF(controller,0x10,uint32_t)=GPTR_OF(m);RF(controller,0x14,uint32_t)=GPTR_OF(second);
+    RF(shadow,0,uint32_t)=GPTR_OF(a);
+    RF(a,0x7a0,uint32_t)=RF(a,0x7a4,uint32_t)=RF(a,0x78c,uint32_t)=0;
+    ++g_plat_frames;
+    assert(albw_dvr_writer_group(GPTR_OF(m),&group)&&group.secondary==GPTR_OF(second));
+    assert(albw_dvr_writer_group(GPTR_OF(volume),&group)&&group.shadow==GPTR_OF(shadow));
+    RF(second,0x30,uint8_t)=0;RF(second,0x4c,uint32_t)=0;
+    assert(albw_dvr_writer_group(GPTR_OF(m),&group)&&!group.secondary);
+    assert(!albw_dvr_writer_group(GPTR_OF(second),&group));
+    RF(second,0x4c,uint32_t)=GPTR_OF(node2);
+    assert(!albw_dvr_writer_group(GPTR_OF(m),&group));
+    RF(second,0x4c,uint32_t)=0;
+    RF(shadow,0,uint32_t)=0;assert(!albw_dvr_writer_group(GPTR_OF(m),&group));
+    RF(shadow,0,uint32_t)=GPTR_OF(a);
+    live_actor=0;assert(!albw_dvr_writer_group(GPTR_OF(m),&group));live_actor=1;
+    RF(pair,4,uint32_t)=78;assert(!albw_dvr_writer_group(GPTR_OF(m),&group));RF(pair,4,uint32_t)=77;
+    interp_model_retire(GPTR_OF(node));assert(!albw_dvr_writer_group(GPTR_OF(volume),&group));
+    puts("dedicated player controller and shadow binding: pass");
     puts("original volume construction/destruction and actor writer group generations: pass");
     puts("indoor and full-course native actor gate: pass");return 0;
 }
