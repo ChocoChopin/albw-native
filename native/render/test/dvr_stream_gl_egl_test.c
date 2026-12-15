@@ -1630,6 +1630,70 @@ static DvrStreamFrameResult normal_consume(DvrStreamGl *c,DvrCmdJournal *j,DvrSt
     DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l)&&!l.held_after_loss);DvrStreamWalkStats st={0};
     DvrStreamFrameResult r=dvr_stream_gl_endpoint(c,j,l.current,o,100,&st);dvr_cmd_release(j,&l);return r;
 }
+static unsigned linked_texture_uploads;
+static void linked_texture_image(GLenum target,GLint level,GLint internal,GLsizei w,GLsizei h,GLint border,GLenum fmt,GLenum type,const void *data){
+    if(data&&w==8&&h==8)++linked_texture_uploads;
+    image(target,level,internal,w,h,border,fmt,type,data);
+}
+static void *linked_texture_proc(const char *name){return !strcmp(name,"glTexImage2D")?(void*)linked_texture_image:proc(name);}
+static void linked_texture_frame(DvrCmdSource *s,const NormalSurfaces *n,unsigned tick,DvrCmdRef ref,unsigned select){
+    assert(dvr_cmd_source_begin(s,normal_tick(tick)));
+    if(tick>1)obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_CONTINUITY,.flags=DVR_CMD_OBS_CONTINUITY_COVERED,
+        .u.continuity={.previous=normal_tick(tick-1),.current=normal_tick(tick),.previous_seal_ns=(tick-1)*100+1,.mutation_epoch=19}},0);
+    normal_registry(s,n,1);observed_fill_value(s,n->a,0x000000ff);
+    ROp ops[]={
+        {.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}}, {.type=ROP_SCISSOR},
+        {.type=ROP_FRAG,.u.frag={.color_mask=15,.depth_far=1}},
+        {.type=ROP_TEXUNIT,.u.tex={.addr=0x800000,.w=8,.h=8,.fmt=TEXFMT_RGBA8}},
+        {.type=ROP_TEXCONFIG,.u.texcfg.enable_mask=1}, {.type=ROP_TEV},
+        {.type=ROP_PROGRAM,.u.program.id=RPROG_CLIP},
+        {.type=ROP_ATTRIB,.unit=0,.u.attrib={.ptr=0x500000,.stride=12,.type=RATTR_FLOAT,.count=3}},
+        {.type=ROP_ATTRIB,.unit=1,.u.attrib.konst={1,1,1,1}},
+        {.type=ROP_ATTRIB,.unit=2,.u.attrib.konst={.5f,.5f,0,1}},
+        {.type=ROP_DRAW,.u.draw={.count=3,.prim=RPRIM_TRIANGLES}}
+    };
+    for(unsigned k=0;k<6;k++)ops[5].u.tev.stage[k].src_rgb[0]=ops[5].u.tev.stage[k].src_a[0]=k?15:3;
+    uint32_t raw[sizeof ops/sizeof *ops*2];
+    for(unsigned i=0;i<sizeof ops/sizeof *ops;i++){raw[2*i]=++source_token;raw[2*i+1]=RENDER_MARK;}
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={.addr=0x410000,.size=sizeof raw}};
+    uint64_t req=dvr_cmd_source_request(s,&q);assert(req);dvr_cmd_source_raw(s,q.u.command.addr,raw,sizeof raw);
+    for(unsigned i=0;i<sizeof ops/sizeof *ops;i++){
+        dvr_cmd_source_raw_word(s,i*8,1,raw[2*i]);dvr_cmd_source_marker(s,i*8,raw[2*i],raw[2*i],ops+i);
+        if(ops[i].type==ROP_DRAW){
+            static const float xyz[]={-.5f,-.5f,-.5f,.5f,-.5f,-.5f,0,.5f,-.5f};
+            source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_STREAM,.source=0x500000,.u.buffer={.stride=12,.element_count=3}},xyz,sizeof xyz);
+            if(select){DvrCmdResourceBinding b={.kind=DVR_CMD_RES_TEXTURE_LEVEL,.source=0x800000,.bytes=256,
+                .u.texture={.base=0x800000,.w=8,.h=8,.level_w=8,.level_h=8,.fmt=TEXFMT_RGBA8,.levels=1,.encoding=DVR_CMD_TEX_RGBA8,
+                    .uploaded_levels=1,.selected_levels=1}};dvr_cmd_source_resource(s,&b,b.source,ref);}
+            obs(s,issued_draw_observation(req,ops+i),q.u.command.addr);
+        }
+    }
+    dvr_cmd_source_leave(s);obs_end(s,req,q.kind);
+    if(tick==1){observed_fill_value(s,n->b,0x0000ffff);observed_transfer(s,n->b,n->bottom,240,1);}
+    observed_transfer(s,n->a,n->img,240,1);normal_scan(s,n->d,n->img,0,1);normal_scan(s,n->e,n->bottom,1,1);
+    DvrCmdPresent p=normal_present(n);assert(dvr_cmd_source_finish(s,&p,tick*100+1,1));
+}
+static void linked_texture_residency_test(void){
+    source_token=0;DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
+    DvrCmdJournal *j=dvr_cmd_source_journal(s);
+    DvrStreamGl *c=dvr_stream_gl_create(linked_texture_proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1});assert(c);
+    NormalSurfaces n=normal_surfaces();unsigned char pixels[256];
+    for(unsigned i=0;i<64;i++){pixels[i*4]=255;pixels[i*4+1]=pixels[i*4+2]=0;pixels[i*4+3]=255;}
+    DvrCmdRef red=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,0x800000,pixels,sizeof pixels);assert(red.generation);
+    for(unsigned i=0;i<64;i++){pixels[i*4]=0;pixels[i*4+1]=255;}
+    DvrCmdRef green=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,0x800000,pixels,sizeof pixels);assert(green.generation);
+    DvrStreamGlOutput out={0};linked_texture_uploads=0;
+    for(unsigned tick=1;tick<=3;tick++){
+        linked_texture_frame(s,&n,tick,tick<3?red:green,1);
+        DvrStreamFrameResult r=normal_consume(c,j,&out);if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"linked texture: %s\n",dvr_stream_gl_error(c));assert(r==DVR_STREAM_FRAME_OK);
+        finish();check(out.texture[0],200,100,tick<3?255:0,tick<3?0:255,0);
+        assert(linked_texture_uploads==(tick<3?1u:2u));dvr_stream_gl_output_release(c,&out);normal_mark_valid(&n);
+    }
+    linked_texture_frame(s,&n,4,green,0);assert(normal_consume(c,j,&out)!=DVR_STREAM_FRAME_OK&&!out.fence);
+    assert(!strcmp(dvr_stream_gl_error(c),"missing texture version"));
+    assert(dvr_cmd_version_release(j,red)&&dvr_cmd_version_release(j,green));dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));
+    puts("linked texture residency: exact generation reuse without GL upload, replacement pixels and missing current selection rejection PASS");
+}
 static void normal_delta_test(void){
     enum { LINK_OK,MISSING_RESOURCE,GENERATION,DISPLAY_VALIDITY,CROSS_JOURNAL,SKIP,INVALIDATE,EPOCH_CHANGE,MODES };
     const char *why[]={NULL,"missing generic vertex span","predecessor surface identity mismatch","predecessor surface identity mismatch",
@@ -1953,6 +2017,7 @@ int main(void){
     retained_writer_test();
     depth_overwrite_test();
     normal_delta_test();
+    linked_texture_residency_test();
     linked_sample_test();
     linked_pass_inventory_test();
     production_inventory_test();

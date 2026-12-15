@@ -325,14 +325,27 @@ static int sph(const Surface *s) { return s->ph > 0 ? s->ph : s->h; }
  * renderer lock. Only writes overlapping the marker expire its association. */
 typedef struct {
     uintptr_t address;
-    uint64_t epoch,revision;
+    uint64_t epoch,revision,list_generation;
     uint32_t token;
-    unsigned kind;
+    unsigned kind,list_slot;
     union { DvrCmdAuthoredCall call; DvrCmdCameraWriter camera; } u;
 } DvrAuthoredEntry;
 enum { DVR_AUTHORED_CALL=1,DVR_AUTHORED_CAMERA=2 };
 enum { DVR_AUTHORED_SLOTS=8192 };
 static DvrAuthoredEntry *g_dvr_authored;
+enum { DVR_AUTHOR_LISTS=128 };
+typedef struct {uintptr_t base;uint64_t generation;uint32_t bytes,sealed;} DvrAuthorList;
+static DvrAuthorList g_author_lists[DVR_AUTHOR_LISTS];
+static uint64_t g_author_list_serial;
+static struct {uint64_t recorded[7],executed[7],retained,expired,lifetime,revision;} g_author_marker_audit;
+static unsigned dvr_author_list_at(uintptr_t a){
+    unsigned found=0;
+    for(unsigned i=0;i<DVR_AUTHOR_LISTS;i++){
+        DvrAuthorList *l=&g_author_lists[i];
+        if(l->generation&&a>=l->base&&(uint64_t)(a-l->base)+8<=l->bytes){if(found)return 0;found=i+1;}
+    }
+    return found;
+}
 static DvrAuthoredEntry *dvr_authored_slot(uintptr_t a) {
     return &g_dvr_authored[((a>>2)^(a>>15))&(DVR_AUTHORED_SLOTS-1)];
 }
@@ -3721,6 +3734,56 @@ void render_mem_written(const void *addr, size_t size) {
     unlock();
 }
 
+/* Called under the original gfx list lifecycle, never by the consumer. A
+ * new allocation/reset cannot inherit the previous list's marker evidence. */
+void render_dvr_author_list_reset(const void *base,uint32_t bytes){
+    if(!base||!bytes||!dvr_native_observing())return;
+    uintptr_t a=(uintptr_t)base;lock();
+    DvrAuthorList *slot=NULL;
+    for(unsigned i=0;i<DVR_AUTHOR_LISTS;i++){
+        DvrAuthorList *l=&g_author_lists[i];
+        if(l->generation&&l->base==a){slot=l;break;}
+        if(!l->generation&&!slot)slot=l;
+    }
+    if(slot&&g_author_list_serial!=UINT64_MAX)*slot=(DvrAuthorList){.base=a,.bytes=bytes,.generation=++g_author_list_serial};
+    else if(slot)*slot=(DvrAuthorList){0};
+    unlock();
+}
+void render_dvr_author_list_retire(const void *base){
+    if(!base||!dvr_native_observing())return;
+    lock();for(unsigned i=0;i<DVR_AUTHOR_LISTS;i++)if(g_author_lists[i].base==(uintptr_t)base)g_author_lists[i]=(DvrAuthorList){0};unlock();
+}
+void render_dvr_author_list_seal(const void *base,uint32_t used){
+    if(!base||!dvr_native_observing())return;
+    lock();for(unsigned i=0;i<DVR_AUTHOR_LISTS;i++){
+        DvrAuthorList *l=&g_author_lists[i];
+        if(l->generation&&l->base==(uintptr_t)base){
+            if(used>l->bytes||used<l->sealed)*l=(DvrAuthorList){0};else l->sealed=used;
+            break;
+        }
+    }unlock();
+}
+static int dvr_author_marker_current(const DvrAuthoredEntry *e,uint64_t epoch){
+    if(!epoch)return 0;
+    if(e->kind==DVR_AUTHORED_CAMERA)return e->epoch==epoch;
+    if(!e->list_slot)return e->epoch==epoch&&!dvr_author_list_at(e->address);
+    const DvrAuthorList *l=&g_author_lists[e->list_slot-1];
+    return l->generation&&l->generation==e->list_generation&&e->address>=l->base&&
+        (uint64_t)(e->address-l->base)+8<=l->sealed;
+}
+void render_dvr_author_report(void){
+    fprintf(stderr,"DVR_COMMAND_AUTHOR_MARKERS: recorded=%llu,%llu,%llu,%llu,%llu,%llu,%llu executed=%llu,%llu,%llu,%llu,%llu,%llu,%llu retained=%llu expired=%llu lifetime=%llu revision=%llu\n",
+        (unsigned long long)g_author_marker_audit.recorded[0],(unsigned long long)g_author_marker_audit.recorded[1],
+        (unsigned long long)g_author_marker_audit.recorded[2],(unsigned long long)g_author_marker_audit.recorded[3],
+        (unsigned long long)g_author_marker_audit.recorded[4],(unsigned long long)g_author_marker_audit.recorded[5],
+        (unsigned long long)g_author_marker_audit.recorded[6],(unsigned long long)g_author_marker_audit.executed[0],
+        (unsigned long long)g_author_marker_audit.executed[1],(unsigned long long)g_author_marker_audit.executed[2],
+        (unsigned long long)g_author_marker_audit.executed[3],(unsigned long long)g_author_marker_audit.executed[4],
+        (unsigned long long)g_author_marker_audit.executed[5],(unsigned long long)g_author_marker_audit.executed[6],
+        (unsigned long long)g_author_marker_audit.retained,(unsigned long long)g_author_marker_audit.expired,
+        (unsigned long long)g_author_marker_audit.lifetime,(unsigned long long)g_author_marker_audit.revision);
+}
+
 static size_t level_bytes(int fmt, int w, int h, int levels) {
     size_t n = 0;
     for (int l = 0; l < levels; l++) {
@@ -6648,7 +6711,18 @@ static uint32_t *rec(uint32_t *p, const ROp *op, int pinned,const DvrCmdAuthored
                 DvrAuthoredEntry *e=dvr_authored_slot(a);
                 *e=(DvrAuthoredEntry){.address=a,.epoch=epoch,.revision=revision,.token=tok,
                     .kind=call_ok?DVR_AUTHORED_CALL:DVR_AUTHORED_CAMERA};
-                if(call_ok)e->u.call=*authored;else e->u.camera=*camera;
+                if(call_ok){
+                    e->u.call=*authored;
+                    unsigned slot=dvr_author_list_at(a);
+                    if(slot){
+                        const DvrAuthorList *l=&g_author_lists[slot-1];
+                        e->list_slot=slot;e->list_generation=l->generation;
+                        /* A write behind the already closed cursor is not
+                         * an append to the original recording lifetime. */
+                        if(a-l->base<l->sealed)e->list_generation=0;
+                    }
+                    if(authored->branch<=DVR_CMD_BRANCH_OTHER_WORLD)++g_author_marker_audit.recorded[authored->branch];
+                }else e->u.camera=*camera;
             }
         }
     }
@@ -7203,15 +7277,19 @@ int render_exec_cmds(const void *addr, uint32_t size) {
                 if(g_dvr_authored&&op&&(op->type==ROP_CALL||op->type==ROP_VS_FLOAT)) {
                     const DvrAuthoredEntry *entry=dvr_authored_slot(a);
                     uint64_t epoch=dvr_native_author_epoch();
-                    if(epoch&&entry->address==a&&entry->epoch==epoch&&
-                       entry->token==token&&entry->revision==revision) {
-                        if(entry->kind==DVR_AUTHORED_CALL&&op->type==ROP_CALL&&
-                           interp_model_lifetime(entry->u.call.node,entry->u.call.owner)==entry->u.call.lifetime){
-                            DvrCmdObservation o={.kind=DVR_CMD_OBS_AUTHORED_CALL,.u.authored=entry->u.call};
-                            dvr_native_observation(&o,a);
-                        }else if(entry->kind==DVR_AUTHORED_CAMERA&&op->type==ROP_VS_FLOAT){
-                            camera_writer=entry->u.camera;have_camera_writer=1;
-                        }
+                    if(epoch&&entry->address==a) {
+                        if(entry->kind==DVR_AUTHORED_CALL&&op->type==ROP_CALL){
+                            if(entry->token!=token||entry->revision!=revision)++g_author_marker_audit.revision;
+                            else if(!dvr_author_marker_current(entry,epoch))++g_author_marker_audit.expired;
+                            else if(interp_model_lifetime(entry->u.call.node,entry->u.call.owner)!=entry->u.call.lifetime)++g_author_marker_audit.lifetime;
+                            else{
+                                DvrCmdObservation o={.kind=DVR_CMD_OBS_AUTHORED_CALL,.u.authored=entry->u.call};
+                                dvr_native_observation(&o,a);
+                                if(entry->u.call.branch<=DVR_CMD_BRANCH_OTHER_WORLD)++g_author_marker_audit.executed[entry->u.call.branch];
+                                if(entry->epoch!=epoch)++g_author_marker_audit.retained;
+                            }
+                        }else if(entry->kind==DVR_AUTHORED_CAMERA&&op->type==ROP_VS_FLOAT&&entry->epoch==epoch&&
+                            entry->token==token&&entry->revision==revision){camera_writer=entry->u.camera;have_camera_writer=1;}
                     }
                 }
             }
@@ -7296,6 +7374,8 @@ void render_ss_loaded(void) {
     /* lock-free: game memory replaced - retained frames are stale (render/ is not in save states) */
     interp_model_reset();
     dvr_native_camera_lifetime_reset();
+    memset(g_author_lists,0,sizeof g_author_lists);
+    if(g_dvr_authored)memset(g_dvr_authored,0,DVR_AUTHORED_SLOTS*sizeof *g_dvr_authored);
     interp_notify_inval();
     interp_notify_cfg_change();
 }

@@ -3050,7 +3050,7 @@ static void test_native_authored_call(void) {
             .submesh=3,.submesh_key=0x5000,.flags=DVR_CMD_AUTHOR_SKINNED,.skeleton=0x6000,
             .blob=g_h3d_blob,.bytes=64,.skin_mode=1,.palette_count=3,.first_register=25,.bone={8,1,9}};
         interp_model_register(a.node,a.owner);a.lifetime=interp_model_lifetime(a.node,a.owner);CHECK(a.lifetime);
-        uint32_t *raw=(uint32_t*)(void*)(g_low+0x1800),*copy=raw+16,*rewrite=raw+32,*mutate=raw+48;
+        uint32_t *raw=(uint32_t*)(void*)(g_low+0x1800),*copy=raw+16,*rewrite=raw+32,*mutate=raw+48,*retained=raw+64;
         uint32_t slot=0;
         CHECK(dvr_native_author_arm(&a));
         CHECK(func_003CC230(raw,&slot,a.blob,a.bytes)==raw+4&&slot==(uint32_t)(uintptr_t)(raw+2));
@@ -3065,6 +3065,11 @@ static void test_native_authored_call(void) {
         /* An unrelated upload must not erase an independently recorded
          * marker. A known overlapping write still invalidates it above. */
         CHECK(render_exec_cmds(raw,16)==1);
+        /* The original list lifecycle can preserve a recorded CALL until
+         * the next tick; an arbitrary old raw marker still has no authority. */
+        render_dvr_author_list_reset(retained,64);
+        CHECK(dvr_native_author_arm(&a));func_003CC230(retained,&slot,a.blob,a.bytes);dvr_native_author_end();
+        render_dvr_author_list_seal(retained,16);
         DvrCmdPresent p={0};dvr_native_present(&p,1100);
         DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease old=DVR_CMD_LEASE_INIT;
         CHECK(!dvr_cmd_acquire(j,&old));if(!dvr_cmd_acquire_candidate(j,&old))_exit(1);
@@ -3078,6 +3083,10 @@ static void test_native_authored_call(void) {
         }
         CHECK(seen==2);CHECK(dvr_native_test_begin(limits,2));
         CHECK(render_exec_cmds(raw,16)==1);
+        CHECK(render_exec_cmds(retained,16)==1);
+        render_dvr_author_list_reset(retained,64); /* same address, new list lifetime */
+        CHECK(render_exec_cmds(retained,16)==1);
+        render_dvr_author_list_retire(retained);
         uint64_t first=a.lifetime;interp_model_retire(a.node);interp_model_register(a.node,a.owner);
         a.lifetime=interp_model_lifetime(a.node,a.owner);CHECK(a.lifetime&&a.lifetime!=first);
         CHECK(dvr_native_author_arm(&a));func_003CC230(raw,&slot,a.blob,a.bytes);dvr_native_author_end();
@@ -3087,9 +3096,11 @@ static void test_native_authored_call(void) {
         for(uint32_t i=0;i<now.current->event_count;i++) {
             const DvrCmdEvent *e=&now.current->events[i];if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
             DvrCmdObservation o;memcpy(&o,now.current->bytes+e->offset,sizeof o);
-            if(o.kind==DVR_CMD_OBS_AUTHORED_CALL){CHECK(o.u.authored.lifetime==a.lifetime);++seen;}
+            if(o.kind==DVR_CMD_OBS_AUTHORED_CALL){
+                CHECK(o.u.authored.lifetime==(e->location.source==(uintptr_t)retained?first:a.lifetime));++seen;
+            }
         }
-        CHECK(seen==1);dvr_cmd_release(j,&now);dvr_cmd_release(j,&old);dvr_native_test_stop();
+        CHECK(seen==2);dvr_cmd_release(j,&now);dvr_cmd_release(j,&old);dvr_native_test_stop();
         if(g_failures==failures)printf("native authored CALL: exact cursor, palette, generation and rewrite/copy/tick negatives PASS\n");
         fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
     }

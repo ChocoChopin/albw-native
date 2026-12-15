@@ -1113,6 +1113,7 @@ static void flush_reports(int end) {
             (unsigned long long)author_audit.queued,(unsigned long long)author_audit.dispatched,
             (unsigned long long)author_audit.camera,(unsigned long long)author_audit.closed,
             (unsigned long long)author_audit.armed,(unsigned long long)author_audit.taken);
+    if(start_receipt&&closure_enabled)render_dvr_author_report();
     if(start_receipt||bootstrap_receipt)
         fprintf(stderr,"DVR_COMMAND: kind=diagnostics deferred=1 dropped_reports=%llu dropped_profiles=%llu discarded_profiles=%llu flush_ns=%llu\n",
             (unsigned long long)report_dropped,(unsigned long long)phase_dropped,(unsigned long long)phase_discarded,

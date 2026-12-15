@@ -813,6 +813,7 @@ static CmdList *list_new(uint32_t id) {
 }
 
 static void list_free_storage(CmdList *l) {
+    if(dvr_native_observing())render_dvr_author_list_retire(l->buf);
     if (l->map_size) pmem_free(l->buf);
     pmem_free(l->req);
     l->buf = NULL;
@@ -823,6 +824,7 @@ static void list_free_storage(CmdList *l) {
 }
 
 static void list_reset(CmdList *l) {
+    if(dvr_native_observing())render_dvr_author_list_reset(l->buf,l->buf_size);
     l->early_cb_fired = 0;
     if (l->req) memset(l->req, 0, l->req_max * sizeof *l->req);
     l->used = l->flushed = 0;
@@ -908,6 +910,7 @@ static Callback chunk_close(bool has_size, uint32_t size) {
     if (!r) return none;
     r->u.cmd.addr = (uintptr_t)(l->buf + start);
     r->u.cmd.size = has_size ? size : off - start;
+    if(dvr_native_observing())render_dvr_author_list_seal(l->buf,off);
     return req_commit(l);
 }
 
@@ -1330,6 +1333,7 @@ void func_005FF938(void *obj, uint32_t bufsize, void *buf, uint32_t reqcount, vo
     OBJ_U32(obj, 0x2C) = 0x300;
     if (reqarray) memset(reqarray, 0, (size_t)reqcount * REQ_RECORD_SIZE);
     CmdList *l = list_explicit(obj);
+    if(dvr_native_observing())render_dvr_author_list_retire(l->buf);
     pmem_free(l->req);
     l->buf = buf;
     l->buf_size = bufsize;

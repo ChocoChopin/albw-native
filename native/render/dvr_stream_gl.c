@@ -82,9 +82,9 @@ typedef struct { uint64_t start,end; uint32_t value; unsigned bits; } PendingFil
 typedef struct {
     uint64_t generation,source,bytes;
     size_t gpu_bytes;
-    unsigned flags,w,h,levels,encoding,uploaded_levels,selected_mask;
+    unsigned flags,w,h,levels,encoding,uploaded_levels,selected_mask,defined;
 } TextureLevel;
-typedef struct { GLuint tex; DvrCmdResourceBinding b; TextureLevel level[6][16]; unsigned levels[6]; } Texture;
+typedef struct { GLuint tex; DvrCmdResourceBinding b; TextureLevel level[6][16]; unsigned levels[6],touched; } Texture;
 typedef struct {
     DvrCmdResourceBinding b; uint64_t generation;
     size_t bytes,accounted; GLuint buffer; void *cpu;
@@ -328,6 +328,7 @@ static void clear_target(DvrStreamGl *c,Target *t,uint32_t value){
     if(t->depth){float z=t->fmt==RDEPTH_D16?(value&65535)/65535.f:(value&0xffffff)/16777215.f;G(ClearBufferfi)(DEPTH_STENCIL,0,z,t->fmt==RDEPTH_D24S8?(int)(value>>24):0);}
     else{float a[4];fill_color(t->fmt,value,a);G(ClearBufferfv)(COLOR,0,a);}
 }
+static int resource_room(DvrStreamGl *c,size_t bytes);
 static Target *target(DvrStreamGl *c,uint64_t key,unsigned w,unsigned h,unsigned fmt,unsigned depth,unsigned display){
     if(!key||!w||!h||w>4096||h>4096||(!depth&&fmt>RFMT_RGBA4))return NULL;
     Target *t=find_target(c,key,depth,display,0);
@@ -349,7 +350,7 @@ static Target *target(DvrStreamGl *c,uint64_t key,unsigned w,unsigned h,unsigned
     else{for(unsigned i=0;i<c->ns;i++)if(!c->targets[i].key){t=&c->targets[i];break;}if(!t){if(c->ns==c->opt.max_surfaces)return NULL;t=&c->targets[c->ns++];}}
     unsigned ph=physical_rows(c,w,h),scale=c->opt.scale;
     uint64_t gpu=(uint64_t)w*ph*scale*scale*4;
-    if(gpu>c->opt.max_resource_bytes-c->resource_bytes)return NULL;
+    if(gpu>SIZE_MAX||!resource_room(c,(size_t)gpu))return NULL;
     *t=(Target){.key=key,.w=w,.h=h,.ph=ph,.fmt=fmt,.depth=depth,.display=display,
         .bytes=regbytes?regbytes:(uint64_t)w*h*(depth?(fmt==RDEPTH_D16?2:fmt==RDEPTH_D24?3:4):color_bytes(fmt)),.gpu_bytes=(size_t)gpu};
     c->resource_bytes+=t->gpu_bytes;
@@ -424,7 +425,7 @@ static int observed_materialize(DvrStreamGl *c,Target *t){
     if(t->tex&&t->fbo)return 1;
     unsigned scale=c->opt.scale,w=t->w*scale,h=t->ph*scale;
     uint64_t gpu=(uint64_t)w*h*4;
-    if(gpu>c->opt.max_resource_bytes-c->resource_bytes)return 0;
+    if(gpu>SIZE_MAX||!resource_room(c,(size_t)gpu))return 0;
     GLuint tex=0,fbo=0;
     if(!new_tex(c,&tex,t->depth,t->fmt,w,h)||(fbo=make_fbo(c,tex,t->depth))==0){if(tex)G(DeleteTextures)(1,&tex);return 0;}
     t->tex=tex;t->fbo=fbo;t->gpu_bytes=(size_t)gpu;c->resource_bytes+=t->gpu_bytes;
@@ -496,12 +497,16 @@ static Resource *find_resource(DvrStreamGl *c,unsigned kind,uint64_t src,uint64_
     }return found;
 }
 static void resource_drop(DvrStreamGl *c,Resource *r){if(r->buffer)G(DeleteBuffers)(1,&r->buffer);free(r->cpu);c->resource_bytes-=r->accounted;memset(r,0,sizeof *r);}
+static void texture_drop(DvrStreamGl *c,Texture *t);
 /* Cache residency is not a binding. Only current-frame typed resource
  * receipts may select a cached generation. Reclaim only unselected objects
  * when necessary; never evict an actual current-frame dependency. */
 static int resource_room(DvrStreamGl *c,size_t bytes){
     for(unsigned i=0;bytes>c->opt.max_resource_bytes-c->resource_bytes&&i<c->nr;i++){
         Resource *r=&c->res[i];if(r->b.kind&&!r->selected)resource_drop(c,r);
+    }
+    for(unsigned i=0;bytes>c->opt.max_resource_bytes-c->resource_bytes&&i<c->nt;i++){
+        Texture *t=&c->textures[i];if(t->tex&&!t->touched)texture_drop(c,t);
     }
     return bytes<=c->opt.max_resource_bytes-c->resource_bytes;
 }
@@ -518,7 +523,7 @@ static int same_level(const TextureLevel *l,const DvrCmdResourceBinding *b){
 static void level_selection(TextureLevel *l,const DvrCmdResourceBinding *b){
     unsigned up=b->u.texture.uploaded_levels,sel=b->u.texture.selected_levels;
     if(l->uploaded_levels!=up)l->selected_mask=0;
-    l->uploaded_levels=up;
+    l->uploaded_levels=up;l->defined=1;
     if(sel)l->selected_mask|=1u<<(sel-1);
 }
 static void texture_drop(DvrStreamGl *c,Texture *t){
@@ -531,11 +536,13 @@ static int texture_event(DvrStreamGl *c,const DvrCmdResourceBinding *b,const Dvr
     if(l>=16||b->u.texture.levels>16||w>16384||h>16384||(uint64_t)w*h*4>c->opt.max_resource_bytes)return fail(c,"texture dimensions");
     Texture *t=NULL;for(unsigned i=0;i<c->nt;i++)if(c->textures[i].tex&&same_texture(&c->textures[i].b,b)){t=&c->textures[i];break;}
     if(!t){for(unsigned i=0;i<c->nt;i++)if(!c->textures[i].tex){t=&c->textures[i];break;}
+        if(!t&&c->nt==c->opt.max_resources)for(unsigned i=0;i<c->nt;i++)if(!c->textures[i].touched){t=&c->textures[i];texture_drop(c,t);break;}
         if(!t){if(c->nt==c->opt.max_resources)return fail(c,"texture capacity");t=&c->textures[c->nt++];}
         memset(t,0,sizeof *t);t->b=*b;G(GenTextures)(1,&t->tex);if(!t->tex)return fail(c,"texture allocation");}
+    t->touched=1;
     TextureLevel *old=&t->level[face][l];
-    if(old->generation==v->generation){if(!same_level(old,b))return fail(c,"texture binding descriptor mismatch");level_selection(old,b);return 1;}
-    if(old->generation&&!same_level(old,b))return fail(c,"texture binding requires explicit unbind");
+    if(old->generation==v->generation){if(!same_level(old,b))return fail(c,"texture binding descriptor mismatch");level_selection(old,b);t->b.u.texture.levels=b->u.texture.levels;return 1;}
+    if(old->defined&&!same_level(old,b))return fail(c,"texture binding requires explicit unbind");
     size_t gpu=(size_t)w*h*4;
     if(gpu>old->gpu_bytes&&!resource_room(c,gpu-old->gpu_bytes))return fail(c,"texture byte capacity");
     const void *pixels=v->data;uint8_t *decoded=NULL;
@@ -596,8 +603,8 @@ static int resource_unbind(DvrStreamGl *c,const DvrCmdResourceBinding *b){
         unsigned f=b->u.texture.face,l=b->u.texture.level;
         if(f>=6||l>=16)return fail(c,"unbind texture level bounds");
         for(unsigned i=0;i<c->nt;i++){Texture *t=&c->textures[i];
-            if(!t->tex||!same_texture(&t->b,b)||!t->level[f][l].generation||!same_level(&t->level[f][l],b))continue;
-            t->level[f][l].generation=0;t->levels[f]&=~(1u<<l);
+            if(!t->tex||!same_texture(&t->b,b)||!t->level[f][l].defined||!t->level[f][l].generation||!same_level(&t->level[f][l],b))continue;
+            t->level[f][l].generation=0;t->level[f][l].defined=0;t->levels[f]&=~(1u<<l);
             unsigned live=0;for(unsigned face=0;face<6;face++)live|=t->levels[face];
             if(!live)texture_drop(c,t);
             return 1;
@@ -766,7 +773,7 @@ static int stream_bind_unit(DvrStreamGl *c,unsigned i,const DvrStreamState *s,co
         }
     }
     Texture *t=NULL;for(unsigned k=0;k<c->nt;k++){Texture *q=&c->textures[k];const DvrCmdResourceBinding *b=&q->b;
-        if(!q->tex||b->u.texture.base!=u->addr||b->u.texture.w!=u->w||b->u.texture.h!=u->h||b->u.texture.fmt!=u->fmt||b->u.texture.cube!=(unsigned)cube)continue;
+        if(!q->tex||!q->touched||b->u.texture.base!=u->addr||b->u.texture.w!=u->w||b->u.texture.h!=u->h||b->u.texture.fmt!=u->fmt||b->u.texture.cube!=(unsigned)cube)continue;
         if(cube){int same=1;for(unsigned f=0;f<6;f++)if(b->u.texture.faces[f]!=u->cube[f])same=0;if(!same)continue;}
         if(t)return fail(c,"ambiguous texture tuple");
         t=q;}
@@ -786,7 +793,7 @@ static int stream_bind_unit(DvrStreamGl *c,unsigned i,const DvrStreamState *s,co
         return missing(c,"missing texture level",u->addr,f*16+l);}
     if(c->obs.mode)for(unsigned f=0;f<(cube?6u:1u);f++)for(unsigned l=0;l<levels;l++){
         const TextureLevel *v=&t->level[f][l];
-        if(v->uploaded_levels!=t->level[0][0].uploaded_levels||!(v->selected_mask&(1u<<(levels-1))))return missing(c,"unproved selected texture level",u->addr,f*16+l);
+        if(!v->defined||v->uploaded_levels!=t->level[0][0].uploaded_levels||!(v->selected_mask&(1u<<(levels-1))))return missing(c,"unproved selected texture level",u->addr,f*16+l);
     }
     unsigned unit=cube?3:i;GLenum kind=cube?CUBE:GL_TEXTURE_2D;bind_tex(c,unit,kind,t->tex);
     G(TexParameteri)(kind,0x813C,0);G(TexParameteri)(kind,0x813D,(GLint)levels-1);sampler(c,unit,u,levels);
@@ -1958,12 +1965,15 @@ static void begin_linked(DvrStreamGl *c){
      * Preserve only actual surface contents and explicit persistent state
      * writes (including their known masks); command tokens reset separately. */
     /* The exact same journal has proved continuity. Keep immutable private
-     * buffers/layouts resident, but withdraw EVERY old selection. Textures
-     * still use the existing per-tick reconstruction until their separate
-     * mip-selection lifetime is split from residency as well. */
+     * buffers/layouts and texture levels resident, but withdraw EVERY old
+     * definition/selection. Only this tick's exact version can reselect. */
     for(unsigned i=0;i<c->nr;i++){c->res[i].selected=0;c->res[i].selected_at=(DvrCmdLocation){0};}
-    for(unsigned i=0;i<c->nt;i++)texture_drop(c,&c->textures[i]);
-    c->nt=0;
+    for(unsigned i=0;i<c->nt;i++){
+        Texture *t=&c->textures[i];t->touched=0;
+        for(unsigned f=0;f<6;f++)for(unsigned l=0;l<16;l++)if(t->levels[f]&(1u<<l)){
+            TextureLevel *v=&t->level[f][l];v->defined=v->uploaded_levels=v->selected_mask=0;
+        }
+    }
     memset(&c->obs,0,sizeof c->obs);
     c->obs.max_generation=c->predecessor.max_generation;
     for(unsigned i=0;i<c->ns;i++){
