@@ -451,7 +451,7 @@ void dvr_cmd_source_leave(DvrCmdSource *s) {
     s->camera_pending=0;--s->depth;
 }
 int dvr_cmd_source_submission_publish(DvrCmdSource *s) {
-    if(!ready(s)||!s->current_tick.base_tick||s->depth||s->request||
+    if(!ready(s)||s->depth||s->request||
        s->observed_missing||s->draws!=s->issued||s->instance_selections!=s->instance_issues)return 0;
     uint32_t bytes=0;
     const void *last=dvr_cmd_build_last_bytes(s->journal,&bytes);

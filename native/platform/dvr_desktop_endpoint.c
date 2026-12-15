@@ -18,9 +18,10 @@ struct DvrDesktopEndpoint {
     unsigned submitted_events;
     float submission_alpha;
     DvrDesktopSubmissionTiming submission_timing;
+    uint64_t resident_last_started;
     uint64_t recovered_predecessors;
     DvrStreamWriterAudit writer_audit;
-    int requires_root,resident;
+    int requires_root,resident,root_requested;
     const char *error;
 };
 
@@ -315,7 +316,8 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_observed(DvrDesktopEndpoin
 }
 static void resident_finish(DvrDesktopEndpoint *p,const DvrCmdFrame *f,DvrStreamGlOutput *out){
     desktop_sample_drop(p);
-    p->applied=f->tick;p->prepared=(DvrDesktopEndpointTicket){f->tick,f->seal_ns};p->requires_root=0;
+    p->applied=f->tick;p->prepared=(DvrDesktopEndpointTicket){f->tick,f->seal_ns};p->requires_root=p->root_requested=0;
+    p->submission_timing.completed=p->prepared;p->submission_timing.total_events=f->event_count;
     if(out->fence){
         ++p->writer_audit.sample_rasters;
         p->sample=*out;*out=(DvrStreamGlOutput){0};
@@ -329,39 +331,78 @@ static void resident_publish(DvrDesktopEndpoint *p,const DvrDesktopEndpointTicke
        sample_before_deadline(offer)&&offer->publish(offer->publish_context,out))++p->writer_audit.sample_timely;
     desktop_sample_drop(p);
 }
-static int resident_apply(DvrDesktopEndpoint *p,const DvrCmdFrame *f,size_t budget,const DvrDesktopSampleOffer *offer){
+static int resident_can_start(const DvrDesktopEndpoint *p,const DvrCmdFrame *f){
+    return f&&f->tick.tick>p->resident_last_started&&!f->flags&&
+        (!f->tick.base_tick||(!p->requires_root&&desktop_adjacent(&p->applied,&f->tick)));
+}
+static float resident_alpha(const DvrDesktopEndpoint *p,const DvrCmdFrame *f,
+        const DvrDesktopEndpointTicket *previous,float alpha){
+    return f->tick.base_tick&&desktop_ticket_valid(previous)&&desktop_ticket_equal(&p->prepared,previous)?alpha:0.f;
+}
+static DvrDesktopEndpointResult resident_poll_sealed(DvrDesktopEndpoint *p,
+        const DvrDesktopEndpointTicket *previous,size_t budget,float alpha,DvrDesktopClock clock,void *context){
+    /* Recovery is a read of the original source, even without any native
+     * presentation offer. Never use an old or fabricated predecessor. */
+    DvrCmdLease l=DVR_CMD_LEASE_INIT;
+    if(!dvr_cmd_acquire(p->journal,&l))return DVR_DESKTOP_UNAVAILABLE;
+    const DvrCmdFrame *f=NULL;
+    if(!l.held_after_loss){
+        if(resident_can_start(p,l.current))f=l.current;
+        else if(resident_can_start(p,l.previous)&&desktop_adjacent(&l.previous->tick,&l.current->tick))f=l.previous;
+    }
+    if(!f){
+        int gap=l.held_after_loss||l.current->tick.tick>p->applied.tick;
+        dvr_cmd_release(p->journal,&l);
+        if(!gap||p->root_requested)return DVR_DESKTOP_UNAVAILABLE;
+        desktop_endpoint_need_root(p);p->root_requested=1;
+        return desktop_endpoint_fail(p,DVR_DESKTOP_NEEDS_ROOT,"original source predecessor unavailable");
+    }
+    int recovered=f==l.previous;
     DvrStreamGlOutput out={0};
-    float alpha=offer&&offer->publish&&sample_before_deadline(offer)?offer->alpha:0.f;
-    p->submission_timing=(DvrDesktopSubmissionTiming){.tick=f->tick.tick};
-    DvrStreamFrameResult r=dvr_stream_gl_resident(p->gl,p->journal,f,alpha,&out,budget);
-    if(r!=DVR_STREAM_FRAME_OK)return 0;
-    resident_finish(p,f,&out);
-    resident_publish(p,&p->prepared,offer);
-    return 1;
+    uint64_t start=clock?clock(context):0;
+    p->submission_timing=(DvrDesktopSubmissionTiming){.tick=f->tick.tick,.first_ns=start};
+    p->resident_last_started=f->tick.tick;
+    DvrStreamFrameResult r=dvr_stream_gl_resident(p->gl,p->journal,f,
+        resident_alpha(p,f,previous,alpha),&out,budget);
+    uint64_t end=clock?clock(context):0;
+    if(r!=DVR_STREAM_FRAME_OK){
+        const char *why=dvr_stream_gl_error(p->gl);
+        dvr_cmd_release(p->journal,&l);desktop_endpoint_need_root(p);p->root_requested=1;
+        return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,why&&*why?why:"original source recovery failed");
+    }
+    resident_finish(p,f,&out);p->submission_timing.complete_ns=end;
+    if(end>=start)p->submission_timing.cpu_ns=end-start;
+    if(recovered)++p->recovered_predecessors;
+    dvr_cmd_release(p->journal,&l);p->error=NULL;
+    return DVR_DESKTOP_ADVANCED;
 }
 DvrDesktopEndpointResult dvr_desktop_endpoint_poll_submission(DvrDesktopEndpoint *p,
         const DvrDesktopEndpointTicket *previous,size_t budget,float alpha,DvrDesktopClock clock,void *clock_context){
     if(!p||!p->resident||!budget)return DVR_DESKTOP_REJECTED;
     int starting=!p->submission.slot;
     if(starting){
-        if(!desktop_ticket_valid(previous)||p->requires_root||!desktop_ticket_equal(&p->prepared,previous)||
-           !dvr_cmd_submission_acquire(p->journal,&p->submission))return DVR_DESKTOP_UNAVAILABLE;
+        if(!dvr_cmd_submission_acquire(p->journal,&p->submission))
+            return resident_poll_sealed(p,previous,budget,alpha,clock,clock_context);
         p->submitted_events=0;p->submission_alpha=alpha;
     }
     enum DvrCmdSubmissionState state=dvr_cmd_submission_snapshot(p->journal,&p->submission);
     DvrCmdFrame *f=&p->submission.view;
     if(state==DVR_CMD_SUBMISSION_LOST){
         if(starting){dvr_cmd_submission_release(p->journal,&p->submission);return DVR_DESKTOP_UNAVAILABLE;}
-        desktop_endpoint_need_root(p);return desktop_endpoint_fail(p,DVR_DESKTOP_NEEDS_ROOT,"submitted source lost");
+        desktop_endpoint_need_root(p);p->root_requested=1;
+        return desktop_endpoint_fail(p,DVR_DESKTOP_NEEDS_ROOT,"submitted source lost");
     }
     if(starting){
-        if(!desktop_adjacent(&p->applied,&f->tick)){
-            dvr_cmd_submission_release(p->journal,&p->submission);return DVR_DESKTOP_UNAVAILABLE;
+        if(!resident_can_start(p,f)){
+            dvr_cmd_submission_release(p->journal,&p->submission);
+            return resident_poll_sealed(p,previous,budget,alpha,clock,clock_context);
         }
+        p->submission_alpha=resident_alpha(p,f,previous,alpha);
         /* The preceding sealed sample is obsolete once a new original
          * request starts. No output queue and no duplicate endpoint raster. */
         desktop_sample_drop(p);
         p->submission_timing=(DvrDesktopSubmissionTiming){.tick=f->tick.tick};
+        p->resident_last_started=f->tick.tick;
     }
     if(state==DVR_CMD_SUBMISSION_OPEN&&p->submitted_events==f->event_count)return DVR_DESKTOP_PENDING;
     DvrStreamGlOutput out={0};
@@ -371,18 +412,19 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_poll_submission(DvrDesktopEndpoint
     uint64_t end=clock?clock(clock_context):0;
     if(r!=DVR_STREAM_FRAME_OK){
         const char *why=dvr_stream_gl_error(p->gl);
-        desktop_endpoint_need_root(p);
+        desktop_endpoint_need_root(p);p->root_requested=1;
         return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,why&&*why?why:"submitted command execution failed");
     }
+    DvrDesktopSubmissionTiming *t=&p->submission_timing;
+    if(!t->first_ns)t->first_ns=start;
+    if(end>=start)t->cpu_ns+=end-start;
     if(state==DVR_CMD_SUBMISSION_OPEN){
-        DvrDesktopSubmissionTiming *t=&p->submission_timing;
         if(!t->prefixes)t->first_ns=start;
         ++t->prefixes;t->events+=f->event_count-p->submitted_events;t->last_ns=end;
-        if(end>=start)t->cpu_ns+=end-start;
     }
     p->submitted_events=f->event_count;
     if(state==DVR_CMD_SUBMISSION_OPEN)return DVR_DESKTOP_PENDING;
-    resident_finish(p,f,&out);
+    resident_finish(p,f,&out);t->complete_ns=end;
     dvr_cmd_submission_release(p->journal,&p->submission);p->submitted_events=0;p->error=NULL;
     return DVR_DESKTOP_ADVANCED;
 }
@@ -396,13 +438,6 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_resident(DvrDesktopEndpoin
         const DvrDesktopEndpointTicket *expected,size_t budget,const DvrDesktopSampleOffer *offer){
     if(!p||!p->resident||!desktop_ticket_valid(expected)||!budget)
         return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,"invalid resident offer");
-    if(p->submission.slot){
-        if(p->submission.view.tick.tick>expected->tick.tick)return DVR_DESKTOP_STALE;
-        DvrDesktopEndpointResult step=dvr_desktop_endpoint_poll_submission(p,&p->prepared,budget,p->submission_alpha,
-            offer?offer->clock:NULL,offer?offer->clock_context:NULL);
-        if(step==DVR_DESKTOP_NEEDS_ROOT||step==DVR_DESKTOP_REJECTED)return step;
-        if(step==DVR_DESKTOP_PENDING)return DVR_DESKTOP_PENDING;
-    }
     if(!p->requires_root&&desktop_ticket_equal(&p->prepared,expected)){
         DvrCmdLease check=DVR_CMD_LEASE_INIT;
         DvrDesktopEndpointResult r=desktop_endpoint_acquire(p,expected,&check);
@@ -410,23 +445,8 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_resident(DvrDesktopEndpoin
         dvr_cmd_release(p->journal,&check);
         resident_publish(p,expected,offer);return DVR_DESKTOP_ADVANCED;
     }
-    DvrCmdLease l=DVR_CMD_LEASE_INIT;
-    DvrDesktopEndpointResult r=desktop_endpoint_acquire(p,expected,&l);
-    if(r!=DVR_DESKTOP_READY)return r;
-    if(!desktop_can_apply(p,l.current)){
-        if(!l.previous||!l.previous_slot||!desktop_can_apply(p,l.previous)||!desktop_adjacent(&l.previous->tick,&l.current->tick)||
-           l.previous->seal_ns>l.current->tick.time_ns||!resident_apply(p,l.previous,budget,NULL)){
-            dvr_cmd_release(p->journal,&l);desktop_endpoint_need_root(p);
-            return desktop_endpoint_fail(p,DVR_DESKTOP_NEEDS_ROOT,"resident original predecessor unavailable");
-        }
-        ++p->recovered_predecessors;
-    }
-    if(!resident_apply(p,l.current,budget,offer)){
-        const char *why=dvr_stream_gl_error(p->gl);
-        dvr_cmd_release(p->journal,&l);desktop_endpoint_need_root(p);
-        return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,why&&*why?why:"resident command execution failed");
-    }
-    dvr_cmd_release(p->journal,&l);p->error=NULL;return DVR_DESKTOP_ADVANCED;
+    /* The offer never executes, replays, or reconstructs source commands. */
+    return p->applied.tick>expected->tick.tick?DVR_DESKTOP_STALE:DVR_DESKTOP_PENDING;
 }
 DvrDesktopEndpointResult dvr_desktop_endpoint_compose(DvrDesktopEndpoint *p,
         const DvrDesktopEndpointTicket *expected,unsigned private_fbo,

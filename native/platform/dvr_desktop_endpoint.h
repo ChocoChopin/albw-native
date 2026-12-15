@@ -54,12 +54,16 @@ DvrDesktopEndpoint *dvr_desktop_endpoint_create_resident(DvrCmdJournal *,
     void *(*get_proc)(const char *),const DvrStreamGlOptions *);
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_resident(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *,size_t op_budget,const DvrDesktopSampleOffer *);
-/* Poll only complete original requests in the next adjacent tick. The open
- * lease is held across calls, never transferred to the window or producer.
- * The sealed offer still authorizes publishing; polling only executes. */
+/* Poll the source independently of window offers, including its first root.
+ * A missed open prefix is recoverable from the same immutable journal, not
+ * from a presentation offer. The previous native swap controls alpha only.
+ * The open lease stays private; sealed offers only authorize publishing. */
 typedef struct {
     uint64_t tick,first_ns,last_ns,cpu_ns;
     unsigned prefixes,events;
+    DvrDesktopEndpointTicket completed;
+    uint64_t complete_ns;
+    unsigned total_events;
 } DvrDesktopSubmissionTiming;
 DvrDesktopEndpointResult dvr_desktop_endpoint_poll_submission(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *previous,size_t op_budget,float alpha,DvrDesktopClock,void *);

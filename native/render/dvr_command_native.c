@@ -120,6 +120,10 @@ static struct {
 typedef struct { uint64_t generations[2+H3D_MAX_VBUF]; unsigned mode,mask; } PaletteProof;
 static PaletteProof palette_proofs[256];
 static int closure_enabled,normal_previous,request_deferred,submission_enabled;
+/* Owner-only boundary audit. A dispatch is recorded before native request
+ * execution; publication is counted only when immutable storage is exposed. */
+static uint64_t submission_dispatches,submission_completions,submission_publications;
+static uint64_t submission_roots,submission_dispatch_ns,submission_after_dispatch_ns,submission_max_ns;
 static unsigned closure_fault_serial;
 static DvrCmdGraphicsRequest deferred_request;
 static uint64_t request_occurrence,request_ticket;
@@ -693,6 +697,11 @@ DvrCmdSource *dvr_native_source(void) {
 DvrCmdJournal *dvr_native_candidate_journal(void) {
     return __atomic_load_n(&dvr_native_observer_enabled,__ATOMIC_ACQUIRE)?dvr_cmd_source_journal(source):NULL;
 }
+DvrCmdJournal *dvr_native_submission_journal(void) {
+    if(!__atomic_load_n(&dvr_native_observer_enabled,__ATOMIC_ACQUIRE)||!submission_enabled||
+       __atomic_load_n(&discontinuity,__ATOMIC_ACQUIRE))return NULL;
+    return dvr_cmd_source_journal(source);
+}
 DvrCmdJournal *dvr_native_normal_journal(void) {
     if(__atomic_load_n(&discontinuity,__ATOMIC_ACQUIRE))return NULL;
     DvrCmdJournal *j=__atomic_load_n(&normal_journal,__ATOMIC_ACQUIRE);
@@ -718,7 +727,7 @@ int dvr_native_normal_present_ticket(long frame,DvrCmdTick *identity,uint64_t *s
     return 1;
 }
 int dvr_native_request_root(DvrCmdJournal *j) {
-    if(!j||j!=dvr_native_normal_journal())return 0;
+    if(!j||(j!=dvr_native_normal_journal()&&j!=dvr_native_submission_journal()))return 0;
     __atomic_store_n(&normal_root_requested,1,__ATOMIC_RELEASE);
     return 1;
 }
@@ -960,6 +969,11 @@ void dvr_native_tick_begin(uint64_t time_ns,int32_t area) {
     if(sample)profile_before=dvr_cmd_stats(dvr_cmd_source_journal(source));
     uint64_t p=dvr_native_profile_begin();
     begin_source((DvrCmdTick){++tick,scene,cut,time_ns,0},1);
+    /* Platform configuration belongs to this original source tick, not
+     * to a previously accepted presentation offer. */
+    extern void dvr_desktop120_source_begin(DvrCmdJournal *) __attribute__((weak));
+    if(active&&submission_enabled&&dvr_desktop120_source_begin)
+        dvr_desktop120_source_begin(dvr_cmd_source_journal(source));
     if(p)phase_current.source_begin_ns=phase_elapsed(p);
     dvr_native_profile_end(p);
     if(outer)phase_current.begin_ns=phase_elapsed(outer);
@@ -1101,6 +1115,10 @@ static void flush_reports(int end) {
     }
     for(unsigned i=0;i<report_n;i++)
         emit_report(reports+i,end&&i+1==report_n&&!report_dropped&&!phase_dropped?"end":"sample");
+    if(end&&submission_enabled)fprintf(stderr,"DVR_COMMAND_SUBMISSION: dispatches=%llu completions=%llu published_at_completion=%llu root_requests=%llu dispatch_to_publication_ns=%llu max_dispatch_to_publication_ns=%llu\n",
+        (unsigned long long)submission_dispatches,(unsigned long long)submission_completions,
+        (unsigned long long)submission_publications,(unsigned long long)submission_roots,
+        (unsigned long long)submission_after_dispatch_ns,(unsigned long long)submission_max_ns);
     flush_phases();
     flush_surface_probes();
     for(unsigned i=0;i<read_probe_count;i++){
@@ -1196,6 +1214,7 @@ uint64_t dvr_native_request(const DvrCmdGraphicsRequest *r) {
             }else request_ticket=request_occurrence=dvr_cmd_source_request(s,r);
             request_kind=request_ticket?r->kind:0;
             observed=request_ticket;
+            if(submission_enabled&&observed){++submission_dispatches;submission_dispatch_ns=plat_ticks_ns();}
         }
     }
     else if (dvr_native_observing()&&!owner_thread()) dvr_native_discontinuity();
@@ -1210,8 +1229,16 @@ void dvr_native_request_end(uint64_t request) {
     DvrCmdObservation o={.kind=DVR_CMD_OBS_REQUEST_END,.u.surface.value=request_kind};
     dvr_native_observation(&o,0);
     request_occurrence=request_ticket=0;request_kind=0;
-    if(submission_enabled&&current_identity.base_tick&&!root_audit.blockers&&coverage.registry==2)
-        dvr_cmd_source_submission_publish(s);
+    if(submission_enabled){
+        ++submission_completions;
+        if(!root_audit.blockers&&coverage.registry==2&&dvr_cmd_source_submission_publish(s)){
+            ++submission_publications;
+            if(!current_identity.base_tick)++submission_roots;
+            uint64_t now=plat_ticks_ns();
+            if(now>=submission_dispatch_ns){uint64_t elapsed=now-submission_dispatch_ns;
+                submission_after_dispatch_ns+=elapsed;if(elapsed>submission_max_ns)submission_max_ns=elapsed;}
+        }
+    }
 }
 static void blob_enter(uintptr_t address,const ROp *ops,uint32_t count,uint64_t revision) {
     DvrCmdSource *s=dvr_native_source(); if (!s) return;

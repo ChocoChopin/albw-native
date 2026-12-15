@@ -2280,6 +2280,9 @@ static void resident_writer_test(void){
                 DvrDesktopEndpointTicket ticket={l.current->tick,l.current->seal_ns};
                 const DvrStreamGlOutput *normal=NULL;
                 if(tick==3)clock.now=clock.deadline;
+                DvrDesktopEndpointTicket prior=tick>1?bridge_ticket(tick-1):(DvrDesktopEndpointTicket){0};
+                assert(dvr_desktop_endpoint_poll_submission(bridge,&prior,512,tick==2?.5f:0.f,
+                    tick==2?submission_clock:NULL,&submission)==DVR_DESKTOP_ADVANCED);
                 assert(dvr_desktop_endpoint_prepare_resident(bridge,&ticket,512,tick==1?NULL:&offer)==DVR_DESKTOP_ADVANCED);
                 if(tick==2){
                     DvrDesktopSubmissionTiming t=dvr_desktop_endpoint_submission_timing(bridge);

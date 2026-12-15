@@ -25,6 +25,9 @@ DvrCmdJournal *dvr_native_candidate_journal(void);
  * current normal offer. Borrow for normal acquire/read/release only. The
  * caller must revalidate its exact ticket before presentation. No wait. */
 DvrCmdJournal *dvr_native_normal_journal(void);
+/* Production command source, including an unsealed first/root tick. This
+ * handle conveys no presentation authority. The source owns its lifetime. */
+DvrCmdJournal *dvr_native_submission_journal(void);
 /* Any thread, one try-once normal lease. Outputs are zero on failure;
  * identity.time_ns and seal_ns use the original plat_ticks_ns() clock.
  * A snapshot may be superseded immediately; check it again before use. */

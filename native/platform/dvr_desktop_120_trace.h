@@ -12,7 +12,7 @@
 #define DVR120_RASTER_CAP (2u*DVR120_RASTER_FRAMES)
 #define DVR120_RASTER_BYTES ((size_t)32u<<20)
 
-enum { T120_RUN, T120_OFFER, T120_NORMAL, T120_SAMPLE, T120_SWAP, T120_ADVANCE };
+enum { T120_RUN, T120_OFFER, T120_NORMAL, T120_SAMPLE, T120_SWAP, T120_ADVANCE, T120_SOURCE };
 enum { T120_EXECUTED, T120_PENDING, T120_REJECTED, T120_NEEDS_ROOT,
        T120_DUPLICATE, T120_READY, T120_STALE, T120_UNAVAILABLE, T120_EXPIRED, T120_DROPPED };
 enum { T120_REFERENCE, T120_INDEPENDENT, T120_MIDPOINT };
@@ -25,6 +25,7 @@ typedef struct {
         struct { uint64_t offer_ns, deadline_ns; unsigned accepted; } offer;
         struct { uint64_t ready_ns; unsigned result; } normal;
         struct { uint64_t begin_ns,end_ns; unsigned result; } advance;
+        DvrDesktopSubmissionTiming source;
         struct { uint64_t prev_tick, ready_ns, deadline_ns; unsigned result; } sample;
         struct { uint64_t seq, prev_tick, input_ns, submit_ns, return_ns, deadline_ns;
                  int interval; unsigned midpoint, ok; } swap;
@@ -137,6 +138,11 @@ static void dvr120_trace_advance(const Dvr120Offer *o,DvrDesktopEndpointResult r
     if(r){r->u.advance.result=result==DVR_DESKTOP_ADVANCED?T120_EXECUTED:dvr120_trace_result(result,1);
         r->u.advance.begin_ns=begin;r->u.advance.end_ns=end;}
 }
+static void dvr120_trace_source(const DvrDesktopSubmissionTiming *t){
+    if(!t->completed.tick.tick)return;
+    Dvr120TraceRow *r=dvr120_trace_append(&dvr120_worker_trace,T120_SOURCE,0,&t->completed);
+    if(r)r->u.source=*t;
+}
 static void dvr120_trace_sample(const Dvr120Offer *o,unsigned result,uint64_t prev,uint64_t ready_ns) {
     long frame=o->platform_frame+1;
     if(!dvr120_trace_ticket(frame,&o->ticket))return;
@@ -248,6 +254,11 @@ static void dvr120_print_row(const Dvr120TraceRow *r) {
         fprintf(stderr,"DVR120_ADVANCE: frame=%ld",r->frame);dvr120_print_ticket(t);
         fprintf(stderr," result=%s begin_ns=%llu end_ns=%llu\n",dvr120_status(r->u.advance.result),
             (unsigned long long)r->u.advance.begin_ns,(unsigned long long)r->u.advance.end_ns);break;
+    case T120_SOURCE:
+        fprintf(stderr,"DVR120_SOURCE:");dvr120_print_ticket(t);
+        fprintf(stderr," first_ns=%llu complete_ns=%llu cpu_ns=%llu prefixes=%u open_events=%u total_events=%u\n",
+            (unsigned long long)r->u.source.first_ns,(unsigned long long)r->u.source.complete_ns,
+            (unsigned long long)r->u.source.cpu_ns,r->u.source.prefixes,r->u.source.events,r->u.source.total_events);break;
     case T120_SAMPLE:
         fprintf(stderr,"DVR120_SAMPLE: frame=%ld tick=%llu seal_ns=%llu prev_tick=%llu alpha_q16=32768 ready_ns=%llu deadline_ns=%llu result=%s\n",
             r->frame,(unsigned long long)t->tick.tick,(unsigned long long)t->seal_ns,

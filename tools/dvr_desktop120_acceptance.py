@@ -43,6 +43,7 @@ FIELDS = {
     "OFFER": ("frame", *TICKET, "offer_ns", "deadline_ns", "accepted"),
     "NORMAL": ("frame", *TICKET, "kind", "prev_tick", "result", "ready_ns"),
     "ADVANCE": ("frame", *TICKET, "result", "begin_ns", "end_ns"),
+    "SOURCE": (*TICKET, "first_ns", "complete_ns", "cpu_ns", "prefixes", "open_events", "total_events"),
     "SAMPLE": ("frame", "tick", "seal_ns", "prev_tick", "alpha_q16", "ready_ns", "deadline_ns", "result"),
     "SWAP": ("seq", "frame", "kind", "tick", "seal_ns", "prev_tick", "alpha_q16",
              "input_ns", "submit_ns", "return_ns", "deadline_ns", "interval", "ok"),
@@ -201,6 +202,25 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
     period = 1e9 / hz
     all_offers = unique(r["OFFER"], lambda x: x["frame"])
     offers = {f: x for f, x in all_offers.items() if lo - 1 <= f < hi}
+    source = unique(r["SOURCE"], lambda x: x["tick"])
+    source_by_frame = {}
+    if source:
+        original = unique((x for x in all_offers.values() if x["tick"]), lambda x: x["tick"])
+        last = None
+        for x in r["SOURCE"]:
+            o = original.get(x["tick"])
+            require(o and ticket(o) == ticket(x) and x["tick"] and
+                    0 < x["time_ns"] <= x["first_ns"] <= x["complete_ns"] and
+                    x["seal_ns"] <= x["complete_ns"] and
+                    0 <= x["cpu_ns"] <= x["complete_ns"] - x["first_ns"] and
+                    0 <= x["open_events"] <= x["total_events"] and x["total_events"] > 0 and
+                    bool(x["prefixes"]) == bool(x["open_events"]), "invalid original source execution receipt")
+            require(not last or x["tick"] > last["tick"], "duplicate/reordered source execution")
+            if x["base_tick"]:
+                require(last and x["base_tick"] == last["tick"] and x["tick"] == last["tick"] + 1 and
+                        x["scene"] == last["scene"] and x["cut"] == last["cut"], "orphan source delta")
+            source_by_frame[o["frame"]] = x
+            last = x
     normal = unique((x for x in r["NORMAL"] if x["result"] == "executed"), lambda x: x["frame"])
     advance = unique((x for x in r["ADVANCE"] if x["result"] == "executed"), lambda x: x["frame"])
     require(not (r["NORMAL"] and r["ADVANCE"]), "mixed production and exact validation execution")
@@ -211,6 +231,10 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
         require(o and o["accepted"] == 1 and ticket(a) == ticket(o) and
                 0 < a["time_ns"] <= a["seal_ns"] <= o["offer_ns"] <= a["begin_ns"] <= a["end_ns"],
                 "resident advance differs from original offer")
+        if source:
+            s = source_by_frame.get(f)
+            require(s and ticket(s) == ticket(a) and s["complete_ns"] <= a["end_ns"],
+                    "presentation authorization lacks actual source execution")
     samples = unique((x for x in r["SAMPLE"] if x["result"] == "ready"), lambda x: x["frame"])
     require(all(x["result"] in ("executed", "pending", "rejected", "needs_root", "duplicate",
                                 "ready", "stale", "unavailable") for x in r["NORMAL"]), "unknown normal result")
@@ -228,7 +252,7 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
     require(set(exact) == set(range(lo - 1, hi)), "missing native swap")
     require(all(x["ok"] for x in exact.values()), "native swap failed")
     if mode != "on":
-        require(not mids and not normal and not advance and not samples, "disabled control executed independent presentation")
+        require(not mids and not normal and not advance and not source and not samples, "disabled control executed independent presentation")
     else:
         require(set(offers) == set(range(lo - 1, hi)), "missing complete offer ledger")
     # Producer totals are intentionally kept separate from actual independent execution.
@@ -349,6 +373,13 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
         require(len(summaries) == 1, "missing terminal independent worker status")
         worker = {k: int(summaries[0][k]) for k in ("worker_exit", "swap_fail", "restore_fail", "missed_deadline")}
         require(all(v >= 0 for v in worker.values()), "invalid worker summary")
+    submission_rows = [kv(s.split(": ", 1)[1]) for s in log.splitlines()
+                       if s.startswith("DVR_COMMAND_SUBMISSION: ")]
+    require(len(submission_rows) <= 1, "duplicate producer submission audit")
+    submission = {k: int(v) for k, v in submission_rows[0].items()} if submission_rows else None
+    if submission:
+        require(0 <= submission["root_requests"] <= submission["published_at_completion"] <=
+                submission["completions"] <= submission["dispatches"], "invalid producer submission audit")
     return dict(mode=mode, frames=[lo, hi], native_hz=native_hz, cpu_swap_return_hz=present_hz,
                 locked_120=locked, native_missed_refresh_intervals=native_misses,
                 native_early_intervals=native_early,
@@ -358,8 +389,16 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
                 busy_ms=stats([p[f]["busy_ms"] for f in range(lo, hi)]),
                 producer_closure=producer, independent_execution=dict(counts),
                 independent_execution_total=dict(total_counts), worker=worker,
-                resident_advances=len(advance),
-                resident_execution_ms=stats([(x["end_ns"]-x["begin_ns"])/1e6 for f,x in advance.items() if lo <= f < hi]),
+                resident_advances=len(source) if source else len(advance),
+                resident_execution_ms=stats([x["cpu_ns"]/1e6 for f,x in source_by_frame.items() if lo <= f < hi]) if source else
+                    stats([(x["end_ns"]-x["begin_ns"])/1e6 for f,x in advance.items() if lo <= f < hi]),
+                source_before_seal=sum(x["first_ns"]<x["seal_ns"] for x in source.values()) if source else None,
+                source_open_frames=sum(bool(x["prefixes"]) for x in source.values()) if source else None,
+                source_open_events=sum(x["open_events"] for x in source.values()) if source else None,
+                source_total_events=sum(x["total_events"] for x in source.values()) if source else None,
+                source_finalization_after_seal_ms=stats([(x["complete_ns"]-x["seal_ns"])/1e6 for f,x in source_by_frame.items() if lo <= f < hi]),
+                resident_authorization_ms=stats([(x["end_ns"]-x["begin_ns"])/1e6 for f,x in advance.items() if lo <= f < hi]) if source else None,
+                producer_submission=submission,
                 normal_statuses=dict(Counter(x["result"] for x in r["NORMAL"] if lo <= x["frame"] < hi)),
                 early_opportunities=early, admitted_early_offers=accepted,
                 fractional_ready=sum(lo <= f < hi for f in samples),

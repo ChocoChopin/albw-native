@@ -347,6 +347,9 @@ void dvr_cmd_abort(DvrCmdJournal *j) {
     mark_loss(j);
 }
 void dvr_cmd_cut(DvrCmdJournal *j) {
+    /* Withdraw the old open slot before allowing a new independent root
+     * to be acquired in a cut state. Existing leases keep their pins. */
+    __atomic_fetch_and(&j->state,~(uint32_t)OPEN_MASK,__ATOMIC_ACQ_REL);
     __atomic_fetch_or(&j->state,CUT|GAP,__ATOMIC_ACQ_REL);
     if (j->building) dvr_cmd_abort(j);
 }
@@ -403,10 +406,17 @@ int dvr_cmd_submission_acquire(DvrCmdJournal *j,DvrCmdSubmissionLease *l) {
     if(!j||!l||l->slot)return 0;
     uint32_t s=load_state(j);
     unsigned c=(s&OPEN_MASK)>>OPEN_SHIFT;
-    if(!c||(s&(CUT|GAP|CANDIDATE))||leases(s)>=DVR_CMD_MAX_LEASES)return 0;
+    if(!c||leases(s)>=DVR_CMD_MAX_LEASES)return 0;
     uint32_t next=s+reader_unit(c)+(1u<<L_SHIFT);
     if(!__atomic_compare_exchange_n(&j->state,&s,next,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return 0;
-    *l=(DvrCmdSubmissionLease){.slot=(uint8_t)c};return 1;
+    *l=(DvrCmdSubmissionLease){.slot=(uint8_t)c};
+    /* A newly building independent root can replace an older cut, gap or
+     * candidate. No old delta is valid across that boundary. Inspect only
+     * after acquiring its storage pin. */
+    if((s&(CUT|GAP|CANDIDATE))&&slot(j,c)->frame.tick.base_tick){
+        dvr_cmd_submission_release(j,l);return 0;
+    }
+    return 1;
 }
 enum DvrCmdSubmissionState dvr_cmd_submission_snapshot(const DvrCmdJournal *j,DvrCmdSubmissionLease *l) {
     if(!j||!l||!l->slot||l->slot>DVR_CMD_FRAME_SLOTS)return DVR_CMD_SUBMISSION_LOST;

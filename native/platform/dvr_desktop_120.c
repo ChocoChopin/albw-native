@@ -18,7 +18,7 @@ typedef struct {
     pthread_t thread;
     DvrDesktopComposite *compositor;
     Dvr120Mailbox inbox;
-    Dvr120Mailbox phase; /* last actual native swap, not another output queue */
+    Dvr120Mailbox phase; /* actual source configuration and prior native swap */
     Dvr120Sample sample;
     unsigned stop,ready,normal,advanced,needs_root,rejected,samples,expired,dropped;
     GLenum (GLPCS *wait_sync)(void *,GLbitfield,uint64_t);
@@ -140,58 +140,76 @@ static void *dvr120_worker(void *opaque) {
     DvrStreamResidentAudit resident_audit={0};
     Dvr120NormalTrace normal_trace={0};
     Dvr120Offer phase={0};
+    Dvr120Offer pending={0};uint64_t pending_begin=0;
     uint64_t submitted_frames=0,submitted_prefixes=0,submitted_events=0,submitted_before_seal=0,submitted_cpu_ns=0;
     fprintf(stderr,"DVR_DESKTOP120: independent consumer ready, route=%s\n",validate?"exact-validation":"resident-writer");
     __atomic_store_n(&c->ready,1,__ATOMIC_RELEASE);
     while(!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE)) {
         dvr120_reap(c);
         dvr120_observe_normal(endpoint,&normal_trace,1);
-        if(!validate)dvr120_take(&c->phase,&phase);
-        Dvr120Offer offer;
-        if(!dvr120_take(&c->inbox,&offer)){
-            if(!validate&&endpoint&&journal!=dvr_native_normal_journal())
-                dvr_desktop_endpoint_cancel_submission(endpoint);
-            if(!validate&&endpoint&&journal==phase.journal&&journal==dvr_native_normal_journal()&&
-               scale==phase.scale&&wide_rows==phase.wide_rows&&polyofs_scale==phase.polyofs_scale){
-                float alpha=phase.deadline_ns>plat_ticks_ns()?.5f:0.f;
-                DvrDesktopEndpointResult step=dvr_desktop_endpoint_poll_submission(endpoint,&phase.ticket,4000000,alpha,dvr120_clock,NULL);
-                if(step==DVR_DESKTOP_NEEDS_ROOT||step==DVR_DESKTOP_REJECTED){
-                    if(step==DVR_DESKTOP_NEEDS_ROOT)++c->needs_root;else ++c->rejected;
-                    if(c->needs_root+c->rejected<=8)fprintf(stderr,"DVR_DESKTOP120: original submission rejected: %s\n",dvr_desktop_endpoint_error(endpoint));
-                    dvr_native_request_root(journal);
-                }
+        Dvr120Offer incoming;
+        if(dvr120_take(&c->inbox,&incoming)){
+            if(!validate&&pending.ticket.tick.tick){
+                dvr120_trace_advance(&pending,DVR_DESKTOP_STALE,pending_begin,plat_ticks_ns());
+                if(pending.deadline_ns)dvr120_trace_sample(&pending,T120_UNAVAILABLE,0,0);
             }
-            SDL_DelayNS(250000);continue;
+            pending=incoming;pending_begin=plat_ticks_ns();
         }
-        if(!endpoint||journal!=offer.journal||scale!=offer.scale||wide_rows!=offer.wide_rows||polyofs_scale!=offer.polyofs_scale) {
+        if(!validate)dvr120_take(&c->phase,&phase);
+        Dvr120Offer config=validate?pending:phase;
+        DvrCmdJournal *active_source=validate?config.journal:dvr_native_submission_journal();
+        if(!validate&&endpoint&&journal!=active_source)dvr_desktop_endpoint_cancel_submission(endpoint);
+        if(config.journal&&config.journal==active_source&&
+           (!endpoint||journal!=config.journal||scale!=config.scale||wide_rows!=config.wide_rows||polyofs_scale!=config.polyofs_scale)) {
             recovered+=dvr_desktop_endpoint_recovered(endpoint);
             dvr_desktop_endpoint_writer_audit(endpoint,&writer_audit);
             dvr_desktop_endpoint_resident_audit(endpoint,&resident_audit);
             dvr_desktop_endpoint_destroy(endpoint);endpoint=NULL;
-            journal=offer.journal;scale=offer.scale;wide_rows=offer.wide_rows;
-            polyofs_scale=offer.polyofs_scale;
+            journal=config.journal;scale=config.scale;wide_rows=config.wide_rows;
+            polyofs_scale=config.polyofs_scale;
             DvrStreamGlOptions options={.scale=scale,.wide_rows=wide_rows,.max_resources=8192,
                 .max_surfaces=256,.max_resource_bytes=(size_t)128<<20,.polyofs_scale=polyofs_scale,
                 .keep_scanout=1,.require_observed=1};
             endpoint=validate?dvr_desktop_endpoint_create(journal,dvr120_proc,&options):
                 dvr_desktop_endpoint_create_resident(journal,dvr120_proc,&options);
-            if(!endpoint){++c->rejected;if(validate)dvr120_trace_normal(&offer,T120_REJECTED,0);
-                else dvr120_trace_advance(&offer,DVR_DESKTOP_REJECTED,plat_ticks_ns(),plat_ticks_ns());continue;}
+            if(!endpoint){++c->rejected;if(validate)dvr120_trace_normal(&pending,T120_REJECTED,0);
+                else if(pending.ticket.tick.tick)dvr120_trace_advance(&pending,DVR_DESKTOP_REJECTED,pending_begin,plat_ticks_ns());
+                pending=(Dvr120Offer){0};SDL_DelayNS(250000);continue;}
         }
+        /* Execution is driven solely by source availability, including roots
+         * and missed open-prefix claims. A window offer is only a permit to
+         * publish a completed fractional result. */
+        if(!validate&&endpoint&&journal==active_source&&journal==phase.journal){
+            float alpha=phase.deadline_ns>plat_ticks_ns()?.5f:0.f;
+            DvrDesktopEndpointResult step=dvr_desktop_endpoint_poll_submission(endpoint,&phase.ticket,4000000,alpha,dvr120_clock,NULL);
+            if(step==DVR_DESKTOP_ADVANCED){
+                ++c->advanced;DvrDesktopSubmissionTiming t=dvr_desktop_endpoint_submission_timing(endpoint);
+                dvr120_trace_source(&t);
+                if(t.prefixes){
+                    ++submitted_frames;submitted_prefixes+=t.prefixes;submitted_events+=t.events;submitted_cpu_ns+=t.cpu_ns;
+                    if(t.first_ns<t.completed.seal_ns)++submitted_before_seal;
+                }
+            }else if(step==DVR_DESKTOP_NEEDS_ROOT||step==DVR_DESKTOP_REJECTED){
+                if(step==DVR_DESKTOP_NEEDS_ROOT)++c->needs_root;else ++c->rejected;
+                if(c->needs_root+c->rejected<=8)fprintf(stderr,"DVR_DESKTOP120: original submission rejected: %s\n",dvr_desktop_endpoint_error(endpoint));
+                dvr_native_request_root(journal);
+            }
+        }
+        if(!pending.ticket.tick.tick){SDL_DelayNS(250000);continue;}
+        Dvr120Offer offer=pending;
         Dvr120EarlyPublish publication={.consumer=c,.offer=&offer};
         DvrDesktopSampleOffer sample={.clock=dvr120_clock,.deadline_ns=offer.deadline_ns,
             .alpha=.5f,.max_turn_rad=3.14159265f,.max_translation=FLT_MAX,.op_budget=4000000,
             .publish=dvr120_publish_early,.publish_context=&publication};
-        uint64_t begin_ns=plat_ticks_ns();
-        DvrDesktopEndpointResult result=validate?dvr_desktop_endpoint_prepare(endpoint,&offer.ticket,4000000):
+        DvrDesktopEndpointResult result=!endpoint||journal!=offer.journal||scale!=offer.scale||wide_rows!=offer.wide_rows||polyofs_scale!=offer.polyofs_scale?
+            DVR_DESKTOP_UNAVAILABLE:validate?dvr_desktop_endpoint_prepare(endpoint,&offer.ticket,4000000):
             dvr_desktop_endpoint_prepare_resident(endpoint,&offer.ticket,4000000,offer.deadline_ns?&sample:NULL);
+        if(!validate&&result==DVR_DESKTOP_PENDING&&offer.deadline_ns>plat_ticks_ns()){
+            SDL_DelayNS(250000);continue;
+        }
+        pending=(Dvr120Offer){0};
         if(!validate){
-            dvr120_trace_advance(&offer,result,begin_ns,plat_ticks_ns());
-            DvrDesktopSubmissionTiming t=dvr_desktop_endpoint_submission_timing(endpoint);
-            if(result==DVR_DESKTOP_ADVANCED&&t.tick==offer.ticket.tick.tick&&t.prefixes){
-                ++submitted_frames;submitted_prefixes+=t.prefixes;submitted_events+=t.events;submitted_cpu_ns+=t.cpu_ns;
-                if(t.first_ns<offer.ticket.seal_ns)++submitted_before_seal;
-            }
+            dvr120_trace_advance(&offer,result,pending_begin,plat_ticks_ns());
         }
         if(validate&&dvr120_trace_ticket(offer.platform_frame+1,&offer.ticket)) {
             normal_trace.offer=offer;normal_trace.state=0;
@@ -208,7 +226,6 @@ static void *dvr120_worker(void *opaque) {
             dvr_native_request_root(journal);continue;
         }
         if(!validate){
-            if(result==DVR_DESKTOP_ADVANCED)++c->advanced;
             if(offer.deadline_ns&&!publication.attempted)dvr120_trace_sample(&offer,T120_UNAVAILABLE,0,0);
             continue;
         }
@@ -322,6 +339,20 @@ static int dvr120_simple_layout(void) {
 }
 static int dvr120_locked(void) {
     return g_dbg_speed==100&&g_vsync_k==2&&g_vsync_lock&&g_pace.locked&&g_vsync_hz>119.f&&g_vsync_hz<121.f;
+}
+/* The owner publishes actual configuration at the beginning of the source
+ * tick, before any request, even when there is no prior successful seal. */
+void dvr_desktop120_source_begin(DvrCmdJournal *journal) {
+    if(!dvr120_enabled||!journal)return;
+    Dvr120Offer phase={.journal=journal,.ticket=dvr120_last_ticket,
+        .scale=(unsigned)render_get_scale(),.wide_rows=(unsigned)TOP_W,
+        .polyofs_scale=render_get_polyofs_scale(),.platform_frame=g_plat_frames};
+    if(dvr120_last_swap&&phase.ticket.tick.tick&&dvr120_locked()&&dvr120_simple_layout()){
+        uint64_t period=(uint64_t)(1e9/(double)g_vsync_hz+.5);
+        if(period>1000000&&dvr120_last_swap<=UINT64_MAX-period)
+            phase.deadline_ns=dvr120_last_swap+period-1000000;
+    }
+    dvr120_offer(&dvr120_consumer.phase,&phase);
 }
 static int dvr_desktop120_early_phase(void) {
     return dvr120_enabled&&__atomic_load_n(&dvr120_consumer.ready,__ATOMIC_ACQUIRE)&&
@@ -456,14 +487,4 @@ static __attribute__((noinline)) void dvr_desktop120_presented(long frame,uint64
     }
     if(ok){dvr120_last_swap=swap_ret;dvr120_last_ticket=dvr120_native_offer.ticket;}
     else {dvr120_last_swap=0;dvr120_last_ticket=(DvrDesktopEndpointTicket){0};}
-    /* Only the actual completed native swap establishes the next fractional
-     * phase. The consumer executes already-completed original requests;
-     * the ordinary final offer still validates the current seal/deadline. */
-    Dvr120Offer phase=dvr120_native_offer;
-    phase.ticket=dvr120_last_ticket;phase.deadline_ns=0;
-    if(ok&&phase.ticket.tick.tick&&dvr120_locked()&&dvr120_simple_layout()){
-        uint64_t period=(uint64_t)(1e9/(double)g_vsync_hz+.5);
-        if(period>1000000&&swap_ret<=UINT64_MAX-period)phase.deadline_ns=swap_ret+period-1000000;
-    }
-    dvr120_offer(&dvr120_consumer.phase,&phase);
 }
