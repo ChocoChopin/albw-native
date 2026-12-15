@@ -101,7 +101,7 @@ enum DvrCmdObservationKind {
     DVR_CMD_OBS_FILL_PENDING,DVR_CMD_OBS_FILL_END,DVR_CMD_OBS_TRANSFER,DVR_CMD_OBS_COPY,
     DVR_CMD_OBS_DISPLAY_REGISTER,DVR_CMD_OBS_DISPLAY_UNREGISTER,DVR_CMD_OBS_SCANOUT,
     DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END,
-    DVR_CMD_OBS_AUTHORED_CALL,DVR_CMD_OBS_CONTINUITY
+    DVR_CMD_OBS_AUTHORED_CALL,DVR_CMD_OBS_CONTINUITY,DVR_CMD_OBS_DRAW_ISSUED
 };
 enum {
     DVR_CMD_OBS_EXECUTED=1u,DVR_CMD_OBS_FULL_DST=2u,DVR_CMD_OBS_POST_CLEAR=4u,
@@ -111,6 +111,32 @@ enum {
     DVR_CMD_OBS_SKIPPED=512u,DVR_CMD_OBS_CONTINUITY_COVERED=1024u
 };
 enum { DVR_CMD_MISSING_OTHER=1,DVR_CMD_MISSING_SELECTED_RESOURCE };
+/* One original logical draw, not one GL call per software instance.
+ * Generation identifies the actual retained INSTANCE upload, never a
+ * guest pointer alone. Ordinary issued draws have all three batch fields
+ * zero. The enclosing invocation base and cursor live in DvrCmdLocation. */
+typedef struct {
+    uint64_t instance_key,instance_generation;
+    uint32_t count,instances,primitive,indexed,index_u16,ext;
+} DvrCmdDrawIssued;
+_Static_assert(sizeof(DvrCmdDrawIssued)==40,"draw receipt ABI");
+static inline DvrCmdDrawIssued dvr_cmd_draw_shape(const ROp *op) {
+    DvrCmdDrawIssued d={0};
+    if(op->type==ROP_DRAW){
+        d.count=op->u.draw.count;d.primitive=op->u.draw.prim%3;
+        d.indexed=!!op->u.draw.indexed;d.index_u16=d.indexed&&op->u.draw.index_u16;
+    }else if(op->type==ROP_EXT&&op->u.ext.kind==H3D_DRAW){
+        d.ext=d.indexed=1;d.count=op->u.ext.b;d.primitive=op->u.ext.c%3;
+        d.index_u16=!!((op->flags&1)?op->unit:op->u.ext.a>>31);
+    }
+    return d;
+}
+static inline int dvr_cmd_draw_matches(DvrCmdDrawIssued expected,DvrCmdDrawIssued actual) {
+    return expected.count&&expected.count<=0x7fffffffu&&actual.count==expected.count&&actual.primitive==expected.primitive&&
+        actual.indexed==expected.indexed&&actual.index_u16==expected.index_u16&&actual.ext==expected.ext&&
+        ((!actual.instances&&!actual.instance_key&&!actual.instance_generation)||
+        (actual.ext&&actual.instances>=2&&actual.instances<=0x7fffffffu&&actual.instance_key&&actual.instance_generation));
+}
 typedef struct {
     uint32_t kind,flags;
     /* Exact originating REQUEST occurrence, or zero for a direct operation.
@@ -131,6 +157,7 @@ typedef struct {
         } surface;
         struct { uint32_t reason; DvrCmdResourceBinding binding; } missing;
         DvrCmdAuthoredCall authored;
+        DvrCmdDrawIssued draw;
         /* First root event of a linked diagnostic candidate (both base=0)
          * or strict observed normal delta (current.base_tick=previous.tick,
          * previous may itself be a normal delta). Never cross the modes.

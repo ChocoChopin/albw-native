@@ -54,12 +54,24 @@ enum {
     DVR_NATIVE_ROOT_OVERRIDE=1u<<2,DVR_NATIVE_ROOT_BAD_SCOPE=1u<<3,
     DVR_NATIVE_ROOT_REPLAY=1u<<4,DVR_NATIVE_ROOT_RESET=1u<<5,
     DVR_NATIVE_ROOT_UNKNOWN_STATE=1u<<6,DVR_NATIVE_ROOT_UNKNOWN_SURFACE=1u<<7,
-    DVR_NATIVE_ROOT_GL_FAULT=1u<<8,DVR_NATIVE_ROOT_REQUEST_ORDER=1u<<9
+    DVR_NATIVE_ROOT_GL_FAULT=1u<<8,DVR_NATIVE_ROOT_REQUEST_ORDER=1u<<9,
+    DVR_NATIVE_ROOT_RESOURCE=1u<<10,DVR_NATIVE_ROOT_TERMINAL=1u<<11,
+    DVR_NATIVE_ROOT_PUBLICATION=1u<<12
 };
 typedef struct {
     uint64_t operations,draw_operations,draws_issued;
-    unsigned blockers,reset_seen,source_complete;
+    unsigned blockers,reset_seen,source_complete,first_blocker;
+    unsigned first_state,first_detail;
 } DvrNativeRootAudit;
+/* Stable aggregate first_state codes. first_detail is a mask, unit, row,
+ * program, or vertex according to the category. Zero means not a state read. */
+enum {
+    DVR_NATIVE_READ_WRITER=1,DVR_NATIVE_READ_FRAGMENT,DVR_NATIVE_READ_TEV_STAGE,
+    DVR_NATIVE_READ_TEV_CONSTANT,DVR_NATIVE_READ_TEV_BUFFER,DVR_NATIVE_READ_TEXTURE,
+    DVR_NATIVE_READ_FOG,DVR_NATIVE_READ_LIGHT,DVR_NATIVE_READ_ATTRIB,
+    DVR_NATIVE_READ_ROW,DVR_NATIVE_READ_PROGRAM,DVR_NATIVE_READ_PALETTE,
+    DVR_NATIVE_READ_DYNAMIC
+};
 void dvr_native_gap_note(unsigned mutations);
 static inline void dvr_native_gap_write(unsigned mutations) {
     if (__atomic_load_n(&dvr_native_gap_watch,__ATOMIC_RELAXED)) dvr_native_gap_note(mutations);
@@ -69,7 +81,7 @@ static inline void dvr_native_gap_write(unsigned mutations) {
 void dvr_native_recorded_op(const ROp *op);
 void dvr_native_check_op(const ROp *op);
 void dvr_native_root_block(unsigned reason);
-void dvr_native_root_draw_issued(void);
+void dvr_native_root_draw_issued(const DvrCmdDrawIssued *draw);
 /* Invoked at the actual issued draw by render.c. Only the existing logical
  * state is read transiently, solely to prove explicit source writer masks. */
 void render_dvr_root_draw_state(void);
@@ -109,6 +121,12 @@ void dvr_native_blob_leave(void);
 typedef struct { const void *bytes; DvrCmdRef ref; } DvrNativeUpload;
 DvrNativeUpload dvr_native_upload(const DvrCmdResourceBinding *binding,const void *bytes);
 void dvr_native_upload_done(DvrNativeUpload *upload);
+/* Draw-local read-set proof. Transfer ownership of the exact already
+ * uploaded immutable attribute/index span until this original draw returns.
+ * No new upload, data copy, or retained guest storage. */
+void dvr_native_dynamic_attribute(uintptr_t key,unsigned type,unsigned count,unsigned stride,
+    const float *constant,uint32_t first,uint32_t last);
+void dvr_native_dynamic_select(const DvrCmdResourceBinding *binding,DvrNativeUpload *upload);
 /* Actual persistent upload boundary. owner_id/name are private native
  * identities, never included in the published resource payload. Cache
  * misses/collisions are conservative; selected old bytes are never read
@@ -129,9 +147,9 @@ static inline uint64_t dvr_native_profile_begin(void) {
 }
 static inline void dvr_native_profile_end(uint64_t start) { if(start)dvr_native_profile_record(start); }
 #ifdef ALBW_TEST_HOOKS
-/* Only controlled host fixtures can assert independent closure at present. */
+/* Ownership-only fixtures deliberately use diagnostic candidates. */
 int dvr_native_test_begin(DvrCmdLimits limits,uint64_t tick);
-int dvr_native_test_finish(uint64_t seal_ns,int closure_proven);
+int dvr_native_test_finish(uint64_t seal_ns,int unused);
 DvrCmdJournal *dvr_native_test_journal(void);
 DvrCmdSourceStats dvr_native_test_stats(void);
 DvrNativeGapAudit dvr_native_test_gap(void);

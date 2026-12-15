@@ -1975,10 +1975,12 @@ static void test_native_closure_lineage(void) {
                 render_display_register((void*)bot,256,8,8,RFMT_RGBA8);
                 ROp op={.type=ROP_DRAW,.u.draw={.count=3,.prim=RPRIM_TRIANGLES}};
                 render_rec(draw,&op);
+                op.u.draw.indexed=1;op.u.draw.index_u16=1;op.u.draw.indices=(uintptr_t)g_idx;
+                render_rec(draw+2,&op);
             }
             if(root)native_closure_fill(a,d,w);
             if(t==4)render_set_target(a,RFMT_RGBA8,d,RDEPTH_D24S8,w,8); /* unrecorded TARGET */
-            native_closure_command(draw,8,1);
+            native_closure_command(t==2?draw+2:draw,8,1);
             native_closure_transfer(a,top,w);
             if(root)native_closure_transfer(a,bot,w);
             CHECK(render_scanout(0,(void*)top));CHECK(render_scanout(1,(void*)bot));
@@ -2006,6 +2008,18 @@ static void test_native_closure_lineage(void) {
                             o.u.continuity.current.base_tick==t-1&&o.u.continuity.previous_seal_ns==(t-1)*1000+100&&
                             o.u.continuity.mutation_epoch);
                         CHECK(l.previous&&dvr_cmd_can_apply(l.current,&l.previous->tick));}
+                    unsigned issued=0;
+                    for(unsigned i=0;i<l.current->event_count;i++){
+                        e=l.current->events+i;if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+                        memcpy(&o,l.current->bytes+e->offset,sizeof o);
+                        if(o.kind!=DVR_CMD_OBS_DRAW_ISSUED)continue;
+                        CHECK(o.flags==DVR_CMD_OBS_EXECUTED&&o.request&&e->location.source==(uintptr_t)(t==2?draw+2:draw));
+                        CHECK(e->location.at.kind==DVR_CMD_CURSOR_RAW&&!e->location.at.offset&&o.u.draw.count==3&&
+                            o.u.draw.primitive==RPRIM_TRIANGLES&&o.u.draw.indexed==(t==2)&&o.u.draw.index_u16==(t==2)&&
+                            !o.u.draw.ext&&!o.u.draw.instances&&!o.u.draw.instance_key&&!o.u.draw.instance_generation);
+                        ++issued;
+                    }
+                    CHECK(issued==1);
 #ifdef DVR_NATIVE_STRICT_EGL
                     DvrStreamGlOutput out={0};DvrStreamWalkStats walk={0};
                     DvrStreamFrameResult result=dvr_stream_gl_endpoint(egl,j,l.current,&out,1024,&walk);
@@ -2038,10 +2052,156 @@ static void test_native_closure_lineage(void) {
         closure_egl_close(egl);
 #endif
         dvr_native_test_stop();
-        if(g_failures==failures)puts("native strict closure: original root/delta/delta, deferred registry, retained bottom, dirty gap, unknown state/shape, direct target and consumed GL fault PASS");
+        if(g_failures==failures)puts("native strict closure: original root/delta/delta, actual arrays/indexed issue, deferred registry, retained bottom, dirty gap, unknown state/shape, direct target and consumed GL fault PASS");
         fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
     }
     if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
+/* Ordinary and instanced H3D branches execute the actual decoded blob.
+ * The first frame never writes H3D_DVR_BATCH: only the actual issued
+ * ordinary branch proves that selection. The next frames use and mutate
+ * the same offset address; only the selected generation is authority. */
+static void test_native_h3d_issue(void){
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid==0){
+        int failures=g_failures;
+        interp_set_enabled(0);g_native_instance_test=1;
+        const uintptr_t a=0x35500000u,d=a+0x800,top=a+0x1000,bot=a+0x2000;
+        DvrCmdLimits limits={2048,262144,1024,4u<<20};
+        float offsets[2][3]={{0,0,0},{.5f,0,0}};
+        uint32_t *raw=NULL,*draw=NULL;
+        uint64_t last_instance=0;
+        dvr_native_test_enable_closure();
+        for(unsigned t=1;t<=4;t++){
+            CHECK(dvr_native_test_begin(limits,t));
+            if(t==1){
+                h3d_init();CHECK(render_ready());h3d_fixture_init();if(!g_h3d_on)_exit(1);
+                raw=(uint32_t*)(void*)(g_low+0x2000);draw=raw+128;
+                unsigned bytes=native_closure_state(raw,a,d,8);
+                uint32_t *p=raw+bytes/4;
+                ROp op={.type=ROP_EXT,.u.ext={.kind=H3D_PROGRAM,.a=H3D_VARIANT(H3D_SKIN_RS,H3D_LIGHT_NL,3)}};
+                p=render_rec(p,&op);
+                float vs[96*4]={0};vs[7*4]=1;vs[21*4+1]=vs[21*4+3]=1;
+                vs[25*4]=vs[26*4+1]=vs[27*4+2]=1;vs[90*4]=vs[91*4+1]=vs[92*4+2]=1;
+                vs[86*4]=vs[87*4+1]=vs[88*4+2]=vs[89*4+3]=1;
+                const unsigned start[]={6,21,25,86},count[]={3,1,3,7};
+                for(unsigned i=0;i<4;i++){
+                    op=(ROp){.type=ROP_VS_FLOAT,.unit=count[i],.u.vsf.reg=start[i]};
+                    memcpy(op.u.vsf.v,vs+start[i]*4,count[i]*4*sizeof(float));p=render_rec(p,&op);
+                }
+                bytes=(unsigned)((uint8_t*)p-(uint8_t*)raw);
+                native_closure_command(raw,bytes,bytes/8);
+                render_display_register((void*)top,256,8,8,RFMT_RGBA8);
+                render_display_register((void*)bot,256,8,8,RFMT_RGBA8);
+                native_closure_fill(a,d,8);
+                op=(ROp){.type=ROP_CALL,.u.call={.addr=g_h3d_blob,.size=64}};render_rec(draw,&op);
+            }else{
+                ROp batch={.type=ROP_EXT,.u.ext={.kind=H3D_DVR_BATCH,.ptr=t==4?0:(uintptr_t)offsets,.a=t==4?0:2}};
+                if(t==3)offsets[1][0]=.75f;
+                render_rec(draw+4,&batch);native_closure_command(draw+4,8,1);
+            }
+            unsigned before=g_draws;
+            native_closure_command(draw,8,1);
+            CHECK(g_draws==before+((t==2||t==3)?2u:1u));
+            native_closure_transfer(a,top,8);
+            if(t==1)native_closure_transfer(a,bot,8);
+            CHECK(render_scanout(0,(void*)top)&&render_scanout(1,(void*)bot));
+            DvrCmdPresent p={.display={top,bot},.valid_mask=3};dvr_native_present(&p,t*1000+100);
+            DvrNativeRootAudit audit=dvr_native_test_root();
+            CHECK(audit.source_complete&&audit.draws_issued==1);
+            DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease l=DVR_CMD_LEASE_INIT;
+            CHECK(dvr_cmd_acquire(j,&l));
+            if(l.current){
+                unsigned issued=0;uint64_t gen=0;
+                CHECK(l.current->tick.tick==t&&l.current->tick.base_tick==t-1);
+                for(unsigned i=0;i<l.current->event_count;i++){
+                    const DvrCmdEvent *e=l.current->events+i;
+                    if(e->location.kind==DVR_CMD_RESOURCE){
+                        DvrCmdResourceBinding b;memcpy(&b,l.current->bytes+e->offset,sizeof b);
+                        if(b.kind==DVR_CMD_RES_INSTANCE){
+                            const DvrCmdVersion *v=dvr_cmd_event_version(j,e);CHECK(v&&v->size==sizeof offsets&&
+                                !memcmp(v->data,offsets,sizeof offsets));gen=v?v->generation:0;
+                        }
+                    }else if(e->location.kind==DVR_CMD_OBSERVATION){
+                        DvrCmdObservation o;memcpy(&o,l.current->bytes+e->offset,sizeof o);
+                        if(o.kind!=DVR_CMD_OBS_DRAW_ISSUED)continue;
+                        CHECK(e->location.source==g_h3d_blob&&e->location.at.kind==DVR_CMD_CURSOR_DECODED&&e->location.at.offset==1);
+                        CHECK(o.request&&o.flags==DVR_CMD_OBS_EXECUTED&&o.u.draw.ext==1&&o.u.draw.indexed==1&&o.u.draw.index_u16==1&&
+                            o.u.draw.count==6&&o.u.draw.primitive==RPRIM_TRIANGLES);
+                        if(t==2||t==3){CHECK(gen&&gen!=last_instance&&o.u.draw.instances==2&&
+                            o.u.draw.instance_key==(uintptr_t)offsets&&o.u.draw.instance_generation==gen);last_instance=gen;}
+                        else CHECK(!gen&&!o.u.draw.instances&&!o.u.draw.instance_key&&!o.u.draw.instance_generation);
+                        ++issued;
+                    }
+                }
+                CHECK(issued==1);dvr_cmd_release(j,&l);
+            }
+        }
+        dvr_native_test_stop();
+        if(g_failures==failures)puts("native strict H3D issued draw: unseeded ordinary, actual scalar batch, same-address new generation, explicit ordinary reset PASS");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
+/* Selected indices, not the uploaded span's min/max alone, determine
+ * dynamic shader reads. Vertex 1 lies inside the uploaded span but is
+ * initially not selected. Changing just the original index list introduces
+ * a genuinely unknown shader row and must abort the covered delta. */
+static void test_native_dynamic_reads(void){
+    for(unsigned font=0;font<2;font++){
+        pid_t pid=fork();CHECK(pid>=0);
+        if(pid==0){
+            int failures=g_failures;interp_set_enabled(0);
+            const uintptr_t a=0x35600000u,d=a+0x800,top=a+0x1000,bot=a+0x2000;
+            DvrCmdLimits limits={2048,262144,1024,4u<<20};
+            float vertices[4][3]={{0},{0},{0},{0}};
+            vertices[1][font?0:2]=22;
+            uint16_t indices[3]={0,2,3};
+            uint32_t *raw=NULL,*draw=NULL;
+            dvr_native_test_enable_closure();
+            for(unsigned t=1;t<=2;t++){
+                CHECK(dvr_native_test_begin(limits,t));
+                if(t==1){
+                    CHECK(render_ready());h3d_fixture_init();if(!g_h3d_on)_exit(1);
+                    raw=(uint32_t*)(void*)(g_low+0x2000);draw=raw+128;
+                    unsigned bytes=native_closure_state(raw,a,d,8);uint32_t *p=raw+bytes/4;
+                    ROp op={.type=ROP_PROGRAM,.u.program.id=font?RPROG_FONT_RECT:RPROG_EFT};p=render_rec(p,&op);
+                    op=(ROp){.type=ROP_VS_BOOL,.u.vsb.mask=font?0:16};p=render_rec(p,&op);
+                    op=(ROp){.type=ROP_ATTRIB,.unit=0,.u.attrib={.ptr=(uintptr_t)vertices,.stride=12,.type=RATTR_FLOAT,.count=3}};p=render_rec(p,&op);
+                    const unsigned start[]={font?0:1,font?9:82,32},count[]={font?5:10,font?1:11,3};
+                    for(unsigned i=0;i<(font?3u:2u);i++){
+                        op=(ROp){.type=ROP_VS_FLOAT,.unit=count[i],.u.vsf.reg=start[i]};p=render_rec(p,&op);
+                    }
+                    bytes=(unsigned)((uint8_t*)p-(uint8_t*)raw);native_closure_command(raw,bytes,bytes/8);
+                    render_display_register((void*)top,256,8,8,RFMT_RGBA8);render_display_register((void*)bot,256,8,8,RFMT_RGBA8);
+                    native_closure_fill(a,d,8);
+                    op=(ROp){.type=ROP_DRAW,.u.draw={.indices=(uintptr_t)indices,.count=3,.prim=RPRIM_TRIANGLES,.indexed=1,.index_u16=1}};
+                    render_rec(draw,&op);
+                }else indices[1]=1;
+                unsigned before=g_draws;native_closure_command(draw,8,1);CHECK(g_draws==before+1);
+                native_closure_transfer(a,top,8);if(t==1)native_closure_transfer(a,bot,8);
+                CHECK(render_scanout(0,(void*)top)&&render_scanout(1,(void*)bot));
+                DvrCmdPresent p={.display={top,bot},.valid_mask=3};dvr_native_present(&p,t*1000+100);
+                DvrNativeRootAudit audit=dvr_native_test_root();
+                DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease l=DVR_CMD_LEASE_INIT;
+                if(t==1){
+                    CHECK(audit.source_complete&&dvr_cmd_acquire(j,&l));
+                    if(l.current)dvr_cmd_release(j,&l);
+                }else{
+                    CHECK(!audit.source_complete&&audit.first_blocker==DVR_NATIVE_ROOT_UNKNOWN_STATE&&
+                        audit.first_state==DVR_NATIVE_READ_ROW&&audit.first_detail==(font?31u:23u));
+                    CHECK(!dvr_cmd_acquire_candidate(j,&l));
+                    if(dvr_cmd_acquire(j,&l)){CHECK(l.held_after_loss&&l.current->tick.tick==1);dvr_cmd_release(j,&l);}
+                }
+            }
+            dvr_native_test_stop();
+            if(g_failures==failures)printf("native strict %s dynamic reads: exact immutable selected index/attribute, unused vertex and unknown row negative PASS\n",font?"FONT_RECT":"EFT");
+            fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+        }
+        if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+    }
 }
 
 static void test_native_command_observer(void) {
@@ -2068,7 +2228,7 @@ static void test_native_command_observer(void) {
         CHECK(render_exec_cmds(raw,16)==3 && g_draws==before+1);
         CHECK(dvr_native_test_finish(1100,1));
         DvrCmdJournal *j=dvr_native_test_journal(); DvrCmdLease l=DVR_CMD_LEASE_INIT;
-        if (!dvr_cmd_acquire(j,&l)) _exit(1);
+        if (!dvr_cmd_acquire_candidate(j,&l)) _exit(1);
         uint64_t blob_generation=0,index_generation=0,vertex_generation=0,texture_generation=0;
         unsigned ranges=0,returns=0,tokens=0,layouts=0;
         const DvrCmdVersion *old_vertex=NULL,*old_index=NULL,*old_texture=NULL;
@@ -2121,8 +2281,8 @@ static void test_native_command_observer(void) {
         for(unsigned i=0;i<8;i++)CHECK(render_exec_cmds(raw,16)==3 && g_draws==before+2+i);
         CHECK(dvr_native_test_finish(2100,1));
         DvrCmdLease pair=DVR_CMD_LEASE_INIT;
-        if(!dvr_cmd_acquire(j,&pair))_exit(1);
-        CHECK(pair.previous==l.current);
+        if(!dvr_cmd_acquire_candidate(j,&pair))_exit(1);
+        CHECK(!pair.previous&&l.current->tick.tick==1&&pair.current->tick.tick==2);
         unsigned matched=0,layouts2=0,vertices2=0,indices2=0;uint64_t last_draw=0;
         for(uint32_t i=0;i<pair.current->event_count;i++) {
             const DvrCmdEvent *e=&pair.current->events[i]; const DvrCmdVersion *v=dvr_cmd_event_version(j,e);
@@ -2144,7 +2304,7 @@ static void test_native_command_observer(void) {
         CHECK(dvr_native_test_begin(limits,3));
         CHECK(render_exec_cmds(raw,16)==3);
         CHECK(dvr_native_test_finish(3100,1));
-        if(!dvr_cmd_acquire(j,&l))_exit(1);
+        if(!dvr_cmd_acquire_candidate(j,&l))_exit(1);
         int empty=0;
         for(uint32_t i=0;i<l.current->event_count;i++) if(l.current->events[i].location.kind==DVR_CMD_BLOB) {
             const DvrCmdVersion *v=dvr_cmd_event_version(j,&l.current->events[i]);
@@ -2195,7 +2355,7 @@ static void test_native_command_registry(void) {
         CHECK(render_exec_cmds(raw,48)==6 && g_draws==before+3);
         CHECK(dvr_native_test_finish(1100,1));
         DvrCmdJournal *j=dvr_native_test_journal(); DvrCmdLease old=DVR_CMD_LEASE_INIT;
-        if(!dvr_cmd_acquire(j,&old))_exit(1);
+        if(!dvr_cmd_acquire_candidate(j,&old))_exit(1);
         const DvrCmdVersion *prior[4]={0};
         for(uint32_t i=0;i<old.current->event_count;i++) {
             const DvrCmdEvent *e=&old.current->events[i];
@@ -2224,7 +2384,7 @@ static void test_native_command_registry(void) {
         CHECK(dvr_native_test_begin(limits,2));
         CHECK(render_exec_cmds(raw,48)==6 && g_draws==before+6);
         CHECK(dvr_native_test_finish(2100,1));
-        DvrCmdLease newer=DVR_CMD_LEASE_INIT;if(!dvr_cmd_acquire(j,&newer))_exit(1);
+        DvrCmdLease newer=DVR_CMD_LEASE_INIT;if(!dvr_cmd_acquire_candidate(j,&newer))_exit(1);
         unsigned seen=0;
         for(uint32_t i=0;i<newer.current->event_count;i++) {
             const DvrCmdEvent *e=&newer.current->events[i];if(e->location.kind!=DVR_CMD_RESOURCE)continue;
@@ -5972,6 +6132,8 @@ static int run_suite(void) {
     test_native_resource_bootstrap();
     test_native_root_coverage();
     test_native_closure_lineage();
+    test_native_h3d_issue();
+    test_native_dynamic_reads();
     CHECK(render_ready() == 1);
     CHECK(interp_enabled());
     h3d_init();   /* the real render/h3d.c extension: model blob CALLs, H3D_VTX / H3D_DRAW */
@@ -6490,7 +6652,7 @@ static int run_persist_suite(void) {
 int main(void) {
 #ifdef DVR_NATIVE_STRICT_EGL
     setenv("ALBW_NO_PREWARM","1",1);unsetenv("ALBW_INTERP");
-    init_mock_gl();test_native_closure_lineage();return !!g_failures;
+    init_mock_gl();test_native_closure_lineage();test_native_h3d_issue();test_native_dynamic_reads();return !!g_failures;
 #endif
     /* the persistent-stream profile and the GLES profile each in a child (renderer statics start clean), then
        desktop core here */

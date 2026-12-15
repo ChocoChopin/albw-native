@@ -88,9 +88,14 @@ static void nc_write(DvrNativeWriters *w,const ROp *op) {
     default:break;
     }
 }
-static int nc_rows(const DvrNativeWriters *w,unsigned first,unsigned n) {
-    if(first>RENDER_VS_FLOATS||n>RENDER_VS_FLOATS-first)return 0;
-    for(unsigned i=first;i<first+n;i++)if(!(w->rows[i/32]&(1u<<(i%32))))return 0;
+typedef struct {unsigned category,detail;} DvrNativeReadFailure;
+static int nc_fail(DvrNativeReadFailure *f,unsigned category,unsigned detail) {
+    if(!f->category)*f=(DvrNativeReadFailure){category,detail};
+    return 0;
+}
+static int nc_rows(const DvrNativeWriters *w,unsigned first,unsigned n,DvrNativeReadFailure *f) {
+    if(first>RENDER_VS_FLOATS||n>RENDER_VS_FLOATS-first)return nc_fail(f,DVR_NATIVE_READ_ROW,first);
+    for(unsigned i=first;i<first+n;i++)if(!(w->rows[i/32]&(1u<<(i%32))))return nc_fail(f,DVR_NATIVE_READ_ROW,i);
     return 1;
 }
 static unsigned nc_light_luts(unsigned n) {
@@ -123,59 +128,119 @@ static int nc_light(const DvrNativeWriters *w,const FLEnv *e) {
  * read set is available here. Never substitute unwritten reset values. */
 static int nc_draw(const DvrNativeWriters *w,const ROp *op,int program,int variant,
                    unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,
-                   const float *vsf,unsigned bools,const FLEnv *light,unsigned palette) {
+                   const float *vsf,unsigned bools,const FLEnv *light,unsigned palette,DvrNativeReadFailure *f) {
+#define ROWS(first,n) nc_rows(w,first,n,f)
     int ext=op->type==ROP_EXT;
     unsigned need=NC_VIEWPORT|NC_SCISSOR|NC_PROGRAM|NC_TEXCFG;
-    if(ext)need|=NC_LAYOUT|NC_BATCH;
+    /* Batch selection is proved by this draw's actual issue receipt,
+     * never by seeding the persistent authored batch state. */
+    if(ext)need|=NC_LAYOUT;
     if(ext&&!(op->flags&2u))need|=NC_MATERIAL;
-    if((w->state&need)!=need||w->frag!=NF_ALL||w->tev!=63||w->constants!=63||w->tev_buffer!=3)return 0;
+    if((w->state&need)!=need)return nc_fail(f,DVR_NATIVE_READ_WRITER,need&~w->state);
+    if(w->frag!=NF_ALL)return nc_fail(f,DVR_NATIVE_READ_FRAGMENT,NF_ALL&~w->frag);
+    if(w->tev!=63)return nc_fail(f,DVR_NATIVE_READ_TEV_STAGE,63&~w->tev);
+    if(w->constants!=63)return nc_fail(f,DVR_NATIVE_READ_TEV_CONSTANT,63&~w->constants);
+    if(w->tev_buffer!=3)return nc_fail(f,DVR_NATIVE_READ_TEV_BUFFER,3&~w->tev_buffer);
     for(unsigned i=0;i<3;i++)if(tex_enable&(1u<<i)){
         unsigned mask=(units[i].type==1||units[i].type==4)?15:7;
-        if((w->tex[i]&mask)!=mask)return 0;
+        if((w->tex[i]&mask)!=mask)return nc_fail(f,DVR_NATIVE_READ_TEXTURE,i);
         /* A cube with no selected payload would retain prior GL binding. */
-        if(mask==15&&(!units[i].addr||!units[i].w||!units[i].h))return 0;
+        if(mask==15&&(!units[i].addr||!units[i].w||!units[i].h))return nc_fail(f,DVR_NATIVE_READ_TEXTURE,i);
     }
     if(program!=RPROG_CLIP&&program!=RPROG_FONT_RECT){
-        if(!(w->fog&RFOG_MODE)||(fog_mode==5&&(w->fog&63)!=63))return 0;
+        if(!(w->fog&RFOG_MODE)||(fog_mode==5&&(w->fog&63)!=63))return nc_fail(f,DVR_NATIVE_READ_FOG,fog_mode==5?63&~w->fog:RFOG_MODE);
     }
-    if(!nc_light(w,light))return 0;
+    if(!nc_light(w,light))return nc_fail(f,DVR_NATIVE_READ_LIGHT,light->enable);
     if(!ext){
         unsigned attrs=program==RPROG_FONT_RECT?1u:program==RPROG_PRIMITIVE?3u:7u;
         if(op->u.draw.indexed&&(op->flags&0x80))attrs=4095;
-        if((w->attrs&attrs)!=attrs)return 0;
+        if((w->attrs&attrs)!=attrs)return nc_fail(f,DVR_NATIVE_READ_ATTRIB,attrs&~w->attrs);
     }
     switch(program){
-    case RPROG_CLIP:return !ext;
-    case RPROG_GR_DEFAULT:return !ext&&nc_rows(w,0,8);
-    case RPROG_PRIMITIVE:return !ext&&nc_rows(w,0,12);
-    case RPROG_FONT_RECT:return !ext&&(w->state&NC_BOOL)&&nc_rows(w,0,96);
-    case RPROG_EFT:return (w->state&NC_BOOL)&&nc_rows(w,82,11)&&
-        ((bools&16u)?nc_rows(w,1,95):nc_rows(w,1,10));
+    case RPROG_CLIP:return !ext||nc_fail(f,DVR_NATIVE_READ_PROGRAM,program);
+    case RPROG_GR_DEFAULT:return (!ext||nc_fail(f,DVR_NATIVE_READ_PROGRAM,program))&&ROWS(0,8);
+    case RPROG_PRIMITIVE:return (!ext||nc_fail(f,DVR_NATIVE_READ_PROGRAM,program))&&ROWS(0,12);
+    case RPROG_FONT_RECT:return (!ext||nc_fail(f,DVR_NATIVE_READ_PROGRAM,program))&&
+        ((w->state&NC_BOOL)||nc_fail(f,DVR_NATIVE_READ_WRITER,NC_BOOL))&&ROWS(0,5);
+    case RPROG_EFT:return ((w->state&NC_BOOL)||nc_fail(f,DVR_NATIVE_READ_WRITER,NC_BOOL))&&ROWS(82,11)&&
+        ((bools&16u)||ROWS(1,10));
     case RPROG_H3D_DEFAULT:
-        if(!ext||!(w->state&NC_BOOL)||!nc_rows(w,6,2)||!nc_rows(w,86,7)||!nc_rows(w,21,1))return 0;
-        if(vsf[7*4+1]!=0.f&&!nc_rows(w,3,3))return 0;
-        if(vsf[7*4+3]!=0.f&&!nc_rows(w,20,1))return 0;
+        if(!ext)return nc_fail(f,DVR_NATIVE_READ_PROGRAM,program);
+        if(!(w->state&NC_BOOL))return nc_fail(f,DVR_NATIVE_READ_WRITER,NC_BOOL);
+        if(!ROWS(6,2)||!ROWS(86,7)||!ROWS(21,1))return 0;
+        if(vsf[7*4+1]!=0.f&&!ROWS(3,3))return 0;
+        if(vsf[7*4+3]!=0.f&&!ROWS(20,1))return 0;
         {unsigned skin=(unsigned)variant&7,lit=((unsigned)variant>>3)&3,prog=(unsigned)variant>>5;
         int smooth=skin==H3D_SKIN_SS||skin==H3D_SKIN_S2||((skin==H3D_SKIN_ANY||skin==H3D_SKIN_U2)&&(bools&2u));
-        if(smooth&&!nc_rows(w,8,1))return 0;
-        if((lit==H3D_LIGHT_HS||(lit==H3D_LIGHT_ANY&&(bools&(1u<<5))))&&!nc_rows(w,22,3))return 0;
-        if(lit==H3D_LIGHT_ANY&&(bools&(1u<<12))&&(!nc_rows(w,20,1)||!nc_rows(w,79,6)))return 0;
+        if(smooth&&!ROWS(8,1))return 0;
+        if((lit==H3D_LIGHT_HS||(lit==H3D_LIGHT_ANY&&(bools&(1u<<5))))&&!ROWS(22,3))return 0;
+        if(lit==H3D_LIGHT_ANY&&(bools&(1u<<12))&&(!ROWS(20,1)||!ROWS(79,6)))return 0;
         if(prog<=2){
-            if(!nc_rows(w,10,1))return 0;
+            if(!ROWS(10,1))return 0;
             for(unsigned u=0;u+prog<3;u++){
                 unsigned row=11+3*u;
-                if(bools&(1u<<(9+u))){if(!nc_rows(w,8,1)||!nc_rows(w,row,2))return 0;continue;}
+                if(bools&(1u<<(9+u))){if(!ROWS(8,1)||!ROWS(row,2))return 0;continue;}
                 if(u&&!(bools&(1u<<(12+u))))continue;
                 float map=vsf[40+u];
-                if(!nc_rows(w,row,(u<2&&map!=4.f)?3:2))return 0;
-                if(u<2&&map!=3.f&&map!=4.f&&!nc_rows(w,19,1))return 0;
+                if(!ROWS(row,(u<2&&map!=4.f)?3:2))return 0;
+                if(u<2&&map!=3.f&&map!=4.f&&!ROWS(19,1))return 0;
             }
         }
-        if(!palette)return 0;
-        for(unsigned i=0;i<20;i++)if((palette&(1u<<i))&&!nc_rows(w,25+3*i,3))return 0;
+        if(!palette)return nc_fail(f,DVR_NATIVE_READ_PALETTE,0);
+        for(unsigned i=0;i<20;i++)if((palette&(1u<<i))&&!ROWS(25+3*i,3))return 0;
         return 1;}
-    default:return 0;
+    default:return nc_fail(f,DVR_NATIVE_READ_PROGRAM,program);
     }
+#undef ROWS
+}
+
+static int nc_font_rows(const DvrNativeWriters *w,int first,unsigned n,DvrNativeReadFailure *f){
+    for(unsigned i=0;i<n;i++){
+        int row=first+(int)i;
+        if(row<0)row=0;
+        if(row>95)row=95;
+        if(!nc_rows(w,(unsigned)row,1,f))return 0;
+    }
+    return 1;
+}
+static int nc_font_index(float x,int *i){
+    if(!isfinite(x)||x<0.f||x>95.f)return 0;
+    *i=(int)x;return 1;
+}
+static float nc_fract(float x){return x-floorf(x);}
+/* Shader-authored FONT_RECT record layout. Branches depend only on rows
+ * already proved written, so unknown reset/default values never select a
+ * smaller read set. Keep the exact clamp semantics of M(r). */
+static int nc_font_record(const DvrNativeWriters *w,const float *vsf,unsigned bools,unsigned slot,DvrNativeReadFailure *f){
+    unsigned row=9+slot;
+    if(row>31)return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,slot);
+    if(!nc_rows(w,row,1,f))return 0;
+    const float *r=vsf+row*4;
+    float x=r[3],y=r[2],z=r[1],a=r[0];int ia,ib,ix,ic;
+    if(!nc_font_index(x,&ia)||!nc_font_index(y,&ib)||!nc_font_index(z,&ix)||!isfinite(a))
+        return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,row);
+    if(!nc_font_rows(w,32+ib,1,f)||!nc_font_rows(w,32+ia,3,f))return 0;
+    if(bools&1u){
+        if(!nc_font_rows(w,35+ia,2,f))return 0;
+        if(bools&4u)ic=ia+5;
+        else if(!nc_font_index(a,&ic))return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,row);
+        return nc_font_rows(w,32+ix,1,f)&&nc_font_rows(w,32+ic,2,f);
+    }
+    if(a>1.f){
+        if(!nc_font_index(a,&ic))return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,row);
+        if(nc_fract(y)>=.5f&&!nc_font_rows(w,31+ia,1,f))return 0;
+        if(!nc_font_rows(w,32+ic,4,f))return 0;
+    }
+    float t=z,flags=z;int fit=nc_fract(x)>=.5f;
+    for(unsigned u=0;u<3;u++){
+        float fy=2.f*nc_fract(flags),fx=2.f*nc_fract(2.f*flags);
+        unsigned n=fy<1.f?1u:2u;
+        if(!nc_font_index(t,&ix))return nc_fail(f,DVR_NATIVE_READ_DYNAMIC,row);
+        if(fit&&(!nc_rows(w,6,1,f)||((fy<1.f||fx<1.f)&&!nc_rows(w,6+u,1,f))))return 0;
+        if(!nc_font_rows(w,32+ix,n,f))return 0;
+        t+=(float)n;flags=fx;
+    }
+    return 1;
 }
 
 /* Bounded private surface ledger; a generation is not content knowledge.

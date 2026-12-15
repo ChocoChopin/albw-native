@@ -5646,6 +5646,13 @@ static bool draw_setup(uint32_t vmin, uint32_t vmax) {
        not fall between two uploads of one draw: when the draw does not fit before the end, the first upload wraps */
     if (((R.vbo_off + 15) & ~(size_t)15) + pl.need > STREAM_BYTES) R.vbo_off = STREAM_BYTES;
     size_t goff[RENDER_MAX_ATTRIBS];
+    int proof_dynamic=0;
+    if(dvr_native_root_watching()&&
+        (R.prog_id==RPROG_FONT_RECT||(R.prog_id==RPROG_EFT&&(R.vsb&16)))&&dvr_native_closure_active()){
+        proof_dynamic=1;
+        dvr_native_dynamic_attribute(R.attr[0].array?R.attr[0].ptr:0,
+            R.attr[0].type,R.attr[0].count,R.attr[0].stride,R.attr[0].k,vmin,vmax);
+    }
     g_draw_vtx_uploads = 0;
     for (int g = 0; g < pl.n; g++) {
         const void *src=(const uint8_t *)pl.g[g].base+(size_t)vmin*pl.g[g].stride;
@@ -5654,6 +5661,7 @@ static bool draw_setup(uint32_t vmin, uint32_t vmax) {
                 .u.buffer={.element_count=vmax-vmin+1,.stride=pl.g[g].stride,.buffer=g}};
             DvrNativeUpload u=dvr_native_upload(&b,src);
             int ok=stream(GL_ARRAY_BUFFER,R.vbo,&R.vbo_off,STREAM_BYTES,u.bytes,pl.g[g].len,&goff[g]);
+            if(ok&&proof_dynamic&&R.attr[0].array&&pl.group[0]==g)dvr_native_dynamic_select(&b,&u);
             dvr_native_upload_done(&u);
             if(!ok){dvr_native_unproven();return false;}
         } else if (!stream(GL_ARRAY_BUFFER, R.vbo, &R.vbo_off, STREAM_BYTES,src,pl.g[g].len,&goff[g]))
@@ -5961,8 +5969,8 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
         visual_overlay_trace("arrays",count,routed);
         glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
         if(dvr_native_root_watching()) {
-            dvr_native_root_draw_issued();
             if(routed||dmp)dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
+            dvr_native_root_draw_issued(&(DvrCmdDrawIssued){.count=count,.primitive=prim%3});
         }
         if(dvr_panel_restore_draw(routed)){
             glDrawArrays(PRIM_GL[prim % 3], 0, (GLsizei)count);
@@ -6033,6 +6041,9 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
             .u.buffer={.element_count=count,.stride=index_u16?2u:1u,.index_u16=!!index_u16}};
         DvrNativeUpload u=dvr_native_upload(&b,indices);
         ok=stream(GL_ELEMENT_ARRAY_BUFFER,R.ibo,&R.ibo_off,STREAM_BYTES/4,u.bytes,(size_t)b.bytes,&ibo_o);
+        if(ok&&dvr_native_root_watching()&&
+           (R.prog_id==RPROG_FONT_RECT||(R.prog_id==RPROG_EFT&&(R.vsb&16)))&&dvr_native_closure_active())
+            dvr_native_dynamic_select(&b,&u);
         dvr_native_upload_done(&u);
         if(!ok)dvr_native_unproven();
     } else if (ok && !stream(GL_ELEMENT_ARRAY_BUFFER, R.ibo, &R.ibo_off, STREAM_BYTES / 4, indices,
@@ -6066,8 +6077,8 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                   (const void *)(uintptr_t)o, -(GLint)mn);
         if(dvr_native_root_watching()) {
-            dvr_native_root_draw_issued();
             if(routed||dmp)dvr_native_root_block(DVR_NATIVE_ROOT_OVERRIDE);
+            dvr_native_root_draw_issued(&(DvrCmdDrawIssued){.count=count,.primitive=prim%3,.indexed=1,.index_u16=!!index_u16});
         }
         if(dvr_panel_restore_draw(routed)){
             rglDrawElementsBaseVertex(PRIM_GL[prim % 3], (GLsizei)count, index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
