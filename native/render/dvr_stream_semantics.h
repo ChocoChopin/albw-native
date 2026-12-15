@@ -158,6 +158,15 @@ void dvr_stream_semantic_writer_audit(const DvrStreamSemanticSet *,DvrStreamWrit
 int dvr_stream_semantic_has_writer(const DvrStreamSemanticSet *);
 DvrStreamWriterPlan *dvr_stream_writer_plan(const DvrStreamSemanticSet *,const DvrStreamSemanticSet *,
     const DvrCmdJournal *,const DvrCmdLease *,float turn,float translation,float alpha,DvrStreamWriterPlanAudit *);
+/* Unsealed current inventory plus exact original token versions. A proposal
+ * is not presentation authority; the entire real scratch replay must close
+ * the transaction, including every dependent read and unused prior draw. */
+DvrStreamWriterPlan *dvr_stream_writer_propose(const DvrStreamSemanticSet *,DvrStreamSemanticSet *,
+    const DvrCmdJournal *,const DvrCmdLease *,float,float,float,DvrStreamWriterPlanAudit *);
+DvrStreamFrameResult dvr_stream_gl_sample_before_normal(DvrStreamGl *,const DvrStreamGl *,const DvrCmdJournal *,
+    const DvrCmdLease *,const DvrStreamSemanticSet *,DvrStreamSemanticSet *,
+    const DvrStreamSemanticPassReceipt *,unsigned,const DvrStreamSemanticDrawReceipt *,unsigned,
+    float,float,float,DvrStreamGlOutput *,size_t,DvrStreamWriterAudit *);
 void dvr_stream_writer_plan_release(DvrStreamWriterPlan *);
 void dvr_stream_writer_plan_write(DvrStreamWriterPlan *,const ROp *,const DvrCmdTransformWriter *);
 /* -1: replay mismatch, 0: unchanged, 1: sampled uniform destination(s). */

@@ -61,6 +61,28 @@ static int dvr120_publish_sample(Dvr120Consumer *c,const Dvr120Offer *offer,DvrS
     __atomic_store_n(&c->sample.state,DVR120_READY,__ATOMIC_RELEASE);
     return 1;
 }
+typedef struct {Dvr120Consumer *consumer;const Dvr120Offer *offer;unsigned attempted;} Dvr120EarlyPublish;
+static int dvr120_publish_early(void *opaque,DvrStreamGlOutput *out){
+    Dvr120EarlyPublish *p=opaque;Dvr120Consumer *c=p->consumer;const Dvr120Offer *o=p->offer;
+    p->attempted=1;
+    GLenum ready=0;
+    while(!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE)&&plat_ticks_ns()<o->deadline_ns){
+        ready=c->wait_sync(out->fence,0,0);
+        if(ready!=0x911B)break;
+        SDL_DelayNS(50000);
+    }
+    uint64_t now=plat_ticks_ns();
+    if(now>=o->deadline_ns){++c->expired;dvr120_trace_sample(o,T120_EXPIRED,0,0);return 0;}
+    if(ready!=0x911A&&ready!=0x911C){dvr120_trace_sample(o,T120_REJECTED,0,0);return 0;}
+    DvrStreamGlOutput raster=*out;
+    int published=dvr120_publish_sample(c,o,out);
+    dvr120_trace_sample(o,T120_READY,raster.previous_tick,now);
+    if(!published){++c->dropped;dvr120_trace_sample(o,T120_DROPPED,raster.previous_tick,now);return 0;}
+    ++c->samples;
+    if(dvr120_raster_at(o->platform_frame+1)&&dvr120_raster_at(o->platform_frame))
+        dvr120_capture_raster(&dvr120_worker_trace,o->platform_frame+1,&o->ticket,T120_MIDPOINT,raster.previous_tick,raster.texture,raster.width,raster.height);
+    return 1;
+}
 /* The trace observes only the already prepared exact output. Keep at most
  * one pending receipt (not a lease, texture copy, queue or extra wait).
  * The ordinary consumer may overwrite it; absence of a fence observation
@@ -163,8 +185,10 @@ static void *dvr120_worker(void *opaque) {
             endpoint=dvr_desktop_endpoint_create_observed(journal,dvr120_proc,&options,DVR_RIGID_MATCH_MAX);
             if(!endpoint){++c->rejected;dvr120_trace_normal(&offer,T120_REJECTED,0);continue;}
         }
+        Dvr120EarlyPublish publication={.consumer=c,.offer=&offer};
         DvrDesktopSampleOffer sample={.clock=dvr120_clock,.deadline_ns=offer.deadline_ns,
-            .alpha=.5f,.max_turn_rad=3.14159265f,.max_translation=FLT_MAX,.op_budget=4000000};
+            .alpha=.5f,.max_turn_rad=3.14159265f,.max_translation=FLT_MAX,.op_budget=4000000,
+            .publish=dvr120_publish_early,.publish_context=&publication};
         DvrDesktopEndpointResult result=dvr_desktop_endpoint_prepare_observed(endpoint,&offer.ticket,
             4000000,dvr120_inventory_read,&inventory_trace,offer.deadline_ns?&sample:NULL);
         if(dvr120_trace_ticket(offer.platform_frame+1,&offer.ticket)) {
@@ -184,33 +208,7 @@ static void *dvr120_worker(void *opaque) {
         if(result!=DVR_DESKTOP_READY&&result!=DVR_DESKTOP_PENDING)continue;
         ++c->normal;
         if(!offer.deadline_ns){dvr120_observe_normal(endpoint,&normal_trace,1);continue;}
-        DvrStreamGlOutput out={0};
-        do {
-            result=dvr_desktop_sample_take(endpoint,&offer.ticket,dvr120_clock,NULL,&out);
-            if(result!=DVR_DESKTOP_PENDING)break;
-            dvr120_observe_normal(endpoint,&normal_trace,0);
-            SDL_DelayNS(100000);
-        } while(!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE)&&plat_ticks_ns()<offer.deadline_ns);
-        uint64_t ready_ns=plat_ticks_ns();
-        if(result==DVR_DESKTOP_READY&&ready_ns<offer.deadline_ns) {
-            DvrStreamGlOutput raster=out; /* borrowed until this worker reaps */
-            int published=dvr120_publish_sample(c,&offer,&out);
-            if(published)++c->samples;else ++c->dropped;
-            /* sample_take has also observed the exact normal output ready.
-             * No separate fence wait or guessed predecessor is needed. */
-            if(normal_trace.state==1)dvr120_confirm_normal(&normal_trace,ready_ns);
-            dvr120_trace_sample(&offer,T120_READY,raster.previous_tick,ready_ns);
-            if(!published)dvr120_trace_sample(&offer,T120_DROPPED,raster.previous_tick,ready_ns);
-            /* The first selected endpoint of each raster bracket has no
-             * selected predecessor. Capture only comparable fractions. */
-            if(dvr120_raster_at(offer.platform_frame+1)&&dvr120_raster_at(offer.platform_frame))
-                dvr120_capture_raster(&dvr120_worker_trace,offer.platform_frame+1,&offer.ticket,
-                    T120_MIDPOINT,raster.previous_tick,raster.texture,raster.width,raster.height);
-        } else if(result==DVR_DESKTOP_EXPIRED||
-            ((result==DVR_DESKTOP_PENDING||result==DVR_DESKTOP_READY)&&ready_ns>=offer.deadline_ns)) {
-            ++c->expired;dvr120_trace_sample(&offer,T120_EXPIRED,0,0);
-        } else dvr120_trace_sample(&offer,dvr120_trace_result(result,0),0,0);
-        dvr120_release_output(c,&out);
+        if(!publication.attempted)dvr120_trace_sample(&offer,T120_UNAVAILABLE,0,0);
         dvr120_observe_normal(endpoint,&normal_trace,1);
     }
     /* Main joins only at shutdown, with no outstanding window-side claim. */
@@ -352,7 +350,7 @@ static __attribute__((noinline)) void dvr_desktop120_offer(void) {
                 if(o->deadline_ns)++dvr120_early;
             }
             if(!offer_ns&&dvr120_trace_ticket(frame,&o->ticket))offer_ns=plat_ticks_ns();
-            if(dvr120_offer(&dvr120_consumer.inbox,o)){++dvr120_offers;accepted=1;}
+            if(dvr120_offer(&dvr120_consumer.inbox,o)){++dvr120_offers;accepted=1;}else o->deadline_ns=0;
         }
     }
     if(dvr120_trace_ticket(frame,&o->ticket)) {
@@ -396,6 +394,12 @@ static __attribute__((noinline)) void dvr_desktop120_intermediate(SDL_Window *la
     if(!dvr120_enabled||last!=win||!dvr120_native_offer.deadline_ns||!dvr120_locked()||!dvr120_simple_layout())return;
     Dvr120Consumer *c=&dvr120_consumer;
     Dvr120Offer *o=&dvr120_native_offer;
+    /* Fixed first-refresh decision point inside the already reserved
+     * two-refresh vblank wait, after releasing the app core. It is NOT
+     * a wait on the worker and never moves the native second-refresh
+     * target. Reserve time for compositing and the exact fallback. */
+    uint64_t now=plat_ticks_ns();
+    if(o->deadline_ns>750000&&now<o->deadline_ns-750000)pace_sleep_until(o->deadline_ns-750000);
     if(plat_ticks_ns()>=o->deadline_ns){++dvr120_late;return;}
     if(!dvr120_claim(&c->sample.state,DVR120_READY,DVR120_READING))return;
     Dvr120Sample *s=&c->sample;

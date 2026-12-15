@@ -226,9 +226,25 @@ static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
     unsigned prior=p->semantic_index,next=prior^1u;
     DvrDesktopInventory inventory;
     int has=desktop_inventory(p,l.current,read,read_context,&inventory);
+    /* The production writer route uses the already sealed native current
+     * publication and independently checked previous raster. Commit only
+     * after real scratch execution validates the entire current stream.
+     * Normal always follows unchanged to establish the next base. */
+    int early=offer&&offer->publish;
+    if(early&&has&&inventory.transform_writers&&p->has_inventory&&l.previous&&
+       dvr_stream_semantic_has_writer(p->semantic[prior])&&sample_before_deadline(offer)){
+        DvrStreamGlOutput out={0};
+        DvrStreamFrameResult sampled=dvr_stream_gl_sample_before_normal(p->scratch,p->gl,p->journal,&l,
+            p->semantic[prior],p->semantic[next],inventory.passes,inventory.pass_count,inventory.draws,inventory.draw_count,
+            offer->max_turn_rad,offer->max_translation,offer->alpha,&out,offer->op_budget,&p->writer_audit);
+        if(sampled==DVR_STREAM_FRAME_OK&&complete_output(&out,&expected->tick)&&
+           out.previous_tick==l.previous->tick.tick&&out.alpha==offer->alpha&&sample_before_deadline(offer)&&
+           offer->publish(offer->publish_context,&out))++p->writer_audit.sample_timely;
+        if(out.fence||out.texture[0]||out.texture[1])dvr_stream_gl_output_release(p->scratch,&out);
+    }
     /* Clone only BEFORE advancing the private normal executor. This work
      * belongs entirely to the consumer; no native producer or swap waits. */
-    int clone_eligible=has&&(inventory.pass_count||inventory.transform_writers)&&p->has_inventory&&l.previous&&
+    int clone_eligible=!early&&has&&(inventory.pass_count||inventory.transform_writers)&&p->has_inventory&&l.previous&&
         dvr_stream_semantic_ready(p->semantic[prior],p->journal,&l.previous->tick,l.previous->seal_ns)&&sample_before_deadline(offer);
     if(clone_eligible)++p->writer_audit.clone_attempts;
     int cloned=clone_eligible&&dvr_stream_gl_prepare_linked_scratch(p->scratch,p->gl,p->journal,&l);
@@ -259,6 +275,10 @@ static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
                 offer->max_turn_rad,offer->max_translation,offer->alpha);
         dvr_stream_gl_discard_linked_scratch(p->scratch);
     }
+    /* Sparse retrospective diagnostic, never an output or extra replay. */
+    if(early&&p->has_inventory&&l.previous&&p->writer_audit.frames%32==1)
+        dvr_stream_gl_audit_writer_pair(p->scratch,p->journal,&l,p->semantic[prior],p->semantic[next],
+            offer->max_turn_rad,offer->max_translation,offer->alpha);
     dvr_cmd_release(p->journal,&l);
     return dvr_desktop_endpoint_current(p,expected);
 }

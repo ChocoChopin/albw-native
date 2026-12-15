@@ -2383,6 +2383,28 @@ DvrStreamFrameResult dvr_stream_gl_sample_observed(DvrStreamGl *c,const DvrStrea
 done:
     free(scratch);free(map);dvr_stream_semantic_matches_release(&matches);dvr_stream_gl_discard_linked_scratch(c);return result;
 }
+DvrStreamFrameResult dvr_stream_gl_sample_before_normal(DvrStreamGl *c,const DvrStreamGl *normal,const DvrCmdJournal *j,
+        const DvrCmdLease *lease,const DvrStreamSemanticSet *p,DvrStreamSemanticSet *q,
+        const DvrStreamSemanticPassReceipt *passes,unsigned np,const DvrStreamSemanticDrawReceipt *draws,unsigned nd,
+        float turn,float translation,float alpha,DvrStreamGlOutput *out,size_t budget,DvrStreamWriterAudit *audit){
+    if(!c||c->active||c->diagnostic||c->collector||c->matches||c->writer_plan||c->linked_sample||!lease||
+       !lease->previous||!lease->current||!lease->previous_slot||!lease->current_slot||lease->held_after_loss||
+       !exact_normal(normal,j,lease->previous)||!out||out->texture[0]||out->texture[1]||out->fence||!budget||p==q)
+        return DVR_STREAM_FRAME_BASE;
+    if(!dvr_stream_semantic_begin_observed(q,j,lease->current,passes,np,draws,nd))return DVR_STREAM_FRAME_BASE;
+    DvrStreamWriterPlan *plan=dvr_stream_writer_propose(p,q,j,lease,turn,translation,alpha,&c->writer_plan_audit);
+    if(!plan)return DVR_STREAM_FRAME_BASE;
+    if(audit)++audit->clone_attempts;
+    DvrStreamFrameResult result=DVR_STREAM_FRAME_BASE;
+    if(dvr_stream_gl_prepare_linked_scratch(c,normal,j,lease)){
+        if(audit){++audit->cloned;++audit->sample_attempts;}
+        c->writer_plan=plan;c->sample_alpha=alpha;c->sample_previous=lease->previous->tick.tick;c->sample_applied=0;c->linked_sample=1;
+        result=dvr_stream_gl_endpoint(c,j,lease->current,out,budget,NULL);
+        c->linked_sample=0;c->writer_plan=NULL;
+        if(result==DVR_STREAM_FRAME_OK&&audit)++audit->sample_rasters;
+    }
+    dvr_stream_writer_plan_release(plan);dvr_stream_gl_discard_linked_scratch(c);return result;
+}
 const char *dvr_stream_gl_error(const DvrStreamGl *c){return c&&c->error?c->error:"";}
 void dvr_stream_gl_audit_writer_pair(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdLease *lease,
         const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *q,float turn,float translation,float alpha){

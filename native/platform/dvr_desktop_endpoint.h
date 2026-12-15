@@ -35,6 +35,12 @@ typedef struct {
     uint64_t deadline_ns;
     float alpha,max_turn_rad,max_translation;
     size_t op_budget;
+    /* Optional production transfer of a fully replay-verified fractional
+     * raster before the redundant current normal raster. Callback owns
+     * fence/deadline checks; on success it consumes output. No lease or
+     * producer wait is transferred. */
+    int (*publish)(void *,DvrStreamGlOutput *);
+    void *publish_context;
 } DvrDesktopSampleOffer;
 
 DvrDesktopEndpoint *dvr_desktop_endpoint_create(DvrCmdJournal *,
