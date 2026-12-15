@@ -562,7 +562,9 @@ def verify_route(log):
     for f in frames:
         pos = re.findall(r"(?m)^route: f=" + str(f) + r" pos (\S+) (\S+) (\S+)$", log)
         require(len(pos) == 1 and all(math.isfinite(float(v)) for v in pos[0]), "missing finite player checkpoint")
-    require(re.findall(r"(?m)^route: quit at f=(\d+)$", log) == ["4620"], "terminal route receipt missing")
+    # The original route interpreter executes one step per input frame:
+    # `at 4620` advances to `quit`, executed on the following frame.
+    require(re.findall(r"(?m)^route: quit at f=(\d+)$", log) == ["4621"], "terminal route receipt missing")
 
 
 def verify_isolation(info):
@@ -576,8 +578,9 @@ def verify_isolation(info):
             info.get("receiving_input") is False, "unverified archived private desktop")
 
 
-def environment(inherited, profile, mode, camera=False):
+def environment(inherited, profile, mode, camera=False, surface_probe=False):
     require(mode in ("off", "closure", "on", "raster"), "unknown cell")
+    require(not surface_probe or mode == "on", "surface probe requires separate on diagnostic")
     env = {k: v for k, v in inherited.items() if not k.upper().startswith(("ALBW_", "DVR_", "SDL_"))}
     env.update(ALBW_DATA_DIR=str(profile), ALBW_NO_UPDATE_CHECK="1", ALBW_AUDIO="0", ALBW_INTERP="0",
                ALBW_RENDER_SCALE="1", ALBW_WINDOWS="joined", ALBW_SPEED="0:3600",
@@ -590,6 +593,8 @@ def environment(inherited, profile, mode, camera=False):
                    ALBW_DVR_COMMAND_CLOSURE="1")
     if mode == "raster":
         env["ALBW_DVR_DESKTOP120_RASTER_AT"] = CAMERA_RASTER_AT if camera else RASTER_AT
+    if surface_probe:
+        env["ALBW_DVR_COMMAND_SURFACE_PROBE"] = "1"
     if camera:
         env["ALBW_DVR_DESKTOP120_CAMERA_TEST"] = "1"
     for hint in ("SDL_JOYSTICK_HIDAPI", "SDL_JOYSTICK_RAWINPUT", "SDL_JOYSTICK_DIRECTINPUT",
@@ -635,6 +640,8 @@ def run_cell(args):
         require(b"DVR120_RASTER:" in marker, "sealed guest lacks raster receipts")
     if args.camera:
         require(b"DVR120_CAMERA:" in marker, "sealed guest lacks deterministic camera receipts")
+    if args.surface_probe:
+        require(b"DVR_COMMAND_SURFACE_PROBE:" in marker, "sealed guest lacks surface probe")
     del marker
     original = fixture_hash(FIXTURE)
     from dvr_scene_sweep import catalog
@@ -645,6 +652,8 @@ def run_cell(args):
     require(sum(p.stat().st_size for p in WORK.rglob("*") if p.is_file()) < EVIDENCE_LIMIT - TRACE_LIMIT,
             "archive existing desktop120 evidence first")
     name = f"{args.mode}-{args.receipt}-{args.guest[:12]}-r{args.repeat}-cam{int(args.camera)}"
+    if args.surface_probe:
+        name += "-surface-probe"
     evidence = WORK / name
     evidence.mkdir()
     (evidence/"build-provenance.json").write_bytes(raw)
@@ -664,12 +673,12 @@ def run_cell(args):
         layout.write_text(private_layout(layout.read_text(encoding="utf-8")), encoding="utf-8")
         private_before = fixture_hash(profile)
         (evidence/"layout.cfg").write_bytes(layout.read_bytes())
-        env = environment(os.environ, profile, args.mode, args.camera)
+        env = environment(os.environ, profile, args.mode, args.camera, args.surface_probe)
         options = {k: v for k, v in env.items() if k.startswith(("ALBW_", "SDL_")) and k != "ALBW_DATA_DIR"}
         manifest = dict(schema=1, source_kind="actual", mode=args.mode, camera=args.camera, repeat=args.repeat,
                         receipt=args.receipt, guest=args.guest, package=seal["package"], provenance_sha256=hash_bytes(raw),
                         fixture=original, private_fixture=private_before, options=options,
-                        isolation=isolation, measurement=[LO, HI])
+                        isolation=isolation, measurement=[LO, HI], surface_probe=args.surface_probe)
         (evidence/"run.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         with (scratch/"launch.log").open("wb") as out:
             proc = subprocess.Popen([str(private/"ALBW.exe"), "--system-gl", "--rom", str(ROM)],
@@ -740,6 +749,7 @@ def read_cell(folder):
     m = json.loads((folder/"run.json").read_text(encoding="utf-8"))
     require(m.get("schema") == 1 and m.get("source_kind") == "actual" and m.get("complete") is True and
             m.get("exit_code") == 0 and m.get("measurement") == [LO, HI], "not complete actual acceptance evidence")
+    require(not m.get("surface_probe"), "surface probe is diagnostic, not timing acceptance")
     verify_isolation(m.get("isolation"))
     require(set(m["package"]) == SEALED and m["package"]["albw"] == m["guest"], "invalid package identity")
     require(all(Path(n).name == n and HASH.fullmatch(h) and digest(folder/n) == h
@@ -785,6 +795,7 @@ def main():
     for p in (plan, run):
         p.add_argument("--mode", choices=("off", "closure", "on", "raster"), required=True)
         p.add_argument("--camera", action="store_true")
+        p.add_argument("--surface-probe", action="store_true")
     run.add_argument("--receipt", required=True)
     run.add_argument("--guest", required=True)
     run.add_argument("--repeat", type=int, choices=range(1, 5), required=True)
@@ -796,7 +807,7 @@ def main():
     args = ap.parse_args()
     if args.command == "plan":
         print(json.dumps(dict(measurement=[LO, HI], private_layout=LAYOUT,
-                              options=environment({}, Path("private-profile"), args.mode, args.camera)), indent=2))
+                              options=environment({}, Path("private-profile"), args.mode, args.camera, args.surface_probe)), indent=2))
         return 0
     if args.command == "run":
         run_cell(args)

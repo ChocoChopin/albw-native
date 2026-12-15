@@ -5,6 +5,7 @@
 #include "dvr_desktop_120.h"
 #include "../render/dvr_command_native.h"
 #include "../render/dvr_stream_inventory.h"
+#include "../render/dvr_rigid_correspondence.h"
 #include <float.h>
 #include <limits.h>
 #include <pthread.h>
@@ -96,17 +97,23 @@ static void dvr120_observe_normal(DvrDesktopEndpoint *endpoint,Dvr120NormalTrace
 }
 static void *dvr120_worker(void *opaque) {
     Dvr120Consumer *c=opaque;
-    if(!SDL_GL_MakeCurrent(win,c->context))return (void *)(uintptr_t)1;
+    if(!SDL_GL_MakeCurrent(win,c->context)) {
+        fprintf(stderr,"DVR_DESKTOP120: worker startup failed: shared context: %s\n",SDL_GetError());
+        return (void *)(uintptr_t)1;
+    }
     c->delete_sync=(void (GLPCS *)(void *))dvr120_proc("glDeleteSync");
     c->delete_textures=(void (GLPCS *)(GLsizei,const GLuint *))dvr120_proc("glDeleteTextures");
-    DvrStreamInventory *inventory=dvr_stream_inventory_create(8192);
+    DvrStreamInventory *inventory=dvr_stream_inventory_create(DVR_RIGID_MATCH_MAX);
     if(!inventory||!c->delete_sync||!c->delete_textures) {
+        fprintf(stderr,"DVR_DESKTOP120: worker startup failed: inventory=%d sync=%d textures=%d\n",
+            !!inventory,!!c->delete_sync,!!c->delete_textures);
         dvr_stream_inventory_destroy(inventory);SDL_GL_MakeCurrent(NULL,NULL);return (void *)(uintptr_t)1;
     }
     DvrDesktopEndpoint *endpoint=NULL;
     DvrCmdJournal *journal=NULL;
     unsigned scale=0,wide_rows=0;
     Dvr120NormalTrace normal_trace={0};
+    fprintf(stderr,"DVR_DESKTOP120: independent consumer ready, capacity=%u\n",(unsigned)DVR_RIGID_MATCH_MAX);
     __atomic_store_n(&c->ready,1,__ATOMIC_RELEASE);
     while(!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE)) {
         dvr120_reap(c);
@@ -119,7 +126,7 @@ static void *dvr120_worker(void *opaque) {
             DvrStreamGlOptions options={.scale=scale,.wide_rows=wide_rows,.max_resources=8192,
                 .max_surfaces=256,.max_resource_bytes=(size_t)128<<20,.polyofs_scale=1,
                 .keep_scanout=1,.require_observed=1};
-            endpoint=dvr_desktop_endpoint_create_observed(journal,dvr120_proc,&options,8192);
+            endpoint=dvr_desktop_endpoint_create_observed(journal,dvr120_proc,&options,DVR_RIGID_MATCH_MAX);
             if(!endpoint){++c->rejected;dvr120_trace_normal(&offer,T120_REJECTED,0);continue;}
         }
         DvrDesktopSampleOffer sample={.clock=dvr120_clock,.deadline_ns=offer.deadline_ns,
@@ -251,6 +258,10 @@ static int dvr120_simple_layout(void) {
 }
 static int dvr120_locked(void) {
     return g_dbg_speed==100&&g_vsync_k==2&&g_vsync_lock&&g_pace.locked&&g_vsync_hz>119.f&&g_vsync_hz<121.f;
+}
+static int dvr_desktop120_early_phase(void) {
+    return dvr120_enabled&&__atomic_load_n(&dvr120_consumer.ready,__ATOMIC_ACQUIRE)&&
+        dvr120_locked()&&dvr120_simple_layout();
 }
 static __attribute__((noinline)) void dvr_desktop120_offer(void) {
     extern long g_plat_frames;

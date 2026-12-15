@@ -29,6 +29,7 @@ void dvr_live_inspector_start(unsigned,unsigned) __attribute__((weak));
 void dvr_live_inspector_stop(void) __attribute__((weak));
 static int dvr_desktop120_start(void);
 static void dvr_desktop120_stop(void);
+static int dvr_desktop120_early_phase(void);
 #endif
 #ifndef ALBW_WINDOWS
 #include "video_driver.h"   /* plat_init's second SDL_Init: SDL's own environment copy (GitHub #81) */
@@ -3748,8 +3749,16 @@ static __attribute__((noinline)) void pace_frame_after(void) {
             if (have) pace_late_sample(&g_late, w, locked && missed);
             else if (locked && missed) pace_late_miss(&g_late);
         }
-        if (pace_late_allowed(g_pcfg.legacy, g_pcfg.low_latency, locked, speed))
-            delay = pace_late_delay(&g_late, period, PACE_HEADROOM_NS);
+        if (pace_late_allowed(g_pcfg.legacy, g_pcfg.low_latency, locked, speed)) {
+            int early_phase = 0;
+#ifdef ALBW_WINDOWS
+            early_phase = dvr_desktop120_early_phase();
+#endif
+            /* Preserve the simulation clock and ordinary native phase. In
+             * eligible 2:1 desktop mode reserve the first refresh instead
+             * of the second for completion of this tick's render work. */
+            delay = pace_late_delay(&g_late, period, pace_phase_headroom(period, early_phase));
+        }
         if (delay) pace_sleep_until(now + delay);
     }
     g_late_prev_delay = delay;

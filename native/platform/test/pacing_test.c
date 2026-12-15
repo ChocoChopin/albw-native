@@ -420,6 +420,16 @@ static void test_late(void) {
     }
     pace_late_sample(&l, 4000000, 0);
     CHECK(pace_late_delay(&l, T, H) == T - 4000000 - H, "delay %llu", (unsigned long long)pace_late_delay(&l, T, H));
+    /* Optional desktop interpolation changes only the phase. The same
+     * native period and work estimate target the earlier refresh. */
+    PaceLate early = l, normal = l;
+    uint64_t early_delay = pace_late_delay(&early, T, pace_phase_headroom(T, 1));
+    uint64_t native_delay = pace_late_delay(&normal, T, pace_phase_headroom(T, 0));
+    CHECK(pace_phase_headroom(T, 0) == H, "native reserve unchanged");
+    CHECK(native_delay - early_delay == T/2, "advance one display refresh");
+    CHECK(early_delay + l.est + H == T - T/2, "target midpoint with original reserve");
+    pace_late_sample(&early, 9000000, 0);
+    CHECK(!pace_late_delay(&early, T, pace_phase_headroom(T, 1)), "slow work never adds delay");
     /* a smaller frame lowers the estimate slowly */
     pace_late_sample(&l, 2000000, 0);
     CHECK(l.est == 4000000 - 2000000 / 32, "slow decay %llu", (unsigned long long)l.est);

@@ -5796,7 +5796,7 @@ static bool draw_setup(uint32_t vmin, uint32_t vmax) {
     size_t goff[RENDER_MAX_ATTRIBS];
     int proof_dynamic=0;
     if(dvr_native_root_watching()&&
-        (R.prog_id==RPROG_FONT_RECT||(R.prog_id==RPROG_EFT&&(R.vsb&16)))&&dvr_native_closure_active()){
+        (R.prog_id==RPROG_FONT_RECT||(R.prog_id==RPROG_EFT&&(R.vsb&16))||dvr_native_surface_probe_needed())&&dvr_native_closure_active()){
         proof_dynamic=1;
         dvr_native_dynamic_attribute(R.attr[0].array?R.attr[0].ptr:0,
             R.attr[0].type,R.attr[0].count,R.attr[0].stride,R.attr[0].k,vmin,vmax);
@@ -6147,8 +6147,23 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
 /* Called only by the opted-in native source proof at an actual issued draw.
  * No resolved state is copied or published; these are the logical values
  * used to determine the current original shader's read requirements. */
-void render_dvr_root_draw_state(void) {
-    dvr_native_root_draw_state(R.prog_id,R.prog_variant,&R.frag,R.tex_enable,R.unit,R.fog.mode,R.vsf,R.vsb);
+void render_dvr_root_draw_state(const DvrCmdDrawIssued *draw) {
+    DvrNativeAppliedDraw applied,*receipt=NULL;
+    if(dvr_native_surface_probe_needed()){
+        const FragGLShadow *s=&g_frag_gl;
+        applied=(DvrNativeAppliedDraw){.valid=s->valid,.scissor_valid=s->scissor_rect_valid,
+            .depth_func_valid=s->depth_func_valid,.stencil_valid=s->stencil_params_valid,
+            .scissor=s->scissor_en,.depth_test=s->depth_test_en,.depth_write=s->depth_write,
+            .depth_func=s->depth_func,.color_mask=s->color_mask,.stencil_test=s->stencil_en,
+            .stencil_func=s->stencil_func,.stencil_ref=s->stencil_ref,.stencil_mask=s->stencil_mask,
+            .stencil_write=s->stencil_write,.stencil_fail=s->stencil_fail,.stencil_zfail=s->stencil_zfail,
+            .stencil_zpass=s->stencil_zpass,.blend=s->blend_en,.logic=s->logic_en,.cull=s->cull_en,
+            .cull_valid=s->cull_params_valid,.cull_face=s->cull_face,.poly_offset=s->poly_offset_en,
+            .near_value=s->depth_near,.far_value=s->depth_far};
+        memcpy(applied.vp,s->vp,sizeof applied.vp);memcpy(applied.sc,s->sc,sizeof applied.sc);
+        receipt=&applied;
+    }
+    dvr_native_root_draw_state(R.prog_id,R.prog_variant,&R.frag,R.tex_enable,R.unit,R.fog.mode,R.vsf,R.vsb,draw,receipt);
 }
 
 void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t count) {
@@ -6191,7 +6206,7 @@ void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t 
         DvrNativeUpload u=dvr_native_upload(&b,indices);
         ok=stream(GL_ELEMENT_ARRAY_BUFFER,R.ibo,&R.ibo_off,STREAM_BYTES/4,u.bytes,(size_t)b.bytes,&ibo_o);
         if(ok&&dvr_native_root_watching()&&
-           (R.prog_id==RPROG_FONT_RECT||(R.prog_id==RPROG_EFT&&(R.vsb&16)))&&dvr_native_closure_active())
+           (R.prog_id==RPROG_FONT_RECT||(R.prog_id==RPROG_EFT&&(R.vsb&16))||dvr_native_surface_probe_needed())&&dvr_native_closure_active())
             dvr_native_dynamic_select(&b,&u);
         dvr_native_upload_done(&u);
         if(!ok)dvr_native_unproven();

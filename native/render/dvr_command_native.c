@@ -71,6 +71,32 @@ static unsigned range_valid;
 static uint64_t surface_epoch=1;
 typedef struct { DvrCmdRef ref; DvrCmdResourceBinding binding; } NativeSelected;
 static struct { NativeSelected layout,index,vertex[H3D_MAX_VBUF]; } selected;
+/* Diagnostic only: retain one first issued draw per missing attachment,
+ * never a frame history. Copy bounded CPU-owned immutable selections; the
+ * normal journal, admission decisions and GL execution remain unchanged. */
+enum { SURFACE_PROBE_VERTICES=48, SURFACE_PROBE_RESOURCES=2+H3D_MAX_VBUF };
+typedef struct {
+    uint64_t generation,key,bytes;
+    unsigned stride,count;
+} SurfaceProbeResource;
+typedef struct {
+    long frame;
+    uint64_t tick;
+    DvrNativeSurfaceFailure failure;
+    DvrCmdDrawIssued draw;
+    DvrNativeAppliedDraw applied;
+    RFragState frag;
+    int program,variant;
+    unsigned bools,tex_enable,fog_mode,palette,op_flags,n,geometry_complete;
+    uint64_t op_pointer;
+    unsigned op_a,op_b,op_c;
+    SurfaceProbeResource resources[SURFACE_PROBE_RESOURCES];
+    unsigned vertex[SURFACE_PROBE_VERTICES],attributes[SURFACE_PROBE_VERTICES];
+    float attr[SURFACE_PROBE_VERTICES][3][4]; /* position, bone index, weights */
+    float vsf[RENDER_VS_FLOATS*4];
+} SurfaceProbe;
+static SurfaceProbe surface_probes[2];
+static int surface_probe_enabled;
 static struct {
     NativeSelected stream,index;
     uintptr_t key;
@@ -196,7 +222,7 @@ void dvr_native_root_draw_issued(const DvrCmdDrawIssued *draw) {
         }
         if(!root_audit.blockers){
             p=dvr_native_profile_begin();
-            render_dvr_root_draw_state();
+            render_dvr_root_draw_state(draw);
             if(p){phase_current.read_ns+=phase_elapsed(p);++phase_current.read_calls;}
             dvr_native_profile_end(p);
         }
@@ -256,6 +282,14 @@ void dvr_native_initial_clear(const DvrCmdSurfaceDesc *surface,const DvrNativeSu
 }
 static unsigned selected_palette(unsigned variant,unsigned bools);
 static int selected_dynamic(int program,unsigned bools,const float *vsf,DvrNativeReadFailure *failure);
+static void capture_surface_probe(int program,int variant,const RFragState *frag,unsigned tex_enable,
+    unsigned fog_mode,const float *vsf,unsigned bools,unsigned palette,const DvrCmdDrawIssued *draw,
+    const DvrNativeAppliedDraw *applied);
+int dvr_native_surface_probe_needed(void) {
+    if(!surface_probe_enabled||!dvr_native_closure_active()||root_audit.blockers)return 0;
+    if(coverage.color&&!nc_known(&coverage,coverage.color)&&!surface_probes[0].failure.reason)return 1;
+    return coverage.depth_attached&&!nc_known(&coverage,coverage.depth)&&!surface_probes[1].failure.reason;
+}
 static void dynamic_release(void) {
     if(dynamic_input.stream.ref.generation)dvr_cmd_version_release(dvr_cmd_source_journal(source),dynamic_input.stream.ref);
     if(dynamic_input.index.ref.generation)dvr_cmd_version_release(dvr_cmd_source_journal(source),dynamic_input.index.ref);
@@ -303,7 +337,8 @@ static void surface_observation_block(const DvrCmdObservation *o) {
     surface_block(reason,o->kind,d->generation,d->key);
 }
 void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
-    unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools) {
+    unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools,
+    const DvrCmdDrawIssued *draw,const DvrNativeAppliedDraw *applied) {
     if(!dvr_native_closure_active()||!recorded_op)return;
     unsigned palette=program==RPROG_H3D_DEFAULT?selected_palette((unsigned)variant,bools):0;
     DvrNativeReadFailure failure={0};
@@ -324,6 +359,7 @@ void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
         surface_block(DVR_NATIVE_SURFACE_DRAW_COLOR,DVR_CMD_OBS_DRAW_ISSUED,coverage.color,0);
     else if(coverage.depth_attached&&(frag->depth_test||frag->depth_write||frag->stencil_test)&&!nc_known(&coverage,coverage.depth))
         surface_block(DVR_NATIVE_SURFACE_DRAW_DEPTH,DVR_CMD_OBS_DRAW_ISSUED,coverage.depth,0);
+    if(applied)capture_surface_probe(program,variant,frag,tex_enable,fog_mode,vsf,bools,palette,draw,applied);
 }
 void dvr_native_recorded_op(const ROp *op) {
     if(!dvr_native_root_watching()||!dvr_native_source()){render_exec_op(op);return;}
@@ -671,6 +707,8 @@ void dvr_native_resource_bootstrap(void) {
     if(!observe||strcmp(observe,"1"))return;
     const char *close=getenv("ALBW_DVR_COMMAND_CLOSURE");
     closure_enabled=close&&!strcmp(close,"1");
+    const char *probe=getenv("ALBW_DVR_COMMAND_SURFACE_PROBE");
+    surface_probe_enabled=closure_enabled&&probe&&!strcmp(probe,"1");
     configure_window();
     if(window_invalid||window_ended)return;
     uint64_t t=plat_ticks_ns();
@@ -732,6 +770,8 @@ void dvr_native_tick_begin(uint64_t time_ns,int32_t area) {
             if(ok) {
                 const char *close=getenv("ALBW_DVR_COMMAND_CLOSURE");
                 closure_enabled=close&&!strcmp(close,"1");
+                const char *probe=getenv("ALBW_DVR_COMMAND_SURFACE_PROBE");
+                surface_probe_enabled=closure_enabled&&probe&&!strcmp(probe,"1");
                 t=sample?plat_ticks_ns():0;sync_discontinuity();
                 if(t)phase_current.sync_ns+=phase_elapsed(t);
                 t=sample?plat_ticks_ns():0;
@@ -849,6 +889,46 @@ static void emit_report(const NativeReport *r,const char *kind) {
             fputc('\n',stderr);
         }
 }
+static void flush_surface_probes(void) {
+    for(unsigned i=0;i<2;i++){
+        const SurfaceProbe *p=surface_probes+i;
+        const DvrNativeSurfaceFailure *f=&p->failure;
+        if(!f->reason)continue;
+        const RFragState *s=&p->frag;
+        const DvrNativeAppliedDraw *a=&p->applied;
+        const DvrCmdDrawIssued *d=&p->draw;
+        fprintf(stderr,"DVR_COMMAND_SURFACE_PROBE: frame=%ld tick=%llu reason=%u generation=%llu key=%llx request=%llu source=%llx occurrence=%llu cursor=%u segment=%u offset=%u program=%d variant=%d ext=%u count=%u primitive=%u indexed=%u index_u16=%u instances=%u instance_key=%llx instance_generation=%llu op_flags=%x op_pointer=%llx op_a=%u op_b=%u op_c=%u palette=%x bools=%x tex=%x fog=%u captured_indices=%u geometry_complete=%u diagnostic_only=1\n",
+            p->frame,(unsigned long long)p->tick,f->reason,(unsigned long long)f->generation,(unsigned long long)f->key,
+            (unsigned long long)f->request,(unsigned long long)f->source,(unsigned long long)f->occurrence,f->at.kind,f->at.segment,f->at.offset,
+            p->program,p->variant,d->ext,d->count,d->primitive,d->indexed,d->index_u16,d->instances,
+            (unsigned long long)d->instance_key,(unsigned long long)d->instance_generation,p->op_flags,
+            (unsigned long long)p->op_pointer,p->op_a,p->op_b,p->op_c,p->palette,p->bools,p->tex_enable,p->fog_mode,p->n,p->geometry_complete);
+        fprintf(stderr,"DVR_COMMAND_SURFACE_PROBE_STATE: reason=%u logical_depth=%u/%u/%u stencil=%u/%u/%u/%u/%u/%u/%u/%u alpha=%u/%u/%u blend=%u/%u/%u/%u/%u/%u/%u logic=%u/%u color_mask=%x cull=%u poly=%u/%a wbuffer=%u range=%a/%a\n",
+            f->reason,s->depth_test,s->depth_write,s->depth_func,s->stencil_test,s->stencil_func,s->stencil_ref,s->stencil_mask,s->stencil_write,
+            s->stencil_fail,s->stencil_zfail,s->stencil_zpass,s->alpha_test,s->alpha_func,s->alpha_ref,
+            s->blend_enable,s->eq_rgb,s->eq_a,s->src_rgb,s->dst_rgb,s->src_a,s->dst_a,s->logic_enable,s->logic_op,
+            s->color_mask,s->cull,s->poly_offset_enable,(double)s->poly_offset_units,s->wbuffer,(double)s->depth_near,(double)s->depth_far);
+        fprintf(stderr,"DVR_COMMAND_SURFACE_PROBE_APPLIED: reason=%u valid=%u scissor_valid=%u depth_func_valid=%u stencil_valid=%u vp=%d,%d,%d,%d scissor=%u sc=%d,%d,%d,%d depth=%u/%u/%x stencil=%u/%x/%u/%x/%x/%x/%x/%x color_mask=%x blend=%u logic=%u cull=%u/%u/%x poly=%u range=%a/%a\n",
+            f->reason,a->valid,a->scissor_valid,a->depth_func_valid,a->stencil_valid,
+            a->vp[0],a->vp[1],a->vp[2],a->vp[3],a->scissor,a->sc[0],a->sc[1],a->sc[2],a->sc[3],
+            a->depth_test,a->depth_write,a->depth_func,a->stencil_test,a->stencil_func,a->stencil_ref,a->stencil_mask,a->stencil_write,
+            a->stencil_fail,a->stencil_zfail,a->stencil_zpass,a->color_mask,a->blend,a->logic,a->cull,a->cull_valid,a->cull_face,a->poly_offset,a->near_value,a->far_value);
+        for(unsigned j=0;j<SURFACE_PROBE_RESOURCES;j++){
+            const SurfaceProbeResource *v=p->resources+j;
+            if(v->generation)fprintf(stderr,"DVR_COMMAND_SURFACE_PROBE_RESOURCE: reason=%u slot=%u generation=%llu key=%llx bytes=%llu stride=%u count=%u\n",
+                f->reason,j,(unsigned long long)v->generation,(unsigned long long)v->key,(unsigned long long)v->bytes,v->stride,v->count);
+        }
+        for(unsigned j=0;j<p->n;j++){
+            fprintf(stderr,"DVR_COMMAND_SURFACE_PROBE_VERTEX: reason=%u ordinal=%u index=%u attr_mask=%x",f->reason,j,p->vertex[j],p->attributes[j]);
+            for(unsigned k=0;k<3;k++)if(p->attributes[j]&(1u<<k))fprintf(stderr," attr%u=%a,%a,%a,%a",k,
+                (double)p->attr[j][k][0],(double)p->attr[j][k][1],(double)p->attr[j][k][2],(double)p->attr[j][k][3]);
+            fputc('\n',stderr);
+        }
+        for(unsigned j=0;j<RENDER_VS_FLOATS;j++)fprintf(stderr,"DVR_COMMAND_SURFACE_PROBE_UNIFORM: reason=%u c=%u values=%a,%a,%a,%a\n",
+            f->reason,j,(double)p->vsf[j*4],(double)p->vsf[j*4+1],(double)p->vsf[j*4+2],(double)p->vsf[j*4+3]);
+    }
+    memset(surface_probes,0,sizeof surface_probes);
+}
 static void flush_reports(int end) {
     uint64_t started=plat_ticks_ns();
     if(bootstrap_receipt)
@@ -865,6 +945,7 @@ static void flush_reports(int end) {
     for(unsigned i=0;i<report_n;i++)
         emit_report(reports+i,end&&i+1==report_n&&!report_dropped&&!phase_dropped?"end":"sample");
     flush_phases();
+    flush_surface_probes();
     if(start_receipt||bootstrap_receipt)
         fprintf(stderr,"DVR_COMMAND: kind=diagnostics deferred=1 dropped_reports=%llu dropped_profiles=%llu discarded_profiles=%llu flush_ns=%llu\n",
             (unsigned long long)report_dropped,(unsigned long long)phase_dropped,(unsigned long long)phase_discarded,
@@ -1235,6 +1316,63 @@ static int dynamic_component(const DvrCmdVersion *v,unsigned vertex,unsigned com
     else memcpy(out,p,4);
     return 1;
 }
+static const DvrCmdVersion *probe_version(const NativeSelected *sel,SurfaceProbeResource *out) {
+    const DvrCmdVersion *v=selected_version(sel);
+    if(v)*out=(SurfaceProbeResource){v->generation,v->key,v->size,
+        sel->binding.u.buffer.stride,sel->binding.u.buffer.element_count};
+    return v;
+}
+static void capture_surface_probe(int program,int variant,const RFragState *frag,unsigned tex_enable,
+    unsigned fog_mode,const float *vsf,unsigned bools,unsigned palette,const DvrCmdDrawIssued *draw,
+    const DvrNativeAppliedDraw *applied) {
+    unsigned reason=root_audit.surface.reason;
+    if(!surface_probe_enabled||!draw||!applied||
+       (reason!=DVR_NATIVE_SURFACE_DRAW_COLOR&&reason!=DVR_NATIVE_SURFACE_DRAW_DEPTH))return;
+    SurfaceProbe *p=&surface_probes[reason-DVR_NATIVE_SURFACE_DRAW_COLOR];
+    if(p->failure.reason)return;
+    *p=(SurfaceProbe){.frame=platform_frame,.tick=tick,.failure=root_audit.surface,.draw=*draw,
+        .applied=*applied,.frag=*frag,.program=program,.variant=variant,.bools=bools,
+        .tex_enable=tex_enable,.fog_mode=fog_mode,.palette=palette,.op_flags=recorded_op->flags};
+    memcpy(p->vsf,vsf,sizeof p->vsf);
+    const DvrCmdVersion *iv=NULL,*sv=NULL,*vv[H3D_MAX_VBUF]={0};
+    const DvrCmdH3dLayout *l=NULL;
+    if(draw->ext){
+        p->op_pointer=recorded_op->u.ext.ptr;p->op_a=recorded_op->u.ext.a;
+        p->op_b=recorded_op->u.ext.b;p->op_c=recorded_op->u.ext.c;
+        const DvrCmdVersion *lv=probe_version(&selected.layout,&p->resources[0]);
+        iv=probe_version(&selected.index,&p->resources[1]);
+        if(!lv||lv->size!=sizeof *l)return;
+        l=lv->data;
+        if(l->nattr>RENDER_MAX_ATTRIBS||l->nbuffers>H3D_MAX_VBUF)return;
+        unsigned nb=l->nbuffers>1?l->nbuffers:1;
+        for(unsigned i=0;i<nb;i++)if(!(vv[i]=probe_version(&selected.vertex[i],&p->resources[2+i])))return;
+    }else{
+        p->op_pointer=recorded_op->u.draw.indices;p->op_a=recorded_op->u.draw.first;
+        p->op_b=recorded_op->u.draw.count;p->op_c=recorded_op->u.draw.prim;
+        if(!dynamic_input.enabled)return;
+        sv=probe_version(&dynamic_input.stream,&p->resources[2]);
+        iv=probe_version(&dynamic_input.index,&p->resources[1]);
+        if(dynamic_input.key&&!sv)return;
+    }
+    if(draw->indexed&&(!iv||iv->size!=(uint64_t)draw->count*(draw->index_u16?2u:1u)))return;
+    unsigned limit=draw->count<SURFACE_PROBE_VERTICES?draw->count:SURFACE_PROBE_VERTICES;
+    for(unsigned i=0;i<limit;i++){
+        unsigned vi=draw->ext?i:dynamic_input.first+i;
+        if(iv){const unsigned char *ix=iv->data;vi=draw->index_u16?(unsigned)ix[2*i]|(unsigned)ix[2*i+1]<<8:ix[i];}
+        p->vertex[i]=vi;
+        if(l){
+            const unsigned reg[]={0,7,8};
+            for(unsigned a=0;a<3;a++)if(palette_attribute(l,vv,reg[a],vi,p->attr[i][a]))p->attributes[i]|=1u<<a;
+        }else{
+            unsigned a=0;
+            for(;a<4;a++)if(!dynamic_component(sv,vi,a,&p->attr[i][0][a]))break;
+            if(a==4)p->attributes[i]=1;
+        }
+        ++p->n;
+    }
+    p->geometry_complete=p->n==draw->count;
+    for(unsigned i=0;i<p->n;i++)if(p->attributes[i]!=(l?7u:1u))p->geometry_complete=0;
+}
 static int selected_dynamic(int program,unsigned bools,const float *vsf,DvrNativeReadFailure *failure) {
     int font=program==RPROG_FONT_RECT,ext=recorded_op->type==ROP_EXT;
     if(!font&&(program!=RPROG_EFT||!(bools&16u)))return 1;
@@ -1333,6 +1471,7 @@ void dvr_native_test_stop(void) {
     free(resources); resources=NULL; resource_slots=0;
     free(definitions); definitions=NULL;
     source=NULL; active=0; attempted=0; depth=0;closure_enabled=normal_previous=0;
+    surface_probe_enabled=0;memset(surface_probes,0,sizeof surface_probes);
     dvr_native_range_invalidate();
     dvr_native_surface_invalidate();
     memset(palette_proofs,0,sizeof palette_proofs);

@@ -191,10 +191,10 @@ class Provenance(unittest.TestCase):
                          "route: f=3541 course 0 scene 25 (file 26)",
                          "route: f=3541 pos 1.0 2.0 3.0",
                          "route: f=4557 course 0 scene 25 (file 26)",
-                         "route: f=4557 pos 1.0 2.0 3.0", "route: quit at f=4620"))
+                         "route: f=4557 pos 1.0 2.0 3.0", "route: quit at f=4621"))
         a.verify_route(log)
         for altered in (log.replace("point 0", "point 1"), log.replace("file 26", "file 27"),
-                        log.replace("pos 1.0", "pos nan"), log.replace("4620", "4619")):
+                        log.replace("pos 1.0", "pos nan"), log.replace("4621", "4620")):
             with self.assertRaises(ValueError):
                 a.verify_route(altered)
 
@@ -356,6 +356,10 @@ class Fixture(unittest.TestCase):
         self.assertEqual(off["ALBW_PRESS"], on["ALBW_PRESS"])
         self.assertEqual(on["ALBW_DVR_COMMAND_OBSERVE_PROFILE"], "0")
         self.assertNotIn("ALBW_DVR_DESKTOP120_RASTER_AT", on)
+        self.assertNotIn("ALBW_DVR_COMMAND_SURFACE_PROBE", on)
+        self.assertEqual(a.environment({}, Path("p"), "on", surface_probe=True)["ALBW_DVR_COMMAND_SURFACE_PROBE"], "1")
+        with self.assertRaises(ValueError):
+            a.environment({}, Path("p"), "raster", surface_probe=True)
         self.assertIn("ALBW_DVR_DESKTOP120_RASTER_AT", a.environment({}, Path("p"), "raster"))
         self.assertEqual(a.environment({}, Path("p"), "on", camera=True)["ALBW_DVR_CAMERA"], "1")
 

@@ -32,6 +32,13 @@
 #define PACE_CLEAN_NARROW_NS 500000ull     /* ... by 0.5 ms */
 #define PACE_SWAP_FAST_NS  500000ull       /* a swap back within 0.5 ms of the submit did not wait */
 
+/* Desktop interpolation targets the first refresh of an existing 2:1
+ * native period. The normal adaptive reserve is retained before that
+ * earlier refresh. No change to the simulation period or native mode. */
+static inline uint64_t pace_phase_headroom(uint64_t period, int early_phase) {
+    return PACE_HEADROOM_NS + (early_phase ? period/2 : 0);
+}
+
 /* ------------------------------------------------------------------ the exact grid */
 
 /* the grid rate: Debug > Speed percent, unlimited (0) and nonsense counted as 100 */

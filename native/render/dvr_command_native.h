@@ -112,9 +112,22 @@ void dvr_native_root_block(unsigned reason);
 void dvr_native_root_draw_issued(const DvrCmdDrawIssued *draw);
 /* Invoked at the actual issued draw by render.c. Only the existing logical
  * state is read transiently, solely to prove explicit source writer masks. */
-void render_dvr_root_draw_state(void);
+/* Optional bounded first-blocker receipt. These are the applied shadow
+ * values at the original draw, not a GL query or authority for coverage. */
+typedef struct {
+    unsigned valid,scissor_valid,depth_func_valid,stencil_valid;
+    int vp[4],sc[4];
+    unsigned scissor,depth_test,depth_write,depth_func,color_mask;
+    unsigned stencil_test,stencil_func,stencil_ref,stencil_mask,stencil_write;
+    unsigned stencil_fail,stencil_zfail,stencil_zpass;
+    unsigned blend,logic,cull,cull_valid,cull_face,poly_offset;
+    double near_value,far_value;
+} DvrNativeAppliedDraw;
+int dvr_native_surface_probe_needed(void);
+void render_dvr_root_draw_state(const DvrCmdDrawIssued *draw);
 void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
-    unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools);
+    unsigned tex_enable,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools,
+    const DvrCmdDrawIssued *draw,const DvrNativeAppliedDraw *applied);
 int dvr_native_closure_active(void);
 int dvr_native_closure_tracking(void);
 /* Retained provenance of only the three canonical depth-range writers.

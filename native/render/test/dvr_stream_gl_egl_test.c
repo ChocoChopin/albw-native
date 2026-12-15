@@ -1297,6 +1297,9 @@ static void production_inventory_test(void){
     DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
     DvrCmdJournal *j=dvr_cmd_source_journal(s);NormalSurfaces n=normal_surfaces();
     DvrStreamInventory *a=dvr_stream_inventory_create(8),*small=dvr_stream_inventory_create(1);assert(a&&small);
+    DvrStreamInventory *production=dvr_stream_inventory_create(DVR_RIGID_MATCH_MAX);
+    assert(production&&!dvr_stream_inventory_create(DVR_RIGID_MATCH_MAX+1));
+    dvr_stream_inventory_destroy(production);
     DvrDesktopEndpointTicket t={0};assert(!dvr_stream_inventory_latest_ticket(j,&t));
     assert(dvr_cmd_source_begin(s,lineage_tick(1)));normal_registry(s,&n,1);
     observed_fill_value(s,n.a,0x000000ff);lineage_draw_impl(s,1,1,3);
@@ -1329,6 +1332,9 @@ static void production_inventory_test(void){
     assert(!dvr_stream_inventory_read(a,j,&f,&inv)&&!inv.draw_count);free(events);
     assert(dvr_stream_inventory_read(a,j,l.current,&inv)&&inv.draw_count==2);
     DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
+    DvrDesktopEndpoint *production_endpoint=dvr_desktop_endpoint_create_observed(j,proc,&opt,DVR_RIGID_MATCH_MAX);
+    assert(production_endpoint);dvr_desktop_endpoint_destroy(production_endpoint);
+    assert(!dvr_desktop_endpoint_create_observed(j,proc,&opt,DVR_RIGID_MATCH_MAX+1));
     DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);DvrStreamSemanticSet *set=dvr_stream_semantic_create_observed(8);assert(c&&set);
     DvrStreamGlOutput o={0};assert(dvr_stream_gl_endpoint_collect_observed(c,j,l.current,&o,100,NULL,set,
         inv.passes,inv.pass_count,inv.draws,inv.draw_count)==DVR_STREAM_FRAME_OK);
