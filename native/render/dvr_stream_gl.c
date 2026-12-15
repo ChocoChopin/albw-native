@@ -540,6 +540,7 @@ static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmd
      * never reinterpret a nonzero destination offset as buffer origin. */
     if(buffer_kind(b->kind)&&b->u.buffer.dst_offset)return fail(c,"partial buffer upload lacks complete backing store");
     Resource *r=NULL;for(unsigned i=0;i<c->nr;i++)if(same_resource(&c->res[i].b,b)){r=&c->res[i];break;}
+    if(c->normal_observed&&b->kind==DVR_CMD_RES_STREAM&&r&&same_selected_site(&r->selected_at,locn))return missing(c,"duplicate generic upload group",b->source,b->u.buffer.buffer);
     int instance=c->obs.mode&&b->kind==DVR_CMD_RES_INSTANCE;
     if(instance&&c->obs.issued_pending)return missing(c,"instance selection after issued receipt",b->source,b->u.buffer.element_count);
     if(instance&&c->obs.instance_at_draw)
@@ -877,7 +878,37 @@ static int h3d_geometry(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrStrea
 static Resource *generic_span(DvrStreamGl *c,uint64_t start,size_t bytes){
     Resource *found=NULL;for(unsigned i=0;i<c->nr;i++){Resource *r=&c->res[i];if(r->b.kind!=DVR_CMD_RES_STREAM||start<r->b.source||start-r->b.source>r->bytes||bytes>r->bytes-(size_t)(start-r->b.source))continue;if(found)return NULL;found=r;}return found;
 }
-static int generic_geometry(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrStreamState *s,const ROp *op,Resource **index,unsigned *u16,unsigned *minimum){
+/* Reconstruct only the original generic upload grouping (render.c:vtx_plan),
+ * never infer a draw's source from a containing address in the dictionary.
+ * Both native grouping options are accepted only by exact current-site
+ * descriptors. Equal descriptors from earlier draws cannot certify this one. */
+static int generic_groups(const DvrStreamState *s,unsigned mn,unsigned nv,int opt,Resource *const uploads[12],unsigned nu,Resource *selected[12]){
+    unsigned ord[12],na=0,stride[12],esz[12];uint64_t need=0;
+    for(unsigned i=0;i<12;i++)if(s->attr[i].array){
+        const DvrStreamAttr *a=&s->attr[i];
+        if(a->type>3||!a->count||a->count>4)return 0;
+        esz[i]=attr_size[a->type]*a->count;stride[i]=a->stride?a->stride:esz[i];
+        if(!stride[i]||(uint64_t)(nv-1)*stride[i]+esz[i]>(4u<<20))return 0;
+        unsigned k=na++;
+        while(opt&&k&&s->attr[ord[k-1]].key>a->key){ord[k]=ord[k-1];--k;}ord[k]=i;
+    }
+    unsigned g=0;
+    for(unsigned k=0;k<na;){
+        unsigned i=ord[k],st=stride[i],m=k+1;uint64_t base=s->attr[i].key,end=(uint64_t)(nv-1)*st+esz[i];
+        for(;opt&&m<na;m++){
+            unsigned j=ord[m];uint64_t d=s->attr[j].key-base;
+            if(stride[j]!=st||d>=st||d>end||d%attr_size[s->attr[j].type])break;
+            uint64_t ej=d+(uint64_t)(nv-1)*st+esz[j];if(ej>(4u<<20))break;if(ej>end)end=ej;
+        }
+        if(g>=nu||!uploads[g]||base>UINT64_MAX-(uint64_t)mn*st)return 0;
+        Resource *r=uploads[g++];const DvrCmdResourceBinding *b=&r->b;
+        if(b->source!=base+(uint64_t)mn*st||r->bytes!=end||b->u.buffer.stride!=st||b->u.buffer.element_count!=nv||b->u.buffer.layout||b->u.buffer.index_u16||b->u.buffer.dst_offset)return 0;
+        for(;k<m;k++)selected[ord[k]]=r;
+        need+=(end+15)&~UINT64_C(15);
+    }
+    return g==nu&&need<=(8u<<20);
+}
+static int generic_geometry(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrStreamState *s,const ROp *op,Resource **index,unsigned *u16,unsigned *minimum,Resource **attr0){
     unsigned mn=op->u.draw.first,mx=0,count=op->u.draw.count;*index=NULL;*u16=op->u.draw.index_u16!=0;
     if(op->u.draw.indexed){uint64_t address=op->u.draw.indices;
         if(op->flags&0x80){uintptr_t low=op->u.draw.indices&0x0fffffffu,ia=low;
@@ -890,15 +921,29 @@ static int generic_geometry(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrS
     }else{if(!count||count-1>UINT_MAX-mn)return fail(c,"generic draw count");mx=mn+count-1;}
     if(mn>mx||mn>INT_MAX)return fail(c,"generic vertex index range");
     *minimum=mn;
+    Resource *selected[12]={0};*attr0=NULL;
+    if(c->normal_observed){
+        Resource *uploads[12]={0},*alternate[12]={0};unsigned nu=0;
+        for(unsigned i=0;i<c->nr;i++){
+            Resource *r=&c->res[i];if(r->b.kind!=DVR_CMD_RES_STREAM||!same_selected_site(&r->selected_at,locn))continue;
+            unsigned g=r->b.u.buffer.buffer;if(g>=12||uploads[g])return missing(c,"ambiguous generic upload group",r->b.source,g);
+            uploads[g]=r;++nu;
+        }
+        int sorted=generic_groups(s,mn,mx-mn+1,1,uploads,nu,selected),plain=generic_groups(s,mn,mx-mn+1,0,uploads,nu,alternate);
+        if(!sorted&&!plain)return missing(c,"missing generic vertex span",locn->source,locn->at.offset);
+        if(sorted&&plain&&memcmp(selected,alternate,sizeof selected))return missing(c,"ambiguous generic upload plan",locn->source,locn->at.offset);
+        if(!sorted)memcpy(selected,alternate,sizeof selected);
+    }
     for(unsigned i=0;i<12;i++){const DvrStreamAttr *a=&s->attr[i];if(!a->array){constant_attr(c,i,a->k);continue;}
         unsigned es=a->count*attr_size[a->type&3],st=a->stride?a->stride:es;uint64_t start=(uint64_t)a->key+(uint64_t)mn*st,n=(uint64_t)(mx-mn)*st+es;
         if(start<(uint64_t)a->key||n>SIZE_MAX)return fail(c,"generic vertex span overflow");
-        Resource *r=generic_span(c,start,(size_t)n);if(!r||!bind_attrib(c,i,r,a->type,a->count,st,(size_t)(start-r->b.source),mx-mn))return missing(c,"missing generic vertex span",start,i);
+        Resource *r=c->normal_observed?selected[i]:generic_span(c,start,(size_t)n);if(!r||start<r->b.source||start-r->b.source>r->bytes||!bind_attrib(c,i,r,a->type,a->count,st,(size_t)(start-r->b.source),mx-mn))return missing(c,"missing generic vertex span",start,i);
+        if(!i)*attr0=r;
     }return 1;
 }
 /* Read the same immutable generic attribute bytes as the bound VAO. The
  * logical vertex index is the original index, not the rebased GL index. */
-static int generic_component(DvrStreamGl *c,const DvrStreamAttr *a,unsigned vertex,unsigned component,float *out){
+static int generic_component(const Resource *r,const DvrStreamAttr *a,unsigned vertex,unsigned component,float *out){
     if(component>=4)return 0;
     if(!a->array){*out=a->k[component];return 1;}
     if(a->type>3||!a->count||a->count>4)return 0;
@@ -906,8 +951,8 @@ static int generic_component(DvrStreamGl *c,const DvrStreamAttr *a,unsigned vert
     unsigned sz=attr_size[a->type],stride=a->stride?a->stride:a->count*sz;
     uint64_t off=(uint64_t)vertex*stride+component*sz;
     if(off>UINT64_MAX-a->key)return 0;
-    uint64_t start=a->key+off;Resource *r=generic_span(c,start,sz);
-    if(!r||!r->cpu)return 0;
+    uint64_t start=a->key+off;
+    if(!r||!r->cpu||start<r->b.source||start-r->b.source>r->bytes||sz>r->bytes-(size_t)(start-r->b.source))return 0;
     const unsigned char *p=(const unsigned char*)r->cpu+(size_t)(start-r->b.source);
     if(a->type==RATTR_BYTE){int8_t x;memcpy(&x,p,1);*out=x;}
     else if(a->type==RATTR_UBYTE)*out=*p;
@@ -966,7 +1011,7 @@ static int font_record(DvrStreamGl *c,const DvrStreamState *s,unsigned slot){
     }
     return 1;
 }
-static int dynamic_rows(DvrStreamGl *c,const DvrStreamState *s,const ROp *op,const DvrStreamGeometryView *geo,const Resource *index,unsigned u16,unsigned mn,unsigned count){
+static int dynamic_rows(DvrStreamGl *c,const DvrStreamState *s,const ROp *op,const DvrStreamGeometryView *geo,const Resource *index,const Resource *attr0,unsigned u16,unsigned mn,unsigned count){
     int font=s->program==RPROG_FONT_RECT,ext=op->type==ROP_EXT;
     if(!font&&(s->program!=RPROG_EFT||!(s->bools&16u)))return 1;
     if(count>(1u<<20))return missing(c,"dynamic shader index budget",0,count);
@@ -977,7 +1022,7 @@ static int dynamic_rows(DvrStreamGl *c,const DvrStreamState *s,const ROp *op,con
             vertex=u16?(unsigned)p[2*i]|(unsigned)p[2*i+1]<<8:p[i];}
         float x;
         if(ext){float a[4];if(!dvr_stream_geometry_attribute(geo,0,vertex,a))return missing(c,"unproved dynamic H3D attribute",s->h3d_layout,vertex);x=a[font?0:2];}
-        else if(!generic_component(c,&s->attr[0],vertex,font?0:2,&x))return missing(c,"unproved dynamic generic attribute",s->attr[0].key,vertex);
+        else if(!generic_component(attr0,&s->attr[0],vertex,font?0:2,&x))return missing(c,"unproved dynamic generic attribute",s->attr[0].key,vertex);
         if(!font)x+=.5f;
         if(!isfinite(x)||x<0.f||x>(font?22.f:86.f))return missing(c,"dynamic shader register index out of range",0,vertex);
         unsigned slot=(unsigned)x,bit=1u<<(slot%32);
@@ -1180,12 +1225,12 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
         unsigned last=i;for(unsigned k=i+1;k<3;k++)if(bound[k].texture==bound[i].texture)last=k;
         if(last!=i){G(BindSampler)(bound[i].unit,c->samplers[bound[last].unit]);memset(uv+i,0,sizeof uv[i]);memset(uv+last,0,sizeof uv[last]);}
     }
-    G(BindVertexArray)(c->vao);Resource *index=NULL;unsigned u16=0,mn=0;
+    G(BindVertexArray)(c->vao);Resource *index=NULL,*attr0=NULL;unsigned u16=0,mn=0;
     if(ext){if(!h3d_geometry(c,locn,s,op,&index,&u16,(c->collector||c->diagnostic)?&geo:NULL))return 0;}
-    else if(!generic_geometry(c,locn,s,op,&index,&u16,&mn))return 0;
+    else if(!generic_geometry(c,locn,s,op,&index,&u16,&mn,&attr0))return 0;
     if(issued&&(c->obs.issued.u.draw.indexed!=(index!=NULL)||c->obs.issued.u.draw.index_u16!=(index?!!u16:0)))
         return missing(c,"issued draw geometry mismatch",locn->source,locn->at.offset);
-    if(c->diagnostic&&!dynamic_rows(c,s,op,&geo,index,u16,mn,count))return 0;
+    if(c->diagnostic&&!dynamic_rows(c,s,op,&geo,index,attr0,u16,mn,count))return 0;
     unsigned mask=0;
     if(c->diagnostic&&ext&&s->program==RPROG_H3D_DEFAULT){
         if(!dvr_stream_palette_mask(s,&geo,&mask))return missing(c,"unproved H3D palette register read set",s->h3d_layout,0);
