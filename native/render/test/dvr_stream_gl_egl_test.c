@@ -823,17 +823,27 @@ static LinkedMesh linked_mesh(DvrCmdJournal *j){
     for(unsigned i=0;i<3;i++){m.ref[i]=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,m.b[i].source,data[i],m.b[i].bytes);assert(m.ref[i].generation);}
     return m;
 }
-static unsigned linked_h3d(DvrCmdSource *s,const LinkedMesh *m,float x,int root){
+typedef struct {DvrCmdResourceBinding b;DvrCmdRef ref;} LinkedInstances;
+static LinkedInstances linked_instances(DvrCmdJournal *j,float offset){
+    const float xyz[]={0,0,0,offset,0,0};
+    LinkedInstances m={.b={.kind=DVR_CMD_RES_INSTANCE,.source=0x810000,.bytes=sizeof xyz,
+        .u.buffer={.element_count=2,.stride=3*sizeof(float)}}};
+    m.ref=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,m.b.source,xyz,sizeof xyz);assert(m.ref.generation);return m;
+}
+/* batch_writer: -1 unknown at the observer root, 0 explicitly ordinary,
+ * 1 explicitly instanced. A selected INSTANCE is always from this draw. */
+static unsigned linked_h3d(DvrCmdSource *s,const LinkedMesh *m,float x,int root,int batch_writer,const LinkedInstances *instances){
     ROp ops[24];unsigned n=0;float vs[96*4];h3d_regs(vs,x,1);
     if(root){
         ops[n++]=(ROp){.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}};
         ops[n++]=(ROp){.type=ROP_SCISSOR};ops[n++]=(ROp){.type=ROP_FRAG,.u.frag={.color_mask=15,.depth_far=1}};
         ops[n++]=(ROp){.type=ROP_TEXCONFIG};ROp tev={.type=ROP_TEV};for(unsigned i=0;i<6;i++)tev.u.tev.stage[i].src_rgb[0]=tev.u.tev.stage[i].src_a[0]=i?15:0;ops[n++]=tev;
         ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_PROGRAM,.a=H3D_VARIANT(H3D_SKIN_RS,H3D_LIGHT_NL,3)}};
-        ops[n++]=(ROp){.type=ROP_VS_BOOL};ops[n++]=(ROp){.type=ROP_FOG,.flags=RFOG_MODE};ops[n++]=(ROp){.type=ROP_EXT,.u.ext.kind=H3D_DVR_BATCH};
+        ops[n++]=(ROp){.type=ROP_VS_BOOL};ops[n++]=(ROp){.type=ROP_FOG,.flags=RFOG_MODE};
         FLEnv env={0};ops[n]=(ROp){.type=ROP_FL,.u.fl.kind=FL_ENV};memcpy(ops[n++].u.fl.data,&env,sizeof env);
         rows(&ops[n++],6,3,vs+6*4);rows(&ops[n++],21,1,vs+21*4);rows(&ops[n++],86,7,vs+86*4);
     }
+    if(batch_writer>=0)ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_DVR_BATCH,.ptr=batch_writer?0x810000:0,.a=batch_writer?2:0}};
     rows(&ops[n++],25,3,vs+25*4);
     ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_VTX,.ptr=0x610000}};
     unsigned draw=n;ops[n++]=(ROp){.type=ROP_EXT,.flags=1,.u.ext={.kind=H3D_DRAW,.a=0x700000,.b=3,.c=RPRIM_TRIANGLES}};
@@ -844,22 +854,29 @@ static unsigned linked_h3d(DvrCmdSource *s,const LinkedMesh *m,float x,int root)
     for(unsigned i=0;i<n;i++){
         dvr_cmd_source_raw_word(s,i*8,1,raw[i*2]);dvr_cmd_source_marker(s,i*8,raw[i*2],raw[i*2],&ops[i]);
         if(i==draw-1)dvr_cmd_source_resource(s,m->b,m->b[0].source,m->ref[0]);
-        if(i==draw)for(unsigned k=1;k<3;k++)dvr_cmd_source_resource(s,m->b+k,m->b[k].source,m->ref[k]);
+        if(i==draw){
+            for(unsigned k=1;k<3;k++)dvr_cmd_source_resource(s,m->b+k,m->b[k].source,m->ref[k]);
+            if(instances)dvr_cmd_source_resource(s,&instances->b,instances->b.source,instances->ref);
+        }
     }
     dvr_cmd_source_leave(s);obs_end(s,req,q.kind);dvr_cmd_source_scope(s,0,0,0);return draw*8;
 }
-static unsigned linked_mesh_frame(DvrCmdSource *s,const NormalSurfaces *n,const LinkedMesh *mesh,unsigned tick,float x){
+static unsigned linked_mesh_frame_impl(DvrCmdSource *s,const NormalSurfaces *n,const LinkedMesh *mesh,unsigned tick,float x,
+        int batch_writer,const LinkedInstances *instances){
     assert(dvr_cmd_source_begin(s,normal_tick(tick)));
     if(tick>1)obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_CONTINUITY,.flags=DVR_CMD_OBS_CONTINUITY_COVERED,
         .u.continuity={.previous=normal_tick(tick-1),.current=normal_tick(tick),.previous_seal_ns=(tick-1)*100+1,.mutation_epoch=19}},0);
     normal_registry(s,n,1);
     if(tick==1)observed_fill_value(s,n->a,0xff0000ff);
-    unsigned draw=linked_h3d(s,mesh,x,tick==1);
+    unsigned draw=linked_h3d(s,mesh,x,tick==1,batch_writer,instances);
     if(tick==1)observed_fill_value(s,n->b,0x0000ffff);
     observed_transfer(s,n->a,n->img,tick==1?240:120,1);
     if(tick==1)observed_transfer(s,n->b,n->bottom,240,1);
     normal_scan(s,n->d,n->img,0,1);normal_scan(s,n->e,n->bottom,1,1);
     DvrCmdPresent p=normal_present(n);assert(dvr_cmd_source_finish(s,&p,tick*100+1,1));return draw;
+}
+static unsigned linked_mesh_frame(DvrCmdSource *s,const NormalSurfaces *n,const LinkedMesh *mesh,unsigned tick,float x){
+    return linked_mesh_frame_impl(s,n,mesh,tick,x,tick==1?0:-1,NULL);
 }
 static DvrStreamSemanticDrawReceipt linked_receipt(const DvrCmdFrame *f,unsigned offset){
     DvrStreamSemanticDrawReceipt r={.scope={.id={.lifetime=501,.pass=303,.submesh=601,.owner=701,.mesh=801,.material=901,.kind=1},.world_eligible=1},
@@ -922,6 +939,73 @@ static void linked_sample_test(void){
         assert(dvr_cmd_source_destroy(s));
     }
     puts("strict linked OBS fractional H3D scratch, retained partial top/bottom pixels, immutable endpoints, semantic and geometry negatives PASS");
+}
+/* Actual typed instance upload is positive evidence even when the observer
+ * starts after the last batch marker. No selected event is NOT proof that
+ * the draw is ordinary. Corrupt private copies to test exact provenance. */
+static void selected_batch_test(void){
+    enum { SELECTED_ONLY,SELECTED_AND_WRITER,UNKNOWN_ORDINARY,CONTRADICTORY_WRITER,MISSING_CURRENT,
+        WRONG_PARENT,WRONG_CAMERA,STALE,DUPE,WRONG_INDEX_SCOPE,BAD_BINDING,MODES };
+    const char *why[]={NULL,NULL,"unproved ordinary H3D batch selection","selected instance contradicts batch writer",
+        "missing current selected instance resource","selected instance draw scope mismatch","selected instance draw scope mismatch",
+        "selected instance outside H3D draw","duplicate selected instance resource","missing H3D index","invalid selected instance resource"};
+    for(unsigned mode=0;mode<MODES;mode++){
+        source_token=0;DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);LinkedMesh mesh=linked_mesh(j);LinkedInstances instance=linked_instances(j,.5f);
+        DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
+        DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);assert(c);NormalSurfaces n=normal_surfaces();
+        int writer=mode==SELECTED_AND_WRITER||mode==MISSING_CURRENT?1:mode==CONTRADICTORY_WRITER?0:-1;
+        linked_mesh_frame_impl(s,&n,&mesh,1,-.75f,writer,mode==UNKNOWN_ORDINARY||mode==MISSING_CURRENT?NULL:&instance);
+        DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));DvrCmdFrame f=*l.current;
+        DvrCmdEvent *events=NULL;unsigned char *bytes=NULL;
+        if(mode>=WRONG_PARENT){
+            events=malloc((f.event_count+1)*sizeof *events);bytes=malloc(f.byte_count);assert(events&&bytes);
+            memcpy(events,f.events,f.event_count*sizeof *events);memcpy(bytes,f.bytes,f.byte_count);f.events=events;f.bytes=bytes;
+            size_t selection=SIZE_MAX,index=SIZE_MAX,first=SIZE_MAX;
+            DvrCmdResourceBinding b={0};
+            for(size_t i=0;i<f.event_count;i++)if(events[i].location.kind==DVR_CMD_RESOURCE&&events[i].size==sizeof b){
+                DvrCmdResourceBinding q;memcpy(&q,bytes+events[i].offset,sizeof q);
+                if(q.kind==DVR_CMD_RES_INSTANCE){assert(selection==SIZE_MAX);selection=i;b=q;}
+                if(q.kind==DVR_CMD_RES_INDEX){assert(index==SIZE_MAX);index=i;}
+            }
+            assert(selection!=SIZE_MAX&&index!=SIZE_MAX);
+            for(size_t i=0;i<selection;i++)if(events[i].location.occurrence==events[selection].location.occurrence&&
+                events[i].location.at.offset==events[selection].location.at.offset){first=i;break;}
+            assert(first!=SIZE_MAX);
+            if(mode==WRONG_PARENT)events[selection].location.parent++;
+            else if(mode==WRONG_CAMERA)events[selection].location.camera++;
+            else if(mode==WRONG_INDEX_SCOPE)events[index].location.caller.offset++;
+            else if(mode==DUPE){memmove(events+selection+1,events+selection,(f.event_count-selection)*sizeof *events);++f.event_count;}
+            else if(mode==STALE){DvrCmdEvent moved=events[selection];assert(moved.location.at.offset>=8);moved.location.at.offset-=8;
+                memmove(events+first+1,events+first,(selection-first)*sizeof *events);events[first]=moved;}
+            else if(mode==BAD_BINDING){b.u.buffer.layout=0xdead;memcpy(bytes+events[selection].offset,&b,sizeof b);}
+        }
+        DvrStreamGlOutput a={0},b={0};DvrStreamWalkStats st={0};
+        DvrStreamFrameResult r=dvr_stream_gl_endpoint(c,j,&f,&a,100,&st);
+        if(why[mode]){
+            if(r==DVR_STREAM_FRAME_OK||strcmp(dvr_stream_gl_error(c),why[mode]))fprintf(stderr,"selected batch %u: %s expected %s\n",mode,dvr_stream_gl_error(c),why[mode]);
+            assert(r!=DVR_STREAM_FRAME_OK&&!a.fence&&!a.texture[0]&&!a.texture[1]&&!strcmp(dvr_stream_gl_error(c),why[mode]));
+        }else{
+            if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"selected batch %u: %s\n",mode,dvr_stream_gl_error(c));
+            assert(r==DVR_STREAM_FRAME_OK&&a.fence);finish();check(a.texture[0],200,30,0,255,0);check(a.texture[0],200,90,0,255,0);
+            check(a.texture[0],200,60,255,0,0);check(a.texture[1],160,120,0,0,255);
+        }
+        free(events);free(bytes);dvr_cmd_release(j,&l);
+        if(!why[mode]){
+            normal_mark_valid(&n);LinkedInstances current=linked_instances(j,.25f);assert(current.ref.generation!=instance.ref.generation);
+            linked_mesh_frame_impl(s,&n,&mesh,2,-.75f,-1,&current);assert(dvr_cmd_acquire(j,&l));
+            r=dvr_stream_gl_endpoint(c,j,l.current,&b,100,&st);
+            if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"selected linked batch %u: %s\n",mode,dvr_stream_gl_error(c));
+            assert(r==DVR_STREAM_FRAME_OK&&b.tick==2&&b.fence);finish();
+            check(b.texture[0],200,30,0,255,0);check(b.texture[0],200,60,0,255,0);check(b.texture[0],200,90,0,0,0);
+            check(b.texture[0],200,140,255,0,0);check(b.texture[1],160,120,0,0,255);check(a.texture[0],200,90,0,255,0);
+            dvr_cmd_release(j,&l);assert(dvr_cmd_version_release(j,current.ref));dvr_stream_gl_output_release(c,&b);
+        }
+        dvr_stream_gl_output_release(c,&a);dvr_stream_gl_destroy(c);assert(dvr_cmd_version_release(j,instance.ref));
+        for(unsigned i=0;i<3;i++)assert(dvr_cmd_version_release(j,mesh.ref[i]));
+        assert(dvr_cmd_source_destroy(s));
+    }
+    puts("observed H3D selected instance generation and linked raster: exact draw scope, unknown ordinary, contradiction and stale/duplicate negatives PASS");
 }
 static DvrStreamFrameResult normal_consume(DvrStreamGl *c,DvrCmdJournal *j,DvrStreamGlOutput *o){
     DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l)&&!l.held_after_loss);DvrStreamWalkStats st={0};
@@ -1178,6 +1262,7 @@ int main(void){
     normal_observed_test();
     normal_delta_test();
     linked_sample_test();
+    selected_batch_test();
     candidate_lineage_test();
     authored_call_test();
     sampler_alias_test();

@@ -84,7 +84,7 @@ typedef struct {
     DvrCmdResourceBinding b; uint64_t generation;
     size_t bytes,accounted; GLuint buffer; void *cpu;
     unsigned min_index,max_index;
-    uint64_t occurrence; DvrCmdCursor cursor;
+    DvrCmdLocation selected_at;
 } Resource;
 typedef struct {
     GLuint name; GLint regs,b,src,cmb,konst,buf,bufcol,alpha,texcfg,scale,ws,fog,fog_color;
@@ -129,6 +129,7 @@ typedef struct {
     DvrCmdLocation authored_at;
     uint64_t authored_child;
     unsigned authored_pending, authored_palette_modified;
+    Resource *instance_at_draw; /* private dictionary entry, consumed once */
 } Observed;
 /* Exact verified private state, separately rooted for normal execution
  * and candidate inspection. No frame, version or native GL handle is
@@ -518,6 +519,7 @@ static int texture_event(DvrStreamGl *c,const DvrCmdResourceBinding *b,const Dvr
     level_selection(old,b);
     t->levels[face]|=1u<<l;t->b.u.texture.levels=b->u.texture.levels;return 1;
 }
+static int same_selected_site(const DvrCmdLocation *a,const DvrCmdLocation *b);
 static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdResourceBinding *b,const DvrCmdVersion *v){
     if(!dvr_cmd_resource_size_valid(b,v))return fail(c,"resource payload");
     if(b->kind==DVR_CMD_RES_TEXTURE_LEVEL)return texture_event(c,b,v);
@@ -526,7 +528,10 @@ static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmd
      * never reinterpret a nonzero destination offset as buffer origin. */
     if(buffer_kind(b->kind)&&b->u.buffer.dst_offset)return fail(c,"partial buffer upload lacks complete backing store");
     Resource *r=NULL;for(unsigned i=0;i<c->nr;i++)if(same_resource(&c->res[i].b,b)){r=&c->res[i];break;}
-    if(r&&r->generation==v->generation){r->occurrence=locn->occurrence;r->cursor=locn->at;return 1;}
+    int instance=c->obs.mode&&b->kind==DVR_CMD_RES_INSTANCE;
+    if(instance&&c->obs.instance_at_draw)
+        return missing(c,"duplicate selected instance resource",b->source,b->u.buffer.element_count);
+    if(r&&r->generation==v->generation){r->selected_at=*locn;if(instance)c->obs.instance_at_draw=r;return 1;}
     if(r)resource_drop(c,r);
     else{for(unsigned i=0;i<c->nr;i++)if(!c->res[i].b.kind){r=&c->res[i];break;}if(!r){if(c->nr==c->opt.max_resources)return fail(c,"resource capacity");r=&c->res[c->nr++];}}
     /* Keep one consumer-only immutable source copy per index/vertex
@@ -535,7 +540,7 @@ static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmd
         (c->diagnostic&&b->kind==DVR_CMD_RES_STREAM);
     size_t available=c->opt.max_resource_bytes-c->resource_bytes;
     if(v->size>PTRDIFF_MAX||v->size>available/(1u+inspect))return fail(c,"resource byte capacity");
-    r->b=*b;r->generation=v->generation;r->bytes=v->size;r->accounted=v->size*(1u+inspect);r->occurrence=locn->occurrence;r->cursor=locn->at;c->resource_bytes+=r->accounted;
+    r->b=*b;r->generation=v->generation;r->bytes=v->size;r->accounted=v->size*(1u+inspect);r->selected_at=*locn;c->resource_bytes+=r->accounted;
     if(buffer_kind(b->kind)){
         G(GenBuffers)(1,&r->buffer);if(!r->buffer)return fail(c,"buffer allocation");
         G(BindBuffer)(0x8F37,r->buffer);G(BufferData)(0x8F37,(GLsizeiptr)v->size,v->data,GL_STATIC_DRAW);
@@ -543,6 +548,7 @@ static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmd
             for(unsigned i=0;i<b->u.buffer.element_count;i++){unsigned x=b->u.buffer.index_u16?(unsigned)p[2*i]|(unsigned)p[2*i+1]<<8:p[i];if(x<r->min_index)r->min_index=x;if(x>r->max_index)r->max_index=x;}}
     }
     if(inspect||!buffer_kind(b->kind)){r->cpu=malloc(v->size);if(!r->cpu)return fail(c,"resource copy");memcpy(r->cpu,v->data,v->size);}
+    if(instance)c->obs.instance_at_draw=r;
     return errors(c)?fail(c,"buffer upload"):1;
 }
 static int resource_unbind(DvrStreamGl *c,const DvrCmdResourceBinding *b){
@@ -682,6 +688,12 @@ static void sampler(DvrStreamGl *c,unsigned i,const RTexUnit *u,unsigned levels)
     G(SamplerParameterf)(s,0x813B,(float)(levels-1));G(BindSampler)(i,s);
 }
 static int same_cursor(const DvrCmdLocation *a,const DvrCmdLocation *b);
+/* A resource event's source is its key, not the command segment address.
+ * Prove membership using the whole invocation/caller and executed cursor. */
+static int same_selected_site(const DvrCmdLocation *a,const DvrCmdLocation *b){
+    return same_cursor(a,b)&&a->parent==b->parent&&a->world==b->world&&a->camera==b->camera&&a->pass==b->pass&&
+        a->flags==b->flags&&a->caller.kind==b->caller.kind&&a->caller.segment==b->caller.segment&&a->caller.offset==b->caller.offset;
+}
 typedef struct {GLuint texture;unsigned unit;} DrawBinding;
 static int bind_unit(DvrStreamGl *c,unsigned i,const DvrStreamState *s,const DvrCmdLocation *locn,DvrStreamUVProof *proof,DrawBinding *bound){
     const RTexUnit *u=&s->unit[i];
@@ -777,12 +789,41 @@ static Resource *index_resource(DvrStreamGl *c,const DvrCmdLocation *locn,uint64
     for(unsigned i=0;i<c->nr;i++){
         Resource *r=&c->res[i];if(r->b.kind!=DVR_CMD_RES_INDEX||r->b.u.buffer.layout!=layout||r->b.u.buffer.index_u16!=u16||r->b.u.buffer.element_count!=count)continue;
         if(r->b.source==address){if(exact)return NULL;exact=r;}
-        if(r->occurrence==locn->occurrence&&r->cursor.kind==locn->at.kind&&r->cursor.segment==locn->at.segment&&r->cursor.offset==locn->at.offset){if(at_draw)return NULL;at_draw=r;}
+        if(same_selected_site(&r->selected_at,locn)){if(at_draw)return NULL;at_draw=r;}
     }
     /* The observed producer emits index selection at every executed draw,
      * even when the immutable definition did not change. A prior exact
      * address can be the wrong native selected generation or substitution. */
     return c->normal_observed?at_draw:at_draw?at_draw:exact;
+}
+/* Native dvr_draw_batch emits INSTANCE only from its actual instanced (or
+ * per-instance fallback) draw branch. A present, unique, typed immutable
+ * selection at this precise site proves positive batch use. Absence does
+ * NOT prove the ordinary path: that still needs an explicit original writer
+ * until an agreed issued-draw observation is available. */
+static int selected_instance(DvrStreamGl *c,const DvrCmdLocation *locn,int ext,
+        const DvrStreamState *s,Resource **out){
+    *out=NULL;
+    Resource *r=c->obs.instance_at_draw;
+    if(r){
+        if(!same_selected_site(&r->selected_at,locn))return missing(c,"selected instance draw scope mismatch",r->b.source,locn->at.offset);
+        unsigned count=r->b.u.buffer.element_count;
+        if(!ext||r->b.kind!=DVR_CMD_RES_INSTANCE||!r->b.source||r->b.source>UINTPTR_MAX||!r->generation||!r->buffer||r->b.flags||
+           count<2||count>INT_MAX||r->b.u.buffer.layout||r->b.u.buffer.buffer||r->b.u.buffer.index_u16||
+           r->b.u.buffer.dst_offset||r->b.u.buffer.stride!=3*sizeof(float)||
+           r->b.bytes!=(uint64_t)count*3*sizeof(float)||r->bytes!=r->b.bytes)
+            return missing(c,"invalid selected instance resource",r->b.source,count);
+        *out=r;
+        c->obs.instance_at_draw=NULL;
+    }
+    if(!ext)return 1;
+    if(c->closure.state&K_BATCH){
+        unsigned authored=s->batch&&s->batch_count>=2?s->batch_count:0;
+        if(*out){if(authored!=(*out)->b.u.buffer.element_count||s->batch!=(*out)->b.source)
+            return missing(c,"selected instance contradicts batch writer",(*out)->b.source,authored);}
+        else if(authored)return missing(c,"missing current selected instance resource",s->batch,authored);
+    }else if(!*out)return missing(c,"unproved ordinary H3D batch selection",locn->source,locn->at.offset);
+    return 1;
 }
 static int bind_attrib(DvrStreamGl *c,unsigned reg,Resource *r,unsigned type,unsigned count,unsigned stride,size_t offset,unsigned max){
     if(!r||!r->buffer||type>3||count<1||count>4||!stride||stride>INT_MAX||offset>r->bytes||
@@ -954,7 +995,7 @@ static const float *sample_rows(DvrStreamGl *c,const DvrCmdLocation *where,const
 /* Prove explicit writes before evaluating any draw. Dynamic-index shaders
  * need a separately proven read set; absence of that proof is reported as
  * such, not misrepresented as a read of every possible register. */
-static int draw_closure(DvrStreamGl *c,const DvrStreamState *s,const ROp *op){
+static int draw_closure(DvrStreamGl *c,const DvrStreamState *s,const ROp *op,int batch_selected){
     Closure *k=&c->closure;int ext=op->type==ROP_EXT;
     if(ext&&!(op->flags&2u)&&s->program==RPROG_H3D_DEFAULT){
         if(!known(c,k->state,K_MATERIAL,"unknown H3D material program"))return 0;
@@ -975,7 +1016,7 @@ static int draw_closure(DvrStreamGl *c,const DvrStreamState *s,const ROp *op){
         if(s->fog.mode==5&&!known(c,k->fog,RFOG_FLIP|RFOG_R|RFOG_G|RFOG_B|RFOG_LUT,"unknown fog fields"))return 0;
     }
     if(ext){
-        if(!known(c,k->state,K_LAYOUT|K_BATCH,"unknown H3D layout/batch state"))return 0;
+        if(!known(c,k->state,K_LAYOUT|(batch_selected?0:K_BATCH),"unknown H3D layout/batch state"))return 0;
     }else{
         unsigned attrs=s->program==RPROG_FONT_RECT?1u:s->program==RPROG_PRIMITIVE?3u:7u;
         if(op->u.draw.indexed&&(op->flags&0x80))attrs=4095;
@@ -1018,9 +1059,19 @@ static int draw_closure(DvrStreamGl *c,const DvrStreamState *s,const ROp *op){
 }
 static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,const ROp *op){
     DvrStreamGl *c=ctx;int ext=op->type==ROP_EXT;unsigned count=ext?op->u.ext.b:op->u.draw.count;
-    if(!count)return 1;
+    if(!count)return c->obs.instance_at_draw?missing(c,"selected instance on empty draw",locn->source,0):1;
     if(count>INT_MAX)return fail(c,"draw count");
-    if(c->diagnostic&&!draw_closure(c,s,op))return 0;
+    Resource *instance=NULL;DvrStreamState selected;
+    if(c->obs.mode){
+        if(!selected_instance(c,locn,ext,s,&instance))return 0;
+        if(ext){
+            /* Draw-local proof, never a persistent inferred batch writer.
+             * The selected branch also governs semantic eligibility. */
+            selected=*s;selected.batch=instance?(uintptr_t)instance->b.source:0;
+            selected.batch_count=instance?instance->b.u.buffer.element_count:0;s=&selected;
+        }
+    }
+    if(c->diagnostic&&!draw_closure(c,s,op,instance!=NULL))return 0;
     unsigned off=ext&&s->program==RPROG_EFT?c->opt.eft_frag_mask|16u:0;
     if(s->program==RPROG_EFT)off|=c->opt.eft_frag_mask&2u;
     Target *a=NULL,*b=NULL;
@@ -1075,7 +1126,7 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     GLenum mode=prim_type[(ext?op->u.ext.c:op->u.draw.prim)%3];
     G(DisableVertexAttribArray)(12);G(VertexAttribDivisor)(12,0);
     if(index){G(BindBuffer)(GL_ELEMENT_ARRAY_BUFFER,index->buffer);GLenum type=u16?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE;
-        if(batch){Resource *r=find_resource(c,DVR_CMD_RES_INSTANCE,s->batch,0,0);if(!r||r->b.u.buffer.element_count!=batch||batch>INT_MAX||!bind_attrib(c,12,r,RATTR_FLOAT,3,12,0,batch-1))return missing(c,"missing instance offsets",s->batch,batch);
+        if(batch){Resource *r=c->obs.mode?instance:find_resource(c,DVR_CMD_RES_INSTANCE,s->batch,0,0);if(!r||r->b.u.buffer.element_count!=batch||batch>INT_MAX||!bind_attrib(c,12,r,RATTR_FLOAT,3,12,0,batch-1))return missing(c,"missing instance offsets",s->batch,batch);
             G(VertexAttribDivisor)(12,1);G(DrawElementsInstanced)(mode,count,type,NULL,batch);G(VertexAttribDivisor)(12,0);G(DisableVertexAttribArray)(12);}
         else G(DrawElementsBaseVertex)(mode,count,type,NULL,ext?0:-(GLint)mn);
     }else G(DrawArrays)(mode,0,count);
@@ -1108,6 +1159,8 @@ static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
        c->obs.request.kind!=DVR_CMD_REQ_COMMAND))
         return missing(c,"command outside complete observed request",locn->source,0);
     if(c->linked&&c->obs.registry!=2)return missing(c,"predecessor registry not reconciled",locn->source,0);
+    if(c->obs.instance_at_draw&&!(op->type==ROP_EXT&&op->u.ext.kind==H3D_DRAW))
+        return missing(c,"selected instance outside H3D draw",locn->source,locn->at.offset);
     if(c->diagnostic)observe(c,op);
     if(c->obs.authored_pending){
         Observed *s=&c->obs;const DvrCmdAuthoredCall *a=&s->authored;
@@ -1254,7 +1307,7 @@ static int obs_request(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdGra
 }
 static int obs_request_end(DvrStreamGl *c,const DvrCmdObservation *o){
     Observed *s=&c->obs;const DvrCmdGraphicsRequest *q=&s->request;
-    if(!s->request_id||o->u.surface.value!=q->kind||s->authored_pending)return fail(c,"observed request end mismatch");
+    if(!s->request_id||o->u.surface.value!=q->kind||s->authored_pending||s->instance_at_draw)return fail(c,"observed request end mismatch");
     if(q->kind==DVR_CMD_REQ_COMMAND){
         unsigned n=0;
         for(size_t i=s->request_event+1;i<c->diagnostic->cursor.next_event;i++){
@@ -1661,7 +1714,7 @@ static int begin(void *ctx,const DvrCmdFrame *frame){
         if(!c->diagnostic||(frame->tick.base_tick&&!c->linked))return fail(c,"observed stream lacks verified base");
         c->obs.mode=1;c->obs.frame=frame;break;
     }
-    for(unsigned i=0;i<c->nr;i++)c->res[i].occurrence=0;
+    for(unsigned i=0;i<c->nr;i++)c->res[i].selected_at=(DvrCmdLocation){0};
     return 1;
 }
 void dvr_stream_gl_output_release(DvrStreamGl *c,DvrStreamGlOutput *o){
@@ -1677,6 +1730,7 @@ int dvr_stream_gl_output_ready(DvrStreamGl *c,const DvrStreamGlOutput *o){
 static int end(void *ctx,int success){
     DvrStreamGl *c=ctx;c->active=0;
     if(success&&!c->presented){success=0;fail(c,"missing present event");}
+    if(success&&c->obs.instance_at_draw){success=0;fail(c,"unconsumed selected instance resource");}
     if(success&&c->matches&&!c->sample_applied){success=0;fail(c,"no admitted fractional substitution");}
     if(success&&c->sample_set&&!dvr_stream_semantic_replay_end(c->sample_set,&c->sample_replay)){
         success=0;fail(c,"scratch incomplete semantic inventory");
