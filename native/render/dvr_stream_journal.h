@@ -15,6 +15,9 @@ typedef struct {
     /* On failure, discard partial unpublished output and invalidate any
      * private delta state. A later independent frame may rebase. */
     int (*end)(void *, int success);
+    /* Optional original request preparation. The range is already immutable
+     * and complete; this is never invoked for a partial request. */
+    int (*prepare_request)(void *,const DvrCmdJournal *,const DvrCmdFrame *,uint32_t first,uint32_t end);
 } DvrStreamInterpreterOps;
 
 typedef enum {
@@ -52,6 +55,14 @@ DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *,
 DvrStreamFrameResult dvr_stream_interpreter_apply_checked(DvrStreamInterpreter *,
     const DvrCmdJournal *,const DvrCmdFrame *,const DvrStreamInterpreterOps *,
     void *,size_t,DvrStreamWalkStats *,DvrStreamReadCursor *);
+/* A single checked transaction over monotonically growing views of the same
+ * pinned frame. Only final=1 establishes the applied tick or calls end with
+ * success. The caller keeps the lease and callbacks alive until finish/cancel.
+ * No incomplete command, replay of a prefix, or presentation of an open view. */
+DvrStreamFrameResult dvr_stream_interpreter_submit_checked(DvrStreamInterpreter *,
+    const DvrCmdJournal *,const DvrCmdFrame *,int final,const DvrStreamInterpreterOps *,
+    void *,size_t,DvrStreamWalkStats *,DvrStreamReadCursor *);
+void dvr_stream_interpreter_cancel_submission(DvrStreamInterpreter *,const DvrStreamInterpreterOps *,void *);
 /* Separate candidate inspection: only a candidate-only lease on a fresh
  * scratch interpreter, never records an applied tick, even on success. */
 DvrStreamFrameResult dvr_stream_interpreter_inspect_candidate(DvrStreamInterpreter *,

@@ -450,6 +450,16 @@ void dvr_cmd_source_leave(DvrCmdSource *s) {
     if (!s->depth) { dvr_cmd_source_reject(s); return; }
     s->camera_pending=0;--s->depth;
 }
+int dvr_cmd_source_submission_publish(DvrCmdSource *s) {
+    if(!ready(s)||!s->current_tick.base_tick||s->depth||s->request||
+       s->observed_missing||s->draws!=s->issued||s->instance_selections!=s->instance_issues)return 0;
+    uint32_t bytes=0;
+    const void *last=dvr_cmd_build_last_bytes(s->journal,&bytes);
+    DvrCmdObservation o;
+    if(!last||bytes!=sizeof o)return 0;
+    memcpy(&o,last,sizeof o);
+    return o.kind==DVR_CMD_OBS_REQUEST_END&&dvr_cmd_submission_publish(s->journal);
+}
 void dvr_cmd_source_cut(DvrCmdSource *s) {
     if (!s) return;
     s->previous_valid=0;

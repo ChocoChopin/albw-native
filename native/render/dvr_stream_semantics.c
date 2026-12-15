@@ -933,7 +933,7 @@ static const DvrCmdEvent *writer_source_token(const DvrCmdJournal *j,const DvrCm
 typedef struct {
     DvrCmdCameraWriter key;
     float matrix[16],replacement[16];
-    unsigned conflict,selected;
+    unsigned conflict,selected,request;
 } CameraMatrix;
 typedef struct {
     unsigned world,conflict;
@@ -946,14 +946,15 @@ struct DvrStreamWriterHistory {
     BoneComposition *bind[2];
     unsigned cameras[2],capacity,index,valid,active,invalid,changed;
     unsigned recorded,executed,model_changes,camera_changes;
+    unsigned request,adjacent;
+    float alpha;
+    DvrStreamWriterPlanAudit *audit;
     unsigned char *selected;
     float (*replacement)[12];
     /* Current register destinations. Zero is an ordinary native load.
      * A later write always withdraws the corresponding replacement. */
-    DvrWriterRow live[96];
-    unsigned camera_live[3],rows[3];
+    unsigned rows[3];
     float vsf[96*4];
-    uint64_t camera_generation;
     const DvrCmdJournal *journal;
     DvrCmdTick tick;
     uint64_t seal;
@@ -1030,15 +1031,16 @@ static int compose_bone(DvrStreamWriterHistory *h,unsigned old,unsigned next,uns
     float native_a[12],native_b[12],world[12];
     dvr_cmd_compose34(aw->matrix,a->inverse_bind,native_a);
     dvr_cmd_compose34(bw->matrix,b->inverse_bind,native_b);
-    if(memcmp(native_a,p->value[ai].matrix,sizeof native_a)||memcmp(native_b,c->value[bi].matrix,sizeof native_b)||
-       !blend_matrix(aw->matrix,bw->matrix,world,12,alpha))return 0;
+    if(memcmp(native_a,p->value[ai].matrix,sizeof native_a)||!blend_matrix(aw->matrix,bw->matrix,world,12,alpha))return 0;
+    for(unsigned row=0;row<3;row++)if((c->value[bi].rows&(1u<<row))&&
+        memcmp(native_b+4*row,c->value[bi].matrix+4*row,4*sizeof(float)))return 0;
     dvr_cmd_compose34(world,b->inverse_bind,out);
     return dvr_rt64_finite(out,12);
 }
 int dvr_stream_writer_history_begin(DvrStreamWriterHistory *h,const DvrCmdJournal *j,
         const DvrCmdFrame *f,float alpha,DvrStreamWriterPlanAudit *audit){
     if(!h||h->active||!j||!f||f->flags||!f->tick.tick||!f->events||!f->bytes||
-       f->seal_ns<f->tick.time_ns||!isfinite(alpha)||alpha<0||alpha>=1)return -1;
+       (f->seal_ns&&f->seal_ns<f->tick.time_ns)||!isfinite(alpha)||alpha<0||alpha>=1)return -1;
     unsigned old=h->index,next=old^1u;
     int adjacent=h->valid&&h->journal==j&&f->tick.base_tick==h->tick.tick&&
         h->tick.tick!=UINT64_MAX&&f->tick.tick==h->tick.tick+1&&f->tick.scene==h->tick.scene&&
@@ -1051,60 +1053,84 @@ int dvr_stream_writer_history_begin(DvrStreamWriterHistory *h,const DvrCmdJourna
             o.u.continuity.previous_seal_ns==h->seal&&o.u.continuity.mutation_epoch;
     }
     h->index=next;h->valid=0;h->invalid=h->changed=h->recorded=h->executed=h->model_changes=h->camera_changes=0;
-    DvrWriterLedger *c=h->history+next;const DvrWriterLedger *p=h->history+old;
+    DvrWriterLedger *c=h->history+next;
     memset(h->bind[next],0,c->count*sizeof *h->bind[next]);
     dvr_writer_ledger_begin(c);h->cameras[next]=0;
     memset(h->selected,0,h->capacity);
-    memset(h->live,0,sizeof h->live);memset(h->rows,0,sizeof h->rows);
-    memset(h->camera_live,0,sizeof h->camera_live);h->camera_generation=0;
-    /* Read only the original matrix loads. No draw inventory, raster-set
-     * correspondence, historical group relation or backward token search. */
+    memset(h->rows,0,sizeof h->rows);
+    h->journal=j;h->tick=f->tick;h->seal=0;h->active=1;
+    h->adjacent=adjacent&&alpha>0;h->alpha=alpha;h->request=0;h->audit=audit;
+    if(h->adjacent&&audit)++audit->pairs;
+    return h->adjacent;
+}
+/* Record and match only the authored loads in this completed original
+ * request. Previous history is immutable; the current recording grows
+ * monotonically while commands execute. No later request is consulted. */
+int dvr_stream_writer_history_request(DvrStreamWriterHistory *h,const DvrCmdJournal *j,
+        const DvrCmdFrame *f,unsigned first,unsigned end){
+    if(!h||!h->active||j!=h->journal||first>=end||end>f->event_count)return 0;
+    unsigned next=h->index,old=next^1u,request=++h->request;
+    if(!request)return 0;
+    DvrWriterLedger *c=h->history+next;const DvrWriterLedger *p=h->history+old;
+    DvrStreamWriterPlanAudit *audit=h->audit;float alpha=h->alpha;
+    unsigned recorded=h->recorded;
     DvrCmdTransformWriter last_writer={0};DvrCmdLocation last_location={0};unsigned last_token=0;
-    for(unsigned i=0;i<f->event_count;i++){
+    for(unsigned i=first;i<end;i++){
         const DvrCmdEvent *e=f->events+i;
         if(e->location.kind!=DVR_CMD_OBSERVATION){last_writer.kind=0;continue;}
-        DvrCmdObservation o;if(!inline_event(f,e,&o,sizeof o))return -1;
+        DvrCmdObservation o;if(!inline_event(f,e,&o,sizeof o))return 0;
         if(o.kind==DVR_CMD_OBS_BONE_OPERANDS){
             if(o.flags!=DVR_CMD_OBS_EXECUTED||!location_equal(&last_location,&e->location)||last_token!=o.writer_token_event||
                !dvr_cmd_bone_operands_match(&last_writer,&o.u.bone_operands)||
-               !direct_bone_operands(h,next,&o.u.bone_operands))return -1;
+               !direct_bone_operands(h,next,&o.u.bone_operands))return 0;
+            DvrWriterKey key={.lifetime=o.u.bone_operands.lifetime,.owner=o.u.bone_operands.owner,
+                .node=o.u.bone_operands.node,.resource=o.u.bone_operands.resource,.skeleton=o.u.bone_operands.skeleton,
+                .bone=o.u.bone_operands.bone,.kind=DVR_CMD_WRITER_BONE_WORLD};
+            unsigned id=dvr_writer_find(c,&key);if(!id)return 0;
+            c->value[id-1].uses=request;
             continue;
         }
         last_writer.kind=0;
         if(o.kind!=DVR_CMD_OBS_TRANSFORM_WRITER&&o.kind!=DVR_CMD_OBS_CAMERA_WRITER)continue;
-        if(o.flags!=DVR_CMD_OBS_EXECUTED||e->location.at.kind!=DVR_CMD_CURSOR_RAW)return -1;
+        if(o.flags!=DVR_CMD_OBS_EXECUTED||e->location.at.kind!=DVR_CMD_CURSOR_RAW)return 0;
         const DvrCmdEvent *binding=writer_source_token(j,f,i);
-        if(!binding)return -1;
+        if(!binding)return 0;
         const DvrCmdVersion *v=dvr_cmd_event_version(j,binding);ROp op;
         if(!v||v->key!=binding->location.source||v->generation!=binding->version.generation||
-           !dvr_cmd_token_decode(v,&op))return -1;
+           !dvr_cmd_token_decode(v,&op))return 0;
         ++h->recorded;
         if(o.kind==DVR_CMD_OBS_TRANSFORM_WRITER){
-            if(!dvr_cmd_transform_writer_matches(&o.u.transform_writer,&op))return -1;
+            if(!dvr_cmd_transform_writer_matches(&o.u.transform_writer,&op))return 0;
             direct_write(c,&op,&o.u.transform_writer);
+            for(unsigned row=0;row<op.unit;row++){
+                DvrWriterKey key=dvr_writer_key(&o.u.transform_writer,o.u.transform_writer.row_offset+row);
+                unsigned id=dvr_writer_find(c,&key);if(!id)return 0;
+                c->value[id-1].uses=request;
+            }
             last_writer=o.u.transform_writer;last_location=e->location;last_token=o.writer_token_event;
         }else{
             const DvrCmdCameraWriter *w=&o.u.camera_writer;
-            if(!dvr_cmd_camera_writer_valid(w)||op.type!=ROP_VS_FLOAT||op.u.vsf.reg!=w->reg||op.unit!=w->count)return -1;
+            if(!dvr_cmd_camera_writer_valid(w)||op.type!=ROP_VS_FLOAT||op.u.vsf.reg!=w->reg||op.unit!=w->count)return 0;
             unsigned n=h->cameras[next];
             CameraMatrix *m=camera_matrix(h,next,w,1);
             if(!m)continue; /* no original lifetime: use current as-is */
+            m->request=request;
             if(h->cameras[next]!=n)memcpy(m->matrix,op.u.vsf.v,op.unit*4*sizeof(float));
             else if(memcmp(m->matrix,op.u.vsf.v,op.unit*4*sizeof(float)))m->conflict=1;
         }
     }
-    if(c->overflow)return -1;
-    h->journal=j;h->tick=f->tick;h->seal=f->seal_ns;h->active=1;
-    if(!adjacent||alpha==0)return 0;
-    if(audit)++audit->pairs;
+    if(c->overflow)return 0;
+    if(!h->adjacent||recorded==h->recorded)return 1;
     for(unsigned pass=0;pass<2;pass++)for(unsigned i=0;i<c->count;i++){
         const DvrWriterValue *b=c->value+i;
+        if(b->uses!=request)continue;
         int bound=b->key.kind==DVR_CMD_WRITER_BONE_BIND;if(bound!=(int)pass)continue;
+        h->selected[i]=0;
         unsigned k=dvr_writer_find(p,&b->key);const DvrWriterValue *a=k?p->value+k-1:NULL;
         enum DvrWriterGroupReject why=DVR_WRITER_UNCHANGED;
         if(audit){if(a)++audit->matched_operations;else ++audit->unmatched_operations;}
         if(a){
-            if(a->rows!=7||b->rows!=7||a->conflict||b->conflict)why=DVR_WRITER_VALUE;
+            if(a->rows!=7||!b->rows||a->conflict||b->conflict)why=DVR_WRITER_VALUE;
             else if(bound&&!compose_bone(h,old,next,k-1,i,alpha,h->replacement[i]))why=DVR_WRITER_COMPOSITION;
             else if(!bound&&!blend_matrix(a->matrix,b->matrix,h->replacement[i],12,alpha))why=DVR_WRITER_MATH;
             else if(memcmp(h->replacement[i],b->matrix,sizeof b->matrix)){
@@ -1117,18 +1143,20 @@ int dvr_stream_writer_history_begin(DvrStreamWriterHistory *h,const DvrCmdJourna
         if(bound&&(!a||why==DVR_WRITER_COMPOSITION||why==DVR_WRITER_VALUE||why==DVR_WRITER_MATH)){
             DvrWriterKey world=b->key;world.kind=DVR_CMD_WRITER_BONE_WORLD;
             unsigned wi=dvr_writer_find(c,&world);
-            if(wi&&h->selected[wi-1]){h->selected[wi-1]=0;--h->model_changes;}
+            if(wi&&c->value[wi-1].uses==request&&h->selected[wi-1]){h->selected[wi-1]=0;--h->model_changes;}
         }
         if(audit){++audit->groups;++audit->outcome[why];}
     }
     for(unsigned i=0;i<h->cameras[next];i++){
         CameraMatrix *b=h->camera[next]+i,*a=camera_matrix(h,old,&b->key,0);
+        if(b->request!=request)continue;
+        b->selected=0;
         unsigned n=b->key.count*4;
         if(a&&audit)++audit->camera_matched;
         if(!a||a->conflict||b->conflict||!blend_matrix(a->matrix,b->matrix,b->replacement,n,alpha))continue;
         if(memcmp(b->matrix,b->replacement,n*sizeof(float))){b->selected=1;++h->camera_changes;if(audit)++audit->camera_admitted;}
     }
-    return h->model_changes||h->camera_changes;
+    return 1;
 }
 /* Replacement happens at the exact original load. The original command is
  * never modified: normal logical state and lifetime tracking use its values. */
@@ -1139,70 +1167,32 @@ void dvr_stream_writer_history_write(DvrStreamWriterHistory *h,const ROp *op,
     if(reg>=96||!n||n>96-reg){h->invalid=1;return;}
     if(w||camera)++h->executed;
     CameraMatrix *cm=camera?camera_matrix(h,h->index,camera,0):NULL;
-    if(camera)h->camera_generation=camera->generation;
     const DvrWriterLedger *c=h->history+h->index;
     for(unsigned i=0;i<n;i++){
         unsigned row=reg+i,bit=1u<<(row%32),word=row/32;
-        h->live[row]=(DvrWriterRow){0};h->rows[word]&=~bit;h->camera_live[word]&=~bit;
+        h->rows[word]&=~bit;
         if(w){
             unsigned off=w->row_offset+i;
             DvrWriterKey key=dvr_writer_key(w,off);unsigned id=dvr_writer_find(c,&key);
             if(id&&h->selected[id-1]){
-                h->live[row]=(DvrWriterRow){id,off%3};
                 memcpy(h->vsf+4*row,h->replacement[id-1]+4*(off%3),4*sizeof(float));
                 h->rows[word]|=bit;
             }
         }else if(cm&&cm->selected){
             memcpy(h->vsf+4*row,cm->replacement+4*i,4*sizeof(float));
-            h->rows[word]|=bit;h->camera_live[word]|=bit;
+            h->rows[word]|=bit;
         }
     }
 }
-static unsigned expected_matrix(const DvrStreamWriterHistory *h,const DvrCmdAuthoredCall *a,unsigned slot){
-    DvrWriterKey k={.lifetime=a->lifetime,.owner=a->owner,.node=a->node,.resource=a->resource};
-    if(a->flags&DVR_CMD_AUTHOR_SKINNED){
-        if(slot>=a->palette_count)return 0;
-        k.skeleton=a->skeleton;k.bone=a->bone[slot];
-        k.kind=(a->skin_mode&1)?DVR_CMD_WRITER_BONE_BIND:DVR_CMD_WRITER_BONE_WORLD;
-    }else{
-        if(slot)return 0;
-        k.kind=a->kind==DVR_CMD_AUTHOR_SHADOW_VOLUME?DVR_CMD_WRITER_SHADOW:DVR_CMD_WRITER_MODEL;
-    }
-    unsigned id=dvr_writer_find(h->history+h->index,&k);
-    return id&&h->selected[id-1]?id:0;
-}
-/* Draws do not establish correspondence. They consume the sampled register
- * bank. The existing exact shader read mask and source-authored membership
- * catch only actual affected-use errors (overwrite, unproved alias, etc.). */
-int dvr_stream_writer_history_draw(DvrStreamWriterHistory *h,const DvrCmdFrame *f,const DvrCmdLocation *loc,
-        const DvrStreamState *s,const ROp *op,const DvrStreamGeometryView *g,const DvrCmdObservation *issued,
-        const unsigned nonpalette[3],unsigned palette,float private_vsf[RENDER_VS_FLOATS*4]){
-    (void)op;(void)g;
+/* Matrix replacements have already been installed by the original loads.
+ * Every draw consumes the actual register state, including ordinary
+ * subsequent writes and draws without an authored mesh tag. The exact
+ * executor supplies the shader read mask; it is not correspondence. */
+int dvr_stream_writer_history_uniforms(DvrStreamWriterHistory *h,const DvrStreamState *s,
+        const unsigned read_rows[3],float private_vsf[RENDER_VS_FLOATS*4]){
     if(!h||!h->active||h->invalid)return 0;
-    const DvrCmdDrawIssued *d=issued?&issued->u.draw:NULL;
-    unsigned used[3]={0};int changed=0;
-    for(unsigned i=0;i<3;i++){
-        unsigned affected=nonpalette[i]&h->rows[i];
-        if(affected&~h->camera_live[i])goto reject;
-        if(affected&&(!d||d->camera_writer!=h->camera_generation))goto reject;
-        used[i]=affected;
-    }
-    if(palette&&h->model_changes){
-        WriterDraw a={0};int authored=d&&d->author_event&&writer_author(f,loc,issued,&a);
-        for(unsigned i=0;i<DVR_STREAM_BONES;i++)if(palette&(1u<<i)){
-            unsigned row=25+3*i,id=h->live[row].value;
-            unsigned expected=authored?expected_matrix(h,&a.author,i):0;
-            if(id||expected||h->live[row+1].value||h->live[row+2].value){
-                if(!id||id!=expected||!authored||a.author.first_register!=25||
-                   (a.author.flags&(DVR_CMD_AUTHOR_CORRECTED|DVR_CMD_AUTHOR_PALETTE_CLAMPED)))goto reject;
-                for(unsigned n=0;n<3;n++){
-                    unsigned r=row+n;
-                    if(h->live[r].value!=id||h->live[r].component!=n)goto reject;
-                    used[r/32]|=1u<<(r%32);
-                }
-            }
-        }
-    }
+    unsigned used[3]={h->rows[0]&read_rows[0],h->rows[1]&read_rows[1],h->rows[2]&read_rows[2]};
+    int changed=0;
     if(!(used[0]|used[1]|used[2]))return 0;
     memcpy(private_vsf,s->vsf,sizeof s->vsf);
     for(unsigned row=0;row<96;row++)if(used[row/32]&(1u<<(row%32))){
@@ -1211,14 +1201,12 @@ int dvr_stream_writer_history_draw(DvrStreamWriterHistory *h,const DvrCmdFrame *
     }
     if(changed)++h->changed;
     return changed;
-reject:
-    h->invalid=1;return -1;
 }
-int dvr_stream_writer_history_end(DvrStreamWriterHistory *h,int executed){
+int dvr_stream_writer_history_end(DvrStreamWriterHistory *h,int executed,uint64_t seal){
     if(!h||!h->active)return -1;
     h->active=0;
-    if(!executed||h->recorded!=h->executed){h->valid=0;return -1;}
-    h->valid=1;return !h->invalid&&h->changed?1:0;
+    if(!executed||seal<h->tick.time_ns||h->recorded!=h->executed){h->valid=0;return -1;}
+    h->seal=seal;h->valid=1;return !h->invalid&&h->changed?1:0;
 }
 /* Preflight source values, not reconstructed draw state. The token and the
  * original writer marker must belong to the same actual raw operation.

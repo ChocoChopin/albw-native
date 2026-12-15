@@ -53,6 +53,12 @@ typedef struct {
 } DvrStreamResidentAudit;
 DvrStreamFrameResult dvr_stream_gl_resident(DvrStreamGl *,const DvrCmdJournal *,
     const DvrCmdFrame *,float alpha,DvrStreamGlOutput *,size_t op_budget);
+/* Same resident executor over an immutable request-complete prefix. Output
+ * remains empty until final=1 with the actual seal. Caller pins the frame
+ * and supplies the same alpha and growing view through completion. */
+DvrStreamFrameResult dvr_stream_gl_resident_submit(DvrStreamGl *,const DvrCmdJournal *,
+    const DvrCmdFrame *,int final,float alpha,DvrStreamGlOutput *,size_t op_budget);
+void dvr_stream_gl_resident_cancel(DvrStreamGl *);
 void dvr_stream_gl_resident_audit(const DvrStreamGl *,DvrStreamResidentAudit *);
 /* Invalidate private endpoint state on source loss/cut or journal change.
  * Already returned output textures remain independently owned and valid. */

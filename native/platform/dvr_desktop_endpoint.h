@@ -7,7 +7,8 @@
 /* Consumer-owned endpoint bridge for the existing desktop window owner.
  * This is not a new window, native swap hook, pacing policy or candidate
  * inspector. All calls run in one dedicated consumer GL context. The
- * journal outlives the bridge; no lease survives a call. */
+ * journal outlives the bridge. Only a growing original-submission lease
+ * survives a call, until seal, loss or cancellation. */
 typedef struct DvrDesktopEndpoint DvrDesktopEndpoint;
 typedef struct {
     DvrCmdTick tick;
@@ -53,6 +54,17 @@ DvrDesktopEndpoint *dvr_desktop_endpoint_create_resident(DvrCmdJournal *,
     void *(*get_proc)(const char *),const DvrStreamGlOptions *);
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_resident(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *,size_t op_budget,const DvrDesktopSampleOffer *);
+/* Poll only complete original requests in the next adjacent tick. The open
+ * lease is held across calls, never transferred to the window or producer.
+ * The sealed offer still authorizes publishing; polling only executes. */
+typedef struct {
+    uint64_t tick,first_ns,last_ns,cpu_ns;
+    unsigned prefixes,events;
+} DvrDesktopSubmissionTiming;
+DvrDesktopEndpointResult dvr_desktop_endpoint_poll_submission(DvrDesktopEndpoint *,
+    const DvrDesktopEndpointTicket *previous,size_t op_budget,float alpha,DvrDesktopClock,void *);
+DvrDesktopSubmissionTiming dvr_desktop_endpoint_submission_timing(const DvrDesktopEndpoint *);
+void dvr_desktop_endpoint_cancel_submission(DvrDesktopEndpoint *);
 void dvr_desktop_endpoint_resident_audit(const DvrDesktopEndpoint *,DvrStreamResidentAudit *);
 void dvr_desktop_endpoint_destroy(DvrDesktopEndpoint *);
 

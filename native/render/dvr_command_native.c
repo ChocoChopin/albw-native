@@ -119,7 +119,7 @@ static struct {
 } dynamic_input;
 typedef struct { uint64_t generations[2+H3D_MAX_VBUF]; unsigned mode,mask; } PaletteProof;
 static PaletteProof palette_proofs[256];
-static int closure_enabled,normal_previous,request_deferred;
+static int closure_enabled,normal_previous,request_deferred,submission_enabled;
 static unsigned closure_fault_serial;
 static DvrCmdGraphicsRequest deferred_request;
 static uint64_t request_occurrence,request_ticket;
@@ -925,6 +925,8 @@ void dvr_native_tick_begin(uint64_t time_ns,int32_t area) {
             if(ok) {
                 const char *close=getenv("ALBW_DVR_COMMAND_CLOSURE");
                 closure_enabled=close&&!strcmp(close,"1");
+                const char *desktop=getenv("ALBW_DVR_DESKTOP120"),*exact=getenv("ALBW_DVR_DESKTOP120_VALIDATE_EXACT");
+                submission_enabled=closure_enabled&&desktop&&!strcmp(desktop,"1")&&(!exact||strcmp(exact,"1"));
                 const char *probe=getenv("ALBW_DVR_COMMAND_SURFACE_PROBE");
                 surface_probe_enabled=closure_enabled&&probe&&!strcmp(probe,"1");
                 t=sample?plat_ticks_ns():0;sync_discontinuity();
@@ -1208,6 +1210,8 @@ void dvr_native_request_end(uint64_t request) {
     DvrCmdObservation o={.kind=DVR_CMD_OBS_REQUEST_END,.u.surface.value=request_kind};
     dvr_native_observation(&o,0);
     request_occurrence=request_ticket=0;request_kind=0;
+    if(submission_enabled&&current_identity.base_tick&&!root_audit.blockers&&coverage.registry==2)
+        dvr_cmd_source_submission_publish(s);
 }
 static void blob_enter(uintptr_t address,const ROp *ops,uint32_t count,uint64_t revision) {
     DvrCmdSource *s=dvr_native_source(); if (!s) return;

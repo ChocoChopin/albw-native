@@ -8,7 +8,9 @@
  * after it succeeds. Index ABA is harmless for precisely that reason. */
 _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0), "32-bit atomic required");
 enum { P_MASK=7, P_SHIFT=3, R_SHIFT=6, R_MASK=3, L_SHIFT=16,
-       L_MASK=3, GAP=1u<<18, CUT=1u<<19, CANDIDATE=1u<<20, MAX_PUBLISH_TRIES=3 };
+       L_MASK=3, GAP=1u<<18, CUT=1u<<19, CANDIDATE=1u<<20,
+       OPEN_SHIFT=21, OPEN_MASK=P_MASK<<OPEN_SHIFT, MAX_PUBLISH_TRIES=3 };
+enum { SUB_COUNT=(1u<<30)-1, SUB_SEALED=1u<<30, SUB_LOST=1u<<31 };
 _Static_assert(R_SHIFT + 2*DVR_CMD_FRAME_SLOTS == L_SHIFT, "slot encoding");
 _Static_assert((unsigned)DVR_CMD_MAX_LEASES <= R_MASK && (unsigned)DVR_CMD_MAX_LEASES <= L_MASK,
                "reader encoding");
@@ -26,6 +28,7 @@ typedef struct {
     DvrCmdFrame frame;
     DvrCmdEvent *events;
     uint8_t *bytes;
+    uint32_t submission; /* atomic published prefix count and terminal state */
 } FrameSlot;
 
 struct DvrCmdJournal {
@@ -53,7 +56,7 @@ static uint32_t reader_unit(unsigned i) {
 }
 static unsigned leases(uint32_t s) { return (s >> L_SHIFT) & L_MASK; }
 static int protected_slot(uint32_t s, unsigned i) {
-    return readers(s,i) || (!(s&CUT) &&
+    return readers(s,i) || ((s&OPEN_MASK)>>OPEN_SHIFT)==i || (!(s&CUT) &&
            (current(s)==i || (!(s&GAP) && previous(s)==i)));
 }
 static FrameSlot *slot(DvrCmdJournal *j,unsigned i) { return &j->frames[i-1]; }
@@ -93,6 +96,7 @@ static void reclaim(DvrCmdJournal *j,unsigned i) {
     f->frame.seal_ns=0;
     f->frame.flags=0;
     f->frame.event_count=f->frame.byte_count=0;
+    __atomic_store_n(&f->submission,0,__ATOMIC_RELAXED);
     ++j->stats.reclaimed_frames;
 }
 void dvr_cmd_collect(DvrCmdJournal *j) {
@@ -320,10 +324,27 @@ const void *dvr_cmd_build_last_bytes(DvrCmdJournal *j,uint32_t *size) {
     return f->bytes+e->offset;
 }
 
+int dvr_cmd_submission_publish(DvrCmdJournal *j) {
+    if(!j||!j->building||j->poisoned)return 0;
+    FrameSlot *f=slot(j,j->building);
+    const DvrCmdEvent *e=last_event(f);
+    if(!e||e->location.at.kind!=DVR_CMD_CURSOR_NONE||e->location.parent||
+       f->frame.event_count>SUB_COUNT)return 0;
+    /* Only the source's completed request hook calls this. The event and
+     * version storage below the released count will never be edited. */
+    uint32_t prior=__atomic_load_n(&f->submission,__ATOMIC_RELAXED);
+    __atomic_store_n(&f->submission,f->frame.event_count,__ATOMIC_RELEASE);
+    if(!prior)__atomic_fetch_or(&j->state,j->building<<OPEN_SHIFT,__ATOMIC_RELEASE);
+    return 1;
+}
+
 void dvr_cmd_abort(DvrCmdJournal *j) {
     if (!j->building) return;
     unsigned i=j->building; j->building=0; j->poisoned=0;
-    reclaim(j,i); mark_loss(j);
+    __atomic_store_n(&slot(j,i)->submission,SUB_LOST,__ATOMIC_RELEASE);
+    __atomic_fetch_and(&j->state,~(uint32_t)OPEN_MASK,__ATOMIC_ACQ_REL);
+    if(!protected_slot(load_state(j),i))reclaim(j,i);
+    mark_loss(j);
 }
 void dvr_cmd_cut(DvrCmdJournal *j) {
     __atomic_fetch_or(&j->state,CUT|GAP,__ATOMIC_ACQ_REL);
@@ -344,9 +365,10 @@ static int commit(DvrCmdJournal *j,uint64_t seal_ns,int candidate) {
         unsigned prev=0;
         if (!candidate && !(s&(CUT|GAP|CANDIDATE)) && current(s) &&
             adjacent(slot(j,current(s))->frame.tick,slot(j,i)->frame.tick)) prev=current(s);
-        uint32_t next=(s&~(P_MASK|(P_MASK<<P_SHIFT)|CUT|GAP|CANDIDATE))|i|(prev<<P_SHIFT)|
+        uint32_t next=(s&~(P_MASK|(P_MASK<<P_SHIFT)|CUT|GAP|CANDIDATE|OPEN_MASK))|i|(prev<<P_SHIFT)|
             (candidate?CANDIDATE:0);
         if (__atomic_compare_exchange_n(&j->state,&s,next,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&f->submission,candidate?SUB_LOST:SUB_SEALED,__ATOMIC_RELEASE);
             j->building=0; if(candidate)++j->stats.candidates;else ++j->stats.published; return 1;
         }
     }
@@ -376,6 +398,32 @@ void dvr_cmd_release(DvrCmdJournal *j,DvrCmdLease *l) {
     /* Independent subfields; each has at least this lease's contribution.
      * One atomic subtract releases the entire pair, no spin even here. */
     __atomic_fetch_sub(&j->state,reader_unit(c)+(p?reader_unit(p):0)+(1u<<L_SHIFT),__ATOMIC_ACQ_REL);
+}
+int dvr_cmd_submission_acquire(DvrCmdJournal *j,DvrCmdSubmissionLease *l) {
+    if(!j||!l||l->slot)return 0;
+    uint32_t s=load_state(j);
+    unsigned c=(s&OPEN_MASK)>>OPEN_SHIFT;
+    if(!c||(s&(CUT|GAP|CANDIDATE))||leases(s)>=DVR_CMD_MAX_LEASES)return 0;
+    uint32_t next=s+reader_unit(c)+(1u<<L_SHIFT);
+    if(!__atomic_compare_exchange_n(&j->state,&s,next,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return 0;
+    *l=(DvrCmdSubmissionLease){.slot=(uint8_t)c};return 1;
+}
+enum DvrCmdSubmissionState dvr_cmd_submission_snapshot(const DvrCmdJournal *j,DvrCmdSubmissionLease *l) {
+    if(!j||!l||!l->slot||l->slot>DVR_CMD_FRAME_SLOTS)return DVR_CMD_SUBMISSION_LOST;
+    const FrameSlot *f=&j->frames[l->slot-1];
+    uint32_t p=__atomic_load_n(&f->submission,__ATOMIC_ACQUIRE);
+    if(!p||(p&SUB_LOST))return DVR_CMD_SUBMISSION_LOST;
+    if(p&SUB_SEALED){l->view=f->frame;return DVR_CMD_SUBMISSION_SEALED;}
+    uint32_t n=p&SUB_COUNT;
+    const DvrCmdEvent *e=&f->events[n-1];
+    l->view=(DvrCmdFrame){.tick=f->frame.tick,.event_count=n,.byte_count=e->offset+e->size,
+        .events=f->events,.bytes=f->bytes};
+    return DVR_CMD_SUBMISSION_OPEN;
+}
+void dvr_cmd_submission_release(DvrCmdJournal *j,DvrCmdSubmissionLease *l) {
+    if(!j||!l||!l->slot)return;
+    unsigned c=l->slot;*l=(DvrCmdSubmissionLease){0};
+    __atomic_fetch_sub(&j->state,reader_unit(c)+(1u<<L_SHIFT),__ATOMIC_ACQ_REL);
 }
 const DvrCmdVersion *dvr_cmd_event_version(const DvrCmdJournal *j,const DvrCmdEvent *e) {
     DvrCmdRef r=e->version;

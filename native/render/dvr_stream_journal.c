@@ -17,6 +17,12 @@ struct DvrStreamInterpreter {
     size_t capacity;
     uint32_t epoch;
     DvrCmdTick applied;
+    DvrCmdTick submission;
+    const DvrCmdJournal *submission_journal;
+    const DvrCmdEvent *submission_events;
+    const uint8_t *submission_bytes;
+    uint32_t submission_next;
+    size_t submission_budget;
 };
 
 DvrStreamInterpreter *dvr_stream_interpreter_create(size_t n) {
@@ -44,6 +50,7 @@ void dvr_stream_interpreter_invalidate(DvrStreamInterpreter *i) {
         i->epoch=1;
     }
     i->applied = (DvrCmdTick){0};
+    i->submission=(DvrCmdTick){0};
 }
 
 const DvrCmdTick *dvr_stream_interpreter_applied(const DvrStreamInterpreter *i) {
@@ -253,28 +260,49 @@ static int continuation(void *ctx,const DvrStreamCommandLocation *at,DvrStreamCo
     return 1;
 }
 
-static DvrStreamFrameResult apply_frame(DvrStreamInterpreter *i,const DvrCmdJournal *j,
-        const DvrCmdFrame *f,const DvrStreamInterpreterOps *ops,void *context,size_t budget,DvrStreamWalkStats *stats,
-        DvrStreamReadCursor *diag,int candidate) {
+static DvrStreamFrameResult walk_events(Apply *ap,size_t *remaining,DvrStreamWalkStats *stats) {
+    Apply a=*ap;
+    const DvrCmdFrame *f=a.frame;
+    const DvrStreamInterpreterOps *ops=a.ops;
+    void *context=a.context;
+    DvrStreamReadCursor *diag=a.diagnostic;
     DvrStreamWalkStats total={0};
-    if (stats) *stats=total;
-    if (!i||!j||!f||!ops||!ops->begin||!ops->event||!ops->op||!ops->end||
-        (f->event_count&&!f->events))return DVR_STREAM_FRAME_BASE;
-    if(candidate){
-        if(f->flags!=DVR_CMD_FRAME_CANDIDATE||f->tick.base_tick||dvr_stream_interpreter_applied(i))return DVR_STREAM_FRAME_BASE;
-    }else if(!dvr_cmd_can_apply(f,dvr_stream_interpreter_applied(i)))return DVR_STREAM_FRAME_BASE;
-    /* Strict OBS publications reissue the current selected token
-     * definitions even across a covered state/pixel predecessor. Legacy
-     * deltas alone retain the old token dictionary. Admission was already
-     * checked against the actual prior applied tick above. */
-    if (!f->tick.base_tick || (diag&&!candidate)) dvr_stream_interpreter_invalidate(i);
-    Apply a={.i=i,.journal=j,.frame=f,.ops=ops,.context=context,.diagnostic=diag};
+    size_t budget=*remaining;
     DvrStreamFrameResult result=DVR_STREAM_FRAME_OK;
     const DvrStreamCommandCallbacks callbacks={.marker=marker,.child=child,.op=operation,.continuation=continuation};
-    if (!ops->begin(context,f)) result=DVR_STREAM_FRAME_BACKEND;
     while (result==DVR_STREAM_FRAME_OK&&a.next<f->event_count) {
         const DvrCmdEvent *e=peek(&a);
         if(diag){diag->location=e->location;diag->next_event=a.next;diag->key=e->location.source;}
+        if(e->location.kind==DVR_CMD_REQUEST&&ops->prepare_request){
+            uint32_t stop=a.next+1;
+            for(;stop<f->event_count;stop++){
+                const DvrCmdEvent *x=f->events+stop;
+                if(x->location.kind==DVR_CMD_REQUEST||x->location.kind==DVR_CMD_PRESENT)break;
+                if(x->location.kind==DVR_CMD_OBSERVATION&&x->size==sizeof(DvrCmdObservation)){
+                    const void *b=NULL;DvrCmdObservation o;
+                    if(!bytes(&a,x,&b))break;
+                    memcpy(&o,b,sizeof o);
+                    if(o.kind==DVR_CMD_OBS_REQUEST_END){
+                        if(o.request==e->location.occurrence&&!x->location.at.kind&&!x->location.parent)++stop;
+                        else stop=f->event_count+1;
+                        break;
+                    }
+                }
+            }
+            if(stop>f->event_count||stop<=a.next+1){
+                result=DVR_STREAM_FRAME_EVENT;break;
+            }
+            const DvrCmdEvent *last=f->events+stop-1;
+            const void *b=NULL;DvrCmdObservation o;
+            if(last->location.kind!=DVR_CMD_OBSERVATION||last->size!=sizeof o||!bytes(&a,last,&b)){
+                result=DVR_STREAM_FRAME_EVENT;break;
+            }
+            memcpy(&o,b,sizeof o);
+            if(o.kind!=DVR_CMD_OBS_REQUEST_END||o.request!=e->location.occurrence||
+               !ops->prepare_request(context,a.journal,f,a.next,stop)){
+                result=DVR_STREAM_FRAME_BACKEND;break;
+            }
+        }
         if (e->location.kind==DVR_CMD_RANGE) {
             DvrStreamCommandView v;
             if (e->location.parent||e->location.at.segment||!view(&a,e,&v)) { result=DVR_STREAM_FRAME_EVENT; break; }
@@ -292,12 +320,78 @@ static DvrStreamFrameResult apply_frame(DvrStreamInterpreter *i,const DvrCmdJour
             ++a.next;
         } else result=DVR_STREAM_FRAME_EVENT;
     }
+    *ap=a;*remaining=budget;
+    if(stats)*stats=total;
+    return result;
+}
+static DvrStreamFrameResult apply_frame(DvrStreamInterpreter *i,const DvrCmdJournal *j,
+        const DvrCmdFrame *f,const DvrStreamInterpreterOps *ops,void *context,size_t budget,DvrStreamWalkStats *stats,
+        DvrStreamReadCursor *diag,int candidate) {
+    if(stats)*stats=(DvrStreamWalkStats){0};
+    if(!i||i->submission.tick||!j||!f||!ops||!ops->begin||!ops->event||!ops->op||!ops->end||
+       (f->event_count&&!f->events))return DVR_STREAM_FRAME_BASE;
+    if(candidate){
+        if(f->flags!=DVR_CMD_FRAME_CANDIDATE||f->tick.base_tick||dvr_stream_interpreter_applied(i))return DVR_STREAM_FRAME_BASE;
+    }else if(!dvr_cmd_can_apply(f,dvr_stream_interpreter_applied(i)))return DVR_STREAM_FRAME_BASE;
+    if(!f->tick.base_tick||(diag&&!candidate))dvr_stream_interpreter_invalidate(i);
+    Apply a={.i=i,.journal=j,.frame=f,.ops=ops,.context=context,.diagnostic=diag};
+    DvrStreamFrameResult result=ops->begin(context,f)?walk_events(&a,&budget,stats):DVR_STREAM_FRAME_BACKEND;
     int ok=ops->end(context,result==DVR_STREAM_FRAME_OK);
     if (!ok&&result==DVR_STREAM_FRAME_OK) result=DVR_STREAM_FRAME_BACKEND;
     if (result==DVR_STREAM_FRAME_OK&&!candidate) i->applied=f->tick;
     else dvr_stream_interpreter_invalidate(i);
-    if (stats) *stats=total;
     return result;
+}
+static int same_tick(DvrCmdTick a,DvrCmdTick b){
+    return a.tick==b.tick&&a.scene==b.scene&&a.cut==b.cut&&a.time_ns==b.time_ns&&a.base_tick==b.base_tick;
+}
+void dvr_stream_interpreter_cancel_submission(DvrStreamInterpreter *i,const DvrStreamInterpreterOps *ops,void *context){
+    if(i&&i->submission.tick){ops->end(context,0);dvr_stream_interpreter_invalidate(i);}
+}
+DvrStreamFrameResult dvr_stream_interpreter_submit_checked(DvrStreamInterpreter *i,const DvrCmdJournal *j,
+        const DvrCmdFrame *f,int final,const DvrStreamInterpreterOps *ops,void *context,size_t budget,
+        DvrStreamWalkStats *stats,DvrStreamReadCursor *diag){
+    if(stats)*stats=(DvrStreamWalkStats){0};
+    if(!i||!j||!f||!f->events||!f->event_count||!ops||!ops->begin||!ops->event||!ops->op||!ops->end||!diag||
+       f->flags||!f->tick.tick||(final?f->seal_ns<f->tick.time_ns:f->seal_ns!=0)){
+        if(i&&ops)dvr_stream_interpreter_cancel_submission(i,ops,context);
+        return DVR_STREAM_FRAME_BASE;
+    }
+    if(!final){
+        const DvrCmdEvent *e=f->events+f->event_count-1;
+        DvrCmdObservation o;
+        if(e->location.kind!=DVR_CMD_OBSERVATION||e->location.at.kind||e->location.parent||
+           e->size!=sizeof o||!f->bytes||e->offset>f->byte_count||e->size>f->byte_count-e->offset){
+            dvr_stream_interpreter_cancel_submission(i,ops,context);return DVR_STREAM_FRAME_EVENT;
+        }
+        memcpy(&o,f->bytes+e->offset,sizeof o);
+        if(o.kind!=DVR_CMD_OBS_REQUEST_END){
+            dvr_stream_interpreter_cancel_submission(i,ops,context);return DVR_STREAM_FRAME_EVENT;
+        }
+    }
+    if(!i->submission.tick){
+        if(!dvr_cmd_can_apply(f,dvr_stream_interpreter_applied(i)))return DVR_STREAM_FRAME_BASE;
+        dvr_stream_interpreter_invalidate(i);
+        memset(diag,0,sizeof *diag);
+        i->submission=f->tick;i->submission_journal=j;i->submission_events=f->events;
+        i->submission_bytes=f->bytes;i->submission_next=0;i->submission_budget=budget;
+        if(!ops->begin(context,f)){
+            dvr_stream_interpreter_cancel_submission(i,ops,context);return DVR_STREAM_FRAME_BACKEND;
+        }
+    }else if(!same_tick(i->submission,f->tick)||i->submission_journal!=j||
+       i->submission_events!=f->events||i->submission_bytes!=f->bytes||i->submission_next>f->event_count){
+        dvr_stream_interpreter_cancel_submission(i,ops,context);return DVR_STREAM_FRAME_BASE;
+    }
+    Apply a={.i=i,.journal=j,.frame=f,.ops=ops,.context=context,.diagnostic=diag,.next=i->submission_next};
+    DvrStreamFrameResult r=walk_events(&a,&i->submission_budget,stats);
+    i->submission_next=a.next;
+    if(r!=DVR_STREAM_FRAME_OK){dvr_stream_interpreter_cancel_submission(i,ops,context);return r;}
+    if(final){
+        int ok=ops->end(context,1);i->submission=(DvrCmdTick){0};
+        if(!ok){dvr_stream_interpreter_invalidate(i);return DVR_STREAM_FRAME_BACKEND;}
+        i->applied=f->tick;
+    }
+    return DVR_STREAM_FRAME_OK;
 }
 
 DvrStreamFrameResult dvr_stream_interpreter_apply(DvrStreamInterpreter *i,const DvrCmdJournal *j,

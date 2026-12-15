@@ -26,7 +26,7 @@ static int operation(void *ctx,const DvrCmdLocation *loc,const ROp *op) {
     log_value(f,op->type); return 1;
 }
 static int end(void *ctx,int success) { Fixture *f=ctx; if(success)++f->success; else ++f->failures; return 1; }
-static const DvrStreamInterpreterOps ops={begin,event,operation,end};
+static const DvrStreamInterpreterOps ops={.begin=begin,.event=event,.op=operation,.end=end};
 
 static DvrCmdLocation raw(uint64_t occ,uint64_t source,unsigned type,unsigned offset) {
     return (DvrCmdLocation){.occurrence=occ,.source=source,.kind=type,

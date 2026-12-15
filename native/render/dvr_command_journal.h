@@ -106,6 +106,18 @@ typedef struct {
 } DvrCmdLease;
 #define DVR_CMD_LEASE_INIT {0}
 
+/* One lease on the existing frame storage, exposed only through completed
+ * original submission boundaries. The immutable view grows monotonically;
+ * OPEN is not a sealed frame or presentation authority. The producer may
+ * continue appending without waiting for this reader. */
+typedef struct {
+    DvrCmdFrame view;
+    uint8_t slot;
+} DvrCmdSubmissionLease;
+enum DvrCmdSubmissionState {
+    DVR_CMD_SUBMISSION_LOST=0,DVR_CMD_SUBMISSION_OPEN,DVR_CMD_SUBMISSION_SEALED
+};
+
 typedef struct {
     uint64_t published, lost, range_bytes_copied;
     uint64_t version_bytes_copied, version_bytes_adopted, reclaimed_frames;
@@ -150,6 +162,7 @@ int dvr_cmd_append(DvrCmdJournal *j, DvrCmdLocation location,
 /* Producer only. The last inline event's retained bytes remain immutable
  * throughout this build, including after subsequent appends. */
 const void *dvr_cmd_build_last_bytes(DvrCmdJournal *j, uint32_t *size);
+int dvr_cmd_submission_publish(DvrCmdJournal *j);
 int dvr_cmd_commit(DvrCmdJournal *j, uint64_t seal_ns);
 /* Structurally valid source observation with unproved dependency/state
  * completeness. Only base_tick=0; this is NOT a complete independent base.
@@ -167,6 +180,9 @@ DvrCmdStats dvr_cmd_stats(const DvrCmdJournal *j); /* producer only */
 int dvr_cmd_acquire(DvrCmdJournal *j, DvrCmdLease *lease);
 int dvr_cmd_acquire_candidate(DvrCmdJournal *j,DvrCmdLease *lease);
 void dvr_cmd_release(DvrCmdJournal *j, DvrCmdLease *lease);
+int dvr_cmd_submission_acquire(DvrCmdJournal *,DvrCmdSubmissionLease *);
+enum DvrCmdSubmissionState dvr_cmd_submission_snapshot(const DvrCmdJournal *,DvrCmdSubmissionLease *);
+void dvr_cmd_submission_release(DvrCmdJournal *,DvrCmdSubmissionLease *);
 const DvrCmdVersion *dvr_cmd_event_version(const DvrCmdJournal *j,
                                            const DvrCmdEvent *event);
 /* Consumer-side proof of an observed size-slot read against the exact

@@ -167,13 +167,14 @@ void dvr_stream_writer_history_destroy(DvrStreamWriterHistory *);
 void dvr_stream_writer_history_reset(DvrStreamWriterHistory *);
 int dvr_stream_writer_history_begin(DvrStreamWriterHistory *,const DvrCmdJournal *,
     const DvrCmdFrame *,float alpha,DvrStreamWriterPlanAudit *);
+int dvr_stream_writer_history_request(DvrStreamWriterHistory *,const DvrCmdJournal *,
+    const DvrCmdFrame *,unsigned first,unsigned end);
 void dvr_stream_writer_history_write(DvrStreamWriterHistory *,const ROp *,const DvrCmdTransformWriter *,const DvrCmdCameraWriter *);
-int dvr_stream_writer_history_draw(DvrStreamWriterHistory *,const DvrCmdFrame *,const DvrCmdLocation *,
-    const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrCmdObservation *,
-    const unsigned nonpalette[3],unsigned palette,float private_vsf[RENDER_VS_FLOATS*4]);
+int dvr_stream_writer_history_uniforms(DvrStreamWriterHistory *,const DvrStreamState *,
+    const unsigned read_rows[3],float private_vsf[RENDER_VS_FLOATS*4]);
 /* Negative: source history invalid, zero: valid history/no publishable
  * substitution, positive: changed, fully checked current substitution. */
-int dvr_stream_writer_history_end(DvrStreamWriterHistory *,int executed);
+int dvr_stream_writer_history_end(DvrStreamWriterHistory *,int executed,uint64_t seal);
 void dvr_stream_semantic_writer_audit(const DvrStreamSemanticSet *,DvrStreamWriterAudit *);
 int dvr_stream_semantic_has_writer(const DvrStreamSemanticSet *);
 DvrStreamWriterPlan *dvr_stream_writer_plan(const DvrStreamSemanticSet *,const DvrStreamSemanticSet *,

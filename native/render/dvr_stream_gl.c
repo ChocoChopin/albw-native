@@ -180,6 +180,7 @@ struct DvrStreamGl {
     Program program[RPROG_COUNT][RENDER_PROG_VARIANTS];
     FLEnv light_env; Light lights[8]; FLLutCfg light_in; uint32_t light_bound[24];
     GLuint vao,combined,scan,scan_fbo,samplers[4],fog,light,depth_proof_program,depth_proof_query;
+    GLuint combined_color,combined_depth;
     unsigned depth_proof_reports;
     GLint scan_rot;
     DvrStreamGlOutput staged;
@@ -205,6 +206,8 @@ struct DvrStreamGl {
     DvrStreamWriterHistory *writer_history;
     DvrStreamResidentAudit resident_audit;
     unsigned resident_owned,resident_active,resident_advance,resident_rtt_fractional;
+    DvrStreamCandidateReport resident_report;
+    DvrCmdFrame resident_frame;
     unsigned read_rows[3];
     int active,presented; const char *error;
 };
@@ -326,7 +329,13 @@ static GLuint make_fbo(DvrStreamGl *c,GLuint tex,unsigned depth){
     if(depth){const GLenum none=0;G(DrawBuffers)(1,&none);G(ReadBuffer)(0);}
     if(G(CheckFramebufferStatus)(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE||errors(c)){G(DeleteFramebuffers)(1,&f);return 0;}return f;
 }
-static void target_drop(DvrStreamGl *c,Target *t){if(t->fbo)G(DeleteFramebuffers)(1,&t->fbo);if(t->tex)G(DeleteTextures)(1,&t->tex);c->resource_bytes-=t->gpu_bytes;memset(t,0,sizeof *t);}
+static void target_drop(DvrStreamGl *c,Target *t){
+    if(t->tex&&(t->tex==c->combined_color||t->tex==c->combined_depth))
+        c->combined_color=c->combined_depth=0;
+    if(t->fbo)G(DeleteFramebuffers)(1,&t->fbo);
+    if(t->tex)G(DeleteTextures)(1,&t->tex);
+    c->resource_bytes-=t->gpu_bytes;memset(t,0,sizeof *t);
+}
 static Target *find_target(DvrStreamGl *c,uint64_t addr,int depth,int display,int contain){
     Target *best=NULL;
     for(unsigned i=0;i<c->ns;i++){Target *t=&c->targets[i];if(!t->key||t->depth!=(unsigned)depth||t->display!=(unsigned)display)continue;
@@ -522,10 +531,16 @@ static Target *observed_display(DvrStreamGl *c,uint64_t addr){
 static GLuint bind_targets(DvrStreamGl *c,Target *a,Target *b){
     if(!a)return b?b->fbo:0;
     if(!b||a->w!=b->w||a->h!=b->h)return a->fbo;
+    /* Like the native FBO cache, retain attachment identity for consecutive
+     * draws. Retirement invalidates the cached names before GL can reuse them. */
+    if(a->tex==c->combined_color&&b->tex==c->combined_depth)return c->combined;
     G(BindFramebuffer)(GL_FRAMEBUFFER,c->combined);
     G(FramebufferTexture2D)(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,a->tex,0);
     G(FramebufferTexture2D)(GL_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,b->tex,0);
-    return G(CheckFramebufferStatus)(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE?c->combined:0;
+    if(G(CheckFramebufferStatus)(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){
+        c->combined_color=c->combined_depth=0;return 0;
+    }
+    c->combined_color=a->tex;c->combined_depth=b->tex;return c->combined;
 }
 
 static int buffer_kind(unsigned k){return k==DVR_CMD_RES_VERTEX||k==DVR_CMD_RES_INDEX||k==DVR_CMD_RES_STREAM||k==DVR_CMD_RES_INSTANCE;}
@@ -1399,10 +1414,7 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     }
     int resident_changed=0;
     if(c->resident_active){
-        resident_changed=dvr_stream_writer_history_draw(c->writer_history,c->obs.frame,locn,s,op,ext?&geo:NULL,
-            issued?&c->obs.issued:NULL,nonpalette,mask,private_vsf);
-        if(resident_changed<0){++c->resident_audit.dependency_rejections;c->resident_advance=1;
-            return resident_skip_draw(c,locn,s,a,b,off);}
+        resident_changed=dvr_stream_writer_history_uniforms(c->writer_history,s,c->read_rows,private_vsf);
         if(resident_changed)vsf=private_vsf;
         if(!uniforms(c,p,s,vsf,fy,off,batch,0,bools))return 0;
     }
@@ -2180,7 +2192,8 @@ static int preflight_link(DvrStreamGl *c,const DvrCmdFrame *f){
     if(!tick_exact(&f->tick,&o.u.continuity.current)||!prior->tick||
        (c->normal_observed?f->tick.base_tick!=prior->tick:prior->base_tick||f->tick.base_tick)||
        prior->tick==UINT64_MAX||f->tick.tick!=prior->tick+1||f->tick.scene!=prior->scene||f->tick.cut!=prior->cut||
-       f->tick.time_ns<=prior->time_ns||seal<prior->time_ns||seal>f->tick.time_ns||f->seal_ns<f->tick.time_ns)
+       f->tick.time_ns<=prior->time_ns||seal<prior->time_ns||seal>f->tick.time_ns||
+       ((!c->resident_active||f->seal_ns)&&f->seal_ns<f->tick.time_ns))
         return missing(c,"invalid continuity tick lineage",prior->tick,0);
     c->boundary_seen=1;
     /* The original scratch inspector may still inspect a linked source as
@@ -2242,7 +2255,7 @@ static int end(void *ctx,int success){
         success=0;fail(c,"scratch incomplete writer dependency closure");
     }
     if(c->resident_active){
-        int history=dvr_stream_writer_history_end(c->writer_history,success);
+        int history=dvr_stream_writer_history_end(c->writer_history,success,c->obs.frame?c->obs.frame->seal_ns:0);
         if(history<0){success=0;fail(c,"invalid original writer history");}
         if(history<=0||c->resident_advance){
             dvr_stream_gl_output_release(c,&c->staged);c->resident_advance=1;
@@ -2279,7 +2292,13 @@ static int end(void *ctx,int success){
     }
     return 1;
 }
-static const DvrStreamInterpreterOps replay_ops={begin,event,interpret,end};
+static const DvrStreamInterpreterOps replay_ops={.begin=begin,.event=event,.op=interpret,.end=end};
+static int resident_request(void *ctx,const DvrCmdJournal *j,const DvrCmdFrame *f,uint32_t first,uint32_t stop){
+    DvrStreamGl *c=ctx;
+    return dvr_stream_writer_history_request(c->writer_history,j,f,first,stop)||fail(c,"invalid submitted writer recording");
+}
+static const DvrStreamInterpreterOps resident_ops={.begin=begin,.event=event,.op=interpret,.end=end,
+    .prepare_request=resident_request};
 static DvrStreamFrameResult inspect(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdLease *lease,
         size_t budget,DvrStreamWalkStats *stats,DvrStreamCandidateReport *report,int lineage){
     if(report)memset(report,0,sizeof *report);
@@ -2334,23 +2353,53 @@ DvrStreamFrameResult dvr_stream_gl_endpoint(DvrStreamGl *c,const DvrCmdJournal *
     if(r==DVR_STREAM_FRAME_OK){*out=c->staged;memset(&c->staged,0,sizeof c->staged);}return r;
 }
 void dvr_stream_gl_endpoint_invalidate(DvrStreamGl *c){
+    if(c&&c->resident_active)dvr_stream_gl_resident_cancel(c);
     if(c&&!c->active&&!c->diagnostic&&!c->lineage_only){reset(c);dvr_stream_interpreter_invalidate(c->interpreter);c->scratch_owner=NULL;dvr_stream_writer_history_reset(c->writer_history);}
+}
+static void resident_finished(DvrStreamGl *c){
+    c->resident_active=c->resident_advance=c->normal_observed=0;
+    c->diagnostic=NULL;c->inspection_journal=NULL;c->linked=c->boundary_seen=0;c->boundary_epoch=0;
+    c->resident_frame=(DvrCmdFrame){0};
+}
+void dvr_stream_gl_resident_cancel(DvrStreamGl *c){
+    if(!c||!c->resident_active)return;
+    dvr_stream_interpreter_cancel_submission(c->interpreter,&resident_ops,c);
+    resident_finished(c);
+    dvr_stream_writer_history_reset(c->writer_history);
+}
+DvrStreamFrameResult dvr_stream_gl_resident_submit(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdFrame *f,
+        int final,float alpha,DvrStreamGlOutput *out,size_t budget){
+    if(!c||!j||!f||!out||out->texture[0]||out->texture[1]||out->fence||!budget||
+       c->scratch_only||c->lineage_only||c->collector||c->matches||c->writer_plan||!c->opt.require_observed||
+       (!c->resident_owned&&c->observed_endpoint_only))return DVR_STREAM_FRAME_BASE;
+    if(!c->resident_active){
+        if(c->active||c->diagnostic)return DVR_STREAM_FRAME_BASE;
+        c->error=NULL;
+        if(!c->writer_history)c->writer_history=dvr_stream_writer_history_create(DVR_RIGID_MATCH_MAX*4);
+        if(!c->writer_history)return DVR_STREAM_FRAME_BACKEND;
+        c->resident_owned=1;
+        int plan=dvr_stream_writer_history_begin(c->writer_history,j,f,alpha,&c->writer_plan_audit);
+        if(plan<0){dvr_stream_gl_endpoint_invalidate(c);return DVR_STREAM_FRAME_BASE;}
+        c->resident_active=1;c->resident_advance=!plan;c->sample_alpha=alpha;c->sample_previous=f->tick.base_tick;
+        c->normal_observed=c->observed_endpoint_only=1;
+        c->resident_report=(DvrStreamCandidateReport){0};c->diagnostic=&c->resident_report;c->inspection_journal=j;
+    }else if(c->inspection_journal!=j||!tick_exact(&c->resident_frame.tick,&f->tick)||c->sample_alpha!=alpha){
+        dvr_stream_gl_resident_cancel(c);dvr_stream_gl_endpoint_invalidate(c);return DVR_STREAM_FRAME_BASE;
+    }
+    c->resident_frame=*f;
+    DvrStreamFrameResult result=dvr_stream_interpreter_submit_checked(c->interpreter,j,&c->resident_frame,final,
+        &resident_ops,c,budget,NULL,&c->resident_report.cursor);
+    if(result!=DVR_STREAM_FRAME_OK){
+        dvr_stream_gl_resident_cancel(c);dvr_stream_gl_endpoint_invalidate(c);return result;
+    }
+    if(final){
+        *out=c->staged;memset(&c->staged,0,sizeof c->staged);resident_finished(c);
+    }
+    return result;
 }
 DvrStreamFrameResult dvr_stream_gl_resident(DvrStreamGl *c,const DvrCmdJournal *j,const DvrCmdFrame *f,
         float alpha,DvrStreamGlOutput *out,size_t budget){
-    if(!c||!j||!f||!out||out->texture[0]||out->texture[1]||out->fence||!budget||c->active||c->diagnostic||
-       c->scratch_only||c->lineage_only||c->collector||c->matches||c->writer_plan||!c->opt.require_observed||
-       (!c->resident_owned&&c->observed_endpoint_only))return DVR_STREAM_FRAME_BASE;
-    if(!c->writer_history)c->writer_history=dvr_stream_writer_history_create(DVR_RIGID_MATCH_MAX*4);
-    if(!c->writer_history)return DVR_STREAM_FRAME_BACKEND;
-    c->resident_owned=1;
-    int plan=dvr_stream_writer_history_begin(c->writer_history,j,f,alpha,&c->writer_plan_audit);
-    if(plan<0){dvr_stream_gl_endpoint_invalidate(c);return DVR_STREAM_FRAME_BASE;}
-    c->resident_active=1;c->resident_advance=!plan;c->sample_alpha=alpha;c->sample_previous=f->tick.base_tick;
-    DvrStreamFrameResult result=dvr_stream_gl_endpoint(c,j,f,out,budget,NULL);
-    c->resident_active=c->resident_advance=0;
-    if(result!=DVR_STREAM_FRAME_OK)dvr_stream_gl_endpoint_invalidate(c);
-    return result;
+    return dvr_stream_gl_resident_submit(c,j,f,1,alpha,out,budget);
 }
 void dvr_stream_gl_resident_audit(const DvrStreamGl *c,DvrStreamResidentAudit *out){
     if(!c||!out)return;

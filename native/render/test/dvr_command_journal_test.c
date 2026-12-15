@@ -335,6 +335,73 @@ static void concurrent(void) {
     printf("concurrent: %llu publications, %u pair leases, peak %u versions/%zu bytes PASS\n",
         (unsigned long long)s.published, r.retired,s.peak_versions,s.peak_version_bytes);
 }
+enum { SUBMISSION_ROUNDS=120 };
+typedef struct { DvrCmdJournal *j; unsigned phase,ack; } SubmissionRace;
+static void await_phase(const unsigned *p,unsigned phase){
+    while(__atomic_load_n(p,__ATOMIC_ACQUIRE)<phase)sched_yield();
+}
+static void *consume_submissions(void *context){
+    SubmissionRace *r=context;
+    for(unsigned n=0;n<SUBMISSION_ROUNDS;n++){
+        unsigned phase=3*n+1;
+        await_phase(&r->phase,phase);
+        DvrCmdSubmissionLease l={0};
+        while(!dvr_cmd_submission_acquire(r->j,&l))sched_yield();
+        assert(dvr_cmd_submission_snapshot(r->j,&l)==DVR_CMD_SUBMISSION_OPEN);
+        assert(l.view.event_count==2&&!l.view.seal_ns);
+        DvrCmdFrame first=l.view;
+        const DvrCmdVersion *v=ver(r->j,&first,0);
+        assert(v->size==sizeof n&&!memcmp(v->data,&n,sizeof n));
+        __atomic_store_n(&r->ack,phase,__ATOMIC_RELEASE);
+        await_phase(&r->phase,phase+1);
+        assert(dvr_cmd_submission_snapshot(r->j,&l)==DVR_CMD_SUBMISSION_OPEN);
+        assert(l.view.event_count==3&&!l.view.seal_ns&&l.view.events==first.events&&l.view.bytes==first.bytes);
+        assert(first.event_count==2&&!memcmp(v->data,&n,sizeof n));
+        __atomic_store_n(&r->ack,phase+1,__ATOMIC_RELEASE);
+        await_phase(&r->phase,phase+2);
+        enum DvrCmdSubmissionState state=dvr_cmd_submission_snapshot(r->j,&l);
+        if(n%3==0)assert(state==DVR_CMD_SUBMISSION_SEALED&&l.view.event_count==4&&l.view.seal_ns==seal(first.tick.tick));
+        else assert(state==DVR_CMD_SUBMISSION_LOST);
+        /* Abort, cut and slot pressure cannot reclaim this immutable prefix
+         * or its version while the reader still owns the exact lease. */
+        check_range(&first,1,loc(DVR_CMD_OBSERVATION,2,0,0,0),&n,sizeof n);
+        assert(ver(r->j,&first,0)==v&&!memcmp(v->data,&n,sizeof n));
+        dvr_cmd_submission_release(r->j,&l);
+        __atomic_store_n(&r->ack,phase+2,__ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+static void concurrent_submissions(void){
+    SubmissionRace r={.j=dvr_cmd_create((DvrCmdLimits){8,128,16,1024})};assert(r.j);
+    pthread_t thread;assert(!pthread_create(&thread,NULL,consume_submissions,&r));
+    uint64_t t=0;
+    for(unsigned n=0;n<SUBMISSION_ROUNDS;n++){
+        assert(emit(r.j,tick(++t,0)));
+        ++t;assert(dvr_cmd_begin(r.j,tick(t,t-1)));
+        DvrCmdRef v=dvr_cmd_version_copy(r.j,DVR_CMD_V_RESOURCE,1,&n,sizeof n);assert(v.generation);
+        assert(dvr_cmd_append(r.j,loc(DVR_CMD_RESOURCE,1,0,1,0),NULL,0,v));
+        assert(dvr_cmd_version_release(r.j,v));
+        assert(dvr_cmd_append(r.j,loc(DVR_CMD_OBSERVATION,2,0,0,0),&n,sizeof n,DVR_CMD_NO_REF));
+        assert(dvr_cmd_submission_publish(r.j));
+        unsigned phase=3*n+1;__atomic_store_n(&r.phase,phase,__ATOMIC_RELEASE);
+        await_phase(&r.ack,phase);
+        assert(dvr_cmd_append(r.j,loc(DVR_CMD_OBSERVATION,3,0,0,0),&n,sizeof n,DVR_CMD_NO_REF));
+        assert(dvr_cmd_submission_publish(r.j));
+        __atomic_store_n(&r.phase,phase+1,__ATOMIC_RELEASE);
+        await_phase(&r.ack,phase+1);
+        if(n%3==0){
+            assert(dvr_cmd_append(r.j,loc(DVR_CMD_PRESENT,4,0,0,0),NULL,0,DVR_CMD_NO_REF));
+            assert(dvr_cmd_commit(r.j,seal(t)));
+        }else if(n%3==1)dvr_cmd_abort(r.j);else dvr_cmd_cut(r.j);
+        DvrCmdSubmissionLease missing={0};assert(!dvr_cmd_submission_acquire(r.j,&missing));
+        for(unsigned k=0;k<8;k++)assert(emit(r.j,tick(++t,0)));
+        dvr_cmd_collect(r.j);
+        __atomic_store_n(&r.phase,phase+2,__ATOMIC_RELEASE);
+        await_phase(&r.ack,phase+2);
+    }
+    assert(!pthread_join(thread,NULL));assert(dvr_cmd_destroy(r.j));
+    puts("original submissions: concurrent growing immutable prefixes, sealed/abort/cut state and retained version ownership under slot pressure PASS");
+}
 
 static void benchmark(void) {
     enum { TICKS=3000, RANGES=32, RANGE_BYTES=2048, BINDINGS=64 };
@@ -362,5 +429,5 @@ static void benchmark(void) {
     assert(dvr_cmd_version_release(j,v) && dvr_cmd_destroy(j));
 }
 int main(void) {
-    ownership(); pressure(); bounds(); empty_blob(); chains(); concurrent(); benchmark(); return 0;
+    ownership(); pressure(); bounds(); empty_blob(); chains(); concurrent(); concurrent_submissions(); benchmark(); return 0;
 }
