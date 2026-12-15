@@ -90,7 +90,7 @@ void dvr_stream_semantic_end(DvrStreamSemanticSet *,int success);
  * neither changes the exact endpoint rendering result. */
 void dvr_stream_semantic_draw(DvrStreamSemanticSet *,const DvrCmdLocation *,
     const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,
-    const DvrStreamUVProof uv[DVR_STREAM_UV]);
+    const DvrStreamUVProof uv[DVR_STREAM_UV],const DvrCmdDrawIssued *issued);
 /* Executor-observed additional camera-dependent fragment state disqualifies
  * direct camera replacement, even if the author asserted pass coverage. */
 void dvr_stream_semantic_camera_inhibit_last(DvrStreamSemanticSet *);
@@ -111,7 +111,8 @@ typedef struct { unsigned draw,record; } DvrStreamSemanticReplay;
  * during the scratch pass, before issuing the draw. No record/receipt is
  * permitted to disappear or be replayed twice. */
 int dvr_stream_semantic_replay_draw(const DvrStreamSemanticSet *,DvrStreamSemanticReplay *,
-    const DvrCmdLocation *,const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrStreamUVProof [DVR_STREAM_UV]);
+    const DvrCmdLocation *,const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrStreamUVProof [DVR_STREAM_UV],
+    const DvrCmdDrawIssued *issued);
 int dvr_stream_semantic_replay_end(const DvrStreamSemanticSet *,const DvrStreamSemanticReplay *);
 /* Camera preparation is deliberately separate from per-draw substitutions.
  * Only complete strict passes, exact leased lineage and identical projection

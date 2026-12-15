@@ -27,6 +27,7 @@ struct DvrStreamSemanticSet {
     uint64_t seal_ns;
     Pass *pass;
     DvrStreamSemanticDrawReceipt *receipt;
+    DvrCmdDrawIssued *issued;
 };
 static int source_equal(const DvrStreamSourceView *a,const DvrStreamSourceView *b){
     const DvrCmdResourceBinding *x=&a->binding,*y=&b->binding;
@@ -123,10 +124,11 @@ DvrStreamSemanticSet *dvr_stream_semantic_create(unsigned cap,DvrStreamScopeLook
 DvrStreamSemanticSet *dvr_stream_semantic_create_observed(unsigned cap){
     DvrStreamSemanticSet *s=create(cap,NULL,NULL);if(!s)return NULL;
     s->strict=1;s->pass=calloc(cap,sizeof *s->pass);s->receipt=calloc(cap,sizeof *s->receipt);
-    if(!s->pass||!s->receipt){dvr_stream_semantic_destroy(s);return NULL;}
+    s->issued=calloc(cap,sizeof *s->issued);
+    if(!s->pass||!s->receipt||!s->issued){dvr_stream_semantic_destroy(s);return NULL;}
     return s;
 }
-void dvr_stream_semantic_destroy(DvrStreamSemanticSet *s){if(s){free(s->receipt);free(s->pass);free(s->record);free(s);}}
+void dvr_stream_semantic_destroy(DvrStreamSemanticSet *s){if(s){free(s->issued);free(s->receipt);free(s->pass);free(s->record);free(s);}}
 void dvr_stream_semantic_begin(DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdTick *t){
     if(s){s->count=s->sealed=s->overflow=s->np=s->nd=s->seen=0;s->invalid=s->strict||!j||!t;
         s->tick=t?*t:(DvrCmdTick){0};s->journal=j;s->seal_ns=0;}
@@ -143,6 +145,35 @@ static int cursor_order(const void *a,const void *b){
     CMP(occurrence);CMP(at.kind);CMP(at.segment);CMP(at.offset);
 #undef CMP
     return 0;
+}
+/* Inventory membership is tied to the complete in-band issued draw stream,
+ * in actual execution order. An external author receipt may add authority
+ * but cannot replace, omit or invent a command occurrence. The normal GL
+ * executor independently validates each operation and its selected version. */
+static int issued_inventory(DvrStreamSemanticSet *s,const DvrCmdFrame *f,
+        const DvrStreamSemanticDrawReceipt *d,unsigned nd){
+    unsigned n=0;
+    if(!f->bytes)return 0;
+    for(unsigned i=0;i<f->event_count;i++){
+        const DvrCmdEvent *e=f->events+i;
+        if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+        DvrCmdObservation o;
+        if(e->version.generation||e->size!=sizeof o||e->offset>f->byte_count||e->size>f->byte_count-e->offset)return 0;
+        memcpy(&o,f->bytes+e->offset,sizeof o);
+        if(o.kind!=DVR_CMD_OBS_DRAW_ISSUED)continue;
+        DvrCmdLocation at=e->location;
+        if(at.at.kind==DVR_CMD_CURSOR_RAW)at.kind=DVR_CMD_RANGE;
+        else if(at.at.kind==DVR_CMD_CURSOR_DECODED)at.kind=DVR_CMD_BLOB;
+        else return 0;
+        if(n>=nd||o.flags!=DVR_CMD_OBS_EXECUTED||!o.request||!o.u.draw.count||!location_equal(&at,&d[n].at))return 0;
+        s->issued[n++]=o.u.draw;
+    }
+    return n==nd;
+}
+static int same_issued(const DvrCmdDrawIssued *a,const DvrCmdDrawIssued *b){
+    return a&&b&&a->instance_key==b->instance_key&&a->instance_generation==b->instance_generation&&
+        a->count==b->count&&a->instances==b->instances&&a->primitive==b->primitive&&
+        a->indexed==b->indexed&&a->index_u16==b->index_u16&&a->ext==b->ext;
 }
 int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdFrame *f,
         const DvrStreamSemanticPassReceipt *p,unsigned np,const DvrStreamSemanticDrawReceipt *d,unsigned nd){
@@ -186,7 +217,7 @@ int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *s,const DvrCmdJourn
         if(s->pass[i].seen!=s->pass[i].receipt.draw_count)ok=0;
         s->pass[i].seen=0;
     }
-    if(!ok)return 0;
+    if(!ok||!issued_inventory(s,f,d,nd))return 0;
     memcpy(s->receipt,d,nd*sizeof *d);s->invalid=0;return 1;
 }
 void dvr_stream_semantic_end(DvrStreamSemanticSet *s,int success){
@@ -216,14 +247,15 @@ static void pass_draw(Pass *p,const DvrStreamState *s,const ROp *op){
     else if(memcmp(p->vsf+86*4,s->vsf+86*4,28*sizeof(float)))p->camera_ok=0;
 }
 void dvr_stream_semantic_draw(DvrStreamSemanticSet *set,const DvrCmdLocation *loc,const DvrStreamState *s,
-        const ROp *op,const DvrStreamGeometryView *g,const DvrStreamUVProof uv[DVR_STREAM_UV]){
+        const ROp *op,const DvrStreamGeometryView *g,const DvrStreamUVProof uv[DVR_STREAM_UV],const DvrCmdDrawIssued *issued){
     if(!set||set->overflow||set->invalid)return;
     DvrStreamSemanticScope scope={0};
     /* Unknown identity cannot match; no expensive record for it. Known but
      * ineligible occurrences ARE kept, so they can expose duplicates. */
     unsigned pass_index=UINT_MAX,branch=0;
     if(set->strict){
-        if(!loc||!s||!op||set->seen>=set->nd||!location_equal(loc,&set->receipt[set->seen].at)){
+        if(!loc||!s||!op||set->seen>=set->nd||!location_equal(loc,&set->receipt[set->seen].at)||
+           !same_issued(issued,&set->issued[set->seen])){
             set->invalid=1;return;
         }
         const DvrStreamSemanticDrawReceipt *r=set->receipt+set->seen++;
@@ -303,10 +335,10 @@ void dvr_stream_semantic_matches_release(DvrStreamSemanticMatches *m){
 }
 int dvr_stream_semantic_replay_draw(const DvrStreamSemanticSet *s,DvrStreamSemanticReplay *at,
         const DvrCmdLocation *loc,const DvrStreamState *state,const ROp *op,
-        const DvrStreamGeometryView *g,const DvrStreamUVProof uv[DVR_STREAM_UV]){
+        const DvrStreamGeometryView *g,const DvrStreamUVProof uv[DVR_STREAM_UV],const DvrCmdDrawIssued *issued){
     if(!s||!s->strict||!s->sealed||!at||!loc||!state||!op||at->draw>=s->nd)return 0;
     const DvrStreamSemanticDrawReceipt *receipt=s->receipt+at->draw;
-    if(!location_equal(loc,&receipt->at))return 0;
+    if(!location_equal(loc,&receipt->at)||!same_issued(issued,&s->issued[at->draw]))return 0;
     if(receipt->branch==DVR_SEM_INDEPENDENT_NONWORLD){++at->draw;return 1;}
     if(at->record>=s->count)return 0;
     const Record *r=s->record+at->record;

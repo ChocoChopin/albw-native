@@ -55,6 +55,7 @@ typedef struct {
     uint64_t dependency;
     unsigned detail; /* register, unit, stage or state-bit index */
     unsigned draws_checked, presents_checked;
+    unsigned issued_draws_checked, issued_batches_checked; /* actual issuance, not semantic identity */
     /* Authored identity evidence is diagnostic; absent pass/camera authority
      * never authorizes correspondence or fractional output. */
     unsigned authored_calls_checked, authored_draws_checked, authored_palette_checked, authored_unscoped;

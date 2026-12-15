@@ -130,6 +130,9 @@ typedef struct {
     uint64_t authored_child;
     unsigned authored_pending, authored_palette_modified;
     Resource *instance_at_draw; /* private dictionary entry, consumed once */
+    DvrCmdObservation issued;
+    DvrCmdLocation issued_at;
+    unsigned issued_pending;
 } Observed;
 /* Exact verified private state, separately rooted for normal execution
  * and candidate inspection. No frame, version or native GL handle is
@@ -529,6 +532,7 @@ static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmd
     if(buffer_kind(b->kind)&&b->u.buffer.dst_offset)return fail(c,"partial buffer upload lacks complete backing store");
     Resource *r=NULL;for(unsigned i=0;i<c->nr;i++)if(same_resource(&c->res[i].b,b)){r=&c->res[i];break;}
     int instance=c->obs.mode&&b->kind==DVR_CMD_RES_INSTANCE;
+    if(instance&&c->obs.issued_pending)return missing(c,"instance selection after issued receipt",b->source,b->u.buffer.element_count);
     if(instance&&c->obs.instance_at_draw)
         return missing(c,"duplicate selected instance resource",b->source,b->u.buffer.element_count);
     if(r&&r->generation==v->generation){r->selected_at=*locn;if(instance)c->obs.instance_at_draw=r;return 1;}
@@ -553,6 +557,7 @@ static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmd
 }
 static int resource_unbind(DvrStreamGl *c,const DvrCmdResourceBinding *b){
     if(b->flags!=DVR_CMD_UNBIND_EXACT)return fail(c,"unsupported unbind flags");
+    if(c->obs.instance_at_draw&&b->kind==DVR_CMD_RES_INSTANCE)return missing(c,"instance retired before observed draw",b->source,0);
     if(b->kind==DVR_CMD_RES_TEXTURE_LEVEL){
         unsigned f=b->u.texture.face,l=b->u.texture.level;
         if(f>=6||l>=16)return fail(c,"unbind texture level bounds");
@@ -796,13 +801,12 @@ static Resource *index_resource(DvrStreamGl *c,const DvrCmdLocation *locn,uint64
      * address can be the wrong native selected generation or substitution. */
     return c->normal_observed?at_draw:at_draw?at_draw:exact;
 }
-/* Native dvr_draw_batch emits INSTANCE only from its actual instanced (or
- * per-instance fallback) draw branch. A present, unique, typed immutable
- * selection at this precise site proves positive batch use. Absence does
- * NOT prove the ordinary path: that still needs an explicit original writer
- * until an agreed issued-draw observation is available. */
+/* An issued draw proves the actual branch at this precise site. The typed
+ * INSTANCE event must agree with its immutable key/generation/count. Legacy
+ * diagnostics may separately inspect an explicit writer or positive upload;
+ * absence of either never proves the ordinary path. */
 static int selected_instance(DvrStreamGl *c,const DvrCmdLocation *locn,int ext,
-        const DvrStreamState *s,Resource **out){
+        const DvrStreamState *s,int issued,Resource **out){
     *out=NULL;
     Resource *r=c->obs.instance_at_draw;
     if(r){
@@ -816,13 +820,22 @@ static int selected_instance(DvrStreamGl *c,const DvrCmdLocation *locn,int ext,
         *out=r;
         c->obs.instance_at_draw=NULL;
     }
+    if(issued){
+        const DvrCmdObservation *o=&c->obs.issued;
+        if(o->u.draw.instances){
+            if(!*out)return missing(c,"missing issued instance selection",o->u.draw.instance_key,o->u.draw.instances);
+            if((*out)->b.source!=o->u.draw.instance_key||(*out)->generation!=o->u.draw.instance_generation||
+               (*out)->b.u.buffer.element_count!=o->u.draw.instances)
+                return missing(c,"issued instance selection mismatch",o->u.draw.instance_key,o->u.draw.instances);
+        }else if(*out)return missing(c,"issued ordinary draw has instance selection",(*out)->b.source,0);
+    }
     if(!ext)return 1;
     if(c->closure.state&K_BATCH){
         unsigned authored=s->batch&&s->batch_count>=2?s->batch_count:0;
         if(*out){if(authored!=(*out)->b.u.buffer.element_count||s->batch!=(*out)->b.source)
             return missing(c,"selected instance contradicts batch writer",(*out)->b.source,authored);}
         else if(authored)return missing(c,"missing current selected instance resource",s->batch,authored);
-    }else if(!*out)return missing(c,"unproved ordinary H3D batch selection",locn->source,locn->at.offset);
+    }else if(!*out&&!issued)return missing(c,"unproved ordinary H3D batch selection",locn->source,locn->at.offset);
     return 1;
 }
 static int bind_attrib(DvrStreamGl *c,unsigned reg,Resource *r,unsigned type,unsigned count,unsigned stride,size_t offset,unsigned max){
@@ -1059,11 +1072,19 @@ static int draw_closure(DvrStreamGl *c,const DvrStreamState *s,const ROp *op,int
 }
 static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,const ROp *op){
     DvrStreamGl *c=ctx;int ext=op->type==ROP_EXT;unsigned count=ext?op->u.ext.b:op->u.draw.count;
-    if(!count)return c->obs.instance_at_draw?missing(c,"selected instance on empty draw",locn->source,0):1;
+    if(!count)return c->obs.issued_pending||c->obs.instance_at_draw?missing(c,"observed selection on empty draw",locn->source,0):1;
     if(count>INT_MAX)return fail(c,"draw count");
-    Resource *instance=NULL;DvrStreamState selected;
+    Resource *instance=NULL;DvrStreamState selected;int issued=0;
     if(c->obs.mode){
-        if(!selected_instance(c,locn,ext,s,&instance))return 0;
+        if(c->obs.issued_pending){
+            const DvrCmdObservation *o=&c->obs.issued;
+            if(!same_selected_site(&c->obs.issued_at,locn)||c->obs.issued_at.source!=locn->source||
+               !dvr_cmd_draw_matches(dvr_cmd_draw_shape(op),o->u.draw))
+                return missing(c,"issued draw scope mismatch",locn->source,locn->at.offset);
+            issued=1;
+        }else if(c->normal_observed)return missing(c,"missing issued draw receipt",locn->source,locn->at.offset);
+        if(!selected_instance(c,locn,ext,s,issued,&instance))return 0;
+        c->obs.issued_pending=0;
         if(ext){
             /* Draw-local proof, never a persistent inferred batch writer.
              * The selected branch also governs semantic eligibility. */
@@ -1071,7 +1092,7 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
             selected.batch_count=instance?instance->b.u.buffer.element_count:0;s=&selected;
         }
     }
-    if(c->diagnostic&&!draw_closure(c,s,op,instance!=NULL))return 0;
+    if(c->diagnostic&&!draw_closure(c,s,op,issued||instance!=NULL))return 0;
     unsigned off=ext&&s->program==RPROG_EFT?c->opt.eft_frag_mask|16u:0;
     if(s->program==RPROG_EFT)off|=c->opt.eft_frag_mask&2u;
     Target *a=NULL,*b=NULL;
@@ -1111,6 +1132,8 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     G(BindVertexArray)(c->vao);Resource *index=NULL;unsigned u16=0,mn=0;
     if(ext){if(!h3d_geometry(c,locn,s,op,&index,&u16,(c->collector||c->diagnostic)?&geo:NULL))return 0;}
     else if(!generic_geometry(c,locn,s,op,&index,&u16,&mn))return 0;
+    if(issued&&(c->obs.issued.u.draw.indexed!=(index!=NULL)||c->obs.issued.u.draw.index_u16!=(index?!!u16:0)))
+        return missing(c,"issued draw geometry mismatch",locn->source,locn->at.offset);
     if(c->diagnostic&&!dynamic_rows(c,s,op,&geo,index,u16,mn,count))return 0;
     unsigned mask=0;
     if(c->diagnostic&&ext&&s->program==RPROG_H3D_DEFAULT){
@@ -1118,10 +1141,10 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
         for(unsigned i=0;i<DVR_STREAM_BONES;i++)if(mask&(1u<<i))if(!known_rows(c,s,25+3*i,3))return 0;
     }
     if(c->collector){
-        dvr_stream_semantic_draw(c->collector,locn,s,op,ext?&geo:NULL,uv);
+        dvr_stream_semantic_draw(c->collector,locn,s,op,ext?&geo:NULL,uv,issued?&c->obs.issued.u.draw:NULL);
         if(c->light_env.enable||s->fog.mode==5)dvr_stream_semantic_camera_inhibit_last(c->collector);
     }
-    if(c->sample_set&&!dvr_stream_semantic_replay_draw(c->sample_set,&c->sample_replay,locn,s,op,ext?&geo:NULL,uv))
+    if(c->sample_set&&!dvr_stream_semantic_replay_draw(c->sample_set,&c->sample_replay,locn,s,op,ext?&geo:NULL,uv,issued?&c->obs.issued.u.draw:NULL))
         return missing(c,"scratch semantic draw mismatch",locn->source,locn->at.offset);
     GLenum mode=prim_type[(ext?op->u.ext.c:op->u.draw.prim)%3];
     G(DisableVertexAttribArray)(12);G(VertexAttribDivisor)(12,0);
@@ -1133,6 +1156,7 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     if(errors(c))return fail(c,"draw GL error");
     if(c->diagnostic){
         ++c->diagnostic->draws_checked;
+        if(issued){++c->diagnostic->issued_draws_checked;if(batch)++c->diagnostic->issued_batches_checked;}
         if(c->obs.mode&&c->obs.authored_child==locn->occurrence&&ext&&op->u.ext.kind==H3D_DRAW){
             const DvrCmdAuthoredCall *a=&c->obs.authored;
             ++c->diagnostic->authored_draws_checked;
@@ -1159,6 +1183,8 @@ static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
        c->obs.request.kind!=DVR_CMD_REQ_COMMAND))
         return missing(c,"command outside complete observed request",locn->source,0);
     if(c->linked&&c->obs.registry!=2)return missing(c,"predecessor registry not reconciled",locn->source,0);
+    if(c->obs.issued_pending&&op->type!=ROP_DRAW&&!(op->type==ROP_EXT&&op->u.ext.kind==H3D_DRAW))
+        return missing(c,"issued receipt outside draw",locn->source,locn->at.offset);
     if(c->obs.instance_at_draw&&!(op->type==ROP_EXT&&op->u.ext.kind==H3D_DRAW))
         return missing(c,"selected instance outside H3D draw",locn->source,locn->at.offset);
     if(c->diagnostic)observe(c,op);
@@ -1307,7 +1333,7 @@ static int obs_request(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdGra
 }
 static int obs_request_end(DvrStreamGl *c,const DvrCmdObservation *o){
     Observed *s=&c->obs;const DvrCmdGraphicsRequest *q=&s->request;
-    if(!s->request_id||o->u.surface.value!=q->kind||s->authored_pending||s->instance_at_draw)return fail(c,"observed request end mismatch");
+    if(!s->request_id||o->u.surface.value!=q->kind||s->authored_pending||s->instance_at_draw||s->issued_pending)return fail(c,"observed request end mismatch");
     if(q->kind==DVR_CMD_REQ_COMMAND){
         unsigned n=0;
         for(size_t i=s->request_event+1;i<c->diagnostic->cursor.next_event;i++){
@@ -1500,6 +1526,19 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
     }
     if(s->registry!=2){if(c->linked||!(o->flags&DVR_CMD_OBS_SKIPPED))return missing(c,"missing initial surface registry",locn->source,0);}
     switch(o->kind){
+    case DVR_CMD_OBS_DRAW_ISSUED:
+        if(s->issued_pending||!s->request_id||s->request.kind!=DVR_CMD_REQ_COMMAND||
+           !locn->occurrence||!locn->source||o->flags!=DVR_CMD_OBS_EXECUTED||
+           (locn->at.kind!=DVR_CMD_CURSOR_RAW&&locn->at.kind!=DVR_CMD_CURSOR_DECODED)||
+           (locn->at.kind==DVR_CMD_CURSOR_DECODED&&locn->at.segment)||
+           !o->u.draw.count||o->u.draw.count>INT_MAX||o->u.draw.primitive>2||
+           o->u.draw.ext>1||o->u.draw.indexed>1||o->u.draw.index_u16>1||
+           (o->u.draw.ext&&!o->u.draw.indexed)||(!o->u.draw.indexed&&o->u.draw.index_u16)||
+           (o->u.draw.instances?(!o->u.draw.ext||o->u.draw.instances<2||o->u.draw.instances>INT_MAX||
+               !o->u.draw.instance_key||!o->u.draw.instance_generation):
+               (o->u.draw.instance_key||o->u.draw.instance_generation)))
+            return missing(c,"invalid issued draw receipt",locn->source,locn->at.offset);
+        s->issued=*o;s->issued_at=*locn;s->issued_pending=1;return 1;
     case DVR_CMD_OBS_AUTHORED_CALL:{
         const DvrCmdAuthoredCall *a=&o->u.authored;
         if(s->authored_pending||locn->at.kind!=DVR_CMD_CURSOR_RAW||!locn->occurrence||o->flags||
@@ -1730,6 +1769,7 @@ int dvr_stream_gl_output_ready(DvrStreamGl *c,const DvrStreamGlOutput *o){
 static int end(void *ctx,int success){
     DvrStreamGl *c=ctx;c->active=0;
     if(success&&!c->presented){success=0;fail(c,"missing present event");}
+    if(success&&c->obs.issued_pending){success=0;fail(c,"unconsumed issued draw receipt");}
     if(success&&c->obs.instance_at_draw){success=0;fail(c,"unconsumed selected instance resource");}
     if(success&&c->matches&&!c->sample_applied){success=0;fail(c,"no admitted fractional substitution");}
     if(success&&c->sample_set&&!dvr_stream_semantic_replay_end(c->sample_set,&c->sample_replay)){

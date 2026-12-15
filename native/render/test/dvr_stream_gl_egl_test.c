@@ -5,6 +5,7 @@
 #include "../dvr_command_payloads.h"
 #include "../dvr_command_source.h"
 #include "../../platform/dvr_desktop_composite.h"
+#include "../../platform/dvr_desktop_endpoint.h"
 #include "../../platform/gl.h"
 #include <EGL/egl.h>
 #include <assert.h>
@@ -454,6 +455,10 @@ static void obs(DvrCmdSource *s,DvrCmdObservation o,uint64_t key){dvr_cmd_source
 static void obs_end(DvrCmdSource *s,uint64_t req,unsigned kind){
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_REQUEST_END,.request=req,.u.surface.value=kind},0);
 }
+static DvrCmdObservation issued_draw_observation(uint64_t req,const ROp *op){
+    return (DvrCmdObservation){.kind=DVR_CMD_OBS_DRAW_ISSUED,.flags=DVR_CMD_OBS_EXECUTED,.request=req,
+        .u.draw=dvr_cmd_draw_shape(op)};
+}
 static void observed_registry(DvrCmdSource *s,DvrCmdSurfaceDesc a,DvrCmdSurfaceDesc d,DvrCmdSurfaceDesc img){
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_REGISTRY_BEGIN,.u.surface={.count=1,.value=1}},0);
     obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=a},a.key);
@@ -657,19 +662,21 @@ static void lineage_draw_impl(DvrCmdSource *s,int initial,int with_resource,unsi
     };
     if(initial)ops[8].u.attrib.konst[0]=1,ops[8].u.attrib.konst[1]=0;
     for(unsigned k=0;k<6;k++)ops[4].u.tev.stage[k].src_rgb[0]=ops[4].u.tev.stage[k].src_a[0]=k?15:0;
-    if(index_mode)for(unsigned i=9;i<11;i++){ops[i].u.draw.indexed=1;ops[i].u.draw.indices=0x510000;}
+    if(index_mode)for(unsigned i=9;i<11;i++){ops[i].u.draw.indexed=1;ops[i].u.draw.indices=0x510000;ops[i].u.draw.index_u16=index_mode==3;}
     unsigned first=initial?0:8,n=sizeof ops/sizeof *ops-first-(index_mode?0:1);uint32_t raw[24];
     for(unsigned i=0;i<n;i++){raw[2*i]=++source_token;raw[2*i+1]=RENDER_MARK;}
     DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={.addr=0x410000,.size=n*8}};
     uint64_t req=dvr_cmd_source_request(s,&q);assert(req);dvr_cmd_source_raw(s,q.u.command.addr,raw,n*8);
     DvrCmdJournal *j=dvr_cmd_source_journal(s);DvrCmdRef index=DVR_CMD_NO_REF;
-    DvrCmdResourceBinding ib={.kind=DVR_CMD_RES_INDEX,.source=0x510000,.bytes=3,.u.buffer={.element_count=3,.stride=1}};
-    if(index_mode){const unsigned char ix[]={0,1,2};index=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,ib.source,ix,sizeof ix);assert(index.generation);}
+    DvrCmdResourceBinding ib={.kind=DVR_CMD_RES_INDEX,.source=0x510000,.bytes=index_mode==3?6:3,
+        .u.buffer={.element_count=3,.stride=index_mode==3?2:1,.index_u16=index_mode==3}};
+    if(index_mode){const unsigned char ix8[]={0,1,2},ix16[]={0,0,1,0,2,0};index=dvr_cmd_version_copy(j,DVR_CMD_V_RESOURCE,ib.source,index_mode==3?ix16:ix8,ib.bytes);assert(index.generation);}
     for(unsigned i=0;i<n;i++){
         dvr_cmd_source_raw_word(s,i*8,1,raw[2*i]);dvr_cmd_source_marker(s,i*8,raw[2*i],raw[2*i],&ops[first+i]);
         if(first+i==9&&with_resource){const float xyz[]={-.5f,-.5f,-.5f,.5f,-.5f,-.5f,0,.5f,-.5f};
             source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_STREAM,.source=0x500000},xyz,sizeof xyz);}
-        if(index_mode&&(first+i==9||(first+i==10&&index_mode==2)))dvr_cmd_source_resource(s,&ib,ib.source,index);
+        if(index_mode&&(first+i==9||(first+i==10&&index_mode>=2)))dvr_cmd_source_resource(s,&ib,ib.source,index);
+        if(ops[first+i].type==ROP_DRAW)obs(s,issued_draw_observation(req,&ops[first+i]),q.u.command.addr);
     }
     if(index.generation)assert(dvr_cmd_version_release(j,index));
     dvr_cmd_source_leave(s);obs_end(s,req,q.kind);
@@ -723,10 +730,13 @@ static void normal_root(DvrCmdSource *s,const NormalSurfaces *n){
  * Intentionally false closure assertions below exercise consumer rejection,
  * never a production producer assertion. */
 static void normal_observed_test(void){
-    enum { FULL,OMIT_RESOURCE,OMIT_STATE,PARTIAL,OMIT_LCD,DUP_LCD,BAD_ROT,LATE_MUTATION,NO_REGISTRY,NO_OBS,CANDIDATE,UNLINKED_DELTA,INDEX_OK,OMIT_INDEX_SELECTION,SOURCE_OMIT_CONTINUITY,MODES };
+    enum { FULL,OMIT_RESOURCE,OMIT_STATE,PARTIAL,OMIT_LCD,DUP_LCD,BAD_ROT,LATE_MUTATION,NO_REGISTRY,NO_OBS,CANDIDATE,UNLINKED_DELTA,
+        INDEX_OK,OMIT_INDEX_SELECTION,SOURCE_OMIT_CONTINUITY,INDEX16_OK,GENERIC_MISSING_ISSUED,GENERIC_WRONG_INDEXED,
+        GENERIC_WRONG_EXT,GENERIC_DUP_ISSUED,GENERIC_WRONG_U16,GENERIC_WRONG_REQUEST,MODES };
     const char *why[]={NULL,"missing generic vertex span","unknown vertex program","unknown observed scanout contents",
         "incomplete two LCD scanout","invalid complete LCD scanout receipt","unknown observed scanout image","mutation after complete LCD scanout",
-        "request before complete initial registry","missing independent observed root",NULL,"missing verified normal continuity",NULL,"missing generic index",NULL};
+        "request before complete initial registry","missing independent observed root",NULL,"missing verified normal continuity",NULL,"missing generic index",NULL,NULL,
+        "missing issued draw receipt","issued draw scope mismatch","issued draw scope mismatch","invalid issued draw receipt","issued draw scope mismatch","observed request association"};
     for(unsigned mode=0;mode<MODES;mode++){
         source_token=0;DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
         DvrCmdJournal *j=dvr_cmd_source_journal(s);
@@ -738,7 +748,8 @@ static void normal_observed_test(void){
         if(mode!=NO_OBS){
             normal_registry(s,&n,mode!=NO_REGISTRY);
             observed_fill_value(s,a,0x000000ff);
-            lineage_draw_impl(s,mode!=OMIT_STATE,mode!=OMIT_RESOURCE,mode==INDEX_OK?2:mode==OMIT_INDEX_SELECTION?1:0);
+            lineage_draw_impl(s,mode!=OMIT_STATE,mode!=OMIT_RESOURCE,mode==INDEX16_OK||mode==GENERIC_WRONG_U16?3:
+                mode==INDEX_OK||mode==GENERIC_MISSING_ISSUED?2:mode==OMIT_INDEX_SELECTION?1:0);
             observed_fill_value(s,b,0x0000ffff);
             observed_transfer(s,a,img,mode==PARTIAL?120:240,1);
             observed_transfer(s,b,bottom,240,1);
@@ -757,7 +768,29 @@ static void normal_observed_test(void){
         DvrCmdLease l=DVR_CMD_LEASE_INIT;DvrStreamGlOutput o={0};DvrStreamWalkStats st={0};
         if(mode==CANDIDATE){assert(!dvr_cmd_acquire(j,&l)&&dvr_cmd_acquire_candidate(j,&l));}
         else assert(dvr_cmd_acquire(j,&l));
-        DvrStreamFrameResult r=dvr_stream_gl_endpoint(c,j,l.current,&o,100,&st);
+        DvrCmdFrame f=*l.current;DvrCmdEvent *events=NULL;unsigned char *bytes=NULL;
+        if(mode>=GENERIC_MISSING_ISSUED){
+            events=malloc((f.event_count+1)*sizeof *events);bytes=malloc(f.byte_count);assert(events&&bytes);
+            memcpy(events,f.events,f.event_count*sizeof *events);memcpy(bytes,f.bytes,f.byte_count);f.events=events;f.bytes=bytes;
+            size_t at=SIZE_MAX;DvrCmdObservation draw={0};
+            /* Mutate the LAST receipt, so an earlier successful indexed draw
+             * cannot accidentally certify the rest of the command request. */
+            for(size_t i=0;i<f.event_count;i++)if(events[i].location.kind==DVR_CMD_OBSERVATION&&events[i].size==sizeof draw){
+                DvrCmdObservation q;memcpy(&q,bytes+events[i].offset,sizeof q);if(q.kind==DVR_CMD_OBS_DRAW_ISSUED){at=i;draw=q;}}
+            assert(at!=SIZE_MAX);
+            if(mode==GENERIC_MISSING_ISSUED){memmove(events+at,events+at+1,(f.event_count-at-1)*sizeof *events);--f.event_count;}
+            else if(mode==GENERIC_DUP_ISSUED){memmove(events+at+1,events+at,(f.event_count-at)*sizeof *events);++f.event_count;}
+            else{
+                if(mode==GENERIC_WRONG_INDEXED)draw.u.draw.indexed=1;
+                else if(mode==GENERIC_WRONG_EXT)draw.u.draw.ext=draw.u.draw.indexed=1;
+                else if(mode==GENERIC_WRONG_U16)draw.u.draw.index_u16=0;
+                else if(mode==GENERIC_WRONG_REQUEST)++draw.request;
+                else assert(0);
+                memcpy(bytes+events[at].offset,&draw,sizeof draw);
+            }
+        }
+        DvrStreamFrameResult r=dvr_stream_gl_endpoint(c,j,&f,&o,100,&st);
+        free(events);free(bytes);
         if(mode==NO_OBS){
             DvrStreamGl *legacy=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1});assert(legacy);
             DvrStreamGlOutput allowed={0};
@@ -766,7 +799,7 @@ static void normal_observed_test(void){
             dvr_stream_gl_output_release(legacy,&allowed);dvr_stream_gl_destroy(legacy);
         }
         dvr_cmd_release(j,&l);
-        if(mode==FULL||mode==UNLINKED_DELTA||mode==INDEX_OK||mode==SOURCE_OMIT_CONTINUITY){
+        if(mode==FULL||mode==UNLINKED_DELTA||mode==INDEX_OK||mode==INDEX16_OK||mode==SOURCE_OMIT_CONTINUITY){
             if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"normal OBS root: %s\n",dvr_stream_gl_error(c));
             assert(r==DVR_STREAM_FRAME_OK&&o.fence&&o.tick==1&&o.alpha==1.f&&o.width[0]==400&&o.width[1]==320&&o.height[0]==240&&o.height[1]==240);
             finish();assert(dvr_stream_gl_output_ready(c,&o)==1);
@@ -832,7 +865,7 @@ static LinkedInstances linked_instances(DvrCmdJournal *j,float offset){
 }
 /* batch_writer: -1 unknown at the observer root, 0 explicitly ordinary,
  * 1 explicitly instanced. A selected INSTANCE is always from this draw. */
-static unsigned linked_h3d(DvrCmdSource *s,const LinkedMesh *m,float x,int root,int batch_writer,const LinkedInstances *instances){
+static unsigned linked_h3d(DvrCmdSource *s,const LinkedMesh *m,float x,int root,int batch_writer,const LinkedInstances *instances,unsigned pass){
     ROp ops[24];unsigned n=0;float vs[96*4];h3d_regs(vs,x,1);
     if(root){
         ops[n++]=(ROp){.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}};
@@ -848,7 +881,7 @@ static unsigned linked_h3d(DvrCmdSource *s,const LinkedMesh *m,float x,int root,
     ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_VTX,.ptr=0x610000}};
     unsigned draw=n;ops[n++]=(ROp){.type=ROP_EXT,.flags=1,.u.ext={.kind=H3D_DRAW,.a=0x700000,.b=3,.c=RPRIM_TRIANGLES}};
     uint32_t raw[48];for(unsigned i=0;i<n;i++){raw[2*i]=++source_token;raw[2*i+1]=RENDER_MARK;}
-    dvr_cmd_source_scope(s,101,202,303);
+    dvr_cmd_source_scope(s,101,202,pass);
     DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={.addr=0x410000,.size=n*8}};
     uint64_t req=dvr_cmd_source_request(s,&q);assert(req);dvr_cmd_source_raw(s,q.u.command.addr,raw,n*8);
     for(unsigned i=0;i<n;i++){
@@ -856,36 +889,48 @@ static unsigned linked_h3d(DvrCmdSource *s,const LinkedMesh *m,float x,int root,
         if(i==draw-1)dvr_cmd_source_resource(s,m->b,m->b[0].source,m->ref[0]);
         if(i==draw){
             for(unsigned k=1;k<3;k++)dvr_cmd_source_resource(s,m->b+k,m->b[k].source,m->ref[k]);
-            if(instances)dvr_cmd_source_resource(s,&instances->b,instances->b.source,instances->ref);
+            DvrCmdObservation o=issued_draw_observation(req,&ops[i]);
+            if(instances){
+                dvr_cmd_source_resource(s,&instances->b,instances->b.source,instances->ref);
+                o.u.draw.instance_key=instances->b.source;o.u.draw.instance_generation=instances->ref.generation;
+                o.u.draw.instances=instances->b.u.buffer.element_count;
+            }
+            obs(s,o,q.u.command.addr);
         }
     }
     dvr_cmd_source_leave(s);obs_end(s,req,q.kind);dvr_cmd_source_scope(s,0,0,0);return draw*8;
 }
-static unsigned linked_mesh_frame_impl(DvrCmdSource *s,const NormalSurfaces *n,const LinkedMesh *mesh,unsigned tick,float x,
-        int batch_writer,const LinkedInstances *instances){
+static unsigned linked_mesh_frame_passes(DvrCmdSource *s,const NormalSurfaces *n,const LinkedMesh *mesh,unsigned tick,float x,
+        int batch_writer,const LinkedInstances *instances,unsigned *second_draw){
     assert(dvr_cmd_source_begin(s,normal_tick(tick)));
     if(tick>1)obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_CONTINUITY,.flags=DVR_CMD_OBS_CONTINUITY_COVERED,
         .u.continuity={.previous=normal_tick(tick-1),.current=normal_tick(tick),.previous_seal_ns=(tick-1)*100+1,.mutation_epoch=19}},0);
     normal_registry(s,n,1);
     if(tick==1)observed_fill_value(s,n->a,0xff0000ff);
-    unsigned draw=linked_h3d(s,mesh,x,tick==1,batch_writer,instances);
+    unsigned draw=linked_h3d(s,mesh,x,tick==1,batch_writer,instances,303);
+    if(second_draw)*second_draw=linked_h3d(s,mesh,.25f,0,-1,NULL,304);
     if(tick==1)observed_fill_value(s,n->b,0x0000ffff);
     observed_transfer(s,n->a,n->img,tick==1?240:120,1);
     if(tick==1)observed_transfer(s,n->b,n->bottom,240,1);
     normal_scan(s,n->d,n->img,0,1);normal_scan(s,n->e,n->bottom,1,1);
     DvrCmdPresent p=normal_present(n);assert(dvr_cmd_source_finish(s,&p,tick*100+1,1));return draw;
 }
+static unsigned linked_mesh_frame_impl(DvrCmdSource *s,const NormalSurfaces *n,const LinkedMesh *mesh,unsigned tick,float x,
+        int batch_writer,const LinkedInstances *instances){
+    return linked_mesh_frame_passes(s,n,mesh,tick,x,batch_writer,instances,NULL);
+}
 static unsigned linked_mesh_frame(DvrCmdSource *s,const NormalSurfaces *n,const LinkedMesh *mesh,unsigned tick,float x){
     return linked_mesh_frame_impl(s,n,mesh,tick,x,tick==1?0:-1,NULL);
 }
-static DvrStreamSemanticDrawReceipt linked_receipt(const DvrCmdFrame *f,unsigned offset){
-    DvrStreamSemanticDrawReceipt r={.scope={.id={.lifetime=501,.pass=303,.submesh=601,.owner=701,.mesh=801,.material=901,.kind=1},.world_eligible=1},
+static DvrStreamSemanticDrawReceipt linked_pass_receipt(const DvrCmdFrame *f,unsigned offset,unsigned pass){
+    DvrStreamSemanticDrawReceipt r={.scope={.id={.lifetime=501,.pass=pass,.submesh=601,.owner=701,.mesh=801,.material=901,.kind=1},.world_eligible=1},
         .branch=DVR_SEM_OPAQUE,.flags=DVR_SEM_SINGLE_WORLD};
-    for(unsigned i=0;i<f->event_count;i++)if(f->events[i].location.kind==DVR_CMD_RANGE){
+    for(unsigned i=0;i<f->event_count;i++)if(f->events[i].location.kind==DVR_CMD_RANGE&&f->events[i].location.pass==pass){
         assert(!r.at.occurrence);r.at=f->events[i].location;r.at.at.offset=offset;
     }
-    assert(r.at.occurrence&&r.at.world==101&&r.at.camera==202&&r.at.pass==303);return r;
+    assert(r.at.occurrence&&r.at.world==101&&r.at.camera==202&&r.at.pass==pass);return r;
 }
+static DvrStreamSemanticDrawReceipt linked_receipt(const DvrCmdFrame *f,unsigned offset){return linked_pass_receipt(f,offset,303);}
 static void linked_sample_test(void){
     enum { GOOD,NO_RECEIPT,WRONG_CURSOR,CHANGED_CAMERA,CHANGED_GEOMETRY,NO_CAMERA_CLOSURE,MODES };
     for(unsigned mode=0;mode<MODES;mode++){
@@ -940,37 +985,197 @@ static void linked_sample_test(void){
     }
     puts("strict linked OBS fractional H3D scratch, retained partial top/bottom pixels, immutable endpoints, semantic and geometry negatives PASS");
 }
-/* Actual typed instance upload is positive evidence even when the observer
- * starts after the last batch marker. No selected event is NOT proof that
- * the draw is ordinary. Corrupt private copies to test exact provenance. */
+/* The fixture supplies explicit author-side identities for TWO actual
+ * issued world passes. The consumer cannot infer single-use authority from
+ * the first draw, nor silently omit a known related draw. */
+static void linked_pass_inventory_test(void){
+    enum { UNRELATED,RELATED,OMITTED,SWAPPED,BAD_COUNT,MODES };
+    for(unsigned mode=0;mode<MODES;mode++){
+        source_token=0;DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);LinkedMesh mesh=linked_mesh(j);NormalSurfaces n=normal_surfaces();
+        DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
+        DvrStreamGl *normal=dvr_stream_gl_create(proc,&opt),*scratch=dvr_stream_gl_create(proc,&opt);assert(normal&&scratch);
+        DvrStreamSemanticSet *p=dvr_stream_semantic_create_observed(8),*q=dvr_stream_semantic_create_observed(8);assert(p&&q);
+        DvrStreamSemanticPassReceipt pass[2]={{.world=101,.pass=303,.camera=202,.projection_space=404,.draw_count=1,.camera_coverage=DVR_SEM_DIRECT_CAMERA_CLOSED},
+            {.world=101,.pass=304,.camera=202,.projection_space=404,.draw_count=1}};
+        DvrCmdLease l=DVR_CMD_LEASE_INIT;DvrStreamWalkStats st={0};DvrStreamGlOutput a={0},b={0},middle={0};
+        for(unsigned tick=1;tick<=2;tick++){
+            unsigned second=0,first=linked_mesh_frame_passes(s,&n,&mesh,tick,tick==1?-.75f:-.25f,-1,NULL,&second);
+            assert(dvr_cmd_acquire(j,&l));if(tick==2)assert(dvr_stream_gl_prepare_linked_scratch(scratch,normal,j,&l));
+            DvrStreamSemanticDrawReceipt draw[2]={linked_pass_receipt(l.current,first,303),linked_pass_receipt(l.current,second,304)};
+            draw[1].pass_index=1;draw[1].branch=DVR_SEM_OTHER_WORLD;draw[1].scope.world_eligible=0;draw[1].flags=0;
+            if(mode!=RELATED){++draw[1].scope.id.owner;++draw[1].scope.id.lifetime;}
+            unsigned np=2,nd=2;
+            if(tick==2){
+                if(mode==OMITTED)np=nd=1;
+                if(mode==SWAPPED){DvrStreamSemanticDrawReceipt tmp=draw[0];draw[0]=draw[1];draw[1]=tmp;}
+                if(mode==BAD_COUNT)pass[0].draw_count=2;
+            }
+            DvrStreamFrameResult r=dvr_stream_gl_endpoint_collect_observed(normal,j,l.current,tick==1?&a:&b,100,&st,tick==1?p:q,pass,np,draw,nd);
+            if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"linked pass inventory %u tick%u: %s\n",mode,tick,dvr_stream_gl_error(normal));
+            assert(r==DVR_STREAM_FRAME_OK);finish();
+            if(tick==1){check(a.texture[0],200,30,0,255,0);check(a.texture[0],200,150,0,255,0);dvr_cmd_release(j,&l);normal_mark_valid(&n);}
+        }
+        check(b.texture[0],200,90,0,255,0);check(b.texture[0],200,150,0,255,0);check(b.texture[1],160,120,0,0,255);
+        DvrStreamFrameResult r=dvr_stream_gl_sample_observed(scratch,normal,j,&l,p,q,1,2,.5f,&middle,100,&st);
+        if(mode==UNRELATED){
+            if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"linked independent pass scratch: %s\n",dvr_stream_gl_error(scratch));
+            assert(r==DVR_STREAM_FRAME_OK&&middle.alpha==.5f);finish();check(middle.texture[0],200,60,0,255,0);
+            check(middle.texture[0],200,150,0,255,0);check(middle.texture[1],160,120,0,0,255);
+            dvr_stream_gl_output_release(scratch,&middle);
+        }else assert(r!=DVR_STREAM_FRAME_OK&&!middle.fence&&!middle.texture[0]&&!middle.texture[1]);
+        check(a.texture[0],200,30,0,255,0);check(b.texture[0],200,90,0,255,0);dvr_cmd_release(j,&l);
+        dvr_stream_gl_output_release(normal,&a);dvr_stream_gl_output_release(normal,&b);
+        dvr_stream_semantic_destroy(p);dvr_stream_semantic_destroy(q);dvr_stream_gl_destroy(scratch);dvr_stream_gl_destroy(normal);
+        for(unsigned i=0;i<3;i++)assert(dvr_cmd_version_release(j,mesh.ref[i]));
+        assert(dvr_cmd_source_destroy(s));
+    }
+    puts("strict two issued world passes: unrelated pixel substitution, related/omitted/reordered/miscounted inventory rejection PASS");
+}
+/* Exercise Main's real bridge with the SAME linked native-source fixture.
+ * The callback owns explicit fixture author evidence, not inferred live
+ * identities. Production must supply its actual in-band author inventory. */
+typedef struct {
+    DvrStreamSemanticPassReceipt pass;
+    DvrStreamSemanticDrawReceipt draw;
+    unsigned offset,reads,missing,wrong;
+} BridgeFixtureInventory;
+static int bridge_fixture_inventory(void *ctx,const DvrCmdJournal *j,const DvrCmdFrame *f,DvrDesktopInventory *out){
+    (void)j;BridgeFixtureInventory *a=ctx;++a->reads;
+    if(a->missing)return 0;
+    a->draw=linked_receipt(f,a->offset);
+    if(a->wrong)a->draw.at.at.offset-=8;
+    *out=(DvrDesktopInventory){.passes=&a->pass,.draws=&a->draw,.pass_count=1,.draw_count=1};return 1;
+}
+typedef struct {uint64_t now,deadline;unsigned calls,expire_on;} BridgeFixtureClock;
+static uint64_t bridge_fixture_clock(void *ctx){
+    BridgeFixtureClock *c=ctx;++c->calls;
+    return c->expire_on&&c->calls>=c->expire_on?c->deadline:c->now;
+}
+static GLenum (GLPCS *bridge_real_wait)(void *,GLbitfield,uint64_t);
+static unsigned bridge_waits,bridge_force_pending;
+static GLenum GLPCS bridge_wait(void *f,GLbitfield flags,uint64_t timeout){
+    assert(!flags&&!timeout);++bridge_waits;
+    return bridge_force_pending?0x911B:bridge_real_wait(f,flags,timeout);
+}
+static void *bridge_proc(const char *name){
+    if(!strcmp(name,"glClientWaitSync")){
+        bridge_real_wait=(__typeof__(bridge_real_wait))proc(name);assert(bridge_real_wait);return (void*)bridge_wait;
+    }
+    return proc(name);
+}
+static DvrDesktopEndpointTicket bridge_ticket(unsigned tick){return (DvrDesktopEndpointTicket){.tick=normal_tick(tick),.seal_ns=tick*100+1};}
+static void bridge_no_retained_lease(DvrCmdJournal *j){
+    DvrCmdLease a=DVR_CMD_LEASE_INIT,b=DVR_CMD_LEASE_INIT;
+    assert(dvr_cmd_acquire(j,&a)&&dvr_cmd_acquire(j,&b));dvr_cmd_release(j,&b);dvr_cmd_release(j,&a);
+}
+static void bridge_sample_test(void){
+    enum { GOOD,MISSING_INVENTORY,BAD_INVENTORY,EXPIRED_BEFORE,EXPIRED_AFTER,BUDGET,PENDING,EXPIRED_COMPOSE,INVALID_ALPHA,MODES };
+    GLuint target,cfbo;gen(1,&target);bind(GL_TEXTURE_2D,target);image(GL_TEXTURE_2D,0,GL_RGBA8,800,480,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+    genfbo(1,&cfbo);bindfbo(GL_FRAMEBUFFER,cfbo);attach(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,target,0);
+    assert(status(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE);
+    LayoutConfig lc;layout_defaults(&lc);lc.linear_filter=0;lc.brightness=100;lc.contrast=100;lc.cvd=0;
+    Layout layout={.ww=800,.wh=480,.r={{0,0,400,240},{0,240,320,240}},.visible={1,1},.order={0,1}};
+    for(unsigned mode=0;mode<MODES;mode++){
+        source_token=0;bridge_waits=bridge_force_pending=0;
+        DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);LinkedMesh mesh=linked_mesh(j);NormalSurfaces n=normal_surfaces();
+        DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
+        DvrDesktopEndpoint *b=dvr_desktop_endpoint_create_observed(j,bridge_proc,&opt,8);assert(b);
+        BridgeFixtureInventory inv={.pass={.world=101,.pass=303,.camera=202,.projection_space=404,.draw_count=1,.camera_coverage=DVR_SEM_DIRECT_CAMERA_CLOSED}};
+        BridgeFixtureClock clock={.now=100,.deadline=1000};
+        DvrDesktopSampleOffer offer={.clock=bridge_fixture_clock,.clock_context=&clock,.deadline_ns=clock.deadline,
+            .alpha=.5f,.max_turn_rad=1,.max_translation=2,.op_budget=100};
+        DvrDesktopEndpointTicket a=bridge_ticket(1),cur=bridge_ticket(2),next=bridge_ticket(3);
+        inv.offset=linked_mesh_frame(s,&n,&mesh,1,-.75f);
+        DvrDesktopEndpointResult r=dvr_desktop_endpoint_prepare_observed(b,&a,100,bridge_fixture_inventory,&inv,NULL);
+        assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish();bridge_no_retained_lease(j);
+        assert(dvr_desktop_endpoint_compose(b,&a,cfbo,&layout,&lc)==DVR_DESKTOP_READY);
+        check(target,200,270,0,255,0);check(target,160,120,0,0,255);
+        assert(dvr_desktop_sample_current(b,&a,bridge_fixture_clock,&clock)==DVR_DESKTOP_UNAVAILABLE);
+        normal_mark_valid(&n);inv.offset=linked_mesh_frame(s,&n,&mesh,2,-.25f);
+        inv.missing=mode==MISSING_INVENTORY;inv.wrong=mode==BAD_INVENTORY;
+        if(mode==EXPIRED_BEFORE)clock.now=clock.deadline;
+        if(mode==EXPIRED_AFTER)clock.expire_on=3;
+        if(mode==BUDGET)offer.op_budget=1;
+        if(mode==INVALID_ALPHA)offer.alpha=1;
+        if(mode==PENDING)bridge_force_pending=1;
+        r=dvr_desktop_endpoint_prepare_observed(b,&cur,100,bridge_fixture_inventory,&inv,&offer);
+        if(r!=DVR_DESKTOP_READY&&r!=DVR_DESKTOP_PENDING)fprintf(stderr,"bridge sample normal mode%u: %s\n",mode,dvr_desktop_endpoint_error(b));
+        assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish();bridge_no_retained_lease(j);
+        if(mode==PENDING){assert(r==DVR_DESKTOP_PENDING&&dvr_desktop_sample_current(b,&cur,bridge_fixture_clock,&clock)==DVR_DESKTOP_PENDING);bridge_force_pending=0;}
+        assert(dvr_desktop_endpoint_current(b,&cur)==DVR_DESKTOP_READY);
+        unsigned reads=inv.reads,calls=clock.calls;
+        assert(dvr_desktop_endpoint_prepare_observed(b,&cur,100,bridge_fixture_inventory,&inv,&offer)==DVR_DESKTOP_READY);
+        assert(inv.reads==reads&&clock.calls==calls); /* no delta replay */
+        if(mode==GOOD||mode==PENDING||mode==EXPIRED_COMPOSE){
+            if(mode==EXPIRED_COMPOSE)clock.expire_on=clock.calls+3;
+            r=dvr_desktop_sample_compose(b,&cur,bridge_fixture_clock,&clock,cfbo,&layout,&lc);
+            if(mode==EXPIRED_COMPOSE){assert(r==DVR_DESKTOP_EXPIRED);assert(dvr_desktop_sample_current(b,&cur,bridge_fixture_clock,&clock)==DVR_DESKTOP_UNAVAILABLE);}
+            else{if(r!=DVR_DESKTOP_READY)fprintf(stderr,"bridge fractional mode%u: %s\n",mode,dvr_desktop_endpoint_error(b));
+                assert(r==DVR_DESKTOP_READY);check(target,200,300,0,255,0);check(target,200,270,0,0,0);check(target,200,330,0,0,0);check(target,160,120,0,0,255);}
+        }else assert(dvr_desktop_sample_current(b,&cur,bridge_fixture_clock,&clock)==DVR_DESKTOP_UNAVAILABLE);
+        assert(dvr_desktop_endpoint_compose(b,&cur,cfbo,&layout,&lc)==DVR_DESKTOP_READY);
+        check(target,200,330,0,255,0);check(target,200,300,0,0,0);check(target,200,380,255,0,0);check(target,160,120,0,0,255);
+        inv.missing=inv.wrong=0;clock.now=100;clock.expire_on=0;
+        inv.offset=linked_mesh_frame(s,&n,&mesh,3,-.5f);
+        if(mode==GOOD||mode==PENDING)assert(dvr_desktop_sample_current(b,&cur,bridge_fixture_clock,&clock)==DVR_DESKTOP_STALE);
+        r=dvr_desktop_endpoint_prepare_observed(b,&next,100,bridge_fixture_inventory,&inv,NULL);
+        assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish();bridge_no_retained_lease(j);
+        assert(dvr_desktop_endpoint_compose(b,&next,cfbo,&layout,&lc)==DVR_DESKTOP_READY);
+        check(target,200,300,0,255,0);check(target,200,330,0,0,0);check(target,160,120,0,0,255);
+        assert(bridge_waits);dvr_desktop_endpoint_destroy(b);
+        for(unsigned i=0;i<3;i++)assert(dvr_cmd_version_release(j,mesh.ref[i]));
+        assert(dvr_cmd_source_destroy(s));
+    }
+    delfbo(1,&cfbo);deltex(1,&target);
+    puts("real desktop linked sample bridge: midpoint/normal pixels, deadline/budget/inventory/stale negatives, zero wait and no retained lease PASS");
+}
+/* Both issued paths work even when the observer starts after the last
+ * batch marker. An absent receipt is never an implicit ordinary draw.
+ * Corrupt private copies to test independent rejection. */
 static void selected_batch_test(void){
-    enum { SELECTED_ONLY,SELECTED_AND_WRITER,UNKNOWN_ORDINARY,CONTRADICTORY_WRITER,MISSING_CURRENT,
-        WRONG_PARENT,WRONG_CAMERA,STALE,DUPE,WRONG_INDEX_SCOPE,BAD_BINDING,MODES };
-    const char *why[]={NULL,NULL,"unproved ordinary H3D batch selection","selected instance contradicts batch writer",
+    enum { SELECTED_ONLY,SELECTED_AND_WRITER,ORDINARY_RECEIPT,ORDINARY_TO_BATCH,BATCH_TO_ORDINARY,CONTRADICTORY_WRITER,MISSING_CURRENT,
+        WRONG_PARENT,WRONG_CAMERA,STALE,DUPE,WRONG_INDEX_SCOPE,BAD_BINDING,
+        MISSING_ISSUED,DUP_ISSUED,WRONG_ISSUED_SOURCE,WRONG_ISSUED_PARENT,WRONG_ISSUED_COUNT,
+        WRONG_ISSUED_GENERATION,WRONG_ISSUED_KEY,ORDINARY_EXTRA,ORPHAN_ISSUED,
+        WRONG_ISSUED_PRIM,WRONG_ISSUED_INDEX,WRONG_ISSUED_FLAGS,MISSING_ORDINARY_RECEIPT,LATE_INSTANCE,MODES };
+    const char *why[]={NULL,NULL,NULL,NULL,NULL,"selected instance contradicts batch writer",
         "missing current selected instance resource","selected instance draw scope mismatch","selected instance draw scope mismatch",
-        "selected instance outside H3D draw","duplicate selected instance resource","missing H3D index","invalid selected instance resource"};
+        "selected instance outside H3D draw","duplicate selected instance resource","missing H3D index","invalid selected instance resource",
+        "missing issued draw receipt","invalid issued draw receipt","issued draw scope mismatch","issued draw scope mismatch","issued draw scope mismatch",
+        "issued instance selection mismatch","issued instance selection mismatch","issued ordinary draw has instance selection","issued receipt outside draw",
+        "issued draw scope mismatch","issued draw scope mismatch","invalid issued draw receipt","missing issued draw receipt",
+        "instance selection after issued receipt"};
     for(unsigned mode=0;mode<MODES;mode++){
         source_token=0;DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
         DvrCmdJournal *j=dvr_cmd_source_journal(s);LinkedMesh mesh=linked_mesh(j);LinkedInstances instance=linked_instances(j,.5f);
         DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
         DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);assert(c);NormalSurfaces n=normal_surfaces();
         int writer=mode==SELECTED_AND_WRITER||mode==MISSING_CURRENT?1:mode==CONTRADICTORY_WRITER?0:-1;
-        linked_mesh_frame_impl(s,&n,&mesh,1,-.75f,writer,mode==UNKNOWN_ORDINARY||mode==MISSING_CURRENT?NULL:&instance);
+        int ordinary=mode==ORDINARY_RECEIPT||mode==ORDINARY_TO_BATCH||mode==MISSING_ORDINARY_RECEIPT;
+        linked_mesh_frame_impl(s,&n,&mesh,1,-.75f,writer,ordinary||mode==MISSING_CURRENT?NULL:&instance);
         DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));DvrCmdFrame f=*l.current;
         DvrCmdEvent *events=NULL;unsigned char *bytes=NULL;
         if(mode>=WRONG_PARENT){
             events=malloc((f.event_count+1)*sizeof *events);bytes=malloc(f.byte_count);assert(events&&bytes);
             memcpy(events,f.events,f.event_count*sizeof *events);memcpy(bytes,f.bytes,f.byte_count);f.events=events;f.bytes=bytes;
-            size_t selection=SIZE_MAX,index=SIZE_MAX,first=SIZE_MAX;
+            size_t selection=SIZE_MAX,index=SIZE_MAX,first=SIZE_MAX,issued=SIZE_MAX;
             DvrCmdResourceBinding b={0};
-            for(size_t i=0;i<f.event_count;i++)if(events[i].location.kind==DVR_CMD_RESOURCE&&events[i].size==sizeof b){
-                DvrCmdResourceBinding q;memcpy(&q,bytes+events[i].offset,sizeof q);
-                if(q.kind==DVR_CMD_RES_INSTANCE){assert(selection==SIZE_MAX);selection=i;b=q;}
-                if(q.kind==DVR_CMD_RES_INDEX){assert(index==SIZE_MAX);index=i;}
+            DvrCmdObservation receipt={0};
+            for(size_t i=0;i<f.event_count;i++){
+                if(events[i].location.kind==DVR_CMD_RESOURCE&&events[i].size==sizeof b){
+                    DvrCmdResourceBinding q;memcpy(&q,bytes+events[i].offset,sizeof q);
+                    if(q.kind==DVR_CMD_RES_INSTANCE){assert(selection==SIZE_MAX);selection=i;b=q;}
+                    if(q.kind==DVR_CMD_RES_INDEX){assert(index==SIZE_MAX);index=i;}
+                }else if(events[i].location.kind==DVR_CMD_OBSERVATION&&events[i].size==sizeof receipt){
+                    DvrCmdObservation q;memcpy(&q,bytes+events[i].offset,sizeof q);
+                    if(q.kind==DVR_CMD_OBS_DRAW_ISSUED){assert(issued==SIZE_MAX);issued=i;receipt=q;}
+                }
             }
-            assert(selection!=SIZE_MAX&&index!=SIZE_MAX);
-            for(size_t i=0;i<selection;i++)if(events[i].location.occurrence==events[selection].location.occurrence&&
-                events[i].location.at.offset==events[selection].location.at.offset){first=i;break;}
+            assert((ordinary||selection!=SIZE_MAX)&&index!=SIZE_MAX&&issued!=SIZE_MAX);
+            for(size_t i=0;i<issued;i++)if(events[i].location.occurrence==events[issued].location.occurrence&&
+                events[i].location.at.offset==events[issued].location.at.offset){first=i;break;}
             assert(first!=SIZE_MAX);
             if(mode==WRONG_PARENT)events[selection].location.parent++;
             else if(mode==WRONG_CAMERA)events[selection].location.camera++;
@@ -979,6 +1184,25 @@ static void selected_batch_test(void){
             else if(mode==STALE){DvrCmdEvent moved=events[selection];assert(moved.location.at.offset>=8);moved.location.at.offset-=8;
                 memmove(events+first+1,events+first,(selection-first)*sizeof *events);events[first]=moved;}
             else if(mode==BAD_BINDING){b.u.buffer.layout=0xdead;memcpy(bytes+events[selection].offset,&b,sizeof b);}
+            else if(mode==MISSING_ISSUED||mode==MISSING_ORDINARY_RECEIPT){memmove(events+issued,events+issued+1,(f.event_count-issued-1)*sizeof *events);--f.event_count;}
+            else if(mode==DUP_ISSUED){memmove(events+issued+1,events+issued,(f.event_count-issued)*sizeof *events);++f.event_count;}
+            else if(mode==WRONG_ISSUED_SOURCE)events[issued].location.source+=8;
+            else if(mode==WRONG_ISSUED_PARENT)events[issued].location.parent++;
+            else if(mode==LATE_INSTANCE){DvrCmdEvent moved=events[selection];assert(selection<issued);
+                memmove(events+selection,events+selection+1,(issued-selection)*sizeof *events);events[issued]=moved;}
+            else if(mode==ORPHAN_ISSUED){DvrCmdEvent moved=events[issued];assert(moved.location.at.offset>=8);moved.location.at.offset-=8;
+                memmove(events+first+1,events+first,(issued-first)*sizeof *events);events[first]=moved;}
+            else{
+                if(mode==WRONG_ISSUED_COUNT)receipt.u.draw.count+=3;
+                else if(mode==WRONG_ISSUED_GENERATION)++receipt.u.draw.instance_generation;
+                else if(mode==WRONG_ISSUED_KEY)receipt.u.draw.instance_key+=8;
+                else if(mode==ORDINARY_EXTRA){receipt.u.draw.instances=0;receipt.u.draw.instance_key=receipt.u.draw.instance_generation=0;}
+                else if(mode==WRONG_ISSUED_PRIM)receipt.u.draw.primitive=(receipt.u.draw.primitive+1)%3;
+                else if(mode==WRONG_ISSUED_INDEX)receipt.u.draw.index_u16^=1;
+                else if(mode==WRONG_ISSUED_FLAGS)receipt.flags=0;
+                else assert(0);
+                memcpy(bytes+events[issued].offset,&receipt,sizeof receipt);
+            }
         }
         DvrStreamGlOutput a={0},b={0};DvrStreamWalkStats st={0};
         DvrStreamFrameResult r=dvr_stream_gl_endpoint(c,j,&f,&a,100,&st);
@@ -987,25 +1211,29 @@ static void selected_batch_test(void){
             assert(r!=DVR_STREAM_FRAME_OK&&!a.fence&&!a.texture[0]&&!a.texture[1]&&!strcmp(dvr_stream_gl_error(c),why[mode]));
         }else{
             if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"selected batch %u: %s\n",mode,dvr_stream_gl_error(c));
-            assert(r==DVR_STREAM_FRAME_OK&&a.fence);finish();check(a.texture[0],200,30,0,255,0);check(a.texture[0],200,90,0,255,0);
+            assert(r==DVR_STREAM_FRAME_OK&&a.fence);finish();check(a.texture[0],200,30,0,255,0);
+            if(ordinary)check(a.texture[0],200,90,255,0,0);else check(a.texture[0],200,90,0,255,0);
             check(a.texture[0],200,60,255,0,0);check(a.texture[1],160,120,0,0,255);
         }
         free(events);free(bytes);dvr_cmd_release(j,&l);
         if(!why[mode]){
             normal_mark_valid(&n);LinkedInstances current=linked_instances(j,.25f);assert(current.ref.generation!=instance.ref.generation);
-            linked_mesh_frame_impl(s,&n,&mesh,2,-.75f,-1,&current);assert(dvr_cmd_acquire(j,&l));
+            int next_ordinary=mode==ORDINARY_RECEIPT||mode==BATCH_TO_ORDINARY;
+            linked_mesh_frame_impl(s,&n,&mesh,2,next_ordinary?-.25f:-.75f,-1,next_ordinary?NULL:&current);assert(dvr_cmd_acquire(j,&l));
             r=dvr_stream_gl_endpoint(c,j,l.current,&b,100,&st);
             if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"selected linked batch %u: %s\n",mode,dvr_stream_gl_error(c));
             assert(r==DVR_STREAM_FRAME_OK&&b.tick==2&&b.fence);finish();
-            check(b.texture[0],200,30,0,255,0);check(b.texture[0],200,60,0,255,0);check(b.texture[0],200,90,0,0,0);
-            check(b.texture[0],200,140,255,0,0);check(b.texture[1],160,120,0,0,255);check(a.texture[0],200,90,0,255,0);
+            if(next_ordinary){check(b.texture[0],200,30,0,0,0);check(b.texture[0],200,90,0,255,0);}
+            else{check(b.texture[0],200,30,0,255,0);check(b.texture[0],200,60,0,255,0);check(b.texture[0],200,90,0,0,0);}
+            if(ordinary)check(a.texture[0],200,90,255,0,0);else check(a.texture[0],200,90,0,255,0);
+            check(b.texture[0],200,140,255,0,0);check(b.texture[1],160,120,0,0,255);
             dvr_cmd_release(j,&l);assert(dvr_cmd_version_release(j,current.ref));dvr_stream_gl_output_release(c,&b);
         }
         dvr_stream_gl_output_release(c,&a);dvr_stream_gl_destroy(c);assert(dvr_cmd_version_release(j,instance.ref));
         for(unsigned i=0;i<3;i++)assert(dvr_cmd_version_release(j,mesh.ref[i]));
         assert(dvr_cmd_source_destroy(s));
     }
-    puts("observed H3D selected instance generation and linked raster: exact draw scope, unknown ordinary, contradiction and stale/duplicate negatives PASS");
+    puts("mandatory issued H3D ordinary/batch receipts, immutable linked raster, exact scope/selection and orphan/mismatch negatives PASS");
 }
 static DvrStreamFrameResult normal_consume(DvrStreamGl *c,DvrCmdJournal *j,DvrStreamGlOutput *o){
     DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l)&&!l.held_after_loss);DvrStreamWalkStats st={0};
@@ -1191,6 +1419,7 @@ static void authored_call_test(void){
                     const float xyz[]={-.5f,-.5f,-.5f,0,1,.5f,.5f, .5f,-.5f,-.5f,0,1,.5f,.5f, 0,.5f,-.5f,0,1,.5f,.5f};const unsigned char ix[]={0,1,2};
                     source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_VERTEX,.source=0x500000,.u.buffer={.layout=0x610000,.element_count=3,.stride=28}},xyz,sizeof xyz);
                     source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_INDEX,.source=0x700000,.u.buffer={.layout=0x610000,.element_count=3,.stride=1}},ix,sizeof ix);
+                    obs(s,issued_draw_observation(req,&child[z]),0x600000);
                 }
             }
             dvr_cmd_source_leave(s);
@@ -1199,7 +1428,7 @@ static void authored_call_test(void){
         DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(!dvr_cmd_acquire(j,&l)&&dvr_cmd_acquire_candidate(j,&l));DvrStreamCandidateReport r={0};DvrStreamWalkStats st={0};
         DvrStreamFrameResult res=dvr_stream_gl_inspect_candidate(c,j,&l,100,&st,&r);
         if(k==1)assert(res!=DVR_STREAM_FRAME_OK&&r.reason&&!strcmp(r.reason,"authored CALL marker mismatch")&&r.cursor.location.at.offset==call*8&&!r.authored_calls_checked);
-        else{if(res!=DVR_STREAM_FRAME_OK)fprintf(stderr,"authored case %u: %s row=%u\n",k,r.reason,r.detail);assert(res==DVR_STREAM_FRAME_OK&&r.draws_checked==1&&r.authored_calls_checked==(k!=4)&&r.authored_draws_checked==(k!=4)&&r.authored_unscoped==(k!=4)&&r.authored_palette_checked==(k==0));}
+        else{if(res!=DVR_STREAM_FRAME_OK)fprintf(stderr,"authored case %u: %s row=%u\n",k,r.reason,r.detail);assert(res==DVR_STREAM_FRAME_OK&&r.draws_checked==1&&r.issued_draws_checked==1&&!r.issued_batches_checked&&r.authored_calls_checked==(k!=4)&&r.authored_draws_checked==(k!=4)&&r.authored_unscoped==(k!=4)&&r.authored_palette_checked==(k==0));}
         dvr_cmd_release(j,&l);
     }
     dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));puts("authored CALL actual decoded indexed weighted draw, exact palette read subset, mismatch and unscoped negatives PASS");
@@ -1262,6 +1491,8 @@ int main(void){
     normal_observed_test();
     normal_delta_test();
     linked_sample_test();
+    linked_pass_inventory_test();
+    bridge_sample_test();
     selected_batch_test();
     candidate_lineage_test();
     authored_call_test();
