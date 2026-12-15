@@ -327,12 +327,16 @@ typedef struct {
     uintptr_t address;
     uint64_t epoch,revision,list_generation;
     uint32_t token;
-    unsigned kind,list_slot;
+    unsigned kind,list_slot,operand_count;
     union { DvrCmdAuthoredCall call; DvrCmdCameraWriter camera; DvrCmdAuthoredRange range; DvrCmdTransformWriter transform; } u;
 } DvrAuthoredEntry;
 enum { DVR_AUTHORED_CALL=1,DVR_AUTHORED_CAMERA=2,DVR_AUTHORED_RANGE=3,DVR_AUTHORED_TRANSFORM=4 };
 enum { DVR_AUTHORED_SLOTS=8192 };
 static DvrAuthoredEntry *g_dvr_authored;
+/* Optional operands for the original smooth palette loads only. Six bones
+ * can overlap a 16-row native uniform command; no extra guest command. */
+typedef struct {DvrCmdBoneOperands value[6];} DvrBoneOperandBlock;
+static DvrBoneOperandBlock *g_dvr_bone_operands;
 enum { DVR_AUTHOR_LISTS=128 };
 typedef struct {uintptr_t base;uint64_t generation;uint32_t bytes,sealed;} DvrAuthorList;
 static DvrAuthorList g_author_lists[DVR_AUTHOR_LISTS];
@@ -6695,7 +6699,7 @@ int dvr_tree_marker_texture_snapshot(uintptr_t addr, uint32_t words, unsigned un
     return count;
 }
 
-static uint32_t *rec(uint32_t *p, const ROp *op, int pinned,const DvrCmdAuthoredCall *authored,const DvrCmdCameraWriter *camera,const DvrCmdAuthoredRange *range,const DvrCmdTransformWriter *transform) {
+static uint32_t *rec(uint32_t *p, const ROp *op, int pinned,const DvrCmdAuthoredCall *authored,const DvrCmdCameraWriter *camera,const DvrCmdAuthoredRange *range,const DvrCmdTransformWriter *transform,const DvrCmdBoneOperands *operands) {
     lock();
     uint32_t tok = pool_put(op, pinned);
     R.st.ops_recorded++;
@@ -6725,6 +6729,15 @@ static uint32_t *rec(uint32_t *p, const ROp *op, int pinned,const DvrCmdAuthored
                     .kind=call_ok?DVR_AUTHORED_CALL:range_ok?DVR_AUTHORED_RANGE:transform_ok?DVR_AUTHORED_TRANSFORM:DVR_AUTHORED_CAMERA};
                 if(call_ok||range_ok||transform_ok){
                     if(call_ok)e->u.call=*authored;else if(range_ok)e->u.range=*range;else e->u.transform=*transform;
+                    if(transform_ok&&operands&&transform->kind==DVR_CMD_WRITER_BONE_BIND){
+                        unsigned first=transform->row_offset/3,last=(transform->row_offset+transform->row_count-1)/3;
+                        unsigned n=last-first+1,ok=n<=6;
+                        for(unsigned k=0;k<n&&ok;k++)ok=dvr_cmd_bone_operands_match(transform,operands+k)&&operands[k].bone==transform->bone[first+k];
+                        if(ok&&!g_dvr_bone_operands)g_dvr_bone_operands=calloc(DVR_AUTHORED_SLOTS,sizeof *g_dvr_bone_operands);
+                        if(ok&&g_dvr_bone_operands){
+                            memcpy(g_dvr_bone_operands[e-g_dvr_authored].value,operands,n*sizeof *operands);e->operand_count=n;
+                        }
+                    }
                     unsigned slot=dvr_author_list_at(a);
                     if(slot){
                         const DvrAuthorList *l=&g_author_lists[slot-1];
@@ -6748,12 +6761,13 @@ static uint32_t *rec(uint32_t *p, const ROp *op, int pinned,const DvrCmdAuthored
     return p + RENDER_MARK_WORDS;
 }
 
-uint32_t *render_rec(uint32_t *p, const ROp *op) { return rec(p, op, 0,NULL,NULL,NULL,NULL); }
-uint32_t *render_rec_pinned(uint32_t *p, const ROp *op) { return rec(p, op, 1,NULL,NULL,NULL,NULL); }
-uint32_t *render_rec_authored(uint32_t *p,const ROp *op,const DvrCmdAuthoredCall *call) { return rec(p,op,0,call,NULL,NULL,NULL); }
-uint32_t *render_rec_camera(uint32_t *p,const ROp *op,const DvrCmdCameraWriter *camera) { return rec(p,op,0,NULL,camera,NULL,NULL); }
-uint32_t *render_rec_authored_range(uint32_t *p,const ROp *op,const DvrCmdAuthoredRange *range) { return rec(p,op,0,NULL,NULL,range,NULL); }
-uint32_t *render_rec_transform_writer(uint32_t *p,const ROp *op,const DvrCmdTransformWriter *writer) { return rec(p,op,0,NULL,NULL,NULL,writer); }
+uint32_t *render_rec(uint32_t *p, const ROp *op) { return rec(p, op, 0,NULL,NULL,NULL,NULL,NULL); }
+uint32_t *render_rec_pinned(uint32_t *p, const ROp *op) { return rec(p, op, 1,NULL,NULL,NULL,NULL,NULL); }
+uint32_t *render_rec_authored(uint32_t *p,const ROp *op,const DvrCmdAuthoredCall *call) { return rec(p,op,0,call,NULL,NULL,NULL,NULL); }
+uint32_t *render_rec_camera(uint32_t *p,const ROp *op,const DvrCmdCameraWriter *camera) { return rec(p,op,0,NULL,camera,NULL,NULL,NULL); }
+uint32_t *render_rec_authored_range(uint32_t *p,const ROp *op,const DvrCmdAuthoredRange *range) { return rec(p,op,0,NULL,NULL,range,NULL,NULL); }
+uint32_t *render_rec_transform_writer(uint32_t *p,const ROp *op,const DvrCmdTransformWriter *writer) { return rec(p,op,0,NULL,NULL,NULL,writer,NULL); }
+uint32_t *render_rec_transform_operands(uint32_t *p,const ROp *op,const DvrCmdTransformWriter *writer,const DvrCmdBoneOperands *operands) { return rec(p,op,0,NULL,NULL,NULL,writer,operands); }
 
 /* Called under the renderer lock; the frame-end high-water/cadence gate
  * remains unchanged. Keep the exact retirement order and generation wrap. */
@@ -7330,6 +7344,11 @@ int render_exec_cmds(const void *addr, uint32_t size) {
                                     (g->shadow&&interp_model_lifetime(g->volume,g->volume)!=g->shadow_lifetime))))
                                     o.u.transform_writer.group=(DvrCmdWriterGroup){0};
                                 dvr_native_observation(&o,a);
+                                for(unsigned k=0;k<entry->operand_count;k++){
+                                    DvrCmdObservation operand={.kind=DVR_CMD_OBS_BONE_OPERANDS,.flags=DVR_CMD_OBS_EXECUTED,
+                                        .u.bone_operands=g_dvr_bone_operands[entry-g_dvr_authored].value[k]};
+                                    dvr_native_observation(&operand,a);
+                                }
                             }
                         }else if(entry->kind==DVR_AUTHORED_CAMERA&&op->type==ROP_VS_FLOAT&&entry->epoch==epoch&&
                             entry->token==token&&entry->revision==revision){camera_writer=entry->u.camera;have_camera_writer=1;}

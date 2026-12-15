@@ -79,6 +79,30 @@ typedef struct {
     uint16_t bone[20];
     DvrCmdWriterGroup group;
 } DvrCmdTransformWriter;
+/* Original operands of the smooth skinning matrix load. Bind bytes are
+ * recorded at the actual resource read, never recovered from W*B. The
+ * source address is scoped by the model resource and registration lifetime. */
+typedef struct {
+    uint64_t lifetime;
+    uint32_t owner,node,resource,skeleton,bone,bind_source;
+    float world[12],inverse_bind[12];
+} DvrCmdBoneOperands;
+static inline int dvr_cmd_bone_operands_match(const DvrCmdTransformWriter *w,const DvrCmdBoneOperands *b){
+    if(!w||!b||w->kind!=DVR_CMD_WRITER_BONE_BIND||!b->bind_source||
+       w->lifetime!=b->lifetime||w->owner!=b->owner||w->node!=b->node||
+       w->resource!=b->resource||w->skeleton!=b->skeleton||!w->row_count)return 0;
+    unsigned first=w->row_offset/3,last=(w->row_offset+w->row_count-1)/3;
+    if(last>=w->palette_count)return 0;
+    for(unsigned i=first;i<=last;i++)if(w->bone[i]==b->bone)return 1;
+    return 0;
+}
+/* ALBW's original affine composition (005683D0 / 00114E74). */
+static inline void dvr_cmd_compose34(const float *a,const float *b,float *o){
+    for(unsigned i=0;i<3;i++){
+        for(unsigned j=0;j<4;j++)o[4*i+j]=a[4*i]*b[j]+a[4*i+1]*b[4+j]+a[4*i+2]*b[8+j];
+        o[4*i+3]+=a[4*i+3];
+    }
+}
 static inline int dvr_cmd_transform_writer_valid(const DvrCmdTransformWriter *w){
     if(!w||!w->lifetime||!w->owner||!w->node||!w->resource||
        !w->row_count||w->row_count>16||w->base_register>=96||

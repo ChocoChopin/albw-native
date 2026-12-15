@@ -144,6 +144,9 @@ enum DvrWriterGroupReject {
 typedef struct {
     uint64_t pairs,pair_rejected,allocation_failed,groups;
     uint64_t outcome[DVR_WRITER_REJECT_COUNT];
+    /* Production records original matrix operations, not actor groups. */
+    uint64_t matched_operations,unmatched_operations;
+    uint64_t camera_matched,camera_admitted;
 } DvrStreamWriterPlanAudit;
 /* CPU-only eligibility audit for an expired offer. It cannot render or
  * authorize presentation and uses the same sealed-pair planner. */
@@ -164,7 +167,7 @@ void dvr_stream_writer_history_destroy(DvrStreamWriterHistory *);
 void dvr_stream_writer_history_reset(DvrStreamWriterHistory *);
 int dvr_stream_writer_history_begin(DvrStreamWriterHistory *,const DvrCmdJournal *,
     const DvrCmdFrame *,float alpha,DvrStreamWriterPlanAudit *);
-void dvr_stream_writer_history_write(DvrStreamWriterHistory *,const ROp *,const DvrCmdTransformWriter *);
+void dvr_stream_writer_history_write(DvrStreamWriterHistory *,const ROp *,const DvrCmdTransformWriter *,const DvrCmdCameraWriter *);
 int dvr_stream_writer_history_draw(DvrStreamWriterHistory *,const DvrCmdFrame *,const DvrCmdLocation *,
     const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrCmdObservation *,
     const unsigned nonpalette[3],unsigned palette,float private_vsf[RENDER_VS_FLOATS*4]);

@@ -110,6 +110,10 @@ static uint32_t indoor_actor_lookup(uint32_t handle){
     return (uint32_t)func_0052FBA0((int)(mgr+0x3dbbc),handle);
 }
 
+/* Historical group-relation regression fixture. Production correspondence
+ * is now recorded at original matrix loads; the visibility gate must not
+ * build a parallel per-tick identity table. */
+#ifdef DVR_TEST_LEGACY_WRITER_GROUP
 /* The common gate is the actual producer of these model/volume relations.
  * Cache only this tick's relation, under the existing native-only lock.
  * The lookup rechecks guest membership and registration generations; no
@@ -217,6 +221,7 @@ int albw_dvr_writer_group(uint32_t key,DvrCmdWriterGroup *out){
     *out=g;return 1;
 }
 
+#endif
 /* The shadow override skips exactly one native list unlink. Track that
  * obligation independently of model registration (an actor can replace a
  * model without replacing its shadow). All fields are native identities
@@ -492,7 +497,9 @@ int func_004BFD14(int actor)
         if(actor!=-0x410)RF(a,0x471,uint8_t)=0;
         if(actor!=-0x410)dvr_shadow_gate_trace(a,result!=0,0,0,0);
         if(actor!=-0x410)albw_dvr_npc_trace((uint32_t)actor,"gate",result!=0,0);
+#ifdef DVR_TEST_LEGACY_WRITER_GROUP
         if(actor!=-0x410)writer_group_record((uint32_t)actor,(const uint8_t *)a);
+#endif
         return result;
     }
 
@@ -598,6 +605,8 @@ int func_004BFD14(int actor)
     }
     dvr_shadow_gate_trace(a,native_visible,render_visible,native_changed,held);
     albw_dvr_npc_trace((uint32_t)actor,"gate",native_visible,render_visible);
+#ifdef DVR_TEST_LEGACY_WRITER_GROUP
     if(actor!=-0x410)writer_group_record((uint32_t)actor,(const uint8_t *)a);
+#endif
     return result;
 }

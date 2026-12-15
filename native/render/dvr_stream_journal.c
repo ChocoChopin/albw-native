@@ -6,6 +6,7 @@
 typedef struct {
     uint32_t token;
     uint32_t epoch;
+    uint32_t definition_event;
     uint8_t live;
     uint64_t generation;
     ROp op;
@@ -170,11 +171,21 @@ static int bindings(Apply *a,const DvrCmdLocation *loc,int raw,uint32_t token,in
                 Token *t=find_token(a->i,token,1);
                 if (!t) return 0;
                 t->op=decoded;
-                t->generation=v->generation; t->live=1;
+                t->generation=v->generation; t->live=1;t->definition_event=a->next+1;
             }
             break;
         }
         case DVR_CMD_RESOURCE: case DVR_CMD_UNBIND: case DVR_CMD_OBSERVATION:
+            if(e->location.kind==DVR_CMD_OBSERVATION&&e->size==sizeof(DvrCmdObservation)){
+                const void *b=NULL;DvrCmdObservation o;
+                if(!bytes(a,e,&b))return 0;
+                memcpy(&o,b,sizeof o);
+                if(o.kind==DVR_CMD_OBS_TRANSFORM_WRITER||o.kind==DVR_CMD_OBS_CAMERA_WRITER||o.kind==DVR_CMD_OBS_BONE_OPERANDS){
+                    Token *t=raw?find_token(a->i,token,0):NULL;
+                    if(!t||!t->live||!o.writer_token_event||o.writer_reserved||
+                       o.writer_token_event!=t->definition_event||o.writer_token_event>a->next)return 0;
+                }else if(o.writer_token_event||o.writer_reserved)return 0;
+            }
             if (!backend_event(a,e)) return 0;
             break;
         default: return 1;

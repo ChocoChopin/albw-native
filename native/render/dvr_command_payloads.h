@@ -121,7 +121,8 @@ enum DvrCmdObservationKind {
     DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END,
     DVR_CMD_OBS_AUTHORED_CALL,DVR_CMD_OBS_CONTINUITY,DVR_CMD_OBS_DRAW_ISSUED,
     DVR_CMD_OBS_RETAINED_RANGE,DVR_CMD_OBS_RETAINED_CLEAR,
-    DVR_CMD_OBS_CAMERA_WRITER,DVR_CMD_OBS_PASS_END,DVR_CMD_OBS_AUTHORED_RANGE,DVR_CMD_OBS_TRANSFORM_WRITER
+    DVR_CMD_OBS_CAMERA_WRITER,DVR_CMD_OBS_PASS_END,DVR_CMD_OBS_AUTHORED_RANGE,DVR_CMD_OBS_TRANSFORM_WRITER,
+    DVR_CMD_OBS_BONE_OPERANDS
 };
 enum {
     DVR_CMD_OBS_EXECUTED=1u,DVR_CMD_OBS_FULL_DST=2u,DVR_CMD_OBS_POST_CLEAR=4u,
@@ -225,6 +226,11 @@ typedef struct {
     /* Exact originating REQUEST occurrence, or zero for a direct operation.
      * REQUEST_END closes this association; it does not execute a request. */
     uint64_t request;
+    /* Original matrix load's immutable token definition, one-based in this
+     * recording. Set by the source at the actual writer, not discovered by
+     * searching the rendered draw list. Zero for other observations. */
+    uint32_t writer_token_event;
+    uint32_t writer_reserved;
     union {
         struct {
             DvrCmdSurfaceDesc src,dst;
@@ -246,6 +252,7 @@ typedef struct {
         DvrCmdRetainedClear retained_clear;
         DvrCmdCameraWriter camera_writer;
         DvrCmdTransformWriter transform_writer;
+        DvrCmdBoneOperands bone_operands;
         DvrCmdPassEnd pass_end;
         /* First root event of a linked diagnostic candidate (both base=0)
          * or strict observed normal delta (current.base_tick=previous.tick,

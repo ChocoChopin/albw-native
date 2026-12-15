@@ -211,6 +211,8 @@ static void *dvr120_worker(void *opaque) {
         W(plan.outcome[DVR_WRITER_DRAW_STATE]),W(plan.outcome[DVR_WRITER_DRAW_GEOMETRY]),W(plan.outcome[DVR_WRITER_DRAW_UNIFORM]),
         W(plan.outcome[DVR_WRITER_DRAW_VIEW]),W(plan.outcome[DVR_WRITER_DRAW_PALETTE]),W(plan.outcome[DVR_WRITER_MEMBER]),
         W(plan.outcome[DVR_WRITER_VALUE]),W(plan.outcome[DVR_WRITER_MATH]),W(plan.outcome[DVR_WRITER_COMPOSITION]),W(plan.outcome[DVR_WRITER_UNCHANGED]));
+    fprintf(stderr,"DVR120_WRITER_HISTORY matched=%llu unmatched=%llu camera_matched=%llu camera_admitted=%llu\n",
+        W(plan.matched_operations),W(plan.unmatched_operations),W(plan.camera_matched),W(plan.camera_admitted));
 #undef W
     dvr120_release_output(c,&c->sample.output);
     dvr_desktop_endpoint_destroy(endpoint);

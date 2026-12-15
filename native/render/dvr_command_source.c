@@ -2,7 +2,7 @@
 #include <stdlib.h>
 
 enum { SOURCE_DEPTH=9, TOKEN_SLOT_MASK=0xfffff, TOKEN_CACHE_SLOTS=16384 };
-typedef struct { uint64_t revision, epoch; uint32_t token; DvrCmdRef ref; DvrCmdDrawIssued draw; } SeenToken;
+typedef struct { uint64_t revision, epoch; uint32_t token; DvrCmdRef ref; DvrCmdDrawIssued draw; unsigned definition_event; } SeenToken;
 typedef struct {
     DvrCmdLocation loc; const uint8_t *raw; const ROp *decoded;
     uint64_t entry_source;
@@ -12,7 +12,8 @@ typedef struct {
     uint32_t instances;
     uint32_t op_type,op_reg,op_count,call_blob,call_bytes,author_branch;
     unsigned camera_receipt,author_event,direct_draw,transform_receipt;
-    uint32_t index_word;
+    uint32_t index_word,token_event;
+    DvrCmdTransformWriter transform;
 } Invocation;
 struct DvrCmdSource {
     DvrCmdJournal *journal;
@@ -190,6 +191,7 @@ static void draw_at(DvrCmdSource *s,Invocation *i,const ROp *op) {
 void dvr_cmd_source_marker(DvrCmdSource *s,uint32_t offset,uint32_t token,uint64_t revision,const ROp *op) {
     Invocation *i=at(s,DVR_CMD_CURSOR_RAW,offset);
     if (!i) return;
+    i->token_event=0;
     note_op(s,i,op);
     ++s->stats.markers;
     uint32_t slot=token&TOKEN_SLOT_MASK;
@@ -214,10 +216,10 @@ void dvr_cmd_source_marker(DvrCmdSource *s,uint32_t offset,uint32_t token,uint64
         *t=(SeenToken){.revision=revision,.token=token,.ref=r,.draw=dvr_cmd_draw_shape(op)};
     }
     i->draw=t->draw;if(i->draw.count)++s->draws;
-    if (t->epoch==s->epoch) return;
+    if (t->epoch==s->epoch) {i->token_event=t->definition_event;return;}
     /* A new independent frame still requires the definition event, but
      * unchanged native registrations reuse the identical immutable bytes. */
-    if (append(s,l,NULL,0,t->ref)) { t->epoch=s->epoch; ++s->stats.definitions; }
+    if (append(s,l,NULL,0,t->ref)) { t->epoch=s->epoch;t->definition_event=i->token_event=s->events; ++s->stats.definitions; }
 }
 void dvr_cmd_source_decoded(DvrCmdSource *s,uint32_t index) {
     Invocation *i=at(s,DVR_CMD_CURSOR_DECODED,index);
@@ -384,11 +386,15 @@ static int valid_seed(const DvrCmdSource *s,const DvrCmdObservation *o,uint64_t 
 void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key) {
     if (!ready(s)) return;
     Invocation *i=top(s);
-    if (!o||o->kind<DVR_CMD_OBS_REGISTRY_BEGIN||o->kind>DVR_CMD_OBS_TRANSFORM_WRITER||(i&&!i->at_valid) ||
+    if (!o||o->kind<DVR_CMD_OBS_REGISTRY_BEGIN||o->kind>DVR_CMD_OBS_BONE_OPERANDS||(i&&!i->at_valid) ||
         (o->kind==DVR_CMD_OBS_CONTINUITY&&!valid_continuity(s,o,key))||
         (o->kind==DVR_CMD_OBS_AUTHORED_CALL&&!valid_author(s,i,o,key))||
         (o->kind==DVR_CMD_OBS_AUTHORED_RANGE&&!valid_range_author(s,i,o,key))||
         (o->kind==DVR_CMD_OBS_TRANSFORM_WRITER&&!valid_transform_writer(s,i,o,key))||
+        (o->kind==DVR_CMD_OBS_BONE_OPERANDS&&(!i||!i->transform_receipt||i->issued||
+            o->flags!=DVR_CMD_OBS_EXECUTED||o->request!=s->request||
+            i->loc.source>UINT64_MAX-i->loc.at.offset||key!=i->loc.source+i->loc.at.offset||
+            !dvr_cmd_bone_operands_match(&i->transform,&o->u.bone_operands)))||
         (o->kind==DVR_CMD_OBS_CAMERA_WRITER&&(o->flags!=DVR_CMD_OBS_EXECUTED||o->request!=s->request||
             !dvr_cmd_source_camera_valid(s,&o->u.camera_writer,key)))||
         (o->kind==DVR_CMD_OBS_PASS_END&&(key||o->request||o->flags!=DVR_CMD_OBS_EXECUTED||!dvr_cmd_source_pass_valid(s,&o->u.pass_end)))||
@@ -398,7 +404,12 @@ void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint6
     }
     DvrCmdLocation l=i?i->loc:root(s,DVR_CMD_OBSERVATION,key);
     l.kind=DVR_CMD_OBSERVATION; l.source=key;
-    if(append(s,l,o,sizeof *o,DVR_CMD_NO_REF)) {
+    DvrCmdObservation recorded=*o;
+    if(o->kind==DVR_CMD_OBS_TRANSFORM_WRITER||o->kind==DVR_CMD_OBS_CAMERA_WRITER||o->kind==DVR_CMD_OBS_BONE_OPERANDS){
+        if(!i||!i->token_event||i->token_event>s->events){dvr_cmd_source_reject(s);return;}
+        recorded.writer_token_event=i->token_event;
+    }
+    if(append(s,l,&recorded,sizeof recorded,DVR_CMD_NO_REF)) {
         ++s->stats.observations;
         s->observed=1;
         s->seed_surface_valid=0;
@@ -412,7 +423,7 @@ void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint6
         if(o->kind==DVR_CMD_OBS_MISSING)s->observed_missing=1;
         if(o->kind==DVR_CMD_OBS_AUTHORED_CALL){i->author_branch=o->u.authored.branch?o->u.authored.branch:UINT32_MAX;i->author_event=s->events;}
         if(o->kind==DVR_CMD_OBS_AUTHORED_RANGE){i->author_branch=o->u.range_author.branch?o->u.range_author.branch:UINT32_MAX;i->author_event=s->events;}
-        if(o->kind==DVR_CMD_OBS_TRANSFORM_WRITER)i->transform_receipt=1;
+        if(o->kind==DVR_CMD_OBS_TRANSFORM_WRITER){i->transform_receipt=1;i->transform=o->u.transform_writer;}
         if(o->kind==DVR_CMD_OBS_CAMERA_WRITER){
             const DvrCmdCameraWriter *w=&o->u.camera_writer;i->camera_receipt=1;
             if(w->part==DVR_CMD_CAMERA_PROJECTION){

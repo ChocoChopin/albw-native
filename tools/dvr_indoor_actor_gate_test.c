@@ -2,6 +2,7 @@
  * layout memory, a controlled native room predicate and model registration.
  * No game, stage or GPU is needed. */
 #include <assert.h>
+#define DVR_TEST_LEGACY_WRITER_GROUP 1
 #include "../native/compilefix/func_004BFD14.c"
 #include "../native/render/dvr_model_lifetime.h"
 

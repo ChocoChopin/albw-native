@@ -164,22 +164,19 @@ static void ctx_floats(uint32_t *ctx, int reg, const float *v, int count) {
 }
 /* Same original uniform commands and chunking. The sidecar describes the
  * original writer; it does not copy matrix values or add guest operations. */
-extern int albw_dvr_writer_group(uint32_t,DvrCmdWriterGroup *) __attribute__((weak));
-static void ctx_transform_floats(uint32_t *ctx,int reg,const float *v,int count,const DvrCmdTransformWriter *writer){
+static void ctx_transform_floats(uint32_t *ctx,int reg,const float *v,int count,const DvrCmdTransformWriter *writer,const DvrCmdBoneOperands *operands){
     if(!writer||reg<0||reg>=96||count<=0||count>96-reg||writer->base_register!=(unsigned)reg||
        ((writer->kind==DVR_CMD_WRITER_MODEL||writer->kind==DVR_CMD_WRITER_SHADOW)?count!=3:(unsigned)count!=3*writer->palette_count)){
         ctx_floats(ctx,reg,v,count);return;
     }
     uint32_t *p=GPTR_TO(uint32_t,ctx[0]);
     DvrCmdTransformWriter w=*writer;
-    if(w.kind!=DVR_CMD_WRITER_SHADOW&&dvr_cmd_writer_group_empty(&w.group)&&albw_dvr_writer_group)
-        albw_dvr_writer_group(w.owner,&w.group);
     for(int off=0;off<count;){
         int n=count-off>16?16:count-off;
         ROp op=op_new(ROP_VS_FLOAT);op.unit=(uint8_t)n;op.u.vsf.reg=(uint8_t)(reg+off);
         memcpy(op.u.vsf.v,v+4*off,(size_t)n*16);
         w.row_offset=(uint32_t)off;w.row_count=(uint32_t)n;
-        p=dvr_cmd_transform_writer_valid(&w)?render_rec_transform_writer(p,&op,&w):render_rec(p,&op);
+        p=dvr_cmd_transform_writer_valid(&w)?render_rec_transform_operands(p,&op,&w,operands?operands+off/3:NULL):render_rec(p,&op);
         off+=n;
     }
     ctx[0]=GPTR_OF(p);
@@ -2284,7 +2281,7 @@ static void ctx_model_matrix(uint32_t *ctx,int reg,const float *m,uint32_t model
             if(lifetime){
                 DvrCmdTransformWriter w={.lifetime=lifetime,.owner=model,.node=node,.resource=resource,
                     .kind=DVR_CMD_WRITER_MODEL,.base_register=(uint32_t)reg};
-                ctx_transform_floats(ctx,reg,m,3,&w);return;
+                ctx_transform_floats(ctx,reg,m,3,&w,NULL);return;
             }
         }
     }
@@ -2329,7 +2326,7 @@ static void dvr_mesh_list_skin(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint
         DvrCmdTransformWriter w={.lifetime=author->lifetime,.owner=author->owner,.node=author->node,
             .resource=author->resource,.skeleton=skel,.kind=DVR_CMD_WRITER_BONE_WORLD,
             .base_register=G8(loc,2),.palette_count=1,.bone={G16(cull,0x1A)}};
-        ctx_transform_floats(ctx,G8(loc,2),m,3,&w);
+        ctx_transform_floats(ctx,G8(loc,2),m,3,&w,NULL);
     }else ctx_mtx34(ctx, G8(loc, 2), m);
     ctx_bools(ctx, G16(cull, 0x18));
     if (snapshot){
@@ -2453,6 +2450,8 @@ static void dvr_mesh_skin(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc
             if((kind&3)&&nb>20)evidence.flags|=DVR_CMD_AUTHOR_PALETTE_CLAMPED;
         }
         float pal[20 * 12];
+        DvrCmdBoneOperands operands[20];
+        int capture_bind=author&&(kind&1)&&!delta&&nb<=20&&G32(author->owner,0x24)==skel;
         if (!(kind & 3)) {
             uint16_t bone=G16(sm,4);
             read_mtx(world + (uint32_t)bone * 0x30, pal, 12);
@@ -2469,6 +2468,11 @@ static void dvr_mesh_skin(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc
                     float ib[12];
                     read_mtx(bones + bone * 0x64 + 0x2C, ib, 12);
                     mtx34_mul(w, ib, pal + 12 * i);
+                    if(capture_bind){
+                        operands[i]=(DvrCmdBoneOperands){.lifetime=author->lifetime,.owner=author->owner,.node=author->node,
+                            .resource=G32(mesh,0x2C),.skeleton=skel,.bone=bone,.bind_source=bones+bone*0x64+0x2C};
+                        memcpy(operands[i].world,w,sizeof w);memcpy(operands[i].inverse_bind,ib,sizeof ib);
+                    }
                 } else {
                     memcpy(pal + 12 * i, w, sizeof w);
                 }
@@ -2481,7 +2485,7 @@ static void dvr_mesh_skin(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t loc
                 .resource=G32(mesh,0x2C),.skeleton=skel,.kind=(kind&1)?DVR_CMD_WRITER_BONE_BIND:DVR_CMD_WRITER_BONE_WORLD,
                 .base_register=(uint32_t)reg,.palette_count=nb};
             memcpy(w.bone,evidence.bone,nb*sizeof w.bone[0]);
-            ctx_transform_floats(ctx,reg,pal,(int)nb*3,&w);
+            ctx_transform_floats(ctx,reg,pal,(int)nb*3,&w,capture_bind?operands:NULL);
         }else if(nb)ctx_floats(ctx, reg, pal, (int)nb * 3);
         uint32_t blob = G32(sm, 0x2C);
         if (blob) {
@@ -2920,7 +2924,6 @@ int32_t func_002C3870(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t res) {
     float delta[12];
     int corrected=dvr_model_incline(G32(res,8),m,delta);
     if(corrected)dvr_correct_matrix(delta,m);
-    DvrCmdWriterGroup group={0};
     /* The actual volume constructor registers obj, not its wrapper. This
      * identity exists even for a volume with no proved actor group. Keep
      * its original draw author independently of interpolation eligibility. */
@@ -2928,14 +2931,10 @@ int32_t func_002C3870(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t res) {
     uint64_t lifetime=dvr_native_observing()&&dvr_native_author_epoch()&&
         G8(obj,0xa1)==1&&G8(obj,0xa2)<2&&modelres&&mesh&&G32(mesh,0x2c)==modelres?
         interp_model_lifetime(obj,obj):0;
-    if(lifetime&&albw_dvr_writer_group){
-        if(!albw_dvr_writer_group(obj,&group)||group.volume!=obj||group.shadow_lifetime!=lifetime)
-            group=(DvrCmdWriterGroup){0};
-    }
     if(lifetime&&!corrected){
         DvrCmdTransformWriter w={.lifetime=lifetime,.owner=obj,.node=obj,.resource=modelres,
-            .kind=DVR_CMD_WRITER_SHADOW,.base_register=G8(loc,0x1a),.group=group};
-        ctx_transform_floats(ctx,G8(loc,0x1a),m,3,&w);
+            .kind=DVR_CMD_WRITER_SHADOW,.base_register=G8(loc,0x1a)};
+        ctx_transform_floats(ctx,G8(loc,0x1a),m,3,&w,NULL);
     }else ctx_mtx34(ctx, G8(loc, 0x1A), m);
     int temporal=temporal_scope(obj,G32(G32(res,8),0x40),0,3,m,G32(res,8),0);
     DvrCmdAuthoredCall author={.lifetime=lifetime,.owner=obj,.node=obj,.mesh=mesh,.kind=DVR_CMD_AUTHOR_SHADOW_VOLUME,

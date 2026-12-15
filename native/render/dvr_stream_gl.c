@@ -1488,7 +1488,7 @@ static int camera_op(DvrStreamGl *c,const DvrCmdLocation *loc,const ROp *op){
     }
     s->camera_pending=0;return 1;
 }
-static int transform_op(DvrStreamGl *c,const DvrCmdLocation *loc,const ROp *op){
+static int transform_op(DvrStreamGl *c,const DvrCmdLocation *loc,const ROp *op,const DvrCmdCameraWriter *camera){
     Observed *s=&c->obs;
     const DvrCmdTransformWriter *w=s->transform_pending?&s->transform_marker:NULL;
     if(w&&(!dvr_cmd_transform_writer_matches(w,op)||
@@ -1499,7 +1499,7 @@ static int transform_op(DvrStreamGl *c,const DvrCmdLocation *loc,const ROp *op){
      * including writes inside decoded material and retained command lists. */
     if(c->collector)dvr_stream_semantic_writer_write(c->collector,op,w);
     if(c->writer_plan)dvr_stream_writer_plan_write(c->writer_plan,op,w);
-    if(c->resident_active)dvr_stream_writer_history_write(c->writer_history,op,w);
+    if(c->resident_active)dvr_stream_writer_history_write(c->writer_history,op,w,camera);
     s->transform_pending=0;return 1;
 }
 static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
@@ -1516,7 +1516,8 @@ static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
     unsigned depth=0;
     if(c->obs.mode){
         depth=c->diagnostic->cursor.command.depth;
-        if(depth>DVR_STREAM_CALL_DEPTH||!camera_op(c,locn,op)||!transform_op(c,locn,op))return 0;
+        const DvrCmdCameraWriter *camera=c->obs.camera_pending?&c->obs.camera_marker:NULL;
+        if(depth>DVR_STREAM_CALL_DEPTH||!camera_op(c,locn,op)||!transform_op(c,locn,op,camera))return 0;
         c->obs.author_path[depth]=(AuthorAncestor){0};
         c->obs.direct_author=(AuthorAncestor){0};
         if(c->obs.range_pending){
@@ -1932,6 +1933,12 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
            !dvr_cmd_transform_writer_valid(&o->u.transform_writer))
             return missing(c,"invalid transform writer receipt",locn->source,locn->at.offset);
         s->transform_marker=o->u.transform_writer;s->transform_marker_at=*locn;s->transform_pending=1;return 1;
+    case DVR_CMD_OBS_BONE_OPERANDS:
+        if(!s->transform_pending||o->flags!=DVR_CMD_OBS_EXECUTED||
+           !same_selected_site(locn,&s->transform_marker_at)||locn->source!=s->transform_marker_at.source||
+           !dvr_cmd_bone_operands_match(&s->transform_marker,&o->u.bone_operands))
+            return missing(c,"invalid original bone operands",locn->source,locn->at.offset);
+        return 1;
     case DVR_CMD_OBS_CAMERA_WRITER:
         if(s->registry!=2||!s->request_id||s->request.kind!=DVR_CMD_REQ_COMMAND||
            s->camera_pending||s->transform_pending||o->flags!=DVR_CMD_OBS_EXECUTED||!locn->occurrence||!locn->source||
@@ -2554,6 +2561,10 @@ void dvr_stream_gl_writer_plan_audit(const DvrStreamGl *c,DvrStreamWriterPlanAud
     if(!c||!a)return;
     a->pairs+=c->writer_plan_audit.pairs;a->pair_rejected+=c->writer_plan_audit.pair_rejected;
     a->allocation_failed+=c->writer_plan_audit.allocation_failed;a->groups+=c->writer_plan_audit.groups;
+    a->matched_operations+=c->writer_plan_audit.matched_operations;
+    a->unmatched_operations+=c->writer_plan_audit.unmatched_operations;
+    a->camera_matched+=c->writer_plan_audit.camera_matched;
+    a->camera_admitted+=c->writer_plan_audit.camera_admitted;
     for(unsigned i=0;i<DVR_WRITER_REJECT_COUNT;i++)a->outcome[i]+=c->writer_plan_audit.outcome[i];
 }
 DvrStreamGl *dvr_stream_gl_create(void *(*get_proc)(const char *),const DvrStreamGlOptions *o){
