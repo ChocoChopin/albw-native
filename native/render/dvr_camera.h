@@ -4,6 +4,7 @@
 #define ALBW_DVR_CAMERA_H
 #include "dvr_adapt.h"
 #include "dvr_projection.h"
+#include "dvr_world_scale.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -112,5 +113,29 @@ static inline void dvr_camera_eye(const float stage[12],const float eye[16],
         if(j==3)x+=eye[12+row];
         view[4*row+j]=x/scale;
     }
+}
+/* Desktop uses the game's authored projection and its own original eye
+ * views, not a synthetic headset or replacement FOV. Neutral controls
+ * preserve every input bit (including distinct original eye matrices).
+ * The same player-height pitch pivot and physical scale mapping determine
+ * relative camera placement. Both eyes commit together or neither does. */
+static inline int dvr_desktop_camera_views(float left[12],float right[12],
+        float convergence,float pitch,float distance,float multiplier,
+        float pan_x,float pan_y,const float *player){
+    float metres=dvr_world_metres_per_unit(convergence,multiplier);
+    if(!metres||!dvr_camera_player_valid(player)||!isfinite(pitch)||
+       !isfinite(distance)||distance<=0.f||!isfinite(pan_x)||!isfinite(pan_y)||
+       !dvr_finite_floats(left,12)||!dvr_finite_floats(right,12))return 0;
+    if(pitch==0.f&&distance==1.35f&&multiplier==1.f&&pan_x==0.f&&pan_y==0.f)return 1;
+    float next[2][12];
+    const float *eyes[2]={left,right};
+    for(int e=0;e<2;++e){
+        float base[12];memcpy(base,eyes[e],sizeof base);base[11]+=convergence;
+        if(!dvr_camera_stage(base,pitch,1.f,player,next[e]))return 0;
+        next[e][3]+=pan_x/metres;next[e][7]+=pan_y/metres;
+        next[e][11]-=distance/metres;
+        if(!dvr_finite_floats(next[e],12))return 0;
+    }
+    memcpy(left,next[0],sizeof next[0]);memcpy(right,next[1],sizeof next[1]);return 1;
 }
 #endif

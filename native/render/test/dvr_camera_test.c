@@ -232,6 +232,29 @@ static void test_world_scale(void){
         check(fabs((eye_view[0][3]-eye_view[1][3])*scale-.064)<1e-6,"physical eye separation unchanged");
     }
 }
+static void test_desktop_camera(void){
+    const float player[3]={4,2,1};
+    float base[12],left[12],right[12],l0[12],r0[12];
+    base_make(base,.13f,.62f,player);base[11]-=15.f;
+    memcpy(left,base,sizeof base);memcpy(right,base,sizeof base);
+    left[3]+=.17f;right[3]-=.17f;
+    memcpy(l0,left,sizeof l0);memcpy(r0,right,sizeof r0);
+    check(dvr_desktop_camera_views(left,right,15.f,0,1.35f,1.f,0,0,player),"desktop default admitted");
+    check(!memcmp(left,l0,sizeof left)&&!memcmp(right,r0,sizeof right),"desktop authored default byte exact");
+    check(dvr_desktop_camera_views(left,right,15.f,.2f,1.35f,1.f,0,0,player),"desktop tilt admitted");
+    double before[3],after[3];point(l0,player,before);point(left,player,after);
+    for(int j=0;j<3;++j)check(fabs(before[j]-after[j])<1e-5,"desktop exact player-height pivot");
+    check(memcmp(left,l0,sizeof left)!=0,"desktop tilt changes view");
+    memcpy(left,l0,sizeof left);memcpy(right,r0,sizeof right);
+    check(dvr_desktop_camera_views(left,right,15.f,0,1.35f,2.f,.09f,-.18f,player),"desktop scale and pan admitted");
+    float metres=dvr_world_metres_per_unit(15.f,2.f);
+    check(fabsf(left[3]-l0[3]-.09f/metres)<1e-5f,"desktop physical pan x");
+    check(fabsf(left[7]-l0[7]+.18f/metres)<1e-5f,"desktop physical pan y");
+    check(fabsf(left[11]-l0[11]-7.5f)<1e-5f,"desktop scale changes convergence-relative distance");
+    memcpy(left,l0,sizeof left);memcpy(right,r0,sizeof right);
+    check(!dvr_desktop_camera_views(left,right,15.f,NAN,1.35f,1.f,0,0,player),"invalid desktop pose refused");
+    check(!memcmp(left,l0,sizeof left)&&!memcmp(right,r0,sizeof right),"invalid desktop pose atomic");
+}
 int main(void){
     check(!dvr_camera_trace_requested(dvr_camera_trace_mode(NULL),0),"unset physical trace off");
     check(dvr_camera_trace_requested(dvr_camera_trace_mode(NULL),1),"unset forced visual receipts preserved");
@@ -241,7 +264,7 @@ int main(void){
     check(dvr_camera_trace_requested(dvr_camera_trace_mode("1"),1),"explicit one forced trace on");
     check(dvr_camera_trace_requested(dvr_camera_trace_mode(""),0),"legacy nonzero string setting preserved");
     check(dvr_camera_trace_requested(dvr_camera_trace_mode("00"),1),"only exact zero opts out");
-    test_pivot();test_dialogue();test_context();test_world_scale();
+    test_pivot();test_dialogue();test_context();test_world_scale();test_desktop_camera();
     printf("DVR camera: %u checks passed (default identity, player-height pivot, stereo, dialogue and native stack)\n",checks);
     return 0;
 }

@@ -2036,6 +2036,8 @@ static void dvr_update_incline(const float *vl,const float *vr,float pitch){
 extern int albw_dvr_dialogue_camera(DvrDialogueCamera *out);
 extern void plat_dvr_pan_snapshot(float*,float*);
 extern float plat_dvr_world_scale_snapshot(void);
+extern int plat_dvr_desktop_camera_enabled(void);
+extern void plat_dvr_desktop_pan_snapshot(float*,float*);
 /* Snapshot once per native frame, before modifying either eye. Ancillary
  * camera constructors see the same player position and dialogue lifetime. */
 static long g_dvr_camera_input_frame=-1;
@@ -2060,6 +2062,30 @@ static void dvr_camera_inputs(void){
 static float dvr_camera_effective_pitch(const float base[12],float user){
     return dvr_dialogue_pitch(base,user,g_dvr_dialogue_camera.follow_elevation,
                               g_dvr_dialogue_active);
+}
+/* Same original camera constructor as XR, but retain the native desktop
+ * projection, depth convention and exact default view. No ring/pose. */
+static void dvr_desktop_camera_apply(float *vl,float *vr,float convergence){
+    if(!plat_dvr_desktop_camera_enabled()||!dvr_finite_floats(vl,12)||!dvr_finite_floats(vr,12))return;
+    dvr_camera_inputs();
+    if(!g_dvr_player_valid)return;
+    DvrGlSpatial sp;plat_dvr_spatial_snapshot(&sp);
+    float base[12],x=0.f,y=0.f;
+    for(int j=0;j<12;++j)base[j]=.5f*(vl[j]+vr[j]);base[11]+=convergence;
+    float applied=dvr_camera_effective_pitch(base,sp.world_pitch_rad);
+    plat_dvr_desktop_pan_snapshot(&x,&y);
+    if(dvr_desktop_camera_views(vl,vr,convergence,applied,sp.world_distance_m,g_dvr_world_scale,x,y,g_dvr_player)){
+        const char *test=getenv("ALBW_DVR_DESKTOP120_CAMERA_TEST");
+        if(test&&!strcmp(test,"1")){
+            extern long g_plat_frames;
+            static long last=-1;
+            if(last!=g_plat_frames&&g_plat_frames>=3798&&g_plat_frames<=3871){
+                last=g_plat_frames;
+                fprintf(stderr,"DVR120_CAMERA_APPLIED: frame=%ld pitch=%.8f distance=%.8f scale=%.8f pan_x=%.8f pan_y=%.8f view_z=%.8f\n",
+                    g_plat_frames+1,applied,sp.world_distance_m,g_dvr_world_scale,x,y,vl[11]);
+            }
+        }
+    }
 }
 static void dvr_camera_trace(const float base[12],const float stage[12],float scale,
                              float pan_x,float pan_y,float distance,float user,float applied,int force){
@@ -2336,6 +2362,7 @@ void albw_dvr_camera_pair(float *pl,float *vl,float *pr,float *vr,float converge
     dvr_direct_attach();
     if (!g_dvr_ring || g_dvr_ring_fault){
         if(!g_dvr_ring && dvr_sweep_pair(pl,vl,pr,vr,convergence))return;
+        if(!g_dvr_ring)dvr_desktop_camera_apply(vl,vr,convergence);
         /* Opt-in offline test uses the same authored camera matrices.
          * Never modify the camera or simulate gamepad input here. */
         const char *probe=getenv("ALBW_DVR_INCLINE_PROBE");

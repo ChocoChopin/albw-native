@@ -2783,6 +2783,26 @@ static uint32_t g_dvr_recenter_serial;
  * placements. Positive X is right and positive Y is up in seated metres. */
 static float g_dvr_pan_x,g_dvr_pan_y;
 #define DVR_STAGE_BASE_Y (-.15f)
+/* Explicit desktop camera mode shares the accepted control mapping without
+ * enabling XR transport, the VR HUD or its seated baseline offset. */
+int plat_dvr_desktop_camera_enabled(void){
+#ifdef ALBW_WINDOWS
+    static int enabled=-1;
+    if(enabled<0){
+        const char *camera=getenv("ALBW_DVR_CAMERA"),*desktop=getenv("ALBW_DVR_DESKTOP120");
+        const char *vr=getenv("ALBW_DVR_VR");
+        enabled=!getenv("ALBW_DVR_RING_PID")&&!(vr&&strcmp(vr,"0"))&&
+            (camera?*camera&&strcmp(camera,"0"):desktop&&!strcmp(desktop,"1"));
+    }
+    return enabled;
+#else
+    return 0;
+#endif
+}
+void plat_dvr_desktop_pan_snapshot(float *x,float *y){
+    if(x)*x=g_dvr_pan_x;
+    if(y)*y=g_dvr_pan_y;
+}
 void plat_dvr_pan_snapshot(float *x,float *y){
     if(x)*x=g_dvr_pan_x;
     if(y)*y=DVR_STAGE_BASE_Y+g_dvr_pan_y;
@@ -2902,18 +2922,39 @@ void plat_dvr_controls_snapshot(uint32_t *packed,uint32_t *reset) {
 void plat_dvr_spatial_snapshot(DvrGlSpatial *out) {
     if (out) *out = g_dvr_spatial;
 }
+static int dvr_desktop_camera_test(void){
+    const char *e=getenv("ALBW_DVR_DESKTOP120_CAMERA_TEST");
+    return plat_dvr_desktop_camera_enabled()&&e&&!strcmp(e,"1");
+}
+static void dvr_desktop_camera_receipt(const char *action){
+    if(!dvr_desktop_camera_test())return;
+    fprintf(stderr,"DVR120_CAMERA: frame=%ld action=%s pitch=%.8f distance=%.8f scale=%.8f pan_x=%.8f pan_y=%.8f\n",
+        g_plat_frames+1,action,g_dvr_spatial.world_pitch_rad,g_dvr_spatial.world_distance_m,
+        plat_dvr_world_scale_snapshot(),g_dvr_pan_x,g_dvr_pan_y);
+}
+static void dvr_camera_wheel(float ticks){
+    float old=plat_dvr_world_scale_snapshot();
+    g_dvr_world_scale=dvr_world_scale_wheel(old,ticks);
+    if(old!=g_dvr_world_scale)fprintf(stderr,"DVR_WORLD_SCALE_INPUT: f=%ld multiplier=%.6f\n",g_plat_frames,g_dvr_world_scale);
+    dvr_desktop_camera_receipt("wheel");
+}
+static void dvr_camera_pan(float x,float y){
+    g_dvr_pan_x=dvr_control_clamp(g_dvr_pan_x+.0015f*x,-.9f,.9f);
+    g_dvr_pan_y=dvr_control_clamp(g_dvr_pan_y-.0015f*y,-.9f,.9f);
+    dvr_desktop_camera_receipt("pan");
+}
 static void plat_dvr_camera_input(int field,DvrPadControl *p,int have_pad){
     static int enabled=-1;
     if(enabled<0){
         const char *e=getenv("ALBW_DVR_CAMERA");
-        enabled=e?*e&&strcmp(e,"0"):getenv("ALBW_DVR_RING_PID")!=NULL;
+        enabled=e?*e&&strcmp(e,"0"):getenv("ALBW_DVR_RING_PID")!=NULL||plat_dvr_desktop_camera_enabled();
     }
     if(!enabled)return;
     uint64_t now=plat_ticks_ns();
     float dt=g_dvr_input_last&&now>=g_dvr_input_last?(float)((now-g_dvr_input_last)*1e-9):0;
     g_dvr_input_last=now;
     dt=dvr_control_clamp(dt,0,.1f);
-    if(getenv("ALBW_DVR_CONTROL_PROBE")&&getenv("ALBW_DVR_PANEL_TEST"))dt=1.f/60.f;
+    if((getenv("ALBW_DVR_CONTROL_PROBE")&&getenv("ALBW_DVR_PANEL_TEST"))||dvr_desktop_camera_test())dt=1.f/60.f;
     if(!field){g_dvr_l2_ready=0;if(g_dvr_modifier_held)dvr_panel_flush();g_dvr_modifier_held=0;return;}
     /* Do not treat a trigger already held on launch, controller
      * reconnect or return from a menu as an intentional new press. */
@@ -2962,6 +3003,7 @@ static void plat_dvr_camera_input(int field,DvrPadControl *p,int have_pad){
             g_dvr_cursor_x=160.f;g_dvr_cursor_y=120.f;g_dvr_pointer_active=0;
             if(!++g_dvr_recenter_serial)++g_dvr_recenter_serial;
             fprintf(stderr,"DVR_STAGE_RESET: f=%ld serial=%u distance=1.350 pitch=0 pan=0,0 baseline_y=%.3f\n",g_plat_frames,g_dvr_recenter_serial,DVR_STAGE_BASE_Y);
+            dvr_desktop_camera_receipt("reset");
         }
     }
     g_dvr_reset_held=p->reset;
@@ -2980,6 +3022,7 @@ static void plat_dvr_camera_input(int field,DvrPadControl *p,int have_pad){
     }else{
         g_dvr_spatial.world_distance_m=dvr_control_clamp(g_dvr_spatial.world_distance_m+.60f*x*dt,.35f,3.5f);
         g_dvr_spatial.world_pitch_rad=dvr_control_clamp(g_dvr_spatial.world_pitch_rad+.80f*y*dt,-1.0471975512f,1.0471975512f);
+        if(x||y)dvr_desktop_camera_receipt("tilt_zoom");
     }
     if(g_dvr_panel_dirty&&((g_dvr_modifier_held&&!p->modifier)||now-g_dvr_panel_dirty_ns>500000000ull))dvr_panel_flush();
     g_dvr_modifier_held=p->modifier;
@@ -2997,16 +3040,14 @@ int plat_poll(void) {
         plat_qol_event(&e);   /* focus / background: pause, mute, toggles; controller light on hotplug */
         if(e.type==SDL_EVENT_WINDOW_FOCUS_LOST&&SDL_GetKeyboardFocus()!=win)dvr_mouse_release();
         /* Preserve Ctrl-wheel layout zoom, menu/editor input and stylus capture. */
-        if(e.type==SDL_EVENT_MOUSE_WHEEL&&getenv("ALBW_DVR_RING_PID")&&
+        if(e.type==SDL_EVENT_MOUSE_WHEEL&&(getenv("ALBW_DVR_RING_PID")||(plat_dvr_desktop_camera_enabled()&&!at_title()))&&
            e.wheel.which!=SDL_TOUCH_MOUSEID&&e.wheel.y!=0.f&&
            !(SDL_GetModState()&(SDL_KMOD_CTRL|SDL_KMOD_SHIFT|SDL_KMOD_ALT|SDL_KMOD_GUI))&&
            !g_menu_open&&!g_zoom_preview_active&&!g_layout_editing&&
            g_layout_edit.mode==LAYOUT_EDIT_NONE&&!g_dvr_mouse_relative&&
            (SDL_GetKeyboardFocus()==win||(win_bottom&&SDL_GetKeyboardFocus()==win_bottom))){
-            float old=plat_dvr_world_scale_snapshot();
             float ticks=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED?-e.wheel.y:e.wheel.y;
-            g_dvr_world_scale=dvr_world_scale_wheel(old,ticks);
-            if(old!=g_dvr_world_scale)fprintf(stderr,"DVR_WORLD_SCALE_INPUT: f=%ld multiplier=%.6f\n",g_plat_frames,g_dvr_world_scale);
+            dvr_camera_wheel(ticks);
             continue;
         }
         if(g_dvr_mouse_relative&&g_dvr_bottom&&!g_menu_open){
@@ -3019,11 +3060,11 @@ int plat_poll(void) {
             if((e.type==SDL_EVENT_MOUSE_BUTTON_DOWN||e.type==SDL_EVENT_MOUSE_BUTTON_UP)&&
                 e.button.button==SDL_BUTTON_LEFT)continue;
         }
-        if(getenv("ALBW_DVR_RING_PID")&&e.type==SDL_EVENT_MOUSE_MOTION&&
+        if((getenv("ALBW_DVR_RING_PID")||(plat_dvr_desktop_camera_enabled()&&!at_title()&&
+           !g_layout_editing&&g_layout_edit.mode==LAYOUT_EDIT_NONE&&!g_zoom_preview_active))&&e.type==SDL_EVENT_MOUSE_MOTION&&
            (e.motion.state&SDL_BUTTON_MMASK)&&!g_menu_open&&
            (SDL_GetKeyboardFocus()==win|| (win_bottom&&SDL_GetKeyboardFocus()==win_bottom))){
-            g_dvr_pan_x=dvr_control_clamp(g_dvr_pan_x+.0015f*e.motion.xrel,-.9f,.9f);
-            g_dvr_pan_y=dvr_control_clamp(g_dvr_pan_y-.0015f*e.motion.yrel,-.9f,.9f);
+            dvr_camera_pan(e.motion.xrel,e.motion.yrel);
             continue;
         }
 #ifdef ALBW_ANDROID
@@ -3077,15 +3118,18 @@ int plat_poll(void) {
         plat_single_screen_flip();   /* e.g. save state loaded into Pause while overlay was up */
     }
     int replaying = plat_qol_replaying();
-    if (!replaying && in.screen && ss_active && (!paused || g_layout_cfg.show_bottom))
+    DvrPadControl dvr_pad={0};
+    int dvr_have_pad=0,dvr_title=at_title(),dvr_modal=0;
+    int desktop_camera=plat_dvr_desktop_camera_enabled()&&!dvr_title&&!replaying&&!g_menu_open;
+    if(desktop_camera)dvr_have_pad=input_dvr_control(&dvr_pad);
+    if (!replaying && in.screen && ss_active && (!paused || g_layout_cfg.show_bottom)&&
+        !(desktop_camera&&dvr_have_pad&&dvr_pad.reset))
         plat_single_screen_flip();
     if (g_geom_dirty_ns && plat_ticks_ns() - g_geom_dirty_ns > 500000000ull) {  /* moves settled */
         g_geom_dirty_ns = 0;
         if (layout_save(&g_layout_cfg, NULL)) fprintf(stderr, "layout: cannot save %s\n", layout_default_path());
     }
 
-    DvrPadControl dvr_pad={0};
-    int dvr_have_pad=0,dvr_title=at_title(),dvr_modal=0;
     if(dvr_panel_enabled()){
         dvr_have_pad=input_dvr_control(&dvr_pad);
         if(getenv("ALBW_DVR_PANEL_TEST")&&getenv("ALBW_DVR_CONTROL_PROBE")){
@@ -3112,8 +3156,19 @@ int plat_poll(void) {
             if(g_dvr_bottom||dvr_pad.modifier){in.cstick_x=0;in.cstick_y=0;}
         }
     }else{
-        dvr_have_pad=input_dvr_control(&dvr_pad);
-        plat_dvr_camera_input(!replaying&&!g_menu_open,&dvr_pad,dvr_have_pad);
+        if(!desktop_camera)dvr_have_pad=input_dvr_control(&dvr_pad);
+        /* Separate deterministic fixture exercises the same camera actions;
+         * the normal desktop path continues to read the physical controller. */
+        if(desktop_camera&&dvr_desktop_camera_test()){
+            memset(&dvr_pad,0,sizeof dvr_pad);dvr_have_pad=1;
+            long f=g_plat_frames+1;
+            if(f>=3800&&f<3812){dvr_pad.x=-.5f;dvr_pad.y=.7f;}
+            if(f==3830)dvr_camera_wheel(2.f);
+            if(f==3850)dvr_camera_pan(24.f,-16.f);
+            if(f==3870)dvr_pad.reset=1;
+        }
+        plat_dvr_camera_input(!replaying&&!g_menu_open&&(!plat_dvr_desktop_camera_enabled()||desktop_camera),&dvr_pad,dvr_have_pad);
+        if(desktop_camera&&dvr_have_pad){in.cstick_x=0;in.cstick_y=0;}
     }
 
     /* touch: left mouse button on the bottom screen, wherever the layout draws it (separate: in
