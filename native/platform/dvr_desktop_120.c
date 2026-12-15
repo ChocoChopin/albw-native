@@ -247,7 +247,7 @@ static int dvr120_simple_layout(void) {
      * overlay lifetime has a separate proven contract. */
     return !g_separate&&!plat_single_screen_active()&&!g_layout_editing&&g_layout_edit.mode==LAYOUT_EDIT_NONE&&
         !g_menu_open&&!g_ne_state&&!g_ne_open&&!g_zoom_preview_active&&!g_osd_count&&
-        g_layout_cfg.fps_mode!=LAYOUT_FPS_OVERLAY&&!at_title()&&g_layout.visible[SCREEN_TOP]&&g_layout.ww>0&&g_layout.wh>0;
+        !at_title()&&g_layout.visible[SCREEN_TOP]&&g_layout.ww>0&&g_layout.wh>0;
 }
 static int dvr120_locked(void) {
     return g_dbg_speed==100&&g_vsync_k==2&&g_vsync_lock&&g_pace.locked&&g_vsync_hz>119.f&&g_vsync_hz<121.f;
@@ -298,9 +298,18 @@ static __attribute__((noinline)) void dvr_desktop120_offer(void) {
         }
     }
 }
+static int dvr120_fps_overlay(void) {
+    if(g_layout_cfg.fps_mode!=LAYOUT_FPS_OVERLAY)return 1;
+    UiMetrics m;
+    ui_get_window_metrics(win,g_layout.ww,g_layout.wh,&m);
+    if(!ui_begin(g_layout.ww,g_layout.wh))return 0;
+    ui_fps_pill(&g_layout,&m,uid_maxf(13.0f*m.scale,13.0f));
+    ui_end();
+    return 1;
+}
 static void dvr120_exact_lcds(void) {
     unsigned tex[2]={screens[0].color,screens[1].color};
-    if(!dvr_desktop_composite_draw(dvr120_consumer.compositor,0,&g_layout,&g_layout_cfg,tex))
+    if(!dvr_desktop_composite_draw(dvr120_consumer.compositor,0,&g_layout,&g_layout_cfg,tex)||!dvr120_fps_overlay())
         plat_composite(&g_layout);
 }
 static __attribute__((noinline)) void dvr_desktop120_intermediate(SDL_Window *last) {
@@ -326,6 +335,7 @@ static __attribute__((noinline)) void dvr_desktop120_intermediate(SDL_Window *la
     if(!dvr_desktop_composite_draw(c->compositor,0,&g_layout,&g_layout_cfg,s->output.texture)) {
         dvr120_exact_lcds();goto restore;
     }
+    if(!dvr120_fps_overlay()){dvr120_exact_lcds();goto restore;}
     uint64_t submit_ns=plat_ticks_ns();
     if(submit_ns>=o->deadline_ns){++dvr120_late;dvr120_exact_lcds();goto restore;}
     /* Split the existing two-refresh wait only when the fractional raster

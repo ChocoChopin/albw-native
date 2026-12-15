@@ -3867,6 +3867,7 @@ void plat_end_frame(void) {
     if (last) perf_present_snap();   /* perf metrics: counters and area while the core is still held */
     albw_sched_block_begin();
     uint64_t swap_ret = 0;   /* the primary swap's return: the pacer's fast-swap test (pace_to) */
+    unsigned successful_presents = 0;
     if (last) {   /* the primary present: a frame ends here (perf metrics) */
 #ifdef ALBW_WINDOWS
         dvr_desktop120_intermediate(last);
@@ -3876,14 +3877,17 @@ void plat_end_frame(void) {
 #ifdef ALBW_WINDOWS
         int dvr120_ok = SDL_GL_SwapWindow(last);
 #else
-        SDL_GL_SwapWindow(last);
+        successful_presents = (unsigned)SDL_GL_SwapWindow(last);
 #endif
         swap_ret = plat_ticks_ns();
         perf_present_end(swap_ret);
 #ifdef ALBW_WINDOWS
+        successful_presents = (unsigned)(dvr120_ok != 0) + (unsigned)(dvr120_mid_swap != 0);
         dvr_desktop120_presented(g_plat_frames,g_pad_timing.snap_ns,g_perf.t_pres,swap_ret,dvr120_interval,dvr120_ok);
 #endif
     }
+    if (g_layout_cfg.fps_mode != LAYOUT_FPS_OFF || g_osd_fps_t0)
+        ui_fps_complete(swap_ret ? swap_ret : plat_ticks_ns(), successful_presents);
     if (g_want_render_scale && render_ready()) {   /* the start scale, once the renderer is up */
         if (g_want_render_scale != render_get_scale()) plat_apply_render_scale(g_want_render_scale);
         g_want_render_scale = 0;
@@ -3915,21 +3919,19 @@ void plat_end_frame(void) {
     frame_pace(now, swap_ret);
     perf_pace_end();
     {   /* Debug > Show FPS: game frames per second in the window title, updated twice a second */
-        static uint64_t t0; static int n, shown;
-        n++;
+        static uint64_t t0; static int shown;
         uint64_t t = plat_ticks_ns();
         if (!t0) t0 = t;
         if (t - t0 >= 500000000ull || shown != g_dbg_show_fps || g_title_dirty) {
             int len = 0;
             g_title_fps[0] = 0;
-            if (g_dbg_show_fps) len = snprintf(g_title_fps, sizeof g_title_fps, " - %.1f fps", n * 1e9 / (double)(t - t0 ? t - t0 : 1));
+            if (g_dbg_show_fps) len = snprintf(g_title_fps, sizeof g_title_fps, " - Core %.1f FPS | Interpolated %.1f FPS", g_osd_fps_val, g_osd_present_fps_val);
             if (g_title_msg && len >= 0 && (size_t)len < sizeof g_title_fps)
                 snprintf(g_title_fps + len, sizeof g_title_fps - (size_t)len, "  [%s]", g_title_msg);
             if (g_dbg_show_fps || shown || g_title_dirty) plat_layout_title();
             g_title_dirty = 0;
             shown = g_dbg_show_fps;
             t0 = t;
-            n = 0;
         }
     }
     perf_core_wait_begin();   /* perf metrics: getting the core back is core_wait, not frame work */

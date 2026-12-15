@@ -578,8 +578,53 @@ typedef struct {
 static UiOsdToast g_osd_toasts[UI_OSD_MAX];
 static int g_osd_count;
 static float g_osd_fps_val;
+static float g_osd_present_fps_val;
 static uint64_t g_osd_fps_t0;
-static int g_osd_fps_frames;
+static unsigned g_osd_fps_frames, g_osd_present_frames;
+
+/* Called once per completed native game frame, never per composite draw.
+ * Only successful primary/native and genuine intermediate swaps count as
+ * presentations; menu redraws, dropped samples and target Hz do not. */
+static void ui_fps_complete(uint64_t now, unsigned presented) {
+    if (g_layout_cfg.fps_mode == LAYOUT_FPS_OFF) {
+        g_osd_fps_t0 = 0;
+        g_osd_fps_frames = g_osd_present_frames = 0;
+        return;
+    }
+    if (!g_osd_fps_t0 || now <= g_osd_fps_t0) {
+        g_osd_fps_t0 = now;
+        g_osd_fps_frames = g_osd_present_frames = 0;
+        g_osd_fps_val = g_osd_present_fps_val = 0;
+        return;
+    }
+    ++g_osd_fps_frames;
+    g_osd_present_frames += presented;
+    uint64_t dt = now - g_osd_fps_t0;
+    if (dt >= 500000000ull) {
+        double scale = 1e9 / (double)dt;
+        g_osd_fps_val = (float)(g_osd_fps_frames * scale);
+        g_osd_present_fps_val = (float)(g_osd_present_frames * scale);
+        g_osd_fps_t0 = now;
+        g_osd_fps_frames = g_osd_present_frames = 0;
+    }
+}
+
+/* Draw only the already sampled FPS pill, identically on both endpoints
+ * and genuine intermediate frames. No new sampling or toast processing. */
+static void ui_fps_pill(const Layout *l, const UiMetrics *m, float px) {
+    float dp = m->scale;
+    char fbuf[80];
+    snprintf(fbuf, sizeof fbuf, "Core %.1f FPS  |  Interpolated %.1f FPS", g_osd_fps_val, g_osd_present_fps_val);
+    UiCol fcol = g_osd_fps_val >= 57.0f ? UI_COL_EMERALD :
+                 (g_osd_fps_val >= 45.0f ? UI_COL_GOLD : UI_COL_CRIMSON);
+    float tw = ui_text_width(fbuf, px);
+    float pw = tw + 22.0f * dp;
+    float ph = 26.0f * dp;
+    UiRect pr = { (float)l->ww - m->safe_r - 14.0f * dp - pw, m->safe_t + 12.0f * dp, pw, ph };
+    ui_round_rect(pr, ph * 0.5f, ui_col_alpha(UI_COL_PANEL, 0.88f));
+    ui_round_rect_outline(pr, ph * 0.5f, 1.0f * dp, ui_col_alpha(fcol, 0.55f));
+    ui_text_centered_y(pr, 0, 10.0f * dp, px, fcol, fbuf);
+}
 
 static UI_DRAW_NOINLINE void ui_osd_toast(const char *label, const char *value, int kind, int duration_ms) {
     if (!label) label = "";
@@ -631,20 +676,12 @@ static int ui_strcasestr(const char *hay, const char *needle) {
 static UI_DRAW_NOINLINE void ui_osd_draw(const Layout *l) {
     if (!l || l->ww <= 0 || l->wh <= 0) return;
 
-    /* Check rolling 500ms frame rate sample cleanly across every main-window present */
+    /* Draw the cached rate only on the primary window. */
     int is_primary = !g_separate || l->visible[SCREEN_TOP] ||
                      !layout_separate_visible(&g_layout_cfg, SCREEN_TOP);
     if (!is_primary) return;
 
     uint64_t now = plat_ticks_ns();
-    g_osd_fps_frames++;
-    if (!g_osd_fps_t0) g_osd_fps_t0 = now;
-    if (now - g_osd_fps_t0 >= 500000000ull) {
-        uint64_t dt = now - g_osd_fps_t0;
-        g_osd_fps_val = (float)((double)g_osd_fps_frames * 1e9 / (double)(dt ? dt : 1));
-        g_osd_fps_t0 = now;
-        g_osd_fps_frames = 0;
-    }
 
     /* Check save-state notification from savestate.c */
     static uint32_t last_ss_seq;
@@ -687,19 +724,7 @@ static UI_DRAW_NOINLINE void ui_osd_draw(const Layout *l) {
     if (!ui_begin(l->ww, l->wh)) return;
 
     /* Corner FPS pill (top-right, tabular digits, color-coded) */
-    if (show_fps) {
-        char fbuf[32];
-        snprintf(fbuf, sizeof fbuf, "%.1f FPS", g_osd_fps_val);
-        UiCol fcol = g_osd_fps_val >= 57.0f ? UI_COL_EMERALD :
-                     (g_osd_fps_val >= 45.0f ? UI_COL_GOLD : UI_COL_CRIMSON);
-        float tw = ui_text_width(fbuf, px);
-        float pw = tw + 22.0f * dp;
-        float ph = 26.0f * dp;
-        UiRect pr = { (float)l->ww - m.safe_r - 14.0f * dp - pw, m.safe_t + 12.0f * dp, pw, ph };
-        ui_round_rect(pr, ph * 0.5f, ui_col_alpha(UI_COL_PANEL, 0.88f));
-        ui_round_rect_outline(pr, ph * 0.5f, 1.0f * dp, ui_col_alpha(fcol, 0.55f));
-        ui_text_centered_y(pr, 0, 10.0f * dp, px, fcol, fbuf);
-    }
+    if (show_fps) ui_fps_pill(l, &m, px);
 
     /* Interactive Zoom "Preview in game" live HUD pill */
     if (show_zoom) {
