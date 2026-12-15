@@ -62,6 +62,9 @@ if COMMAND_BOOTSTRAP and (COMMAND_COST!="on" or COMMAND_INSPECT):
 COMMAND_CLOSURE = os.environ.get("DVR_SWEEP_COMMAND_CLOSURE", "") == "1"
 if COMMAND_CLOSURE and (not COMMAND_BOOTSTRAP or COMMAND_INSPECT):
     raise SystemExit("Native closure requires its own bootstrapped producer-only cost cell")
+COMMAND_VISUAL = os.environ.get("DVR_SWEEP_COMMAND_VISUAL", "") == "1"
+if COMMAND_VISUAL and (not COMMAND_CLOSURE or COMMAND_INSPECT or not COMMAND_UNPROFILED):
+    raise SystemExit("Original writer trace requires its own unprofiled strict producer cell")
 if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
     raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
 BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
@@ -570,6 +573,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         if COMMAND_BOOTSTRAP:key+="-bootstrap"
         if COMMAND_CLOSURE:key+="-closure"
         if COMMAND_UNPROFILED:key+="-unprofiled"
+        if COMMAND_VISUAL:key+="-original-writers-3719-3722"
         if COMMAND_INSPECT:key+="-live-inspect"
         if (WORK/"evidence"/key).exists():raise SystemExit("Command cost evidence already exists; archive explicitly before rerun")
     if REPLAY_PAIR:key+="-replay-pair-"+build["albw"][:12]
@@ -780,6 +784,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                 if COMMAND_INSPECT:env["ALBW_DVR_COMMAND_INSPECT"]="1"
                 if COMMAND_BOOTSTRAP:env["ALBW_DVR_COMMAND_RESOURCE_BOOTSTRAP"]="1"
                 if COMMAND_CLOSURE:env["ALBW_DVR_COMMAND_CLOSURE"]="1"
+                if COMMAND_VISUAL:env["ALBW_DVR_VISUAL_FRAMES"]="3719:3722"
     # Regression processes must not acquire the owner's physical gamepad.
     for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
                  "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
@@ -842,6 +847,12 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         cost["bootstrap_env"]=env.get("ALBW_DVR_COMMAND_RESOURCE_BOOTSTRAP")
         cost["closure_env"]=env.get("ALBW_DVR_COMMAND_CLOSURE")
         (evidence/"command-observer.txt").write_text("\n".join(cost["observer_receipts"]),encoding="utf-8")
+        if COMMAND_VISUAL:
+            writer_lines=[line for line in log.splitlines() if line.startswith(("DVR_VISUAL_", "DVR_COMMAND_"))]
+            (evidence/"original-writer-trace.txt").write_text("\n".join(writer_lines),encoding="utf-8")
+            res["original_writer_trace"]={"range":env["ALBW_DVR_VISUAL_FRAMES"],"lines":len(writer_lines),"timing_comparable":False}
+            if not any(line.startswith("DVR_VISUAL_") for line in writer_lines):
+                res["failures"].append("original_writer_trace_missing");res["status"]="fail"
         res["failures"].extend(cost["failures"])
         if cost["failures"]:res["status"]="fail"
         if COMMAND_INSPECT:
@@ -1300,7 +1311,7 @@ def run_main():
         for point,mode,view in itertools.product(points,args.modes,args.views):cases.append((scene,point,mode,view))
     print("Selected",len(cases),"cases, batch",args.offset,"to",min(len(cases),args.offset+args.limit),flush=True)
     results=[]
-    run_cases=[(scene,point,mode,view,r) for scene,point,mode,view in cases[args.offset:args.offset+args.limit] for r in ((1,) if BENCHMARK_PROFILE else (1,2) if BENCHMARK else (0,))]
+    run_cases=[(scene,point,mode,view,r) for scene,point,mode,view in cases[args.offset:args.offset+args.limit] for r in ((1,) if BENCHMARK_PROFILE or COMMAND_VISUAL else (1,2) if BENCHMARK else (0,))]
     for scene,point,mode,view,repeat in run_cases:
         if sum(p.stat().st_size for p in (WORK/"evidence").rglob("*") if p.is_file())>EVIDENCE_CAP:
             raise SystemExit("Evidence budget reached; archive selected results before continuing.")
