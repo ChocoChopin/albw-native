@@ -148,10 +148,11 @@ static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
     unsigned prior=p->semantic_index,next=prior^1u;
     DvrDesktopInventory inventory={0};
     int has=p->scratch&&read&&read(read_context,p->journal,l.current,&inventory)&&
-        inventory.passes&&inventory.draws&&inventory.pass_count&&inventory.draw_count;
+        inventory.draws&&inventory.draw_count&&(!inventory.pass_count||inventory.passes);
     /* Clone only BEFORE advancing the private normal executor. This work
      * belongs entirely to the consumer; no native producer or swap waits. */
-    int cloned=has&&p->has_inventory&&l.previous&&sample_before_deadline(offer)&&
+    int cloned=has&&inventory.pass_count&&p->has_inventory&&l.previous&&
+        dvr_stream_semantic_ready(p->semantic[prior],p->journal,&l.previous->tick,l.previous->seal_ns)&&sample_before_deadline(offer)&&
         dvr_stream_gl_prepare_linked_scratch(p->scratch,p->gl,p->journal,&l);
     desktop_endpoint_drop(p);
     DvrStreamFrameResult executed=has?dvr_stream_gl_endpoint_collect_observed(p->gl,p->journal,l.current,&p->output,budget,NULL,
@@ -163,8 +164,9 @@ static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
         return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,"complete endpoint execution failed");
     }
     p->applied=expected->tick;p->prepared=*expected;p->requires_root=0;
-    p->semantic_index=next;p->has_inventory=has;
-    if(cloned&&sample_before_deadline(offer)) {
+    p->semantic_index=next;p->has_inventory=has&&
+        dvr_stream_semantic_ready(p->semantic[next],p->journal,&l.current->tick,l.current->seal_ns);
+    if(cloned&&p->has_inventory&&sample_before_deadline(offer)) {
         DvrStreamFrameResult sampled=dvr_stream_gl_sample_observed(p->scratch,p->gl,p->journal,&l,
             p->semantic[prior],p->semantic[next],offer->max_turn_rad,offer->max_translation,offer->alpha,
             &p->sample,offer->op_budget,NULL);
