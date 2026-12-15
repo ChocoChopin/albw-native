@@ -8,6 +8,7 @@
 
 static uint32_t model[0x170/4],elem[0xb4/4],mesh[0x38/4],scene[0x2c00/4];
 static uint32_t zs[0x70/4],material[0x154/4],zs_element,material_ptr,scene_ptr,zs_ctx[5];
+static uint32_t plain_vtable[5];
 static int ctx[5],visible;
 uint32_t DAT_00330d58,DAT_00330b00,DAT_00330b04,DAT_00330b08,DAT_00330b0c;
 static unsigned guards,materials,draws,normals,depths,alphas,blends;
@@ -19,6 +20,8 @@ static void flags(unsigned translucent,unsigned depth){((uint8_t*)elem)[0xb0]=tr
 
 uint32_t func_00330B40(int,uint32_t,int*,uint32_t);
 uint32_t func_003308E0(int,uint32_t,int*,uint32_t);
+uint32_t func_00170328(uint32_t,uint32_t,uint32_t*);
+static uint32_t plain_visible(uint32_t e,uint32_t mask){assert(e==addr(elem)&&mask==7);++guards;return visible;}
 int func_005234B8(int e,uint32_t mask){assert((uint32_t)e==addr(elem)&&mask==7);++guards;return visible;}
 int func_00100174(int *p){(void)p;assert(0);return 0;} /* prev == 0 */
 int func_001708A0(int e,int *c,int x){assert(c==ctx);assert(x?((uint32_t)e==addr(elem)):((uint32_t)e==zs_element));++materials;return 0;}
@@ -74,6 +77,17 @@ int main(void){
     reset(.5f,1,1,1,1);issue(0,0,1,1,DVR_H3D_DRAW_UNKNOWN,1,0,1,0,0,1,0xabcdefu);
     reset(1,0,1,1,1);issue(1,0,1,1,DVR_H3D_DRAW_UNKNOWN,1,0,1,1,1,0x30104,0xabcdefu);
     reset(0,1,0,1,1);issue(1,0,1,1,DVR_H3D_DRAW_UNKNOWN,1,0,0,0,0,1,0xabcdefu);
+    /* The distinct original plain-material path never claims opaque. It
+     * respects the actual virtual predicate, including layer-zero bypass. */
+    elem[0]=addr(plain_vtable);plain_vtable[4]=addr(plain_visible);
+    reset(1,0,0,0,1);
+    assert(func_00170328(addr(elem),7,(uint32_t*)ctx)==1&&guards==1&&materials==1&&draws==1);
+    assert(received==DVR_H3D_DRAW_OTHER_WORLD&&draw_x==0&&draw_y==0&&ctx[0]==0x1008);
+    reset(1,0,0,1,1);
+    assert(!func_00170328(addr(elem),7,(uint32_t*)ctx)&&guards==1&&!materials&&!draws&&ctx[0]==0x1000);
+    reset(1,1,0,1,1);
+    assert(func_00170328(addr(elem),0,(uint32_t*)ctx)==1&&!guards&&materials==1&&draws==1);
+    assert(received==DVR_H3D_DRAW_OTHER_WORLD&&ctx[0]==0x1008);
     puts("original draw-item branch origin: opaque/ZS/depth/fade/translucent, sorted layer 0 and inconsistent branch negatives PASS");
     return 0;
 }

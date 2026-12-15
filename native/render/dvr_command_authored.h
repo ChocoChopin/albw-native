@@ -22,6 +22,21 @@ typedef struct {
     uint16_t bone[20];
     uint32_t branch;
 } DvrCmdAuthoredCall;
+/* A real room visibility range, selected by the original model/mesh owner.
+ * The index word includes the original width bit. Neither its offset nor
+ * the resource address alone proves immutable geometry or correspondence. */
+typedef struct {
+    uint64_t lifetime;
+    uint32_t owner,node,mesh,material,resource,shape,index_word,index_count;
+    uint32_t skeleton,first_register,bone,flags,branch;
+} DvrCmdAuthoredRange;
+static inline int dvr_cmd_authored_range_valid(const DvrCmdAuthoredRange *a) {
+    return a&&a->lifetime&&a->owner&&a->node&&a->mesh&&a->resource&&
+        a->index_count&&a->index_count<=0x7fffffffu&&a->first_register<=93&&
+        a->branch<=DVR_CMD_BRANCH_OTHER_WORLD&&
+        !(a->flags&~(DVR_CMD_AUTHOR_SKINNED|DVR_CMD_AUTHOR_CORRECTED))&&
+        ((a->flags&DVR_CMD_AUTHOR_SKINNED)?a->skeleton!=0:(!a->skeleton&&!a->bone));
+}
 /* Exact original layer selector and the two actual camera writer markers.
  * generation is the synchronous original pass token, local to this tick;
  * guest objects and role/eye identify the selector, never stable lifetimes. */

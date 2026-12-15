@@ -180,6 +180,7 @@ int dvr_native_author_arm(const DvrCmdAuthoredCall *call);
 int dvr_native_author_take(uint32_t blob,uint32_t bytes,DvrCmdAuthoredCall *call);
 void dvr_native_author_end(void);
 uint32_t *render_rec_authored(uint32_t *p,const ROp *op,const DvrCmdAuthoredCall *call);
+uint32_t *render_rec_authored_range(uint32_t *p,const ROp *op,const DvrCmdAuthoredRange *range);
 /* Original command-list storage lifecycle. Model tags may outlive their
  * recording tick only within the exact still-sealed list generation. */
 void render_dvr_author_list_reset(const void *base,uint32_t bytes);

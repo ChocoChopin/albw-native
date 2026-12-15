@@ -2265,9 +2265,15 @@ static void list_draws(uint32_t *ctx, uint32_t list) {
     uint32_t n = G8(list, 8), arr = G32(list, 0);
     for (uint32_t i = 0; i < n; i++) ctx_draw(ctx, G32(arr, 8 * i), G32(arr, 8 * i + 4));
 }
-static void snapshot_draws(uint32_t *ctx, const DvrRoomvisSnapshot *snapshot) {
-    for (unsigned i = 0; i < snapshot->count; ++i)
-        ctx_draw(ctx, snapshot->ranges[i].index, snapshot->ranges[i].count);
+static void snapshot_draws(uint32_t *ctx, const DvrRoomvisSnapshot *snapshot,const DvrCmdAuthoredRange *author) {
+    for (unsigned i = 0; i < snapshot->count; ++i){
+        uint32_t index=snapshot->ranges[i].index,count=snapshot->ranges[i].count;
+        if(author&&count&&count<=0x7fffffffu){
+            DvrCmdAuthoredRange r=*author;r.index_word=index;r.index_count=count;
+            ROp op=op_new(ROP_EXT);op.u.ext.kind=H3D_DRAW;op.u.ext.a=index;op.u.ext.b=count;op.u.ext.c=RPRIM_TRIANGLES;
+            ctx[0]=GPTR_OF(render_rec_authored_range(GPTR_TO(uint32_t,ctx[0]),&op,&r));
+        }else ctx_draw(ctx,index,count);
+    }
 }
 
 /* USA 00568224  skinned mesh drawn from a visible index-buffer list (ResMesh *mesh, CmdCtx *ctx,
@@ -2276,7 +2282,7 @@ static void snapshot_draws(uint32_t *ctx, const DvrRoomvisSnapshot *snapshot) {
  * of the mesh's culling entry (flags +0x1A) -> UnivReg, bools = culling flags (+0x18), one
  * draw per list entry (index word = offset | 16-bit flag, as 0x227), CALL disable blob. Caller
  * 00170558. High. */
-static void dvr_mesh_list_skin(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t *list, uint32_t loc,const float *delta,const DvrRoomvisSnapshot *snapshot) {
+static void dvr_mesh_list_skin(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t *list, uint32_t loc,const float *delta,const DvrRoomvisSnapshot *snapshot,const DvrCmdAuthoredRange *author) {
     func_003CC090(ctx, G32(mesh, 0x08), G32(mesh, 0x0C) << 2, GPTR_OF(list));
     uint32_t cull = mesh_cull(mesh);
     float m[12];
@@ -2284,26 +2290,31 @@ static void dvr_mesh_list_skin(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint
     dvr_correct_matrix(delta,m);
     ctx_mtx34(ctx, G8(loc, 2), m);
     ctx_bools(ctx, G16(cull, 0x18));
-    if (snapshot) snapshot_draws(ctx, snapshot);
+    if (snapshot){
+        DvrCmdAuthoredRange r;
+        if(author){r=*author;r.flags|=DVR_CMD_AUTHOR_SKINNED|(delta?DVR_CMD_AUTHOR_CORRECTED:0);
+            r.skeleton=skel;r.first_register=G8(loc,2);r.bone=G16(cull,0x1A);}
+        snapshot_draws(ctx,snapshot,author?&r:NULL);
+    }
     else if (list) list_draws(ctx, GPTR_OF(list));
     func_003CC090(ctx, G32(mesh, 0x18), G32(mesh, 0x1C) << 2, GPTR_OF(list));
 }
 
 void func_00568224(uint32_t mesh,uint32_t *ctx,uint32_t skel,uint32_t *list,uint32_t loc){
-    dvr_mesh_list_skin(mesh,ctx,skel,list,loc,NULL,NULL);
+    dvr_mesh_list_skin(mesh,ctx,skel,list,loc,NULL,NULL,NULL);
 }
 
 /* USA 00568798  unskinned mesh from a visible index-buffer list (mesh, ctx, list, x): like
  * 00568224 without the matrix (00170558 wrote the model matrix). High. */
-static void dvr_mesh_list_unskinned(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x,const DvrRoomvisSnapshot *snapshot) {
+static void dvr_mesh_list_unskinned(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x,const DvrRoomvisSnapshot *snapshot,const DvrCmdAuthoredRange *author) {
     func_003CC090(ctx, G32(mesh, 0x08), G32(mesh, 0x0C) << 2, x);
     ctx_bools(ctx, G16(mesh_cull(mesh), 0x18));
-    if (snapshot) snapshot_draws(ctx, snapshot);
+    if (snapshot) snapshot_draws(ctx,snapshot,author);
     else if (list) list_draws(ctx, GPTR_OF(list));
     func_003CC090(ctx, G32(mesh, 0x18), G32(mesh, 0x1C) << 2, 1);
 }
 void func_00568798(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x) {
-    dvr_mesh_list_unskinned(mesh,ctx,list,x,NULL);
+    dvr_mesh_list_unskinned(mesh,ctx,list,x,NULL,NULL);
 }
 
 /* Registration and source ownership are independent of camera/pass proof.
@@ -2699,15 +2710,27 @@ void dvr_h3d_draw_item(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y,
                     G32(model,0x24),instance,lists?0u:1u,correction);
     int temporal=bn<=1&&!gateway&&temporal_scope(model,mesh,G32(elem,0x94),1,instance,G32(mesh,0x2C),!G8(model,0x16B)&&!correction&&!lists);
     DvrRoomvisSnapshot snapshot;
-    if(lists&&!dvr_roomvis_snapshot(data_0070B928,model,mesh,G32(elem,0xA0),&snapshot)){
+    int snapshot_ok=lists&&dvr_roomvis_snapshot(data_0070B928,model,mesh,G32(elem,0xA0),&snapshot);
+    if(lists&&!snapshot_ok){
         /* Preserve NULL-list behavior, not a raw mesh fallback. Never draw
          * another model's indices. The allocator handles capacity failure. */
         static unsigned rejected;
         if(rejected++<32)fprintf(stderr,"DVR_ROOMVIS_READ_REJECT: f=%ld model=%08x mesh=%08x idx=%u shape=%u\n",
             g_plat_frames,model,mesh,G32(model,0x13C),G32(elem,0xA0));
     }
+    DvrCmdAuthoredRange range_author;const DvrCmdAuthoredRange *range=NULL;
+    if(snapshot_ok&&snapshot.count&&dvr_native_observing()){
+        DvrCmdAuthoredCall identity;
+        if(dvr_registered_mesh_author(elem,model,mesh,origin,&identity)){
+            range_author=(DvrCmdAuthoredRange){.lifetime=identity.lifetime,.owner=model,.node=identity.node,
+                .mesh=mesh,.material=identity.material,.resource=G32(mesh,0x2c),.shape=G32(elem,0xA0),
+                .first_register=G8(loc,0x1A),.branch=identity.branch,
+                .flags=(gateway||correction)?DVR_CMD_AUTHOR_CORRECTED:0};
+            range=&range_author;
+        }
+    }
     if (G8(model, 0x16B)) {
-        if (lists) dvr_mesh_list_skin(mesh,ctx,G32(model,0x24),NULL,loc+0x18,correction,&snapshot);
+        if (lists) dvr_mesh_list_skin(mesh,ctx,G32(model,0x24),NULL,loc+0x18,correction,&snapshot,range);
         else {
             DvrCmdAuthoredCall author={0};
             const DvrCmdAuthoredCall *selected=NULL;
@@ -2721,7 +2744,7 @@ void dvr_h3d_draw_item(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y,
     } else {
         if(gateway)ctx_mtx34(ctx,G8(loc,0x1A),gate_world);
         uint32_t before=ctx[0];
-        if (lists) dvr_mesh_list_unskinned(mesh,ctx,NULL,0,&snapshot);
+        if (lists) dvr_mesh_list_unskinned(mesh,ctx,NULL,0,&snapshot,range);
         else dvr_record_rigid_mesh(elem,model,mesh,loc,ctx,y,bn<=1&&!gateway&&!correction,origin);
         if(gateway){
             uint32_t after=ctx[0];

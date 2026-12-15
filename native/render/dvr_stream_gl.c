@@ -144,6 +144,10 @@ typedef struct {
     uint64_t authored_child;
     unsigned authored_pending, authored_palette_modified,authored_event;
     AuthorAncestor author_path[DVR_STREAM_CALL_DEPTH+1];
+    DvrCmdAuthoredRange range_author;
+    DvrCmdLocation range_at;
+    unsigned range_pending,range_event;
+    AuthorAncestor direct_author;
     DvrCmdCameraWriter camera_group,camera_marker;
     DvrCmdLocation camera_projection_at,camera_marker_at;
     uint64_t camera_generation,camera_last;
@@ -1217,11 +1221,11 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
                 obs->camera_generation=0;obs->camera_draws=obs->camera_event=0;
             }
             const DvrStreamCommandLocation *path=&c->diagnostic->cursor.command;
-            AuthorAncestor nearest={0};
+            AuthorAncestor nearest=obs->direct_author;
             /* Only the immediate immutable decoded CALL body inherits its
              * original submesh evidence. Raw command lists and nested
              * unannotated invocations remain independent unknown draws. */
-            if(path->depth&&locn->at.kind==DVR_CMD_CURSOR_DECODED){
+            if(!nearest.branch&&path->depth&&locn->at.kind==DVR_CMD_CURSOR_DECODED){
                 unsigned n=path->depth;
                 const AuthorAncestor *a=&obs->author_path[n-1];
                 const DvrStreamCommandSite *p=&path->path[n-1],*ch=&path->path[n];
@@ -1393,6 +1397,15 @@ static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
         depth=c->diagnostic->cursor.command.depth;
         if(depth>DVR_STREAM_CALL_DEPTH||!camera_op(c,locn,op))return 0;
         c->obs.author_path[depth]=(AuthorAncestor){0};
+        c->obs.direct_author=(AuthorAncestor){0};
+        if(c->obs.range_pending){
+            Observed *s=&c->obs;const DvrCmdAuthoredRange *a=&s->range_author;
+            if(!same_cursor(locn,&s->range_at)||locn->at.kind!=DVR_CMD_CURSOR_RAW||
+               locn->source>UINT64_MAX-locn->at.offset||s->range_at.source!=locn->source+locn->at.offset||
+               !dvr_cmd_authored_range_matches(a,op))return missing(c,"authored raw range mismatch",locn->source,locn->at.offset);
+            s->range_pending=0;
+            if(a->branch)s->direct_author=(AuthorAncestor){locn->occurrence,0,locn->at,a->branch,s->range_event};
+        }
     }
     if(c->diagnostic)observe(c,op);
     if(c->obs.authored_pending){
@@ -1546,7 +1559,7 @@ static int obs_request(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdGra
 }
 static int obs_request_end(DvrStreamGl *c,const DvrCmdObservation *o){
     Observed *s=&c->obs;const DvrCmdGraphicsRequest *q=&s->request;
-    if(!s->request_id||o->u.surface.value!=q->kind||s->authored_pending||s->instance_at_draw||s->issued_pending||s->camera_pending)return fail(c,"observed request end mismatch");
+    if(!s->request_id||o->u.surface.value!=q->kind||s->authored_pending||s->range_pending||s->instance_at_draw||s->issued_pending||s->camera_pending)return fail(c,"observed request end mismatch");
     if(q->kind==DVR_CMD_REQ_COMMAND){
         unsigned n=0;
         for(size_t i=s->request_event+1;i<c->diagnostic->cursor.next_event;i++){
@@ -1818,13 +1831,20 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
         s->issued=*o;s->issued_at=*locn;s->issued_pending=1;return 1;
     case DVR_CMD_OBS_AUTHORED_CALL:{
         const DvrCmdAuthoredCall *a=&o->u.authored;
-        if(s->authored_pending||locn->at.kind!=DVR_CMD_CURSOR_RAW||!locn->occurrence||o->flags||
+        if(s->authored_pending||s->range_pending||locn->at.kind!=DVR_CMD_CURSOR_RAW||!locn->occurrence||o->flags||
            !a->lifetime||!a->owner||!a->node||!a->mesh||!a->submesh||!a->blob||!a->bytes||a->palette_count>20||
            a->pass||a->camera||a->branch>DVR_CMD_BRANCH_OTHER_WORLD||
            (a->flags&~(DVR_CMD_AUTHOR_SKINNED|DVR_CMD_AUTHOR_CORRECTED|DVR_CMD_AUTHOR_PALETTE_CLAMPED)))
             return missing(c,"invalid authored CALL receipt",locn->source,0);
         s->authored=*a;s->authored_at=*locn;s->authored_pending=1;s->authored_child=0;
         s->authored_event=c->diagnostic->cursor.next_event+1;return 1;}
+    case DVR_CMD_OBS_AUTHORED_RANGE:{
+        if(s->authored_pending||s->range_pending||s->issued_pending||!s->request_id||
+           s->request.kind!=DVR_CMD_REQ_COMMAND||o->request!=s->request_id||
+           locn->at.kind!=DVR_CMD_CURSOR_RAW||!locn->occurrence||!locn->source||o->flags||
+           !dvr_cmd_authored_range_valid(&o->u.range_author))return missing(c,"invalid authored raw range receipt",locn->source,0);
+        s->range_author=o->u.range_author;s->range_at=*locn;s->range_pending=1;
+        s->range_event=c->diagnostic->cursor.next_event+1;return 1;}
     case DVR_CMD_OBS_ALLOC:{
         Target *t=dd->kind!=DVR_CMD_SURF_DISPLAY_REG?observed_add(c,dd,0):NULL;
         if(!t)return missing(c,"invalid allocation generation",dd->key,0);
@@ -1881,7 +1901,7 @@ static int present(DvrStreamGl *c,const DvrCmdPresent *p){
     Target *selected[2]={0};
     if(c->obs.mode){
         Observed *s=&c->obs;
-        if(s->request_id||s->registry!=2||s->target_seen||s->rtt[0]||s->rtt[1]||s->rtt[2]||s->authored_pending||s->camera_pending)return missing(c,"incomplete observed command closure",s->request_id,0);
+        if(s->request_id||s->registry!=2||s->target_seen||s->rtt[0]||s->rtt[1]||s->rtt[2]||s->authored_pending||s->range_pending||s->camera_pending)return missing(c,"incomplete observed command closure",s->request_id,0);
         if(s->scan_valid!=p->valid_mask)return missing(c,"unproved observed scanout mask",0,s->scan_valid^p->valid_mask);
         for(unsigned i=0;i<2;i++)if((p->valid_mask&(1u<<i))&&s->scan_key[i]!=p->display[i])return missing(c,"observed scanout selection mismatch",p->display[i],i);
         if(!c->normal_observed){c->presented=1;++c->diagnostic->presents_checked;return 1;}

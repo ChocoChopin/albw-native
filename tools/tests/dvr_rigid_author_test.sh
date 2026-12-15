@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
     -Wl,--gc-sections -lm -lpthread -o "$tmp/test"
 "$tmp/test"
 "${CC:-cc}" -m32 -std=gnu11 -O1 -fno-strict-aliasing -Idecomp/include -Inative/include -include native/include/gptr.h \
-    native/game/func_00330B40.c native/game/func_003308E0.c \
+    native/game/func_00330B40.c native/game/func_003308E0.c native/game/func_00170328.c \
     native/sdk/test/dvr_draw_origin_test.c -lm -o "$tmp/origin"
 "$tmp/origin"
 "${CC:-cc}" -m32 -std=gnu11 -O1 -fno-strict-aliasing -Idecomp/include \

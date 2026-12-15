@@ -14,6 +14,7 @@ struct DvrDesktopEndpoint {
     unsigned semantic_index,has_inventory;
     DvrDesktopEndpointTicket prepared;
     DvrCmdTick applied;
+    uint64_t recovered_predecessors;
     int requires_root;
     const char *error;
 };
@@ -128,6 +129,40 @@ static int complete_output(const DvrStreamGlOutput *o,const DvrCmdTick *t) {
     return o->fence&&o->texture[0]&&o->texture[1]&&o->width[0]&&o->width[1]&&o->height[0]&&o->height[1]&&
         o->generation&&o->tick==t->tick&&o->scene==t->scene&&o->cut==t->cut;
 }
+static int desktop_adjacent(const DvrCmdTick *a,const DvrCmdTick *b) {
+    return a->tick&&a->tick!=UINT64_MAX&&b->base_tick==a->tick&&b->tick==a->tick+1&&
+        a->scene==b->scene&&a->cut==b->cut&&a->time_ns<b->time_ns;
+}
+static int desktop_can_apply(const DvrDesktopEndpoint *p,const DvrCmdFrame *f) {
+    return f&&!f->flags&&f->tick.tick&&f->seal_ns>=f->tick.time_ns&&
+        (!f->tick.base_tick||(!p->requires_root&&desktop_adjacent(&p->applied,&f->tick)));
+}
+static int desktop_inventory(DvrDesktopEndpoint *p,const DvrCmdFrame *f,
+        DvrDesktopInventoryRead read,void *context,DvrDesktopInventory *inv) {
+    *inv=(DvrDesktopInventory){0};
+    return p->scratch&&read&&read(context,p->journal,f,inv)&&inv->draws&&inv->draw_count&&
+        (!inv->pass_count||inv->passes);
+}
+/* Apply an exact leased frame privately, irrespective of presentation
+ * readiness. The strict interpreter verifies its full continuity receipt,
+ * including previous seal and mutation epoch. No stale raster is offered. */
+static int desktop_apply(DvrDesktopEndpoint *p,const DvrCmdFrame *f,size_t budget,
+        const DvrDesktopInventory *inv,int has,DvrStreamWalkStats *spent) {
+    unsigned next=p->semantic_index^1u;
+    desktop_endpoint_drop(p);
+    DvrStreamFrameResult r=has?dvr_stream_gl_endpoint_collect_observed(p->gl,p->journal,f,&p->output,budget,spent,
+        p->semantic[next],inv->passes,inv->pass_count,inv->draws,inv->draw_count):
+        dvr_stream_gl_endpoint(p->gl,p->journal,f,&p->output,budget,spent);
+    if(r!=DVR_STREAM_FRAME_OK||!complete_output(&p->output,&f->tick)||p->output.previous_tick||p->output.alpha!=1.f)
+        return 0;
+    p->applied=f->tick;p->prepared=(DvrDesktopEndpointTicket){f->tick,f->seal_ns};p->requires_root=0;
+    p->semantic_index=next;p->has_inventory=has&&
+        dvr_stream_semantic_ready(p->semantic[next],p->journal,&f->tick,f->seal_ns);
+    return 1;
+}
+uint64_t dvr_desktop_endpoint_recovered(const DvrDesktopEndpoint *p) {
+    return p?p->recovered_predecessors:0;
+}
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepared_output(const DvrDesktopEndpoint *p,
         const DvrDesktopEndpointTicket *expected,const DvrStreamGlOutput **borrowed) {
     if(borrowed)*borrowed=NULL;
@@ -151,35 +186,46 @@ static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
     DvrCmdLease l=DVR_CMD_LEASE_INIT;
     DvrDesktopEndpointResult r=desktop_endpoint_acquire(p,expected,&l);
     if(r!=DVR_DESKTOP_READY)return r;
-    const DvrCmdTick *t=&l.current->tick;
-    if(t->base_tick && (p->requires_root||p->applied.tick==UINT64_MAX||
-        t->base_tick!=p->applied.tick||t->tick!=p->applied.tick+1||
-        t->scene!=p->applied.scene||t->cut!=p->applied.cut||t->time_ns<=p->applied.time_ns)) {
-        dvr_cmd_release(p->journal,&l);desktop_endpoint_need_root(p);
-        return desktop_endpoint_fail(p,DVR_DESKTOP_NEEDS_ROOT,"missing exact applied predecessor");
+    if(!desktop_can_apply(p,l.current)) {
+        /* At most ONE skipped publication, already pinned by the exact
+         * newest lease. Never acquire an obsolete offer or add a queue.
+         * The predecessor may itself be a complete root after a cut. */
+        if(!l.previous||!l.previous_slot||!desktop_can_apply(p,l.previous)||
+           !desktop_adjacent(&l.previous->tick,&l.current->tick)||l.previous->seal_ns>l.current->tick.time_ns) {
+            dvr_cmd_release(p->journal,&l);desktop_endpoint_need_root(p);
+            return desktop_endpoint_fail(p,DVR_DESKTOP_NEEDS_ROOT,"missing exact applied predecessor");
+        }
+        DvrDesktopInventory skipped;
+        int known=desktop_inventory(p,l.previous,read,read_context,&skipped);
+        DvrStreamWalkStats spent={0};
+        if(!desktop_apply(p,l.previous,budget,&skipped,known,&spent)) {
+            const char *why=dvr_stream_gl_error(p->gl);
+            dvr_cmd_release(p->journal,&l);desktop_endpoint_need_root(p);
+            return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,why&&*why?why:"leased predecessor execution failed");
+        }
+        ++p->recovered_predecessors;
+        /* Preserve exact private progress even when this offer has consumed
+         * its budget. No claim of a current endpoint or sample is made. */
+        if(spent.ops>=budget){
+            dvr_cmd_release(p->journal,&l);
+            return desktop_endpoint_fail(p,DVR_DESKTOP_STALE,"predecessor recovered; current budget exhausted");
+        }
+        budget-=spent.ops;
     }
     unsigned prior=p->semantic_index,next=prior^1u;
-    DvrDesktopInventory inventory={0};
-    int has=p->scratch&&read&&read(read_context,p->journal,l.current,&inventory)&&
-        inventory.draws&&inventory.draw_count&&(!inventory.pass_count||inventory.passes);
+    DvrDesktopInventory inventory;
+    int has=desktop_inventory(p,l.current,read,read_context,&inventory);
     /* Clone only BEFORE advancing the private normal executor. This work
      * belongs entirely to the consumer; no native producer or swap waits. */
     int cloned=has&&inventory.pass_count&&p->has_inventory&&l.previous&&
         dvr_stream_semantic_ready(p->semantic[prior],p->journal,&l.previous->tick,l.previous->seal_ns)&&sample_before_deadline(offer)&&
         dvr_stream_gl_prepare_linked_scratch(p->scratch,p->gl,p->journal,&l);
-    desktop_endpoint_drop(p);
-    DvrStreamFrameResult executed=has?dvr_stream_gl_endpoint_collect_observed(p->gl,p->journal,l.current,&p->output,budget,NULL,
-        p->semantic[next],inventory.passes,inventory.pass_count,inventory.draws,inventory.draw_count):
-        dvr_stream_gl_endpoint(p->gl,p->journal,l.current,&p->output,budget,NULL);
-    if(executed!=DVR_STREAM_FRAME_OK||!complete_output(&p->output,&expected->tick)||p->output.previous_tick||p->output.alpha!=1.f) {
+    if(!desktop_apply(p,l.current,budget,&inventory,has,NULL)) {
         const char *why=dvr_stream_gl_error(p->gl);
         dvr_cmd_release(p->journal,&l);
         desktop_endpoint_need_root(p);
         return desktop_endpoint_fail(p,DVR_DESKTOP_REJECTED,why&&*why?why:"complete endpoint execution failed");
     }
-    p->applied=expected->tick;p->prepared=*expected;p->requires_root=0;
-    p->semantic_index=next;p->has_inventory=has&&
-        dvr_stream_semantic_ready(p->semantic[next],p->journal,&l.current->tick,l.current->seal_ns);
     if(cloned&&p->has_inventory&&sample_before_deadline(offer)) {
         DvrStreamFrameResult sampled=dvr_stream_gl_sample_observed(p->scratch,p->gl,p->journal,&l,
             p->semantic[prior],p->semantic[next],offer->max_turn_rad,offer->max_translation,offer->alpha,

@@ -45,8 +45,9 @@ DvrDesktopEndpoint *dvr_desktop_endpoint_create_observed(DvrCmdJournal *,
     void *(*get_proc)(const char *),const DvrStreamGlOptions *,unsigned capacity);
 void dvr_desktop_endpoint_destroy(DvrDesktopEndpoint *);
 
-/* Execute only the exact expected newest complete publication. Repeated
- * offers do not apply a delta twice. Private GL copies own their lifetime;
+/* Execute the exact expected newest complete publication, optionally applying
+ * its single already-leased adjacent predecessor for private state recovery.
+ * Repeated offers do not apply a delta twice. Private GL copies own their lifetime;
  * no producer wait, extra frame queue or retained journal lease. */
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepare(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *,size_t op_budget);
@@ -56,6 +57,8 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_prepare(DvrDesktopEndpoint *,
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepare_observed(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *,size_t op_budget,DvrDesktopInventoryRead,void *,
     const DvrDesktopSampleOffer *);
+/* Actual complete private predecessor executions, not presented frames. */
+uint64_t dvr_desktop_endpoint_recovered(const DvrDesktopEndpoint *);
 
 /* Compose only a fence-ready exact endpoint into a NONZERO private FBO.
  * Check the newest publication both before and after drawing. Any failure

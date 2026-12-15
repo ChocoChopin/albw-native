@@ -409,7 +409,50 @@ invalid:
     puts("source: exact camera pair, actual CALL ancestor, original pass closure, unknown-preserving root and malformed membership negatives PASS");
 }
 
+static void authored_range_test(void){
+    enum {GOOD,UNKNOWN,WRONG_WORD,WRONG_COUNT,WRONG_SITE,DUPLICATE,FORGED_REF,MODES};
+    for(unsigned mode=0;mode<MODES;mode++){
+        DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){64,16384,64,32768},32);assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);assert(dvr_cmd_source_begin(s,tick(1,0)));
+        DvrCmdObservation o={.kind=DVR_CMD_OBS_REGISTRY_BEGIN};dvr_cmd_source_observation(s,&o,0);
+        DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={0x1000,16}};
+        uint64_t req=dvr_cmd_source_request(s,&q);assert(req);
+        uint32_t raw[]={1,RENDER_MARK,1,RENDER_MARK};
+        ROp draw={.type=ROP_EXT,.u.ext={.kind=H3D_DRAW,.a=0x80000200u,.b=6,.c=RPRIM_TRIANGLES}};
+        dvr_cmd_source_raw(s,0x1000,raw,sizeof raw);dvr_cmd_source_marker(s,0,1,1,&draw);
+        DvrCmdLocation site;assert(dvr_cmd_source_cursor(s,&site));
+        DvrCmdAuthoredRange range={.lifetime=1,.owner=2,.node=3,.mesh=4,.resource=5,.material=6,
+            .index_word=draw.u.ext.a,.index_count=6,.first_register=25,.branch=mode==UNKNOWN?0:DVR_CMD_BRANCH_OTHER_WORLD};
+        if(mode==WRONG_WORD)range.index_word+=2;
+        if(mode==WRONG_COUNT)++range.index_count;
+        o=(DvrCmdObservation){.kind=DVR_CMD_OBS_AUTHORED_RANGE,.request=req,.u.range_author=range};
+        dvr_cmd_source_observation(s,&o,mode==WRONG_SITE?0x1008:0x1000);
+        if(mode==DUPLICATE)dvr_cmd_source_observation(s,&o,0x1000);
+        if(mode>=WRONG_WORD&&mode<=DUPLICATE)goto bad;
+        DvrCmdDrawIssued d=dvr_cmd_draw_shape(&draw);dvr_cmd_source_draw_membership(s,0,&d);
+        assert(d.branch==range.branch&&!!d.author_event==(mode!=UNKNOWN));
+        assert(d.author_occurrence==(mode==UNKNOWN?0:site.occurrence));
+        unsigned ref=d.author_event;if(mode==FORGED_REF)++d.author_event;
+        o=(DvrCmdObservation){.kind=DVR_CMD_OBS_DRAW_ISSUED,.flags=DVR_CMD_OBS_EXECUTED,.request=req,.u.draw=d};
+        dvr_cmd_source_observation(s,&o,0x1000);if(mode==FORGED_REF)goto bad;
+        /* Even an identical pooled op at the next raw site owns no tag. */
+        dvr_cmd_source_marker(s,8,1,1,&draw);d=dvr_cmd_draw_shape(&draw);dvr_cmd_source_draw_membership(s,0,&d);
+        assert(!d.branch&&!d.author_event&&!d.author_occurrence);
+        o.u.draw=d;dvr_cmd_source_observation(s,&o,0x1000);dvr_cmd_source_leave(s);
+        o=(DvrCmdObservation){.kind=DVR_CMD_OBS_REQUEST_END,.request=req,.u.surface.value=q.kind};dvr_cmd_source_observation(s,&o,0);
+        assert(dvr_cmd_source_finish(s,&present,1100,1));
+        {DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));
+         if(ref){const DvrCmdEvent *e=l.current->events+ref-1;memcpy(&o,l.current->bytes+e->offset,sizeof o);
+             assert(o.kind==DVR_CMD_OBS_AUTHORED_RANGE&&o.u.range_author.index_word==range.index_word);}
+         dvr_cmd_release(j,&l);}
+        assert(dvr_cmd_source_destroy(s));continue;
+bad:    assert(!dvr_cmd_source_finish(s,&present,1100,1));assert(dvr_cmd_source_destroy(s));
+    }
+    puts("source: exact original direct raw range site, unknown and same-token isolation, malformed negatives PASS");
+}
+
 int main(void) {
+    authored_range_test();
     authored_membership_test();
     retained_writer_test();
     draw_issue_test();

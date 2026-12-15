@@ -1841,10 +1841,11 @@ static void authored_call_test(void){
     DvrCmdSurfaceDesc a=observed_desc(0x100000,1,DVR_CMD_SURF_COLOR),d=observed_desc(0x300000,2,DVR_CMD_SURF_DISPLAY_REG),img=observed_desc(d.key,3,DVR_CMD_SURF_DISPLAY_IMAGE);
     enum { AUTHORED_OK,WRONG_BLOB,SHORT_PALETTE,OVERWRITTEN_PALETTE,UNAUTHORED,
         WRONG_PAIR,WRONG_PASS_COUNT,WRONG_ANCESTOR,WRONG_DRAW_CAMERA,WRONG_AUTHOR_EVENT,WRONG_CAMERA_EVENT,
-        NO_END,NO_VIEW,UNKNOWN_BRANCH,STABLE_NORMAL,STABLE_NO_END,MODES };
+        NO_END,NO_VIEW,UNKNOWN_BRANCH,STABLE_NORMAL,STABLE_NO_END,RAW_NORMAL,RAW_WRONG,MODES };
     for(unsigned k=0;k<MODES;k++){
         assert(dvr_cmd_source_begin(s,(DvrCmdTick){.tick=k+1,.scene=1,.cut=1,.time_ns=(k+1)*100}));
-        const int normal=k==STABLE_NORMAL||k==STABLE_NO_END;
+        const int raw_range=k==RAW_NORMAL||k==RAW_WRONG;
+        const int normal=k==STABLE_NORMAL||k==STABLE_NO_END||k==RAW_NORMAL;
         NormalSurfaces ns=normal_surfaces();
         if(normal){a=ns.a;d=ns.d;img=ns.img;normal_registry(s,&ns,1);dvr_cmd_source_scope(s,1,0,0);}
         else observed_registry(s,a,d,img);
@@ -1858,7 +1859,11 @@ static void authored_call_test(void){
         FLEnv env={0};ops[n]=(ROp){.type=ROP_FL,.u.fl.kind=FL_ENV};memcpy(ops[n++].u.fl.data,&env,sizeof env);
         rows(&ops[n++],6,3,vs+6*4);rows(&ops[n++],21,1,vs+21*4);rows(&ops[n++],25,6,vs+25*4);
         unsigned projection=n;rows(&ops[n++],86,4,vs+86*4);rows(&ops[n++],90,3,vs+90*4);
-        unsigned call=n;ops[n++]=(ROp){.type=ROP_CALL,.u.call={.addr=0x600000,.size=64}};ops[n++]=(ROp){.type=ROP_NONE};
+        unsigned call=n;
+        if(raw_range){
+            ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_VTX,.ptr=0x610000}};
+            ops[n++]=(ROp){.type=ROP_EXT,.u.ext={.kind=H3D_DRAW,.a=0x200000,.b=3,.c=RPRIM_TRIANGLES}};
+        }else{ops[n++]=(ROp){.type=ROP_CALL,.u.call={.addr=0x600000,.size=64}};ops[n++]=(ROp){.type=ROP_NONE};}
         uint32_t raw[36];for(unsigned i=0;i<n;i++){raw[i*2]=++source_token;raw[i*2+1]=RENDER_MARK;}
         DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={.addr=0x410000,.size=n*8}};
         uint64_t req=dvr_cmd_source_request(s,&q);assert(req);dvr_cmd_source_raw(s,q.u.command.addr,raw,n*8);
@@ -1870,6 +1875,23 @@ static void authored_call_test(void){
                     .reg=i==projection?86:90,.count=i==projection?4:3};
                 if(normal){w.renderer_lifetime=101;w.pass_lifetime=102;w.camera_lifetime=103;w.projection_lifetime=104;}
                 obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_CAMERA_WRITER,.request=req,.flags=DVR_CMD_OBS_EXECUTED,.u.camera_writer=w},q.u.command.addr+i*8);
+            }
+            if(raw_range){
+                if(i==call){
+                    DvrCmdH3dLayout layout={.base=0x500000,.addr=0x500000,.stride=28,.nattr=3,.nbuffers=1,.attr={{.reg=0,.type=RATTR_FLOAT,.comps=3},{.reg=7,.type=RATTR_FLOAT,.comps=2,.offset=12},{.reg=8,.type=RATTR_FLOAT,.comps=2,.offset=20}}};
+                    source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_H3D_LAYOUT,.source=0x610000},&layout,sizeof layout);
+                }else if(i==call+1){
+                    DvrCmdAuthoredRange r={.lifetime=1,.owner=1,.node=2,.mesh=3,.material=4,.resource=5,
+                        .index_word=ops[i].u.ext.a,.index_count=3,.first_register=25,.bone=8,.skeleton=6,
+                        .flags=DVR_CMD_AUTHOR_SKINNED,.branch=DVR_CMD_BRANCH_OTHER_WORLD};
+                    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_AUTHORED_RANGE,.request=req,.u.range_author=r},q.u.command.addr+i*8);
+                    const float xyz[]={-.5f,-.5f,-.5f,0,1,.5f,.5f, .5f,-.5f,-.5f,0,1,.5f,.5f, 0,.5f,-.5f,0,1,.5f,.5f};const unsigned char ix[]={0,1,2};
+                    source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_VERTEX,.source=0x500000,.u.buffer={.layout=0x610000,.element_count=3,.stride=28}},xyz,sizeof xyz);
+                    source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_INDEX,.source=0x700000,.u.buffer={.layout=0x610000,.element_count=3,.stride=1}},ix,sizeof ix);
+                    DvrCmdObservation issue=issued_draw_observation(req,&ops[i]);if(normal)issue.u.draw.palette_mask=3;
+                    dvr_cmd_source_draw_membership(s,1,&issue.u.draw);obs(s,issue,q.u.command.addr);
+                }
+                continue;
             }
             if(i!=call)continue;
             DvrCmdAuthoredCall author={.lifetime=1,.owner=1,.node=2,.mesh=3,.material=4,.submesh=1,.submesh_key=5,.kind=1,.flags=DVR_CMD_AUTHOR_SKINNED,.skeleton=6,.blob=0x600000,.bytes=64,.skin_mode=1,.palette_count=k==SHORT_PALETTE?1:2,.first_register=25,.bone={8,9},.branch=k==UNKNOWN_BRANCH?0:DVR_CMD_BRANCH_OPAQUE};
@@ -1911,9 +1933,11 @@ static void authored_call_test(void){
             DvrStreamInventory *inv=dvr_stream_inventory_create(8);assert(inv);DvrDesktopInventory i={0};
             assert(dvr_stream_inventory_read(inv,j,l.current,&i)&&i.draw_count==1);
             DvrStreamInventoryAudit audit={0};assert(dvr_stream_inventory_audit(inv,&audit));
-            if(k==STABLE_NORMAL){
+            if(k==STABLE_NORMAL||k==RAW_NORMAL){
                 assert(i.pass_count==1&&i.passes[0].pass==102&&i.passes[0].camera==103&&i.passes[0].projection_space==104&&i.passes[0].world==1);
-                assert(i.draws[0].scope.id.lifetime==1&&i.draws[0].scope.id.pass==102&&i.draws[0].scope.id.submesh==1&&i.draws[0].branch==DVR_SEM_OPAQUE);
+                assert(i.draws[0].scope.id.lifetime==1&&i.draws[0].scope.id.pass==102);
+                if(k==RAW_NORMAL)assert(i.draws[0].scope.id.kind==2&&i.draws[0].scope.id.submesh==((uint64_t)0x200000<<32|3)&&i.draws[0].branch==DVR_SEM_OTHER_WORLD);
+                else assert(i.draws[0].scope.id.submesh==1&&i.draws[0].branch==DVR_SEM_OPAQUE);
                 assert(!i.draws[0].scope.world_eligible&&!i.draws[0].flags&&!i.passes[0].camera_coverage&&audit.stable_draws==1&&!audit.unproved_draws);
             }else assert(!i.pass_count&&i.draws[0].branch==DVR_SEM_UNPROVED&&audit.unproved_draws==1&&!audit.stable_draws);
             DvrStreamGl *normal_gl=dvr_stream_gl_create(proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1});assert(normal_gl);
@@ -1921,18 +1945,19 @@ static void authored_call_test(void){
             DvrStreamFrameResult r=dvr_stream_gl_endpoint_collect_observed(normal_gl,j,l.current,&out,100,NULL,set,i.passes,i.pass_count,i.draws,i.draw_count);
             if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"stable author normal %u: %s\n",k,dvr_stream_gl_error(normal_gl));
             assert(r==DVR_STREAM_FRAME_OK);
-            assert(!!dvr_stream_semantic_ready(set,j,&l.current->tick,l.current->seal_ns)==(k==STABLE_NORMAL));
+            assert(!!dvr_stream_semantic_ready(set,j,&l.current->tick,l.current->seal_ns)==(k==STABLE_NORMAL||k==RAW_NORMAL));
             dvr_stream_gl_output_release(normal_gl,&out);dvr_stream_gl_destroy(normal_gl);dvr_stream_semantic_destroy(set);dvr_stream_inventory_destroy(inv);dvr_cmd_release(j,&l);continue;
         }
         observed_transfer(s,a,img,240,1);DvrCmdPresent p={0};assert(dvr_cmd_source_finish_candidate(s,&p,(k+1)*100+1));
         DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(!dvr_cmd_acquire(j,&l)&&dvr_cmd_acquire_candidate(j,&l));DvrStreamCandidateReport r={0};DvrStreamWalkStats st={0};
         DvrCmdFrame f=*l.current;unsigned char *bytes=NULL;DvrCmdLease test=l;
         const char *why=NULL;
-        if(k==WRONG_BLOB||(k>=WRONG_PAIR&&k<=WRONG_CAMERA_EVENT)){
+        if(k==RAW_WRONG||k==WRONG_BLOB||(k>=WRONG_PAIR&&k<=WRONG_CAMERA_EVENT)){
             bytes=malloc(f.byte_count);assert(bytes);memcpy(bytes,f.bytes,f.byte_count);f.bytes=bytes;test.current=&f;
             for(size_t i=0;i<f.event_count;i++)if(f.events[i].location.kind==DVR_CMD_OBSERVATION){
                 DvrCmdObservation o;memcpy(&o,bytes+f.events[i].offset,sizeof o);
-                if(k==WRONG_BLOB&&o.kind==DVR_CMD_OBS_AUTHORED_CALL){o.u.authored.blob+=4;why="authored CALL marker mismatch";}
+                if(k==RAW_WRONG&&o.kind==DVR_CMD_OBS_AUTHORED_RANGE){o.u.range_author.index_word+=4;why="authored raw range mismatch";}
+                else if(k==WRONG_BLOB&&o.kind==DVR_CMD_OBS_AUTHORED_CALL){o.u.authored.blob+=4;why="authored CALL marker mismatch";}
                 else if(k==WRONG_PAIR&&o.kind==DVR_CMD_OBS_CAMERA_WRITER&&o.u.camera_writer.part==DVR_CMD_CAMERA_VIEW){++o.u.camera_writer.camera;why="camera writer pair mismatch";}
                 else if(k==WRONG_PASS_COUNT&&o.kind==DVR_CMD_OBS_PASS_END){++o.u.pass_end.draws;why="unproved complete camera pass";}
                 else if(k==WRONG_ANCESTOR&&o.kind==DVR_CMD_OBS_DRAW_ISSUED){o.u.draw.author_at.offset+=8;why="issued draw authored ancestry mismatch";}
@@ -1955,7 +1980,7 @@ static void authored_call_test(void){
         free(bytes);
         dvr_cmd_release(j,&l);
     }
-    dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));puts("authored CALL actual decoded indexed weighted draw, exact paired camera and complete-pass receipts, palette and ancestry negatives PASS");
+    dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));puts("authored CALL and direct raw range, actual indexed weighted draw, exact paired camera and complete-pass receipts, palette and ancestry negatives PASS");
 }
 static void sampler_alias_test(void){
     DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){128,65536,256,1<<20},1024);assert(s);

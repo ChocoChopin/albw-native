@@ -121,7 +121,7 @@ enum DvrCmdObservationKind {
     DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END,
     DVR_CMD_OBS_AUTHORED_CALL,DVR_CMD_OBS_CONTINUITY,DVR_CMD_OBS_DRAW_ISSUED,
     DVR_CMD_OBS_RETAINED_RANGE,DVR_CMD_OBS_RETAINED_CLEAR,
-    DVR_CMD_OBS_CAMERA_WRITER,DVR_CMD_OBS_PASS_END
+    DVR_CMD_OBS_CAMERA_WRITER,DVR_CMD_OBS_PASS_END,DVR_CMD_OBS_AUTHORED_RANGE
 };
 enum {
     DVR_CMD_OBS_EXECUTED=1u,DVR_CMD_OBS_FULL_DST=2u,DVR_CMD_OBS_POST_CLEAR=4u,
@@ -138,8 +138,8 @@ enum { DVR_CMD_MISSING_OTHER=1,DVR_CMD_MISSING_SELECTED_RESOURCE };
 typedef struct {
     uint64_t instance_key,instance_generation;
     uint32_t count,instances,primitive,indexed,index_u16,ext;
-    /* Actual frame-local camera writer group and nearest authored CALL
-     * ancestor. Zero is unknown; none is cross-frame correspondence. */
+    /* Actual frame-local camera writer group and exact authored CALL
+     * ancestor or direct raw range. Zero is unknown; none is cross-frame correspondence. */
     uint64_t camera_writer,author_occurrence;
     DvrCmdCursor author_at;
     uint32_t branch;
@@ -207,6 +207,11 @@ static inline int dvr_cmd_draw_matches(DvrCmdDrawIssued expected,DvrCmdDrawIssue
         ((!actual.instances&&!actual.instance_key&&!actual.instance_generation)||
         (actual.ext&&actual.instances>=2&&actual.instances<=0x7fffffffu&&actual.instance_key&&actual.instance_generation));
 }
+static inline int dvr_cmd_authored_range_matches(const DvrCmdAuthoredRange *a,const ROp *op) {
+    return dvr_cmd_authored_range_valid(a)&&op&&op->type==ROP_EXT&&op->u.ext.kind==H3D_DRAW&&
+        !op->flags&&!op->unit&&op->u.ext.c==RPRIM_TRIANGLES&&
+        op->u.ext.a==a->index_word&&op->u.ext.b==a->index_count;
+}
 typedef struct {
     uint32_t kind,flags;
     /* Exact originating REQUEST occurrence, or zero for a direct operation.
@@ -227,6 +232,7 @@ typedef struct {
         } surface;
         struct { uint32_t reason; DvrCmdResourceBinding binding; } missing;
         DvrCmdAuthoredCall authored;
+        DvrCmdAuthoredRange range_author;
         DvrCmdDrawIssued draw;
         DvrCmdRetainedRange range;
         DvrCmdRetainedClear retained_clear;

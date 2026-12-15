@@ -182,19 +182,31 @@ static int inline_event(const DvrCmdFrame *f,const DvrCmdEvent *e,void *out,size
 /* A producer-written direct event reference is the only join to an original
  * author. Do not search neighboring commands or infer a matching submesh. */
 static int inventory_author(const DvrCmdFrame *f,unsigned before,uint64_t request,
-        const DvrCmdDrawIssued *d,const DvrCmdLocation *l,DvrCmdAuthoredCall *out){
+        const DvrCmdDrawIssued *d,const DvrCmdLocation *l,DvrRigidId *out){
     if(!d->author_event||d->author_event>before)return 0;
     const DvrCmdEvent *e=f->events+d->author_event-1;
     DvrCmdObservation o;
     if(e->location.kind!=DVR_CMD_OBSERVATION||e->location.occurrence!=d->author_occurrence||
        !cursor_equal(e->location.at,d->author_at)||!inline_event(f,e,&o,sizeof o)||
-       o.kind!=DVR_CMD_OBS_AUTHORED_CALL||o.flags||o.request!=request||
+       o.flags||o.request!=request)return 0;
+    if(o.kind==DVR_CMD_OBS_AUTHORED_RANGE){
+        const DvrCmdAuthoredRange *r=&o.u.range_author;
+        if(!dvr_cmd_authored_range_valid(r)||r->branch!=d->branch||!d->indexed||!d->ext||d->instances||
+           d->count!=r->index_count||d->index_u16!=(r->index_word>>31)||d->primitive!=RPRIM_TRIANGLES||
+           l->occurrence!=d->author_occurrence||!cursor_equal(l->at,d->author_at)||
+           l->at.kind!=DVR_CMD_CURSOR_RAW||l->source>UINT64_MAX-l->at.offset||
+           e->location.source!=l->source+l->at.offset)return 0;
+        *out=(DvrRigidId){.lifetime=r->lifetime,.owner=r->owner,.mesh=r->mesh,.material=r->material,
+            .kind=2,.submesh=((uint64_t)r->index_word<<32)|r->index_count};return 1;
+    }
+    if(o.kind!=DVR_CMD_OBS_AUTHORED_CALL||
        o.u.authored.branch!=d->branch||l->parent!=d->author_occurrence||
        !cursor_equal(l->caller,d->author_at)||l->at.kind!=DVR_CMD_CURSOR_DECODED||
        l->source!=o.u.authored.blob||!o.u.authored.lifetime||!o.u.authored.owner||
        !o.u.authored.mesh||!o.u.authored.node||!o.u.authored.submesh||!o.u.authored.kind||
        !o.u.authored.bytes||o.u.authored.palette_count>20)return 0;
-    *out=o.u.authored;return 1;
+    *out=(DvrRigidId){.lifetime=o.u.authored.lifetime,.owner=o.u.authored.owner,.mesh=o.u.authored.mesh,
+        .material=o.u.authored.material,.kind=o.u.authored.kind,.submesh=o.u.authored.submesh};return 1;
 }
 static void inventory_abandon(DvrStreamInventory *a,unsigned first,unsigned n){
     for(unsigned i=first;i<n;i++){
@@ -289,7 +301,7 @@ int dvr_stream_inventory_read(void *context,const DvrCmdJournal *j,const DvrCmdF
         if(d->branch>DVR_CMD_BRANCH_OTHER_WORLD||
            (d->branch?(!d->author_occurrence||!d->author_event||d->author_at.kind!=DVR_CMD_CURSOR_RAW):
              (d->author_occurrence||d->author_event||d->author_at.kind||d->author_at.segment||d->author_at.offset)))return 0;
-        DvrCmdAuthoredCall author={0};
+        DvrRigidId author={0};
         if(d->branch&&!inventory_author(f,i,request,d,l,&author))return 0;
         DvrStreamSemanticDrawReceipt receipt={.at=at,.pass_index=UINT_MAX,.branch=DVR_SEM_UNPROVED};
         if(d->camera_writer){
@@ -298,8 +310,7 @@ int dvr_stream_inventory_read(void *context,const DvrCmdJournal *j,const DvrCmdF
             if(d->branch&&group.pass_lifetime&&!group.eye){
                 /* Original submesh index is resource-authored, not draw order;
                  * the later executor also requires exact geometry versions. */
-                receipt.scope.id=(DvrRigidId){.lifetime=author.lifetime,.pass=group.pass_lifetime,
-                    .submesh=author.submesh,.owner=author.owner,.mesh=author.mesh,.material=author.material,.kind=author.kind};
+                receipt.scope.id=author;receipt.scope.id.pass=group.pass_lifetime;
                 receipt.pass_index=np;receipt.branch=d->branch;
             }
         }else{

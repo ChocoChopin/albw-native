@@ -157,8 +157,12 @@ int main(void){
     ready(p,b);assert(dvr_desktop_endpoint_compose(p,&b,fbo,&l,&lc)==DVR_DESKTOP_READY);pixel(fbo,1,5,0,255,0);
     assert(dvr_desktop_endpoint_prepare(p,&b,100)==DVR_DESKTOP_READY); /* no delta reapply */
     DvrDesktopEndpointTicket c=ticket(3,1,2);publication(s,c,0xff0000ff,0,0);
-    DvrDesktopEndpointTicket e=ticket(4,1,3);publication(s,e,0xff0000ff,0,0);
-    assert(dvr_desktop_endpoint_prepare(p,&e,100)==DVR_DESKTOP_NEEDS_ROOT);pixel(fbo,1,5,0,255,0);
+    DvrDesktopEndpointTicket e=ticket(4,1,3);publication(s,e,0x00ff00ff,0,0);
+    ready(p,e);assert(dvr_desktop_endpoint_recovered(p)==1);
+    assert(dvr_desktop_endpoint_prepare(p,&c,100)==DVR_DESKTOP_STALE);
+    assert(dvr_desktop_endpoint_compose(p,&c,fbo,&l,&lc)==DVR_DESKTOP_STALE);
+    assert(dvr_desktop_endpoint_compose(p,&e,fbo,&l,&lc)==DVR_DESKTOP_READY);pixel(fbo,1,5,0,255,0);
+    assert(dvr_desktop_endpoint_prepare(p,&e,100)==DVR_DESKTOP_READY&&dvr_desktop_endpoint_recovered(p)==1);
     DvrDesktopEndpointTicket g=ticket(5,1,0);publication(s,g,0xff0000ff,1,0);
     assert(dvr_desktop_endpoint_prepare(p,&g,100)==DVR_DESKTOP_UNAVAILABLE);pixel(fbo,1,5,0,255,0);
     DvrDesktopEndpointTicket h=ticket(6,1,0);publication(s,h,0xff0000ff,0,1);
@@ -193,8 +197,20 @@ int main(void){
     assert(dvr_desktop_endpoint_compose(p,&b,fbo,&l,&lc)==DVR_DESKTOP_READY);
     pixel(fbo,1,5,0,255,0);pixel(fbo,1,1,0,0,255);pixel(0,1,1,255,0,255);
     dvr_desktop_endpoint_destroy(p);assert(dvr_cmd_source_destroy(s));
+    /* The existing lease may also recover an initial complete root, then
+     * its exact delta; two missing deltas must still fail closed. */
+    s=dvr_cmd_source_create((DvrCmdLimits){128,65536,256,1<<20},64);assert(s);j=dvr_cmd_source_journal(s);
+    p=dvr_desktop_endpoint_create(j,proc,&(DvrStreamGlOptions){.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=32<<20,.polyofs_scale=1,.keep_scanout=1});assert(p);
+    publication(s,a,0xff0000ff,0,0);publication(s,b,0x00ff00ff,0,0);
+    ready(p,b);assert(dvr_desktop_endpoint_recovered(p)==1);
+    assert(dvr_desktop_endpoint_compose(p,&b,fbo,&l,&lc)==DVR_DESKTOP_READY);pixel(fbo,1,5,0,255,0);
+    publication(s,c,0xff0000ff,0,0);publication(s,e,0xff0000ff,0,0);
+    DvrDesktopEndpointTicket skipped=ticket(5,1,4);publication(s,skipped,0xff0000ff,0,0);
+    assert(dvr_desktop_endpoint_prepare(p,&skipped,100)==DVR_DESKTOP_NEEDS_ROOT);
+    assert(dvr_desktop_endpoint_recovered(p)==1);pixel(fbo,1,5,0,255,0);
+    dvr_desktop_endpoint_destroy(p);assert(dvr_cmd_source_destroy(s));
     delfb(1,&fbo);delfb(1,&empty);deltex(1,&tex);
     eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);eglDestroySurface(d,surf);eglDestroyContext(d,ctx);eglTerminate(d);
-    puts("desktop endpoint bridge: real two-LCD source raster, nonblocking fence, stale/skip/candidate/missing/cut/loss, private FBO and native framebuffer untouched PASS");
+    puts("desktop endpoint bridge: real two-LCD source raster, nonblocking fence, exact leased predecessor recovery, stale/gap/candidate/missing/cut/loss, private FBO and native framebuffer untouched PASS");
     return 0;
 }

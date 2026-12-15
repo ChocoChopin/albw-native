@@ -132,6 +132,7 @@ static void *dvr120_worker(void *opaque) {
     DvrDesktopEndpoint *endpoint=NULL;
     DvrCmdJournal *journal=NULL;
     unsigned scale=0,wide_rows=0;
+    uint64_t recovered=0;
     Dvr120NormalTrace normal_trace={0};
     Dvr120InventoryTrace inventory_trace={.inventory=inventory};
     fprintf(stderr,"DVR_DESKTOP120: independent consumer ready, capacity=%u\n",(unsigned)DVR_RIGID_MATCH_MAX);
@@ -142,6 +143,7 @@ static void *dvr120_worker(void *opaque) {
         Dvr120Offer offer;
         if(!dvr120_take(&c->inbox,&offer)){SDL_DelayNS(250000);continue;}
         if(!endpoint||journal!=offer.journal||scale!=offer.scale||wide_rows!=offer.wide_rows) {
+            recovered+=dvr_desktop_endpoint_recovered(endpoint);
             dvr_desktop_endpoint_destroy(endpoint);endpoint=NULL;
             journal=offer.journal;scale=offer.scale;wide_rows=offer.wide_rows;
             DvrStreamGlOptions options={.scale=scale,.wide_rows=wide_rows,.max_resources=8192,
@@ -202,6 +204,8 @@ static void *dvr120_worker(void *opaque) {
     }
     /* Main joins only at shutdown, with no outstanding window-side claim. */
     dvr120_observe_normal(endpoint,&normal_trace,1);
+    fprintf(stderr,"DVR120_CONTINUITY: recovered_predecessors=%llu\n",
+        (unsigned long long)(recovered+dvr_desktop_endpoint_recovered(endpoint)));
     fprintf(stderr,"DVR120_INVENTORY frames=%llu failed=%llu issued=%llu authored=%llu closed=%llu stable=%llu unproved=%llu stable_passes=%llu paired=%llu branches=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
         (unsigned long long)inventory_trace.frames,(unsigned long long)inventory_trace.failed,
         (unsigned long long)inventory_trace.issued,(unsigned long long)inventory_trace.authored,

@@ -63,7 +63,7 @@ int main(void){
     dvr_model_lifetime_retire(&lifetimes,addr(node));issue(1,0);
     uint64_t next=dvr_model_lifetime_register(&lifetimes,addr(node),addr(model));assert(next>first);
     issue(1,1);assert(received.lifetime==next);
-    for(unsigned b=0;b<=5;b++){origin=(enum DvrH3dDrawOrigin)b;issue(1,1);}
+    for(unsigned b=0;b<=DVR_H3D_DRAW_OTHER_WORLD;b++){origin=(enum DvrH3dDrawOrigin)b;issue(1,1);}
     dvr_native_observer_enabled=0;issue(1,0);dvr_native_observer_enabled=1;
     epoch=0;issue(1,0);epoch=1;
     issue(0,0); /* corrected, batched or gateway path */
