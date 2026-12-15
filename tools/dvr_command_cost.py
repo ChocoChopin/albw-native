@@ -114,12 +114,23 @@ def midpoint_causality(rows):
     order=sorted(rows)
     if len(order)<2 or any("lineage" not in rows[f] for f in order):return None
     samples=[]
+    subdivisions={m:[] for m in (2,3,4)}
     for a,b in zip(order,order[1:]):
         x,y=rows[a]["lineage"],rows[b]["lineage"]
         require(b==a+1 and y["submit_ns"]>x["submit_ns"] and y["pad_seq"]>x["pad_seq"],"invalid adjacent native lineage")
         samples.append((2*y["pad_ns"]-x["submit_ns"]-y["submit_ns"])/2e6)
+        for m,deltas in subdivisions.items():
+            # Compare at full integer timestamp precision. These are
+            # reference slots between measured native submissions, not a
+            # prediction of the display's actual scanout phase.
+            for k in range(1,m):
+                deltas.append(m*y["pad_ns"]-(m-k)*x["submit_ns"]-k*y["submit_ns"])
     return {"scope":"next actual pad-read minus midpoint of adjacent native swap submissions; not seal, render-ready or physical scanout",
-            "pairs":len(samples),"next_input_after_midpoint":sum(x>0 for x in samples),"next_input_minus_midpoint_ms":stats(samples)}
+            "pairs":len(samples),"next_input_after_midpoint":sum(x>0 for x in samples),"next_input_minus_midpoint_ms":stats(samples),
+            "subdivision_bounds":{"scope":"necessary input-availability bound only; no proof of render-ready endpoints or display slots",
+                "controls":{str(m):{"interior_slots":len(deltas),"next_input_after_slot":sum(d>0 for d in deltas),
+                    "next_input_at_slot":sum(d==0 for d in deltas),"next_input_before_slot":sum(d<0 for d in deltas),
+                    "next_input_minus_slot_ms":stats([d/(m*1e6) for d in deltas])} for m,deltas in subdivisions.items()}}}
 
 def matched_native_identity(a,b,x,y):
     for key in ("save_fixture","actual","expected","scene","point","mode","view","render_options"):

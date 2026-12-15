@@ -221,6 +221,9 @@ class CommandCostReceipt(unittest.TestCase):
             self.assertEqual(r["metrics"]["frame"]["paired_delta_ms"]["p50"],.25)
             self.assertEqual(r["midpoint_causality"]["current"]["next_input_after_midpoint"],1)
             self.assertEqual(r["midpoint_causality"]["current"]["next_input_minus_midpoint_ms"]["p50"],7.)
+            subdivisions=r["midpoint_causality"]["current"]["subdivision_bounds"]["controls"]
+            self.assertEqual([subdivisions[str(m)]["next_input_after_slot"] for m in (2,3,4)],[1,2,3])
+            self.assertEqual(subdivisions["4"]["next_input_minus_slot_ms"]["p50"],7.)
             self.assertEqual(r["tails"]["current"]["worst_frames"][0]["frame_id"],3720)
             cells["new"][0]["images"]["bottom"]["sha256"]="changed"
             with self.assertRaisesRegex(ValueError,"LCD mismatch"):analysis.compare_native_revision("old","new")
