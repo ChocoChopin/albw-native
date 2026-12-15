@@ -1328,6 +1328,7 @@ void albw_neighbour_note_resident_submission(uint32_t model,int added){
         sc_trace_wall(g_sc_record+proxy,"resident",added,model,1);
         if(g_sc_record[proxy].sign_key&&(g_nt_coverage_probe||dvr_visual_trace_frame(g_plat_frames)))
             sc_trace_sign(g_sc_record+proxy,"resident",added);
+        if(g_sc_record[proxy].conditional_key)sc_trace_conditional(g_sc_record+proxy,"resident",added);
         if(added>0){
             unsigned mult=albw_dvr_scenery_batch(model,NULL);if(!mult)mult=1;
             g_sc_drawn+=mult;

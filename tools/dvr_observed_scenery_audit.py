@@ -53,8 +53,34 @@ def generate(code, files, tiles):
              0x1e5220: 0xe12fff3c, 0x1e5230: 0xe5950000,
              0x1e5240: 0xe590101c, 0x1e5244: 0xe5902020,
              0x1e5248: 0xe2803004, 0x1e5250: 0xeb0bcb0c,
-             0x1e5268: 0xe5912010, 0x1e526c: 0xe5862074}
+             0x1e5268: 0xe5912010, 0x1e526c: 0xe5862074,
+             # Original profile-indexed resource array and full count.
+             0x2e012c: 0xe3500d0a, 0x2e0130: 0x359f1008,
+             0x2e0134: 0x37910100, 0x2e0140: 0x707c80,
+             0x2e0188: 0xe3500d0a, 0x2e018c: 0x359f1008,
+             0x2e0190: 0x37d10000, 0x2e019c: 0x693ce0,
+             0x70818c: 0x72a6a8,
+             # Exact initialization of both adjacent RockSLight SafeStrings.
+             0x5d9768: 0xe59f0368, 0x5d976c: 0xe28f1fda,
+             0x5d9774: 0xe5801004, 0x5d9778: 0xe5804000,
+             0x5d977c: 0xe5a04008, 0x5d9780: 0xe28f1e36,
+             0x5d9784: 0xe5801004, 0x5d9ad8: 0x72a6a8,
+             # Constructor installs the vtable, calls slot0 creation then
+             # slot1 creation on the same linked child array. Loader selects
+             # resource at bundle+0x1c8 + 4*slot and model index zero.
+             0x60aa3c: 0xe59f2084, 0x60aa50: 0xe5802000,
+             0x60aa78: 0xe1a03001, 0x60aa7c: 0xe1a02001,
+             0x60aa8c: 0xebef69be, 0x60aac8: 0x6ec3b4,
+             0x6ec408: 0x1e5338, 0x1e5358: 0xe59002d0,
+             0x1e535c: 0xe1a0200c, 0x1e5360: 0xebfda2ec,
+             0x4d54e4: 0xe3a02001, 0x4d54d4: 0xe3a03000,
+             0x14df20: 0xe2800f72, 0x14df28: 0xe7900102,
+             0x14df38: 0xe59020c8, 0x14df48: 0x87902103}
     require(all(struct.unpack_from('<I', code, a-0x100000)[0] == w for a,w in words.items()), 'mass placement path changed')
+    require(code[0x693ce0-0x100000+323]==2 and
+            code[0x5d9adc-0x100000:0x5d9adc-0x100000+11]==b'RockSLight\0' and
+            code[0x5d9ae8-0x100000:0x5d9ae8-0x100000+12]==b'RockSLightB\0',
+            'MassRock model roles differ')
     origins = {x['NME']: x['POS'] for x in byaml(files['World/Byaml/FieldLight_course.byaml']())['SET']}
     rows = []
     counts = Counter()
@@ -93,6 +119,7 @@ def generate(code, files, tiles):
     require(counts==Counter({k:v[1] for k,v in GROUPS.items()}) and len(rows)==72, 'conditional inventory differs')
     print('Original grouped MassGrass/MassRock/MassLawnLight placements:', all_grouped)
     print('Original conditional groups:', dict(counts))
+    print('Original profile323 owns independent RockSLight and RockSLightB roles at 40 conditional homes')
     print('Original flag translations: 250->173, 348->269, 730->685; course bit138')
     def f(x):
         return f'{x:.1f}f'

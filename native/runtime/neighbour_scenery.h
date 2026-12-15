@@ -17,7 +17,7 @@
 #include "dvr_residency_budget.h"
 enum { SC_MAX_RECORDS=4096, SC_LEGACY_COPIES=192, SC_MAX_RESOURCES=256,
        SC_HEAP_SIZE=32*1024*1024, SC_NATIVE_RESERVE=128, SC_MASK_BYTES=32,
-       SC_GRASS_LIGHT=0,SC_LAWN_LIGHT=2,SC_ROCK_LIGHT=18,
+       SC_GRASS_LIGHT=0,SC_LAWN_LIGHT=2,SC_ROCK_LIGHT=18,SC_ROCK_LIGHT_B=19,
        SC_SIGN_UPPER=29,SC_SIGN_LOWER=30,SC_RENTAL_UPPER=34,SC_RENTAL_LOWER=35,
        SC_BREAKWALL_FIRST=36 };
 static const char *const sc_names[]={
@@ -94,9 +94,11 @@ _Static_assert(SC_MAX_RECORDS<UINT16_MAX,"scenery identity index width");
 typedef struct {uint16_t first,last;} ScIdentityList;
 static ScIdentityList g_sc_kind_list[SC_KINDS],g_sc_area_kind_list[NT_SLOTS][SC_KINDS];
 static uint16_t g_sc_kind_next[SC_MAX_RECORDS],g_sc_area_kind_next[SC_MAX_RECORDS];
-/* Original conditional key -> append-only record slot. This is independent
- * of guest pointer reuse and avoids a second area-wide scan per observation. */
-static uint16_t g_sc_conditional_slot[DVR_OBS_SCENERY_COUNT];
+/* Original conditional key and native model role -> append-only slot.
+ * MassRock owns two distinct resources at the same System child pose;
+ * neither one's observation authorizes the other. */
+static uint16_t g_sc_conditional_slot[2][DVR_OBS_SCENERY_COUNT];
+static unsigned sc_conditional_role(int kind){return kind==SC_ROCK_LIGHT_B;}
 static unsigned g_sc_identity_count;
 static void sc_identity_clear(void){
     memset(g_sc_kind_list,0,sizeof g_sc_kind_list);
@@ -118,8 +120,10 @@ static void sc_identity_sync(void){
         unsigned i=g_sc_identity_count++;
         const ScRecord *s=g_sc_record+i;
         if((unsigned)s->kind>=SC_KINDS)continue;
-        if(s->conditional_key&&s->conditional_key<=DVR_OBS_SCENERY_COUNT&&
-           !g_sc_conditional_slot[s->conditional_key-1])g_sc_conditional_slot[s->conditional_key-1]=(uint16_t)(i+1);
+        if(s->conditional_key&&s->conditional_key<=DVR_OBS_SCENERY_COUNT){
+            uint16_t *slot=&g_sc_conditional_slot[sc_conditional_role(s->kind)][s->conditional_key-1];
+            if(!*slot)*slot=(uint16_t)(i+1);
+        }
         sc_identity_append(&g_sc_kind_list[s->kind],g_sc_kind_next,i);
         if((unsigned)s->area<NT_SLOTS)
             sc_identity_append(&g_sc_area_kind_list[s->area][s->kind],g_sc_area_kind_next,i);
@@ -456,14 +460,14 @@ static int sc_conditional_family(int kind){
     switch(kind){
         case SC_GRASS_LIGHT:return DVR_OBS_GRASS;
         case SC_LAWN_LIGHT:return DVR_OBS_LAWN;
-        case SC_ROCK_LIGHT:return DVR_OBS_ROCK;
+        case SC_ROCK_LIGHT:case SC_ROCK_LIGHT_B:return DVR_OBS_ROCK;
         default:return 0;
     }
 }
 static unsigned sc_find_conditional(int area,int kind,unsigned key){
     sc_identity_sync();
     if(!key||key>DVR_OBS_SCENERY_COUNT)return g_sc_count;
-    unsigned entry=g_sc_conditional_slot[key-1];
+    unsigned entry=g_sc_conditional_slot[sc_conditional_role(kind)][key-1];
     if(entry&&entry<=g_sc_count){
         const ScRecord *s=g_sc_record+entry-1;
         if(s->conditional_key==key&&s->area==area&&s->kind==kind)return entry-1;
@@ -473,10 +477,15 @@ static unsigned sc_find_conditional(int area,int kind,unsigned key){
 static void sc_trace_conditional(const ScRecord *s,const char *event,int added){
     const DvrObservedScenery *p=dvr_observed_scenery_get(s->conditional_key);
     if(!p||(!g_nt_coverage_probe&&!dvr_visual_trace_frame(g_plat_frames)))return;
-    fprintf(stderr,"DVR_SCENERY_CONDITIONAL: f=%ld event=%s scene=%d family=%d unq=%d group=%d source=%#x copy=%#x enabled=%u observed=%u submitted=%u added=%d allowed=%d events_valid=%d course_valid=%d\n",
-            g_plat_frames,event,p->scene,p->family,p->unq,p->group,s->source,s->copy,
-            s->enabled,s->observed,s->submitted,added,sc_conditional_allowed(s->conditional_key),
-            g_sc_sign_events_valid,g_sc_wall_flags_valid);
+    int current=(unsigned)g_sc_current<NT_SLOTS?field_areas[g_sc_current].scene:-1;
+    unsigned event_bit=p->scene==1?173:p->scene==5?269:685;
+    int event_value=g_sc_sign_events_valid?(g_sc_sign_events[event_bit/8]>>(event_bit%8))&1:-1;
+    int course_value=p->scene==1&&g_sc_wall_flags_valid?(g_sc_wall_flags[138/8]>>(138%8))&1:-1;
+    fprintf(stderr,"DVR_SCENERY_CONDITIONAL: f=%ld event=%s scene=%d family=%d unq=%d group=%d model=%s role=%u source=%#x copy=%#x enabled=%u observed=%u submitted=%u added=%d allowed=%d events_valid=%d course_valid=%d event_bit=%u event_value=%d course_bit138=%d current_scene=%d epoch=%u pos=%.4f,%.4f,%.4f\n",
+            g_plat_frames,event,p->scene,p->family,p->unq,p->group,sc_names[s->kind],sc_conditional_role(s->kind),s->source,s->copy,
+            s->enabled,s->observed,(unsigned)(s->seen==g_sc_epoch&&s->submitted),added,sc_conditional_allowed(s->conditional_key),
+            g_sc_sign_events_valid,g_sc_wall_flags_valid,event_bit,event_value,course_value,current,g_sc_epoch,
+            s->world[3],s->world[7],s->world[11]);
 }
 /* A continuous source moving away from its original home cannot transfer
  * the conditional copy to a different placement. Hold no guest pointer
@@ -486,12 +495,12 @@ static int sc_conditional_retire_moved(uint32_t model,int kind,unsigned keep_key
     if(g_full_course!=0||(unsigned)g_sc_current>=NT_SLOTS)return 0;
     int scene=field_areas[g_sc_current].scene;
     if(scene!=1&&scene!=5&&scene!=13)return 0;
-    if(scene!=13&&kind!=SC_ROCK_LIGHT)return 0;
+    if(scene!=13&&sc_conditional_family(kind)!=DVR_OBS_ROCK)return 0;
     sc_identity_sync();
     uint32_t previous=g_sc_epoch==1?UINT32_MAX:g_sc_epoch-1;
     int moved=0;
     for(unsigned k=dvr_observed_scenery_begin(scene);k<dvr_observed_scenery_end(scene);k++){
-        unsigned entry=g_sc_conditional_slot[k];
+        unsigned entry=g_sc_conditional_slot[sc_conditional_role(kind)][k];
         if(!entry||entry>g_sc_count)continue;
         ScRecord *s=g_sc_record+entry-1;
         if(s->conditional_key!=k+1||s->conditional_key==keep_key||s->kind!=kind||s->area!=g_sc_current||s->source!=model||
@@ -1234,6 +1243,7 @@ static int sc_create(ScRecord *s){
             sc_trace_tree(s,"copy",0,0);
             sc_trace_sign(s,"copy",0);
             sc_trace_wall(s,"copy",0,s->copy,1);
+            if(s->conditional_key)sc_trace_conditional(s,"copy",0);
             if(timed)receipt_ms=now_ms()-receipt_started;
         }
     }

@@ -173,12 +173,58 @@ static void ownership(void){
     flags(p,0);sign_frame(26);sc_finish();
     assert(!sc_candidate(g_sc_record[0].copy,NULL)&&sc_candidate(g_sc_record[1].copy,NULL)==1);
 }
+static void rock_roles(unsigned key){
+    const DvrObservedScenery *p=dvr_observed_scenery_get(key);
+    assert(p&&p->family==DVR_OBS_ROCK);
+    reset_registry();
+    uint32_t a=scenery_model(0,"RockSLight",p->home),b=scenery_model(1,"RockSLightB",p->home);
+    int area=find_area(0,p->scene),ka=sc_kind("RockSLight"),kb=sc_kind("RockSLightB");
+    assert(sc_conditional_family(kb)==DVR_OBS_ROCK&&sc_conditional_role(kb)==1);
+    flags(p,0);sign_frame(p->scene);sc_note(b,1,0);assert(!g_sc_count);
+    flags(p,1);sign_frame(p->scene);sc_note(b,0,1);assert(!g_sc_count);
+    /* Both orders occur; a positive observation of one role cannot admit
+     * its sibling, even though the stage identity and predicate agree. */
+    int reverse=key&1;
+    uint32_t first=reverse?b:a,second=reverse?a:b;
+    int kfirst=reverse?kb:ka,ksecond=reverse?ka:kb;
+    sc_note(first,1,0);assert(g_sc_count==1&&sc_find_conditional(area,kfirst,key)==0);
+    assert(sc_find_conditional(area,ksecond,key)==g_sc_count);
+    sc_note(second,1,0);assert(g_sc_count==2&&sc_find_conditional(area,ksecond,key)==1);
+    sc_identity_clear();
+    unsigned ia=sc_find_conditional(area,ka,key),ib=sc_find_conditional(area,kb,key);
+    assert(ia<2&&ib<2&&ia!=ib&&g_sc_record[ia].source==a&&g_sc_record[ib].source==b);
+    copy(ia,2);copy(ib,3);
+    uint32_t ca=g_sc_record[ia].copy,cb=g_sc_record[ib].copy;
+    assert(!sc_candidate(ca,NULL)&&!sc_candidate(cb,NULL));
+    sign_frame(26);sc_finish();assert(sc_candidate(ca,NULL)==1&&sc_candidate(cb,NULL)==1);
+    if(key==1){
+        g_nt_coverage_probe=1;g_sc_drawn=g_sc_elements=0;
+        albw_neighbour_note_resident_submission(ca,1);
+        albw_neighbour_note_resident_submission(cb,1);
+        assert(g_sc_drawn==2&&g_sc_elements==2);
+        g_nt_coverage_probe=0;
+    }
+    sign_frame(p->scene);sc_note(a,1,0);
+    RF(fixture.signs[1].model,0x30,uint8_t)=0;sc_note(b,0,0);
+    assert(g_sc_record[ia].enabled&&!g_sc_record[ib].enabled);
+    RF(fixture.signs[1].model,0x30,uint8_t)=1;sc_note(b,1,0);
+    flags(p,0);sign_frame(26);sc_finish();assert(!sc_candidate(ca,NULL)&&!sc_candidate(cb,NULL));
+    flags(p,1);sign_frame(26);sc_finish();assert(!sc_candidate(ca,NULL)&&!sc_candidate(cb,NULL));
+    sign_frame(p->scene);sc_note(b,1,0);sc_note(a,0,1);
+    assert(!g_sc_record[ia].enabled&&g_sc_record[ib].enabled&&g_sc_count==2);
+    sign_frame(26);sc_finish();assert(!sc_candidate(ca,NULL)&&sc_candidate(cb,NULL)==1);
+}
 int main(int argc,char **argv){
     assert(sign_registry_main(argc,argv)==0); /* existing accepted sign behavior */
     g_sc_flagged=g_sc_unsupported_srt=0;
     original_seeding();
     for(unsigned key=1;key<=DVR_OBS_SCENERY_COUNT;key++)exact_home(key);
+    unsigned rocks=0;
+    for(unsigned key=1;key<=DVR_OBS_SCENERY_COUNT;key++)
+        if(dvr_observed_scenery_get(key)->family==DVR_OBS_ROCK){rock_roles(key);rocks++;}
+    assert(rocks==40);
     ownership();romfs_close();
     puts("PASS: all 72 exact original homes, observed-only admission, native precedence, explicit state, flag/owner retirement, fresh reactivation, and source reuse");
+    puts("PASS: both original MassRock model roles at all 40 conditional rock homes, independent admission and lifetime");
     return 0;
 }
