@@ -9,6 +9,7 @@
 #include "../../platform/gl.h"
 #include <EGL/egl.h>
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -931,6 +932,24 @@ static DvrStreamSemanticDrawReceipt linked_pass_receipt(const DvrCmdFrame *f,uns
     assert(r.at.occurrence&&r.at.world==101&&r.at.camera==202&&r.at.pass==pass);return r;
 }
 static DvrStreamSemanticDrawReceipt linked_receipt(const DvrCmdFrame *f,unsigned offset){return linked_pass_receipt(f,offset,303);}
+static DvrStreamSemanticDrawReceipt unproved_receipt(DvrStreamSemanticDrawReceipt r){
+    return (DvrStreamSemanticDrawReceipt){.at=r.at,.pass_index=UINT_MAX,.branch=DVR_SEM_UNPROVED};
+}
+static void check_semantic_ready(const DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdFrame *f,int expected){
+    assert(dvr_stream_semantic_ready(s,j,&f->tick,f->seal_ns)==expected);
+    assert(!dvr_stream_semantic_ready(s,NULL,&f->tick,f->seal_ns));
+    assert(!dvr_stream_semantic_ready(s,j,NULL,f->seal_ns));
+    assert(!dvr_stream_semantic_ready(s,j,&f->tick,f->seal_ns+1));
+    if(expected){
+        DvrCmdJournal *other=dvr_cmd_create((DvrCmdLimits){128,65536,256,1<<20});assert(other&&other!=j);
+        assert(!dvr_stream_semantic_ready(s,other,&f->tick,f->seal_ns));assert(dvr_cmd_destroy(other));
+    }
+    DvrCmdTick t=f->tick;++t.tick;assert(!dvr_stream_semantic_ready(s,j,&t,f->seal_ns));
+    t=f->tick;++t.scene;assert(!dvr_stream_semantic_ready(s,j,&t,f->seal_ns));
+    t=f->tick;++t.cut;assert(!dvr_stream_semantic_ready(s,j,&t,f->seal_ns));
+    t=f->tick;++t.time_ns;assert(!dvr_stream_semantic_ready(s,j,&t,f->seal_ns));
+    t=f->tick;++t.base_tick;assert(!dvr_stream_semantic_ready(s,j,&t,f->seal_ns));
+}
 static void linked_sample_test(void){
     enum { GOOD,NO_RECEIPT,WRONG_CURSOR,CHANGED_CAMERA,CHANGED_GEOMETRY,NO_CAMERA_CLOSURE,MODES };
     for(unsigned mode=0;mode<MODES;mode++){
@@ -989,7 +1008,7 @@ static void linked_sample_test(void){
  * issued world passes. The consumer cannot infer single-use authority from
  * the first draw, nor silently omit a known related draw. */
 static void linked_pass_inventory_test(void){
-    enum { UNRELATED,RELATED,OMITTED,SWAPPED,BAD_COUNT,MODES };
+    enum { UNRELATED,RELATED,OMITTED,SWAPPED,BAD_COUNT,ALL_UNPROVED,PRIOR_UNPROVED,CURRENT_UNPROVED,MODES };
     for(unsigned mode=0;mode<MODES;mode++){
         source_token=0;DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
         DvrCmdJournal *j=dvr_cmd_source_journal(s);LinkedMesh mesh=linked_mesh(j);NormalSurfaces n=normal_surfaces();
@@ -1011,12 +1030,44 @@ static void linked_pass_inventory_test(void){
                 if(mode==SWAPPED){DvrStreamSemanticDrawReceipt tmp=draw[0];draw[0]=draw[1];draw[1]=tmp;}
                 if(mode==BAD_COUNT)pass[0].draw_count=2;
             }
-            DvrStreamFrameResult r=dvr_stream_gl_endpoint_collect_observed(normal,j,l.current,tick==1?&a:&b,100,&st,tick==1?p:q,pass,np,draw,nd);
+            int unproved=mode==ALL_UNPROVED||(mode==PRIOR_UNPROVED&&tick==1)||(mode==CURRENT_UNPROVED&&tick==2);
+            if(unproved){
+                draw[1]=unproved_receipt(draw[1]);np=1;
+                if(mode==ALL_UNPROVED){draw[0]=unproved_receipt(draw[0]);np=0;}
+            }
+            DvrStreamSemanticSet *set=tick==1?p:q;
+            const DvrStreamSemanticPassReceipt *passes=np?pass:NULL;
+            if(unproved){
+                /* The complete explicit inventory is structurally valid,
+                 * even with no proven pass. Every omitted, misordered or
+                 * authority-bearing UNPROVED occurrence is invalid. */
+                DvrStreamSemanticDrawReceipt bad[2]={draw[0],draw[1]};
+                assert(dvr_stream_semantic_begin_observed(set,j,l.current,passes,np,draw,nd));
+                assert(!dvr_stream_semantic_ready(set,j,&l.current->tick,l.current->seal_ns));
+                assert(!dvr_stream_semantic_begin_observed(set,j,l.current,passes,np,draw,nd-1));
+                bad[0]=draw[1];bad[1]=draw[0];
+                assert(!dvr_stream_semantic_begin_observed(set,j,l.current,passes,np,bad,nd));
+                bad[0]=draw[0];bad[1]=draw[1];bad[1].at.at.offset-=8;
+                assert(!dvr_stream_semantic_begin_observed(set,j,l.current,passes,np,bad,nd));
+                bad[1]=draw[1];bad[1].scope.id.lifetime=1;
+                assert(!dvr_stream_semantic_begin_observed(set,j,l.current,passes,np,bad,nd));
+                bad[1]=draw[1];bad[1].scope.palette_layout=1;
+                assert(!dvr_stream_semantic_begin_observed(set,j,l.current,passes,np,bad,nd));
+                bad[1]=draw[1];bad[1].scope.world_eligible=1;
+                assert(!dvr_stream_semantic_begin_observed(set,j,l.current,passes,np,bad,nd));
+                bad[1]=draw[1];bad[1].flags=DVR_SEM_SINGLE_WORLD;
+                assert(!dvr_stream_semantic_begin_observed(set,j,l.current,passes,np,bad,nd));
+                bad[1]=draw[1];bad[1].pass_index=0;
+                assert(!dvr_stream_semantic_begin_observed(set,j,l.current,passes,np,bad,nd));
+            }
+            DvrStreamFrameResult r=dvr_stream_gl_endpoint_collect_observed(normal,j,l.current,tick==1?&a:&b,100,&st,set,passes,np,draw,nd);
             if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"linked pass inventory %u tick%u: %s\n",mode,tick,dvr_stream_gl_error(normal));
             assert(r==DVR_STREAM_FRAME_OK);finish();
+            check_semantic_ready(set,j,l.current,!unproved&&(tick==1||(mode!=OMITTED&&mode!=SWAPPED&&mode!=BAD_COUNT)));
             if(tick==1){check(a.texture[0],200,30,0,255,0);check(a.texture[0],200,150,0,255,0);dvr_cmd_release(j,&l);normal_mark_valid(&n);}
         }
         check(b.texture[0],200,90,0,255,0);check(b.texture[0],200,150,0,255,0);check(b.texture[1],160,120,0,0,255);
+        if(mode>=ALL_UNPROVED){DvrStreamCameraPair camera;assert(!dvr_stream_semantic_camera_pair(p,q,j,&l,303,1,2,&camera));}
         DvrStreamFrameResult r=dvr_stream_gl_sample_observed(scratch,normal,j,&l,p,q,1,2,.5f,&middle,100,&st);
         if(mode==UNRELATED){
             if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"linked independent pass scratch: %s\n",dvr_stream_gl_error(scratch));
@@ -1030,7 +1081,7 @@ static void linked_pass_inventory_test(void){
         for(unsigned i=0;i<3;i++)assert(dvr_cmd_version_release(j,mesh.ref[i]));
         assert(dvr_cmd_source_destroy(s));
     }
-    puts("strict two issued world passes: unrelated pixel substitution, related/omitted/reordered/miscounted inventory rejection PASS");
+    puts("strict two issued world passes: unrelated substitution, related/omitted/reordered/miscounted rejection, explicit all/mixed unproved inventory and exact readiness PASS");
 }
 /* Exercise Main's real bridge with the SAME linked native-source fixture.
  * The callback owns explicit fixture author evidence, not inferred live
@@ -1038,13 +1089,14 @@ static void linked_pass_inventory_test(void){
 typedef struct {
     DvrStreamSemanticPassReceipt pass;
     DvrStreamSemanticDrawReceipt draw;
-    unsigned offset,reads,missing,wrong;
+    unsigned offset,reads,missing,wrong,unproved;
 } BridgeFixtureInventory;
 static int bridge_fixture_inventory(void *ctx,const DvrCmdJournal *j,const DvrCmdFrame *f,DvrDesktopInventory *out){
     (void)j;BridgeFixtureInventory *a=ctx;++a->reads;
     if(a->missing)return 0;
     a->draw=linked_receipt(f,a->offset);
     if(a->wrong)a->draw.at.at.offset-=8;
+    if(a->unproved){a->draw=unproved_receipt(a->draw);*out=(DvrDesktopInventory){.draws=&a->draw,.draw_count=1};return 1;}
     *out=(DvrDesktopInventory){.passes=&a->pass,.draws=&a->draw,.pass_count=1,.draw_count=1};return 1;
 }
 typedef struct {uint64_t now,deadline;unsigned calls,expire_on;} BridgeFixtureClock;
@@ -1053,7 +1105,11 @@ static uint64_t bridge_fixture_clock(void *ctx){
     return c->expire_on&&c->calls>=c->expire_on?c->deadline:c->now;
 }
 static GLenum (GLPCS *bridge_real_wait)(void *,GLbitfield,uint64_t);
-static unsigned bridge_waits,bridge_force_pending;
+static void (GLPCS *bridge_real_blit)(GLint,GLint,GLint,GLint,GLint,GLint,GLint,GLint,GLbitfield,GLenum);
+static unsigned bridge_waits,bridge_force_pending,bridge_blits;
+static void GLPCS bridge_blit(GLint a,GLint b,GLint c,GLint d,GLint e,GLint f,GLint g,GLint h,GLbitfield m,GLenum filter){
+    ++bridge_blits;bridge_real_blit(a,b,c,d,e,f,g,h,m,filter);
+}
 static GLenum GLPCS bridge_wait(void *f,GLbitfield flags,uint64_t timeout){
     assert(!flags&&!timeout);++bridge_waits;
     return bridge_force_pending?0x911B:bridge_real_wait(f,flags,timeout);
@@ -1061,6 +1117,9 @@ static GLenum GLPCS bridge_wait(void *f,GLbitfield flags,uint64_t timeout){
 static void *bridge_proc(const char *name){
     if(!strcmp(name,"glClientWaitSync")){
         bridge_real_wait=(__typeof__(bridge_real_wait))proc(name);assert(bridge_real_wait);return (void*)bridge_wait;
+    }
+    if(!strcmp(name,"glBlitFramebuffer")){
+        bridge_real_blit=(__typeof__(bridge_real_blit))proc(name);assert(bridge_real_blit);return (void*)bridge_blit;
     }
     return proc(name);
 }
@@ -1070,14 +1129,16 @@ static void bridge_no_retained_lease(DvrCmdJournal *j){
     assert(dvr_cmd_acquire(j,&a)&&dvr_cmd_acquire(j,&b));dvr_cmd_release(j,&b);dvr_cmd_release(j,&a);
 }
 static void bridge_sample_test(void){
-    enum { GOOD,MISSING_INVENTORY,BAD_INVENTORY,EXPIRED_BEFORE,EXPIRED_AFTER,BUDGET,PENDING,EXPIRED_COMPOSE,INVALID_ALPHA,MODES };
+    enum { GOOD,MISSING_INVENTORY,BAD_INVENTORY,EXPIRED_BEFORE,EXPIRED_AFTER,BUDGET,PENDING,EXPIRED_COMPOSE,INVALID_ALPHA,
+        PRIOR_BAD,PRIOR_UNPROVED,CURRENT_UNPROVED,MODES };
+    unsigned normal_blits=0,good_blits=0;
     GLuint target,cfbo;gen(1,&target);bind(GL_TEXTURE_2D,target);image(GL_TEXTURE_2D,0,GL_RGBA8,800,480,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
     genfbo(1,&cfbo);bindfbo(GL_FRAMEBUFFER,cfbo);attach(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,target,0);
     assert(status(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE);
     LayoutConfig lc;layout_defaults(&lc);lc.linear_filter=0;lc.brightness=100;lc.contrast=100;lc.cvd=0;
     Layout layout={.ww=800,.wh=480,.r={{0,0,400,240},{0,240,320,240}},.visible={1,1},.order={0,1}};
     for(unsigned mode=0;mode<MODES;mode++){
-        source_token=0;bridge_waits=bridge_force_pending=0;
+        source_token=0;bridge_waits=bridge_force_pending=bridge_blits=0;
         DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
         DvrCmdJournal *j=dvr_cmd_source_journal(s);LinkedMesh mesh=linked_mesh(j);NormalSurfaces n=normal_surfaces();
         DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
@@ -1088,19 +1149,23 @@ static void bridge_sample_test(void){
             .alpha=.5f,.max_turn_rad=1,.max_translation=2,.op_budget=100};
         DvrDesktopEndpointTicket a=bridge_ticket(1),cur=bridge_ticket(2),next=bridge_ticket(3);
         inv.offset=linked_mesh_frame(s,&n,&mesh,1,-.75f);
+        inv.wrong=mode==PRIOR_BAD;inv.unproved=mode==PRIOR_UNPROVED;
         DvrDesktopEndpointResult r=dvr_desktop_endpoint_prepare_observed(b,&a,100,bridge_fixture_inventory,&inv,NULL);
         assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish();bridge_no_retained_lease(j);
         assert(dvr_desktop_endpoint_compose(b,&a,cfbo,&layout,&lc)==DVR_DESKTOP_READY);
         check(target,200,270,0,255,0);check(target,160,120,0,0,255);
         assert(dvr_desktop_sample_current(b,&a,bridge_fixture_clock,&clock)==DVR_DESKTOP_UNAVAILABLE);
         normal_mark_valid(&n);inv.offset=linked_mesh_frame(s,&n,&mesh,2,-.25f);
-        inv.missing=mode==MISSING_INVENTORY;inv.wrong=mode==BAD_INVENTORY;
+        inv.missing=mode==MISSING_INVENTORY;inv.wrong=mode==BAD_INVENTORY;inv.unproved=mode==CURRENT_UNPROVED;
         if(mode==EXPIRED_BEFORE)clock.now=clock.deadline;
         if(mode==EXPIRED_AFTER)clock.expire_on=3;
         if(mode==BUDGET)offer.op_budget=1;
         if(mode==INVALID_ALPHA)offer.alpha=1;
         if(mode==PENDING)bridge_force_pending=1;
-        r=dvr_desktop_endpoint_prepare_observed(b,&cur,100,bridge_fixture_inventory,&inv,&offer);
+        bridge_blits=0;r=dvr_desktop_endpoint_prepare_observed(b,&cur,100,bridge_fixture_inventory,&inv,&offer);
+        if(mode==GOOD)good_blits=bridge_blits;
+        if(mode==MISSING_INVENTORY){normal_blits=bridge_blits;assert(normal_blits&&good_blits>normal_blits);}
+        if(mode==PRIOR_BAD||mode==PRIOR_UNPROVED||mode==CURRENT_UNPROVED)assert(bridge_blits==normal_blits);
         if(r!=DVR_DESKTOP_READY&&r!=DVR_DESKTOP_PENDING)fprintf(stderr,"bridge sample normal mode%u: %s\n",mode,dvr_desktop_endpoint_error(b));
         assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish();bridge_no_retained_lease(j);
         if(mode==PENDING){assert(r==DVR_DESKTOP_PENDING&&dvr_desktop_sample_current(b,&cur,bridge_fixture_clock,&clock)==DVR_DESKTOP_PENDING);bridge_force_pending=0;}
@@ -1117,11 +1182,13 @@ static void bridge_sample_test(void){
         }else assert(dvr_desktop_sample_current(b,&cur,bridge_fixture_clock,&clock)==DVR_DESKTOP_UNAVAILABLE);
         assert(dvr_desktop_endpoint_compose(b,&cur,cfbo,&layout,&lc)==DVR_DESKTOP_READY);
         check(target,200,330,0,255,0);check(target,200,300,0,0,0);check(target,200,380,255,0,0);check(target,160,120,0,0,255);
-        inv.missing=inv.wrong=0;clock.now=100;clock.expire_on=0;
+        inv.missing=inv.wrong=inv.unproved=0;clock.now=100;clock.expire_on=0;
         inv.offset=linked_mesh_frame(s,&n,&mesh,3,-.5f);
         if(mode==GOOD||mode==PENDING)assert(dvr_desktop_sample_current(b,&cur,bridge_fixture_clock,&clock)==DVR_DESKTOP_STALE);
-        r=dvr_desktop_endpoint_prepare_observed(b,&next,100,bridge_fixture_inventory,&inv,NULL);
+        int recovery=mode==PRIOR_BAD||mode==PRIOR_UNPROVED;
+        bridge_blits=0;r=dvr_desktop_endpoint_prepare_observed(b,&next,100,bridge_fixture_inventory,&inv,recovery?&offer:NULL);
         assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish();bridge_no_retained_lease(j);
+        if(recovery){assert(bridge_blits>normal_blits);assert(dvr_desktop_sample_current(b,&next,bridge_fixture_clock,&clock)==DVR_DESKTOP_READY);}
         assert(dvr_desktop_endpoint_compose(b,&next,cfbo,&layout,&lc)==DVR_DESKTOP_READY);
         check(target,200,300,0,255,0);check(target,200,330,0,0,0);check(target,160,120,0,0,255);
         assert(bridge_waits);dvr_desktop_endpoint_destroy(b);
@@ -1129,7 +1196,7 @@ static void bridge_sample_test(void){
         assert(dvr_cmd_source_destroy(s));
     }
     delfbo(1,&cfbo);deltex(1,&target);
-    puts("real desktop linked sample bridge: midpoint/normal pixels, deadline/budget/inventory/stale negatives, zero wait and no retained lease PASS");
+    puts("real desktop linked sample bridge: midpoint/normal pixels, deadline/budget/inventory/stale negatives, no clone for unproved/invalid prior, recovery, zero wait and no retained lease PASS");
 }
 /* Both issued paths work even when the observer starts after the last
  * batch marker. An absent receipt is never an implicit ordinary draw.

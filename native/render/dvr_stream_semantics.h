@@ -20,7 +20,7 @@ typedef int (*DvrStreamScopeLookup)(void *,const DvrCmdLocation *,DvrStreamSeman
  * derivable from a ROp, draw ordinal, command pointer or scope tag alone.
  * 00330B40 and 003308E0 both call 00170558 but have distinct branches. */
 enum DvrStreamSemanticBranch {
-    DVR_SEM_OPAQUE=1, DVR_SEM_ZSURFACE, DVR_SEM_DEPTH_ONLY,
+    DVR_SEM_UNPROVED=0, DVR_SEM_OPAQUE=1, DVR_SEM_ZSURFACE, DVR_SEM_DEPTH_ONLY,
     DVR_SEM_FADE_COLOR, DVR_SEM_TRANSLUCENT, DVR_SEM_OTHER_WORLD,
     DVR_SEM_INDEPENDENT_NONWORLD
 };
@@ -72,7 +72,10 @@ DvrStreamSemanticSet *dvr_stream_semantic_create(unsigned capacity,DvrStreamScop
 /* Strict sets never use the legacy fixture lookup. Inventory arrays are
  * copied, bounded by capacity; caller supplies validated author-side scope
  * evidence, not reconstructed IDs. Exact endpoint execution is independent
- * of fractional eligibility. Unknown/missing receipt rejects the set. */
+ * of fractional eligibility. Explicit UNPROVED has zero scope/flags and
+ * pass_index=UINT_MAX, is counted at its exact issued cursor, and prevents
+ * fractional sealing of the whole set. Missing/malformed receipts reject
+ * inventory validation. A complete inventory may have zero known passes. */
 DvrStreamSemanticSet *dvr_stream_semantic_create_observed(unsigned capacity);
 int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *,const DvrCmdJournal *,const DvrCmdFrame *,
     const DvrStreamSemanticPassReceipt *,unsigned np,
@@ -86,6 +89,10 @@ void dvr_stream_semantic_destroy(DvrStreamSemanticSet *);
 /* The set must not outlive the source journal. */
 void dvr_stream_semantic_begin(DvrStreamSemanticSet *,const DvrCmdJournal *,const DvrCmdTick *);
 void dvr_stream_semantic_end(DvrStreamSemanticSet *,int success);
+/* Cheap exact readiness of a sealed strict set for a prospective scratch
+ * clone. No journal walk or resource access; not a match or lineage proof. */
+int dvr_stream_semantic_ready(const DvrStreamSemanticSet *,const DvrCmdJournal *,
+    const DvrCmdTick *,uint64_t seal_ns);
 /* Collector overflow or unknown geometry suppresses fractional admission;
  * neither changes the exact endpoint rendering result. */
 void dvr_stream_semantic_draw(DvrStreamSemanticSet *,const DvrCmdLocation *,

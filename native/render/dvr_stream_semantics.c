@@ -23,7 +23,7 @@ struct DvrStreamSemanticSet {
     const DvrCmdJournal *journal;
     DvrStreamScopeLookup lookup;
     void *context;
-    unsigned strict,np,nd,seen,invalid;
+    unsigned strict,np,nd,seen,invalid,unproved;
     uint64_t seal_ns;
     Pass *pass;
     DvrStreamSemanticDrawReceipt *receipt;
@@ -130,7 +130,7 @@ DvrStreamSemanticSet *dvr_stream_semantic_create_observed(unsigned cap){
 }
 void dvr_stream_semantic_destroy(DvrStreamSemanticSet *s){if(s){free(s->issued);free(s->receipt);free(s->pass);free(s->record);free(s);}}
 void dvr_stream_semantic_begin(DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdTick *t){
-    if(s){s->count=s->sealed=s->overflow=s->np=s->nd=s->seen=0;s->invalid=s->strict||!j||!t;
+    if(s){s->count=s->sealed=s->overflow=s->np=s->nd=s->seen=s->unproved=0;s->invalid=s->strict||!j||!t;
         s->tick=t?*t:(DvrCmdTick){0};s->journal=j;s->seal_ns=0;}
 }
 static int cursor_equal(DvrCmdCursor a,DvrCmdCursor b){return a.kind==b.kind&&a.segment==b.segment&&a.offset==b.offset;}
@@ -181,7 +181,7 @@ int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *s,const DvrCmdJourn
     dvr_stream_semantic_begin(s,j,f?&f->tick:NULL);
     if(!s->strict){s->invalid=1;return 0;}
     if(!j||!f||f->flags||!f->tick.tick||!f->event_count||!f->events||f->seal_ns<f->tick.time_ns||
-       !np||!nd||!p||!d||np>s->capacity||nd>s->capacity)return 0;
+       !nd||(np&&!p)||!d||np>s->capacity||nd>s->capacity)return 0;
     s->np=np;s->nd=nd;s->seal_ns=f->seal_ns;
     for(unsigned i=0;i<np;i++){
         if(!p[i].world||!p[i].pass||!p[i].camera||!p[i].projection_space||!p[i].draw_count||
@@ -197,11 +197,12 @@ int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *s,const DvrCmdJourn
         if(!a->occurrence||!a->source||
            (a->at.kind!=DVR_CMD_CURSOR_RAW&&a->at.kind!=DVR_CMD_CURSOR_DECODED)||
            (a->at.kind==DVR_CMD_CURSOR_DECODED&&a->at.segment)||
-           r->branch<DVR_SEM_OPAQUE||r->branch>DVR_SEM_INDEPENDENT_NONWORLD||r->flags&~DVR_SEM_SINGLE_WORLD){ok=0;break;}
-        if(r->branch==DVR_SEM_INDEPENDENT_NONWORLD){
+           r->branch>DVR_SEM_INDEPENDENT_NONWORLD||r->flags&~DVR_SEM_SINGLE_WORLD){ok=0;break;}
+        if(r->branch==DVR_SEM_UNPROVED||r->branch==DVR_SEM_INDEPENDENT_NONWORLD){
             const DvrRigidId zero={0};
             if(r->pass_index!=UINT_MAX||r->flags||r->scope.world_eligible||r->scope.palette_layout||
                dvr_rigid_id_compare(&r->scope.id,&zero))ok=0;
+            if(r->branch==DVR_SEM_UNPROVED)s->unproved=1;
             continue;
         }
         if(r->pass_index>=np||!dvr_rigid_id_valid(r->scope.id)||r->scope.id.eye){ok=0;break;}
@@ -226,7 +227,7 @@ void dvr_stream_semantic_end(DvrStreamSemanticSet *s,int success){
         if(s->seen!=s->nd)s->invalid=1;
         for(unsigned i=0;i<s->np;i++)if(s->pass[i].seen!=s->pass[i].receipt.draw_count)s->invalid=1;
     }
-    s->sealed=success&&!s->overflow&&!s->invalid;
+    s->sealed=success&&!s->overflow&&!s->invalid&&!s->unproved;
 }
 /* The camera receipt is separate from occurrence authority. A direct view
  * change is conservative even with whole-pass coverage: require actual
@@ -259,7 +260,7 @@ void dvr_stream_semantic_draw(DvrStreamSemanticSet *set,const DvrCmdLocation *lo
             set->invalid=1;return;
         }
         const DvrStreamSemanticDrawReceipt *r=set->receipt+set->seen++;
-        if(r->branch==DVR_SEM_INDEPENDENT_NONWORLD)return;
+        if(r->branch==DVR_SEM_UNPROVED||r->branch==DVR_SEM_INDEPENDENT_NONWORLD)return;
         scope=r->scope;pass_index=r->pass_index;branch=r->branch;
         pass_draw(set->pass+pass_index,s,op);
         if(r->branch!=DVR_SEM_OPAQUE)set->pass[pass_index].camera_ok=0;
@@ -290,6 +291,11 @@ void dvr_stream_semantic_camera_inhibit_last(DvrStreamSemanticSet *s){
 }
 static int tick_equal(const DvrCmdTick *a,const DvrCmdTick *b){
     return a->tick==b->tick&&a->scene==b->scene&&a->cut==b->cut&&a->time_ns==b->time_ns&&a->base_tick==b->base_tick;
+}
+int dvr_stream_semantic_ready(const DvrStreamSemanticSet *s,const DvrCmdJournal *j,
+        const DvrCmdTick *t,uint64_t seal_ns){
+    return s&&s->strict&&s->sealed&&s->count&&j&&s->journal==j&&t&&
+        tick_equal(&s->tick,t)&&s->seal_ns==seal_ns;
 }
 /* Exact observed continuity, independent of the matcher's semantic IDs.
  * The normal executor must also have accepted BOTH endpoint states before
