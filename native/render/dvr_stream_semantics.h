@@ -134,14 +134,26 @@ void dvr_stream_semantic_writer_draw(DvrStreamSemanticSet *,const DvrCmdFrame *,
     const DvrStreamState *,const ROp *,const DvrStreamGeometryView *,const DvrCmdObservation *,
     const unsigned nonpalette[3],unsigned palette);
 /* Consumer-only cumulative observations. No producer trace or GPU readback. */
+enum DvrWriterGroupReject {
+    DVR_WRITER_ADMITTED=0,DVR_WRITER_DRAW_PROOF,DVR_WRITER_DRAW_ID,DVR_WRITER_DRAW_CAMERA,
+    DVR_WRITER_DRAW_STATE,DVR_WRITER_DRAW_GEOMETRY,DVR_WRITER_DRAW_UNIFORM,DVR_WRITER_DRAW_VIEW,
+    DVR_WRITER_DRAW_PALETTE,DVR_WRITER_MEMBER,DVR_WRITER_VALUE,DVR_WRITER_MATH,
+    DVR_WRITER_COMPOSITION,DVR_WRITER_UNCHANGED,DVR_WRITER_REJECT_COUNT
+};
+typedef struct {
+    uint64_t pairs,pair_rejected,allocation_failed,groups;
+    uint64_t outcome[DVR_WRITER_REJECT_COUNT];
+} DvrStreamWriterPlanAudit;
 typedef struct {
     uint64_t frames,markers,values,used,grouped,blocked,conflicts,proved_draws,unknown_draws,sealed,invalid;
     uint64_t clone_attempts,cloned,sample_attempts,sample_rasters,sample_timely;
+    DvrStreamWriterPlanAudit plan;
 } DvrStreamWriterAudit;
+void dvr_stream_gl_writer_plan_audit(const DvrStreamGl *,DvrStreamWriterPlanAudit *);
 void dvr_stream_semantic_writer_audit(const DvrStreamSemanticSet *,DvrStreamWriterAudit *);
 int dvr_stream_semantic_has_writer(const DvrStreamSemanticSet *);
 DvrStreamWriterPlan *dvr_stream_writer_plan(const DvrStreamSemanticSet *,const DvrStreamSemanticSet *,
-    const DvrCmdJournal *,const DvrCmdLease *,float turn,float translation,float alpha);
+    const DvrCmdJournal *,const DvrCmdLease *,float turn,float translation,float alpha,DvrStreamWriterPlanAudit *);
 void dvr_stream_writer_plan_release(DvrStreamWriterPlan *);
 void dvr_stream_writer_plan_write(DvrStreamWriterPlan *,const ROp *,const DvrCmdTransformWriter *);
 /* -1: replay mismatch, 0: unchanged, 1: sampled uniform destination(s). */

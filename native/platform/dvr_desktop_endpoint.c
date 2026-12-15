@@ -172,6 +172,7 @@ void dvr_desktop_endpoint_writer_audit(const DvrDesktopEndpoint *p,DvrStreamWrit
     ADD(proved_draws);ADD(unknown_draws);ADD(sealed);ADD(invalid);
     ADD(clone_attempts);ADD(cloned);ADD(sample_attempts);ADD(sample_rasters);ADD(sample_timely);
 #undef ADD
+    dvr_stream_gl_writer_plan_audit(p->scratch,&a->plan);
 }
 DvrDesktopEndpointResult dvr_desktop_endpoint_prepared_output(const DvrDesktopEndpoint *p,
         const DvrDesktopEndpointTicket *expected,const DvrStreamGlOutput **borrowed) {

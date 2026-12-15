@@ -532,7 +532,7 @@ uint64_t dvr_native_author_epoch(void) {
 }
 int dvr_native_author_arm(const DvrCmdAuthoredCall *call) {
     if(!dvr_native_author_epoch()||!call||author_armed||!call->blob||!call->bytes||
-       !call->owner||!call->mesh||!call->node||!call->lifetime||!call->submesh||
+       !dvr_cmd_authored_call_owner_valid(call)||!call->mesh||!call->submesh||
        call->palette_count>20||call->pass||call->camera||call->branch>DVR_CMD_BRANCH_OTHER_WORLD)return 0;
     author_call=*call; author_armed=1; ++author_audit.armed; return 1;
 }

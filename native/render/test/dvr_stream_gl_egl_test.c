@@ -2073,6 +2073,15 @@ static void writer_first_test(void){
             if(tick==1){assert(dvr_stream_semantic_ready(p,j,&l.current->tick,l.current->seal_ns));dvr_cmd_release(j,&l);normal_mark_valid(&n);}
         }
         DvrStreamFrameResult r=dvr_stream_gl_sample_observed(scratch,normal,j,&l,p,q,1,2,.5f,&middle,512,NULL);
+        DvrStreamWriterPlanAudit audit={0};dvr_stream_gl_writer_plan_audit(scratch,&audit);
+        assert(audit.pairs==1&&!audit.allocation_failed);
+        if(mode==WRITER_RELATED_UNKNOWN)assert(audit.pair_rejected==1&&!audit.groups);
+        else{
+            static const enum DvrWriterGroupReject reason[WRITER_MODES]={DVR_WRITER_ADMITTED,DVR_WRITER_ADMITTED,
+                DVR_WRITER_DRAW_PROOF,DVR_WRITER_MEMBER,DVR_WRITER_DRAW_PROOF,DVR_WRITER_MEMBER,
+                DVR_WRITER_DRAW_VIEW,DVR_WRITER_DRAW_GEOMETRY};
+            assert(!audit.pair_rejected&&audit.groups==1&&audit.outcome[reason[mode]]==1);
+        }
         if(mode==WRITER_GOOD||mode==WRITER_NO_PASS_END){
             if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"writer-first sample mode %u: %s\n",mode,dvr_stream_gl_error(scratch));
             assert(r==DVR_STREAM_FRAME_OK&&middle.tick==2&&middle.previous_tick==1&&middle.alpha==.5f);finish();

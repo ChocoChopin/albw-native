@@ -6711,7 +6711,7 @@ static uint32_t *rec(uint32_t *p, const ROp *op, int pinned,const DvrCmdAuthored
             }
         }
         uint64_t epoch=(authored||camera||range||transform)?dvr_native_author_epoch():0;
-        int call_ok=authored&&op->type==ROP_CALL&&op->u.call.addr==authored->blob&&op->u.call.size==authored->bytes;
+        int call_ok=dvr_cmd_authored_call_owner_valid(authored)&&op->type==ROP_CALL&&op->u.call.addr==authored->blob&&op->u.call.size==authored->bytes;
         int camera_ok=dvr_cmd_camera_writer_valid(camera)&&op->type==ROP_VS_FLOAT&&
             op->u.vsf.reg==camera->reg&&op->unit==camera->count;
         int range_ok=dvr_cmd_authored_range_matches(range,op);
@@ -7327,7 +7327,7 @@ int render_exec_cmds(const void *addr, uint32_t size) {
                                 if(entry->epoch!=epoch||(!dvr_cmd_writer_group_empty(g)&&
                                    (interp_model_lifetime(g->primary_node,g->primary)!=g->primary_lifetime||
                                     (g->secondary&&interp_model_lifetime(g->secondary_node,g->secondary)!=g->secondary_lifetime)||
-                                    (g->shadow&&interp_model_lifetime(g->volume,g->shadow)!=g->shadow_lifetime))))
+                                    (g->shadow&&interp_model_lifetime(g->volume,g->volume)!=g->shadow_lifetime))))
                                     o.u.transform_writer.group=(DvrCmdWriterGroup){0};
                                 dvr_native_observation(&o,a);
                             }

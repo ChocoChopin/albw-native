@@ -196,6 +196,7 @@ struct DvrStreamGl {
     const DvrStreamSemanticSet *sample_set;
     DvrStreamSemanticReplay sample_replay;
     DvrStreamWriterPlan *writer_plan;
+    DvrStreamWriterPlanAudit writer_plan_audit;
     unsigned read_rows[3];
     int active,presented; const char *error;
 };
@@ -1867,7 +1868,7 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
     case DVR_CMD_OBS_AUTHORED_CALL:{
         const DvrCmdAuthoredCall *a=&o->u.authored;
         if(s->authored_pending||s->range_pending||locn->at.kind!=DVR_CMD_CURSOR_RAW||!locn->occurrence||o->flags||
-           !a->lifetime||!a->owner||!a->node||!a->mesh||!a->submesh||!a->blob||!a->bytes||a->palette_count>20||
+           !dvr_cmd_authored_call_owner_valid(a)||!a->mesh||!a->submesh||!a->blob||!a->bytes||a->palette_count>20||
            a->pass||a->camera||a->branch>DVR_CMD_BRANCH_OTHER_WORLD||
            (a->flags&~(DVR_CMD_AUTHOR_SKINNED|DVR_CMD_AUTHOR_CORRECTED|DVR_CMD_AUTHOR_PALETTE_CLAMPED)))
             return missing(c,"invalid authored CALL receipt",locn->source,0);
@@ -2312,7 +2313,7 @@ DvrStreamFrameResult dvr_stream_gl_sample_observed(DvrStreamGl *c,const DvrStrea
        lease->held_after_loss||!exact_normal(normal,j,lease->current)||!lease->current->tick.base_tick||
        c->predecessor.journal!=j||c->predecessor.seal_ns!=lease->previous->seal_ns||!tick_exact(&c->predecessor.tick,&lease->previous->tick)||
        !isfinite(alpha)||alpha<0||alpha>=1||!out||out->texture[0]||out->texture[1]||out->fence)goto done;
-    c->writer_plan=dvr_stream_writer_plan(p,q,j,lease,turn,translation,alpha);
+    c->writer_plan=dvr_stream_writer_plan(p,q,j,lease,turn,translation,alpha,&c->writer_plan_audit);
     if(c->writer_plan){
         c->sample_alpha=alpha;c->sample_previous=lease->previous->tick.tick;c->sample_applied=0;c->linked_sample=1;
         result=dvr_stream_gl_endpoint(c,j,lease->current,out,budget,stats);
@@ -2334,6 +2335,12 @@ done:
     free(scratch);free(map);dvr_stream_semantic_matches_release(&matches);dvr_stream_gl_discard_linked_scratch(c);return result;
 }
 const char *dvr_stream_gl_error(const DvrStreamGl *c){return c&&c->error?c->error:"";}
+void dvr_stream_gl_writer_plan_audit(const DvrStreamGl *c,DvrStreamWriterPlanAudit *a){
+    if(!c||!a)return;
+    a->pairs+=c->writer_plan_audit.pairs;a->pair_rejected+=c->writer_plan_audit.pair_rejected;
+    a->allocation_failed+=c->writer_plan_audit.allocation_failed;a->groups+=c->writer_plan_audit.groups;
+    for(unsigned i=0;i<DVR_WRITER_REJECT_COUNT;i++)a->outcome[i]+=c->writer_plan_audit.outcome[i];
+}
 DvrStreamGl *dvr_stream_gl_create(void *(*get_proc)(const char *),const DvrStreamGlOptions *o){
     if(!get_proc||!o||!o->scale||o->scale>8||o->wide_rows<400||o->wide_rows>800||!o->max_resources||o->max_resources>32768||!o->max_surfaces||o->max_surfaces>4096||!o->max_resource_bytes||!isfinite(o->polyofs_scale)||o->polyofs_scale<=0||!isfinite(o->texture_lod_bias))return NULL;
     DvrStreamGl *c=calloc(1,sizeof *c);if(!c)return NULL;c->opt=*o;

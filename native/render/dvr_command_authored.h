@@ -23,6 +23,11 @@ typedef struct {
     uint32_t branch;
     uint32_t resource; /* original ResModel, optional for legacy receipts */
 } DvrCmdAuthoredCall;
+enum { DVR_CMD_AUTHOR_SHADOW_VOLUME=4 };
+static inline int dvr_cmd_authored_call_owner_valid(const DvrCmdAuthoredCall *a){
+    return a&&a->owner&&a->node&&a->lifetime&&
+        (a->kind!=DVR_CMD_AUTHOR_SHADOW_VOLUME||a->owner==a->node);
+}
 /* A real room visibility range, selected by the original model/mesh owner.
  * The index word includes the original width bit. Neither its offset nor
  * the resource address alone proves immutable geometry or correspondence. */
@@ -54,7 +59,8 @@ static inline int dvr_cmd_writer_group_valid(const DvrCmdWriterGroup *g){
         (!!g->secondary==!!g->secondary_node)&&
         (!!g->shadow==!!g->volume)&&(!!g->shadow==!!g->shadow_lifetime)&&
         (!g->secondary||g->secondary!=g->primary)&&
-        (!g->shadow||(g->shadow!=g->primary&&g->shadow!=g->secondary));
+        (!g->shadow||(g->shadow!=g->primary&&g->shadow!=g->secondary&&
+          g->volume!=g->shadow&&g->volume!=g->primary&&g->volume!=g->secondary));
 }
 static inline int dvr_cmd_writer_group_empty(const DvrCmdWriterGroup *g){
     return !g->primary_lifetime&&!g->secondary_lifetime&&!g->shadow_lifetime&&
@@ -79,6 +85,10 @@ static inline int dvr_cmd_transform_writer_valid(const DvrCmdTransformWriter *w)
        w->row_offset>=96-w->base_register||w->row_count>96-w->base_register-w->row_offset)return 0;
     if(w->kind==DVR_CMD_WRITER_MODEL||w->kind==DVR_CMD_WRITER_SHADOW){
         if(w->skeleton||w->palette_count||w->row_offset||w->row_count!=3)return 0;
+        /* A volume's construction registration is (volume,volume).
+         * The separately allocated actor wrapper is dependency evidence,
+         * never the lifetime owner of a volume's actual matrix writer. */
+        if(w->kind==DVR_CMD_WRITER_SHADOW&&w->owner!=w->node)return 0;
     }else if(w->kind==DVR_CMD_WRITER_BONE_WORLD||w->kind==DVR_CMD_WRITER_BONE_BIND){
         if(!w->skeleton||!w->palette_count||w->palette_count>20||
            w->palette_count*3>96-w->base_register||w->row_offset>=w->palette_count*3||
@@ -89,7 +99,7 @@ static inline int dvr_cmd_transform_writer_valid(const DvrCmdTransformWriter *w)
         const DvrCmdWriterGroup *g=&w->group;
         if(!dvr_cmd_writer_group_valid(g))return 0;
         if(w->kind==DVR_CMD_WRITER_SHADOW){
-            if(w->owner!=g->shadow||w->node!=g->volume||w->lifetime!=g->shadow_lifetime)return 0;
+            if(w->owner!=g->volume||w->node!=g->volume||w->lifetime!=g->shadow_lifetime)return 0;
         }else if(!((w->owner==g->primary&&w->node==g->primary_node&&w->lifetime==g->primary_lifetime)||
                   (w->owner==g->secondary&&w->node==g->secondary_node&&w->lifetime==g->secondary_lifetime)))return 0;
     }

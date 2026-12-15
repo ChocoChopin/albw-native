@@ -222,6 +222,12 @@ static void *dvr120_worker(void *opaque) {
     fprintf(stderr,"DVR120_WRITER frames=%llu markers=%llu values=%llu used=%llu grouped=%llu blocked=%llu conflicts=%llu proved_draws=%llu unknown_draws=%llu sealed=%llu invalid=%llu clone_attempts=%llu cloned=%llu sample_attempts=%llu sample_rasters=%llu sample_timely=%llu\n",
         W(frames),W(markers),W(values),W(used),W(grouped),W(blocked),W(conflicts),W(proved_draws),W(unknown_draws),
         W(sealed),W(invalid),W(clone_attempts),W(cloned),W(sample_attempts),W(sample_rasters),W(sample_timely));
+    fprintf(stderr,"DVR120_WRITER_PLAN pairs=%llu pair_rejected=%llu allocation_failed=%llu groups=%llu admitted=%llu proof=%llu identity=%llu camera_identity=%llu state=%llu geometry=%llu uniform=%llu view=%llu palette=%llu member=%llu value=%llu math=%llu composition=%llu unchanged=%llu\n",
+        W(plan.pairs),W(plan.pair_rejected),W(plan.allocation_failed),W(plan.groups),W(plan.outcome[DVR_WRITER_ADMITTED]),
+        W(plan.outcome[DVR_WRITER_DRAW_PROOF]),W(plan.outcome[DVR_WRITER_DRAW_ID]),W(plan.outcome[DVR_WRITER_DRAW_CAMERA]),
+        W(plan.outcome[DVR_WRITER_DRAW_STATE]),W(plan.outcome[DVR_WRITER_DRAW_GEOMETRY]),W(plan.outcome[DVR_WRITER_DRAW_UNIFORM]),
+        W(plan.outcome[DVR_WRITER_DRAW_VIEW]),W(plan.outcome[DVR_WRITER_DRAW_PALETTE]),W(plan.outcome[DVR_WRITER_MEMBER]),
+        W(plan.outcome[DVR_WRITER_VALUE]),W(plan.outcome[DVR_WRITER_MATH]),W(plan.outcome[DVR_WRITER_COMPOSITION]),W(plan.outcome[DVR_WRITER_UNCHANGED]));
 #undef W
     fprintf(stderr,"DVR120_INVENTORY frames=%llu failed=%llu issued=%llu authored=%llu closed=%llu stable=%llu unproved=%llu stable_passes=%llu paired=%llu branches=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
         (unsigned long long)inventory_trace.frames,(unsigned long long)inventory_trace.failed,

@@ -3107,6 +3107,73 @@ static void test_native_authored_call(void) {
     if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
 }
 
+/* Execute the actual raw marker path with a registered volume and a
+ * separate actor wrapper. A live model's group must survive execution;
+ * retiring the volume strips the whole relation, not the model identity. */
+static void test_native_shadow_writer_identity(void){
+    if(!g_h3d_on)return;
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid==0){
+        int failures=g_failures;interp_set_enabled(0);
+        render_set_target((uintptr_t)g_main,RFMT_RGBA8,(uintptr_t)g_depth,RDEPTH_D24S8,TOP_W,TOP_H);
+        render_set_viewport(0,0,TOP_W,TOP_H);render_set_program_variant(RPROG_H3D_DEFAULT,0);render_set_texconfig(0,0);
+        DvrCmdLimits limits={1024,262144,256,1u<<20};CHECK(dvr_native_test_begin(limits,1));
+        DvrCmdWriterGroup g={.actor=0x1000,.handle=17,.primary=0x2000,.primary_node=0x3000,.shadow=0x4000,.volume=0x5000};
+        interp_model_register(g.primary_node,g.primary);interp_model_register(g.volume,g.volume);
+        g.primary_lifetime=interp_model_lifetime(g.primary_node,g.primary);
+        g.shadow_lifetime=interp_model_lifetime(g.volume,g.volume);
+        CHECK(dvr_cmd_writer_group_valid(&g)&&!interp_model_lifetime(g.volume,g.shadow));
+        DvrCmdTransformWriter model={.lifetime=g.primary_lifetime,.owner=g.primary,.node=g.primary_node,
+            .resource=0x6000,.kind=DVR_CMD_WRITER_MODEL,.base_register=25,.row_count=3,.group=g};
+        DvrCmdTransformWriter volume={.lifetime=g.shadow_lifetime,.owner=g.volume,.node=g.volume,
+            .resource=0x7000,.kind=DVR_CMD_WRITER_SHADOW,.base_register=25,.row_count=3,.group=g};
+        DvrCmdAuthoredCall a={.lifetime=g.shadow_lifetime,.owner=g.volume,.node=g.volume,.mesh=0x8000,
+            .resource=volume.resource,.kind=DVR_CMD_AUTHOR_SHADOW_VOLUME,.submesh=1,.submesh_key=0x9000,
+            .blob=g_h3d_blob,.bytes=64,.first_register=25,.branch=DVR_CMD_BRANCH_OTHER_WORLD};
+        ROp matrix={.type=ROP_VS_FLOAT,.unit=3,.u.vsf={.reg=25,.v={1,0,0,0,0,1,0,0,0,0,1,0}}};
+        ROp call={.type=ROP_CALL,.u.call={.addr=a.blob,.size=a.bytes}};
+        uint32_t *raw=(uint32_t*)(void*)(g_low+0x1800);
+        CHECK(render_rec_transform_writer(raw,&matrix,&model)==raw+2);
+        CHECK(render_rec_transform_writer(raw+2,&matrix,&volume)==raw+4);
+        CHECK(render_rec_authored(raw+4,&call,&a)==raw+6);
+        native_closure_command(raw,8,1);native_closure_command(raw+2,8,1);native_closure_command(raw+4,8,1);
+        /* Wrong owner is not equivalent to the registered volume, even
+         * if the matrix and original resource match exactly. */
+        DvrCmdTransformWriter wrong=volume;wrong.owner=g.shadow;
+        DvrCmdAuthoredCall wrong_call=a;wrong_call.owner=g.shadow;
+        CHECK(!dvr_cmd_transform_writer_valid(&wrong)&&!dvr_native_author_arm(&wrong_call));
+        render_rec_transform_writer(raw+8,&matrix,&wrong);render_rec_authored(raw+10,&call,&wrong_call);
+        native_closure_command(raw+8,8,1);native_closure_command(raw+10,8,1);
+        /* A separately authored volume without a proved actor association
+         * is still a known original operation, but cannot admit a group. */
+        DvrCmdTransformWriter independent=volume;independent.group=(DvrCmdWriterGroup){0};
+        render_rec_transform_writer(raw+12,&matrix,&independent);
+        native_closure_command(raw+12,8,1);
+        interp_model_retire(g.volume);interp_model_register(g.volume,g.volume);
+        CHECK(interp_model_lifetime(g.volume,g.volume)!=g.shadow_lifetime);
+        native_closure_command(raw,8,1);native_closure_command(raw+2,8,1);native_closure_command(raw+4,8,1);
+        DvrCmdPresent p={0};dvr_native_present(&p,1100);
+        DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease l=DVR_CMD_LEASE_INIT;
+        if(!dvr_cmd_acquire_candidate(j,&l))_exit(1);
+        unsigned grouped=0,ungrouped=0,calls=0;
+        for(uint32_t i=0;i<l.current->event_count;i++){
+            const DvrCmdEvent *e=l.current->events+i;if(e->location.kind!=DVR_CMD_OBSERVATION)continue;
+            DvrCmdObservation o;memcpy(&o,l.current->bytes+e->offset,sizeof o);
+            if(o.kind==DVR_CMD_OBS_TRANSFORM_WRITER){
+                DvrCmdTransformWriter *w=&o.u.transform_writer;
+                CHECK(o.flags==DVR_CMD_OBS_EXECUTED&&dvr_cmd_transform_writer_valid(w));
+                if(dvr_cmd_writer_group_empty(&w->group))++ungrouped;
+                else{CHECK(dvr_cmd_writer_group_equal(&g,&w->group));++grouped;}
+            }else if(o.kind==DVR_CMD_OBS_AUTHORED_CALL){CHECK(!memcmp(&a,&o.u.authored,sizeof a));++calls;}
+        }
+        CHECK(grouped==2&&ungrouped==2&&calls==1);
+        dvr_cmd_release(j,&l);dvr_native_test_stop();
+        if(g_failures==failures)puts("native shadow writer: construction identity, grouped and independent markers, wrapper alias and retirement negatives PASS");
+        fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
+    }
+    if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}
+}
+
 /* Actual ordinary H3D extension, not a duplicate of the state-cache logic.
  * Model undefined array-backed generic values aggressively in this child. */
 static void test_h3d_constant_shadow(void) {
@@ -6596,6 +6663,7 @@ static int run_suite(void) {
     test_native_missing_generation();
     test_native_fractional_post_clear();
     test_native_authored_call();
+    test_native_shadow_writer_identity();
     test_h3d_constant_shadow();
     test_h3d_pair_shadow();
     test_pool_hot_lookup();

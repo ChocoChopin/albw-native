@@ -352,7 +352,7 @@ static int valid_author(const DvrCmdSource *s,const Invocation *i,const DvrCmdOb
     return i&&i->at_valid&&i->loc.at.kind==DVR_CMD_CURSOR_RAW&&!i->author_branch&&i->op_type==ROP_CALL&&
         i->loc.source<=UINT64_MAX-i->loc.at.offset&&key==i->loc.source+i->loc.at.offset&&
         !o->flags&&o->request==s->request&&a->blob==i->call_blob&&a->bytes==i->call_bytes&&
-        a->lifetime&&a->owner&&a->node&&a->mesh&&a->submesh&&a->blob&&a->bytes&&a->palette_count<=20&&
+        dvr_cmd_authored_call_owner_valid(a)&&a->mesh&&a->submesh&&a->blob&&a->bytes&&a->palette_count<=20&&
         !a->pass&&!a->camera&&a->branch<=DVR_CMD_BRANCH_OTHER_WORLD;
 }
 static int valid_range_author(const DvrCmdSource *s,const Invocation *i,const DvrCmdObservation *o,uint64_t key) {

@@ -231,7 +231,7 @@ static int inventory_author(const DvrCmdFrame *f,unsigned before,uint64_t reques
     if(o.kind!=DVR_CMD_OBS_AUTHORED_CALL||
        o.u.authored.branch!=d->branch||l->parent!=d->author_occurrence||
        !cursor_equal(l->caller,d->author_at)||l->at.kind!=DVR_CMD_CURSOR_DECODED||
-       l->source!=o.u.authored.blob||!o.u.authored.lifetime||!o.u.authored.owner||
+       l->source!=o.u.authored.blob||!dvr_cmd_authored_call_owner_valid(&o.u.authored)||
        !o.u.authored.mesh||!o.u.authored.node||!o.u.authored.submesh||!o.u.authored.kind||
        !o.u.authored.bytes||o.u.authored.palette_count>20)return 0;
     *out=(DvrRigidId){.lifetime=o.u.authored.lifetime,.owner=o.u.authored.owner,.mesh=o.u.authored.mesh,
@@ -685,7 +685,7 @@ static int writer_key_author(const DvrWriterKey *k,const DvrCmdAuthoredCall *a,u
         return a->skeleton&&k->skeleton==a->skeleton&&slot<a->palette_count&&k->bone==a->bone[slot]&&
             k->kind==((a->skin_mode&1)?DVR_CMD_WRITER_BONE_BIND:DVR_CMD_WRITER_BONE_WORLD);
     }
-    return !slot&&!k->skeleton&&k->kind==(a->kind==4?DVR_CMD_WRITER_SHADOW:DVR_CMD_WRITER_MODEL);
+    return !slot&&!k->skeleton&&k->kind==(a->kind==DVR_CMD_AUTHOR_SHADOW_VOLUME?DVR_CMD_WRITER_SHADOW:DVR_CMD_WRITER_MODEL);
 }
 static void writer_block_row(DvrWriterLedger *l,unsigned row){
     unsigned id=l->row[row].value;if(id&&id<=l->count)l->value[id-1].blocked=1;
@@ -760,53 +760,66 @@ static int writer_camera_equal(const DvrCmdCameraWriter *a,const DvrCmdCameraWri
         a->renderer==b->renderer&&a->camera==b->camera&&a->view_object==b->view_object&&
         a->projection_object==b->projection_object&&a->role==b->role&&a->eye==b->eye;
 }
-static int writer_draw_equal(const WriterDraw *a,const DvrWriterLedger *al,const WriterDraw *b,const DvrWriterLedger *bl){
-    if(!a->proof||!b->proof||dvr_rigid_id_compare(&a->id,&b->id)||!writer_camera_equal(&a->camera,&b->camera)||
-       a->program!=b->program||a->variant!=b->variant||a->bools!=b->bools||memcmp(&a->frag,&b->frag,sizeof a->frag)||
+static enum DvrWriterGroupReject writer_draw_difference(const WriterDraw *a,const DvrWriterLedger *al,const WriterDraw *b,const DvrWriterLedger *bl){
+    if(!a->proof||!b->proof)return DVR_WRITER_DRAW_PROOF;
+    if(dvr_rigid_id_compare(&a->id,&b->id))return DVR_WRITER_DRAW_ID;
+    if(!writer_camera_equal(&a->camera,&b->camera))return DVR_WRITER_DRAW_CAMERA;
+    if(a->program!=b->program||a->variant!=b->variant||a->bools!=b->bools||memcmp(&a->frag,&b->frag,sizeof a->frag)||
        a->author.node!=b->author.node||a->author.resource!=b->author.resource||a->author.skeleton!=b->author.skeleton||
        a->author.flags!=b->author.flags||a->author.branch!=b->author.branch||a->author.submesh_key!=b->author.submesh_key||
        a->author.skin_mode!=b->author.skin_mode||a->author.palette_count!=b->author.palette_count||
        a->author.first_register!=b->author.first_register||memcmp(a->author.bone,b->author.bone,sizeof a->author.bone)||
-       a->palette!=b->palette||memcmp(a->nonpalette,b->nonpalette,sizeof a->nonpalette)||!writer_draw_geometry(a,b))return 0;
+       a->palette!=b->palette||memcmp(a->nonpalette,b->nonpalette,sizeof a->nonpalette))return DVR_WRITER_DRAW_STATE;
+    if(!writer_draw_geometry(a,b))return DVR_WRITER_DRAW_GEOMETRY;
     /* Until the camera-wide writer plan exists, a changed dependent
      * view/projection/lighting/material uniform is NOT an independent
      * actor substitution. This is a local read-set comparison, not a
      * requirement to match unrelated operations or the entire pass. */
     for(unsigned row=0;row<96;row++)if((a->nonpalette[row/32]&(1u<<(row%32)))&&
-        memcmp(a->nonpalette_value+4*row,b->nonpalette_value+4*row,4*sizeof(float)))return 0;
+        memcmp(a->nonpalette_value+4*row,b->nonpalette_value+4*row,4*sizeof(float)))
+        return row>=86&&row<=92?DVR_WRITER_DRAW_VIEW:DVR_WRITER_DRAW_UNIFORM;
     for(unsigned i=0;i<DVR_STREAM_BONES;i++)if(a->palette&(1u<<i)){
         if(!a->value[i]||!b->value[i]||a->value[i]>al->count||b->value[i]>bl->count||
-           !dvr_writer_key_equal(&al->value[a->value[i]-1].key,&bl->value[b->value[i]-1].key))return 0;
+           !dvr_writer_key_equal(&al->value[a->value[i]-1].key,&bl->value[b->value[i]-1].key))return DVR_WRITER_DRAW_PALETTE;
     }
-    return 1;
+    return DVR_WRITER_ADMITTED;
+}
+static int writer_draw_equal(const WriterDraw *a,const DvrWriterLedger *al,const WriterDraw *b,const DvrWriterLedger *bl){
+    return writer_draw_difference(a,al,b,bl)==DVR_WRITER_ADMITTED;
 }
 static unsigned writer_member(const DvrCmdWriterGroup *g,uint32_t owner){
     if(owner&&owner==g->primary)return 1;
     if(owner&&owner==g->secondary)return 2;
-    if(owner&&owner==g->shadow)return 4;
+    if(owner&&owner==g->volume)return 4;
     return 0;
 }
-static int writer_group_draws(const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *c,
+static enum DvrWriterGroupReject writer_group_draws(const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *c,
         const DvrCmdWriterGroup *group,unsigned char *seen){
     memset(seen,0,p->nd);unsigned members=0;
     for(unsigned i=0;i<c->nd;i++){
         const WriterDraw *b=c->writer_draw+i;unsigned member=writer_member(group,b->author.owner);
         if(!member)continue;
-        if(!b->proof)return 0;
+        if(!b->proof)return DVR_WRITER_DRAW_PROOF;
         for(unsigned k=0;k<DVR_STREAM_BONES;k++)if(b->value[k]&&
-           !dvr_cmd_writer_group_equal(group,&c->writers.value[b->value[k]-1].group))return 0;
-        unsigned k=0;
-        for(;k<p->nd;k++)if(!seen[k]&&writer_draw_equal(p->writer_draw+k,&p->writers,b,&c->writers))break;
-        if(k==p->nd)return 0;
+           !dvr_cmd_writer_group_equal(group,&c->writers.value[b->value[k]-1].group))return DVR_WRITER_MEMBER;
+        unsigned k=0;enum DvrWriterGroupReject why=DVR_WRITER_DRAW_ID;
+        for(;k<p->nd;k++)if(!seen[k]){
+            enum DvrWriterGroupReject diff=writer_draw_difference(p->writer_draw+k,&p->writers,b,&c->writers);
+            if(diff==DVR_WRITER_ADMITTED)break;
+            /* Report the most specific comparison reached among otherwise
+             * eligible duplicate candidates, not the first unrelated draw. */
+            if(diff>why)why=diff;
+        }
+        if(k==p->nd)return why;
         const WriterDraw *a=p->writer_draw+k;
         for(unsigned n=0;n<DVR_STREAM_BONES;n++)if(a->value[n]&&
-           !dvr_cmd_writer_group_equal(group,&p->writers.value[a->value[n]-1].group))return 0;
+           !dvr_cmd_writer_group_equal(group,&p->writers.value[a->value[n]-1].group))return DVR_WRITER_MEMBER;
         seen[k]=1;members|=member;
     }
-    for(unsigned i=0;i<p->nd;i++)if(writer_member(group,p->writer_draw[i].author.owner)&&!seen[i])return 0;
+    for(unsigned i=0;i<p->nd;i++)if(writer_member(group,p->writer_draw[i].author.owner)&&!seen[i])return DVR_WRITER_MEMBER;
     /* Do not infer that a registered member is independent merely because
      * one of its source draws was not observed. */
-    return members==(1u|(group->secondary?2u:0u)|(group->shadow?4u:0u));
+    return members==(1u|(group->secondary?2u:0u)|(group->shadow?4u:0u))?DVR_WRITER_ADMITTED:DVR_WRITER_MEMBER;
 }
 static int writer_value_pair(const DvrWriterValue *a,const DvrWriterValue *b,const DvrCmdWriterGroup *group){
     return a&&b&&a->uses&&a->uses==b->uses&&a->rows==7&&b->rows==7&&!a->conflict&&!b->conflict&&!a->blocked&&!b->blocked&&
@@ -820,23 +833,24 @@ static int writer_matrix_sample(const float a[12],const float b[12],float turn,f
     return isfinite(sq)&&sq<=(double)translation*translation&&
         dvr_rt64_prepare_matrix_pair(a,b,turn,&pair)==DVR_RIGID_OK&&dvr_rigid_eval_rt64(&pair,alpha,out);
 }
-static int writer_group_values(const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *c,
+static enum DvrWriterGroupReject writer_group_values(const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *c,
         const DvrCmdWriterGroup *g,float turn,float translation,float alpha,DvrStreamWriterPlan *plan){
     unsigned changed=0;
     for(unsigned i=0;i<c->writers.count;i++){
         const DvrWriterValue *b=c->writers.value+i;
         if(!writer_member(g,b->key.owner)||(!b->uses&&!b->blocked))continue;
         unsigned k=dvr_writer_find(&p->writers,&b->key);
-        if(!k)return 0;
+        if(!k)return DVR_WRITER_VALUE;
         const DvrWriterValue *a=p->writers.value+k-1;
-        if(!writer_value_pair(a,b,g)||!writer_matrix_sample(a->matrix,b->matrix,turn,translation,alpha,plan->matrix[i]))return 0;
+        if(!writer_value_pair(a,b,g))return DVR_WRITER_VALUE;
+        if(!writer_matrix_sample(a->matrix,b->matrix,turn,translation,alpha,plan->matrix[i]))return DVR_WRITER_MATH;
         /* A source bone used as both world and world*inverse-bind needs
          * a shared source-world interpolation, not two unrelated affine
          * interpolations. Reject that group until the original composition
          * writer supplies the shared dependency. */
         if(b->key.skeleton&&memcmp(a->matrix,b->matrix,sizeof b->matrix))for(unsigned j=0;j<c->writers.count;j++){
             const DvrWriterValue *x=c->writers.value+j;
-            if(x->uses&&x->key.owner==b->key.owner&&x->key.skeleton==b->key.skeleton&&x->key.bone==b->key.bone&&x->key.kind!=b->key.kind)return 0;
+            if(x->uses&&x->key.owner==b->key.owner&&x->key.skeleton==b->key.skeleton&&x->key.bone==b->key.bone&&x->key.kind!=b->key.kind)return DVR_WRITER_COMPOSITION;
         }
         changed+=memcmp(plan->matrix[i],b->matrix,sizeof b->matrix)!=0;
     }
@@ -844,22 +858,23 @@ static int writer_group_values(const DvrStreamSemanticSet *p,const DvrStreamSema
         const DvrWriterValue *a=p->writers.value+i;
         if(!writer_member(g,a->key.owner)||(!a->uses&&!a->blocked))continue;
         unsigned k=dvr_writer_find(&c->writers,&a->key);
-        if(!k||!writer_value_pair(a,c->writers.value+k-1,g))return 0;
+        if(!k||!writer_value_pair(a,c->writers.value+k-1,g))return DVR_WRITER_VALUE;
     }
-    return changed!=0;
+    return changed?DVR_WRITER_ADMITTED:DVR_WRITER_UNCHANGED;
 }
 void dvr_stream_writer_plan_release(DvrStreamWriterPlan *p){
     if(p){dvr_writer_ledger_release(&p->replay);free(p->matrix);free(p->remaining);free(p->enabled);free(p);}
 }
 DvrStreamWriterPlan *dvr_stream_writer_plan(const DvrStreamSemanticSet *p,const DvrStreamSemanticSet *c,
-        const DvrCmdJournal *j,const DvrCmdLease *l,float turn,float translation,float alpha){
+        const DvrCmdJournal *j,const DvrCmdLease *l,float turn,float translation,float alpha,DvrStreamWriterPlanAudit *audit){
+    if(audit)++audit->pairs;
     if(!p||!c||!p->writer_sealed||!c->writer_sealed||!l||!l->previous||!l->current||l->held_after_loss||
        !dvr_stream_semantic_ready(p,j,&l->previous->tick,l->previous->seal_ns)||
        !dvr_stream_semantic_ready(c,j,&l->current->tick,l->current->seal_ns)||!observed_link(l->previous,l->current)||
        p->tick.tick==UINT64_MAX||c->tick.tick!=p->tick.tick+1||p->tick.scene!=c->tick.scene||p->tick.cut!=c->tick.cut||
        p->tick.time_ns>=c->tick.time_ns||!isfinite(turn)||turn<0||turn>3.14159265358979323846f||
-       !isfinite(translation)||translation<0||!isfinite(alpha)||alpha<=0||alpha>=1)return NULL;
-    DvrStreamWriterPlan *plan=calloc(1,sizeof *plan);if(!plan)return NULL;
+       !isfinite(translation)||translation<0||!isfinite(alpha)||alpha<=0||alpha>=1){if(audit)++audit->pair_rejected;return NULL;}
+    DvrStreamWriterPlan *plan=calloc(1,sizeof *plan);if(!plan){if(audit)++audit->allocation_failed;return NULL;}
     unsigned n=c->writers.count,groups=0;plan->current=c;
     unsigned char *done=calloc(n,1),*seen=calloc(p->nd,1);
     plan->matrix=calloc(n,sizeof *plan->matrix);plan->remaining=calloc(n,sizeof *plan->remaining);plan->enabled=calloc(n,1);
@@ -871,7 +886,10 @@ DvrStreamWriterPlan *dvr_stream_writer_plan(const DvrStreamSemanticSet *p,const 
          * rejected together. The draw comparison is an unordered exact
          * multiset of original identities and actual immutable selections. */
         for(unsigned k=0;k<n;k++)if(writer_member(g,c->writers.value[k].key.owner))done[k]=1;
-        if(!writer_group_draws(p,c,g,seen)||!writer_group_values(p,c,g,turn,translation,alpha,plan))continue;
+        enum DvrWriterGroupReject why=writer_group_draws(p,c,g,seen);
+        if(why==DVR_WRITER_ADMITTED)why=writer_group_values(p,c,g,turn,translation,alpha,plan);
+        if(audit){++audit->groups;++audit->outcome[why];}
+        if(why!=DVR_WRITER_ADMITTED)continue;
         for(unsigned k=0;k<n;k++)if(writer_member(g,c->writers.value[k].key.owner)&&c->writers.value[k].uses){
             plan->enabled[k]=1;plan->remaining[k]=c->writers.value[k].uses;
         }
@@ -881,6 +899,7 @@ DvrStreamWriterPlan *dvr_stream_writer_plan(const DvrStreamSemanticSet *p,const 
     if(groups)return plan;
     dvr_stream_writer_plan_release(plan);return NULL;
 fail:
+    if(audit)++audit->allocation_failed;
     free(done);free(seen);dvr_stream_writer_plan_release(plan);return NULL;
 }
 void dvr_stream_writer_plan_write(DvrStreamWriterPlan *p,const ROp *op,const DvrCmdTransformWriter *w){

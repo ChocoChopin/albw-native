@@ -172,8 +172,8 @@ static void ctx_transform_floats(uint32_t *ctx,int reg,const float *v,int count,
     }
     uint32_t *p=GPTR_TO(uint32_t,ctx[0]);
     DvrCmdTransformWriter w=*writer;
-    if(dvr_cmd_writer_group_empty(&w.group)&&albw_dvr_writer_group)
-        albw_dvr_writer_group(w.kind==DVR_CMD_WRITER_SHADOW?w.node:w.owner,&w.group);
+    if(w.kind!=DVR_CMD_WRITER_SHADOW&&dvr_cmd_writer_group_empty(&w.group)&&albw_dvr_writer_group)
+        albw_dvr_writer_group(w.owner,&w.group);
     for(int off=0;off<count;){
         int n=count-off>16?16:count-off;
         ROp op=op_new(ROP_VS_FLOAT);op.unit=(uint8_t)n;op.u.vsf.reg=(uint8_t)(reg+off);
@@ -2921,17 +2921,26 @@ int32_t func_002C3870(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t res) {
     int corrected=dvr_model_incline(G32(res,8),m,delta);
     if(corrected)dvr_correct_matrix(delta,m);
     DvrCmdWriterGroup group={0};
-    int owned=!corrected&&dvr_native_observing()&&albw_dvr_writer_group&&albw_dvr_writer_group(obj,&group)&&group.volume==obj;
-    if(owned){
-        DvrCmdTransformWriter w={.lifetime=group.shadow_lifetime,.owner=group.shadow,.node=obj,.resource=G32(res,8),
+    /* The actual volume constructor registers obj, not its wrapper. This
+     * identity exists even for a volume with no proved actor group. Keep
+     * its original draw author independently of interpolation eligibility. */
+    uint32_t modelres=G32(res,8),mesh=G32(modelres,0x40);
+    uint64_t lifetime=dvr_native_observing()&&dvr_native_author_epoch()&&
+        G8(obj,0xa1)==1&&G8(obj,0xa2)<2&&modelres&&mesh&&G32(mesh,0x2c)==modelres?
+        interp_model_lifetime(obj,obj):0;
+    if(lifetime&&albw_dvr_writer_group){
+        if(!albw_dvr_writer_group(obj,&group)||group.volume!=obj||group.shadow_lifetime!=lifetime)
+            group=(DvrCmdWriterGroup){0};
+    }
+    if(lifetime&&!corrected){
+        DvrCmdTransformWriter w={.lifetime=lifetime,.owner=obj,.node=obj,.resource=modelres,
             .kind=DVR_CMD_WRITER_SHADOW,.base_register=G8(loc,0x1a),.group=group};
         ctx_transform_floats(ctx,G8(loc,0x1a),m,3,&w);
     }else ctx_mtx34(ctx, G8(loc, 0x1A), m);
     int temporal=temporal_scope(obj,G32(G32(res,8),0x40),0,3,m,G32(res,8),0);
-    uint32_t mesh=G32(G32(res,8),0x40);
-    DvrCmdAuthoredCall author={.lifetime=group.shadow_lifetime,.owner=group.shadow,.node=obj,.mesh=mesh,.kind=4,
-        .branch=DVR_CMD_BRANCH_OTHER_WORLD,.resource=G32(res,8)};
-    int armed=owned&&dvr_rigid_submesh_author(mesh,loc,&author)&&dvr_native_author_arm(&author);
+    DvrCmdAuthoredCall author={.lifetime=lifetime,.owner=obj,.node=obj,.mesh=mesh,.kind=DVR_CMD_AUTHOR_SHADOW_VOLUME,
+        .branch=DVR_CMD_BRANCH_OTHER_WORLD,.resource=modelres,.flags=corrected?DVR_CMD_AUTHOR_CORRECTED:0};
+    int armed=lifetime&&dvr_rigid_submesh_author(mesh,loc,&author)&&dvr_native_author_arm(&author);
     func_005681C0(mesh, ctx, 0, 0);
     if(armed)dvr_native_author_end();
     if(temporal)interp_temporal_record_end();
