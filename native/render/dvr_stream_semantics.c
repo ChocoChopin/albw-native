@@ -1,4 +1,5 @@
 #include "dvr_stream_semantics.h"
+#include "dvr_stream_inventory.h"
 #include <limits.h>
 #include <math.h>
 
@@ -145,6 +146,80 @@ static int cursor_order(const void *a,const void *b){
     CMP(occurrence);CMP(at.kind);CMP(at.segment);CMP(at.offset);
 #undef CMP
     return 0;
+}
+struct DvrStreamInventory {
+    unsigned capacity;
+    DvrStreamSemanticDrawReceipt *draw;
+    DvrCmdLocation *key;
+};
+DvrStreamInventory *dvr_stream_inventory_create(unsigned capacity){
+    if(!capacity||capacity>DVR_RIGID_MATCH_MAX)return NULL;
+    DvrStreamInventory *a=calloc(1,sizeof *a);if(!a)return NULL;
+    a->capacity=capacity;a->draw=calloc(capacity,sizeof *a->draw);a->key=calloc(capacity,sizeof *a->key);
+    if(!a->draw||!a->key){dvr_stream_inventory_destroy(a);return NULL;}
+    return a;
+}
+void dvr_stream_inventory_destroy(DvrStreamInventory *a){
+    if(a){free(a->key);free(a->draw);free(a);}
+}
+static int inline_event(const DvrCmdFrame *f,const DvrCmdEvent *e,void *out,size_t size){
+    if(e->version.generation||e->size!=size||e->offset>f->byte_count||size>f->byte_count-e->offset)return 0;
+    memcpy(out,f->bytes+e->offset,size);return 1;
+}
+/* Current authored CALL markers prove a local invocation and palette
+ * writer, but not stable pass/camera lifetime or whole-world membership.
+ * Therefore they cannot promote an issued draw. Keep every actual issued
+ * occurrence in exact order with zero authority until that proof exists. */
+int dvr_stream_inventory_read(void *context,const DvrCmdJournal *j,const DvrCmdFrame *f,DvrDesktopInventory *out){
+    DvrStreamInventory *a=context;
+    if(!out)return 0;
+    *out=(DvrDesktopInventory){0};
+    if(!a||!j||!f||f->flags||!f->tick.tick||f->seal_ns<f->tick.time_ns||!f->events||!f->bytes)return 0;
+    uint64_t request=0;unsigned request_kind=0,n=0;
+    for(unsigned i=0;i<f->event_count;i++){
+        const DvrCmdEvent *e=f->events+i;const DvrCmdLocation *l=&e->location;
+        if(l->kind==DVR_CMD_REQUEST){
+            DvrCmdGraphicsRequest q;
+            if(request||!l->occurrence||!inline_event(f,e,&q,sizeof q)||
+               q.kind<DVR_CMD_REQ_COMMAND||q.kind>DVR_CMD_REQ_DISPLAY_UNREGISTER)return 0;
+            request=l->occurrence;request_kind=q.kind;continue;
+        }
+        if(l->kind!=DVR_CMD_OBSERVATION)continue;
+        DvrCmdObservation o;
+        if(!inline_event(f,e,&o,sizeof o)||o.request!=request)return 0;
+        if(o.kind==DVR_CMD_OBS_REQUEST_END){
+            if(!request||o.u.surface.value!=request_kind)return 0;
+            request=0;request_kind=0;continue;
+        }
+        if(o.kind!=DVR_CMD_OBS_DRAW_ISSUED)continue;
+        const DvrCmdDrawIssued *d=&o.u.draw;
+        if(!request||request_kind!=DVR_CMD_REQ_COMMAND||n==a->capacity||!l->occurrence||!l->source||
+           o.flags!=DVR_CMD_OBS_EXECUTED||!d->count||d->count>INT_MAX||d->primitive>2||
+           d->ext>1||d->indexed>1||d->index_u16>1||(d->ext&&!d->indexed)||
+           (!d->indexed&&d->index_u16)||
+           (d->instances?(!d->ext||d->instances<2||d->instances>INT_MAX||!d->instance_key||!d->instance_generation):
+               (d->instance_key||d->instance_generation)))return 0;
+        DvrCmdLocation at=*l;
+        if(at.at.kind==DVR_CMD_CURSOR_RAW)at.kind=DVR_CMD_RANGE;
+        else if(at.at.kind==DVR_CMD_CURSOR_DECODED&&!at.at.segment)at.kind=DVR_CMD_BLOB;
+        else return 0;
+        a->key[n]=at;
+        a->draw[n++]=(DvrStreamSemanticDrawReceipt){.at=at,.pass_index=UINT_MAX,.branch=DVR_SEM_UNPROVED};
+    }
+    if(request||!n)return 0;
+    qsort(a->key,n,sizeof *a->key,cursor_order);
+    for(unsigned i=1;i<n;i++)if(!cursor_order(a->key+i-1,a->key+i))return 0;
+    out->draws=a->draw;out->draw_count=n;return 1;
+}
+int dvr_stream_inventory_latest_ticket(DvrCmdJournal *j,DvrDesktopEndpointTicket *out){
+    if(!out)return 0;
+    *out=(DvrDesktopEndpointTicket){0};
+    DvrCmdLease l=DVR_CMD_LEASE_INIT;
+    if(!j||!dvr_cmd_acquire(j,&l))return 0;
+    int ok=l.current&&!l.held_after_loss&&!l.current->flags&&l.current->tick.tick&&
+        l.current->seal_ns>=l.current->tick.time_ns;
+    if(ok)*out=(DvrDesktopEndpointTicket){.tick=l.current->tick,.seal_ns=l.current->seal_ns};
+    dvr_cmd_release(j,&l);return ok;
 }
 /* Inventory membership is tied to the complete in-band issued draw stream,
  * in actual execution order. An external author receipt may add authority

@@ -123,6 +123,9 @@ typedef struct {
     size_t request_event;
     DvrCmdGraphicsRequest request;
     unsigned request_outcomes,fill_done,fill_count,fill_pending,fill_serial;
+    unsigned request_seen,seed_range;
+    uint64_t seed_surface;
+    size_t seed_surface_event;
     uint64_t retired_key;
     unsigned retired_kind;
     DvrCmdAuthoredCall authored;
@@ -1327,6 +1330,7 @@ static int obs_request(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdGra
     if(c->normal_observed&&s->registry!=2)return fail(c,"request before complete initial registry");
     if(s->request_id||!locn->occurrence||q->kind<DVR_CMD_REQ_COMMAND||q->kind>DVR_CMD_REQ_DISPLAY_UNREGISTER)return fail(c,"observed request order");
     s->request_id=locn->occurrence;s->request=*q;s->request_outcomes=s->fill_done=s->fill_count=s->fill_pending=0;
+    s->request_seen=1;
     if(q->kind==DVR_CMD_REQ_FILL)++s->fill_serial;
     s->request_event=c->diagnostic->cursor.next_event;
     return 1;
@@ -1461,6 +1465,41 @@ static int obs_blit(DvrStreamGl *c,const DvrCmdObservation *o){
     }
     return 1;
 }
+/* Initial retained writers reconstruct only the exact state/content they
+ * prove. A registry declaration by itself never establishes pixel contents.
+ * A linked replay must use its already verified predecessor instead. */
+static int retained_root(const DvrStreamGl *c,const DvrCmdLocation *l,const DvrCmdObservation *o){
+    return !c->linked&&!c->tick.base_tick&&c->obs.registry==1&&!c->obs.request_seen&&
+        !o->request&&o->flags==DVR_CMD_OBS_EXECUTED&&l->occurrence&&!l->parent&&!l->flags&&
+        !l->at.kind&&!l->at.segment&&!l->at.offset&&!l->caller.kind&&!l->caller.segment&&!l->caller.offset;
+}
+static int retained_range(DvrStreamGl *c,const DvrCmdLocation *l,const DvrCmdObservation *o){
+    const DvrCmdRetainedRange *r=&o->u.range;
+    if(!retained_root(c,l,o)||l->source||c->obs.seed_range||!dvr_cmd_retained_range_valid(r))
+        return fail(c,"invalid retained range writer");
+    c->state.frag.depth_near=r->near_value;c->state.frag.depth_far=r->far_value;
+    c->state.frag.wbuffer=(uint8_t)r->wbuffer;c->closure.frag|=F_RANGE;c->obs.seed_range=1;
+    return 1;
+}
+static int retained_clear(DvrStreamGl *c,const DvrCmdLocation *l,const DvrCmdObservation *o){
+    const DvrCmdRetainedClear *r=&o->u.retained_clear;const DvrCmdSurfaceDesc *d=&r->surface;
+    if(!retained_root(c,l,o)||!dvr_cmd_retained_clear_valid(r)||r->epoch!=c->tick.cut||
+       l->source!=d->key||c->obs.seed_surface!=d->generation||
+       c->diagnostic->cursor.next_event!=c->obs.seed_surface_event+1)
+        return fail(c,"invalid retained clear writer");
+    Target *t=observed_lookup(c,d);
+    if(!t||!t->registry_seen||t->native_flags!=d->flags||t->display||t->known||t->nrect||
+       !observed_materialize(c,t))return missing(c,"retained clear allocation mismatch",d->key,0);
+    if(r->writer==DVR_CMD_CLEAR_FILL)clear_target(c,t,r->value);
+    else{
+        /* The original post-transfer operation writes literal RGBA zero,
+         * not the format-specific decoded memory fill value. */
+        const float black[4]={0};G(BindFramebuffer)(GL_FRAMEBUFFER,t->fbo);clear_masks(c);
+        G(ClearBufferfv)(COLOR,0,black);
+    }
+    if(errors(c))return fail(c,"retained clear GL error");
+    t->known=1;t->nrect=0;c->obs.seed_surface=0;return 1;
+}
 static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObservation *o){
     Observed *s=&c->obs;const DvrCmdSurfaceDesc *sd=&o->u.surface.src,*dd=&o->u.surface.dst;
     if(!s->mode||!c->diagnostic||o->request!=s->request_id)return fail(c,"observed request association");
@@ -1489,9 +1528,14 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
                 t->image_generation=img->native_generation;img->valid=t->valid;
             }
         }
-        else if(dd->kind==DVR_CMD_SURF_COLOR||dd->kind==DVR_CMD_SURF_DEPTH)++s->surfaces;
+        else if(dd->kind==DVR_CMD_SURF_COLOR||dd->kind==DVR_CMD_SURF_DEPTH){
+            ++s->surfaces;s->seed_surface=dd->generation;
+            s->seed_surface_event=c->diagnostic->cursor.next_event;
+        }
         else return fail(c,"unexpected initial surface kind");
         return 1;}
+    case DVR_CMD_OBS_RETAINED_RANGE:return retained_range(c,locn,o);
+    case DVR_CMD_OBS_RETAINED_CLEAR:return retained_clear(c,locn,o);
     case DVR_CMD_OBS_PENDING_SLOT:if(s->registry!=1)return fail(c,"pending slot outside registry");return obs_pending(c,o,1);
     case DVR_CMD_OBS_REGISTRY_END:
         if(s->registry!=1||s->surfaces!=s->expected_surfaces||s->displays!=s->expected_displays||!s->target_seen)return fail(c,"incomplete initial surface registry");

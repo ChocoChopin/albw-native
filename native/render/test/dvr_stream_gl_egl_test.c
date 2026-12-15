@@ -2,6 +2,7 @@
  * Software EGL only; no game, headset, native window or native GL context. */
 #include "../dvr_stream_gl.h"
 #include "../dvr_stream_semantics.h"
+#include "../dvr_stream_inventory.h"
 #include "../dvr_command_payloads.h"
 #include "../dvr_command_source.h"
 #include "../../platform/dvr_desktop_composite.h"
@@ -843,6 +844,135 @@ static void normal_delta(DvrCmdSource *s,const NormalSurfaces *n,unsigned tick,i
     normal_scan(s,n->d,n->img,0,1);normal_scan(s,n->e,n->bottom,1,1);
     DvrCmdPresent p=normal_present(n);assert(dvr_cmd_source_finish(s,&p,tick*100+1,1));
 }
+static void retained_seed(DvrCmdSource *s,DvrCmdSurfaceDesc d,unsigned writer,uint32_t value){
+    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_RETAINED_CLEAR,.flags=DVR_CMD_OBS_EXECUTED,
+        .u.retained_clear={.surface=d,.epoch=7,.writer_generation=d.generation+100,.writer=writer,.value=value,.bits=32}},d.key);
+}
+static void retained_registry(DvrCmdSource *s,const NormalSurfaces *n,DvrCmdSurfaceDesc depth,int root,int high){
+    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_REGISTRY_BEGIN,.u.surface={.count=3,.value=2}},0);
+    if(root)obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_RETAINED_RANGE,.flags=DVR_CMD_OBS_EXECUTED,
+        .u.range={.generation=89,.writer=DVR_CMD_RANGE_DEPTHMAP,.near_value=high?.7f:.1f,.far_value=high?.9f:.3f}},0);
+    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=n->a},n->a.key);
+    if(root)retained_seed(s,n->a,DVR_CMD_CLEAR_FILL,0xff0000ff);
+    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=n->b},n->b.key);
+    if(root)retained_seed(s,n->b,high?DVR_CMD_CLEAR_POST_TRANSFER:DVR_CMD_CLEAR_FILL,high?0:0x0000ffff);
+    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface.dst=depth},depth.key);
+    if(root)retained_seed(s,depth,DVR_CMD_CLEAR_FILL,0x00800000);
+    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface={.src=n->img,.dst=n->d}},n->d.key);
+    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_SURFACE,.u.surface={.src=n->bottom,.dst=n->e}},n->e.key);
+    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_TARGET,.flags=DVR_CMD_OBS_EXECUTED|DVR_CMD_OBS_DEPTH_ATTACHED,
+        .u.surface={.src=n->a,.dst=depth}},n->a.key);
+    obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_REGISTRY_END},0);
+}
+/* Real split fragment writes establish all fields EXCEPT depth range. The
+ * retained writer alone must supply it; an actual depth test distinguishes
+ * two nondefault ranges rather than merely checking a knowledge flag. */
+static void retained_draw(DvrCmdSource *s,int root,float z,int blue){
+    ROp ops[]={
+        {.type=ROP_VIEWPORT,.u.rect={.w=240,.h=400}},
+        {.type=ROP_SCISSOR},
+        {.type=ROP_BLEND},
+        {.type=ROP_ALPHATEST},
+        {.type=ROP_STENCIL},
+        {.type=ROP_DEPTH,.u.frag={.color_mask=15,.depth_test=1,.depth_write=1,.depth_func=4}},
+        {.type=ROP_CULL},
+        {.type=ROP_FL,.u.fl.kind=FL_POLYOFFSET},
+        {.type=ROP_TEXCONFIG},
+        {.type=ROP_TEV},
+        {.type=ROP_PROGRAM,.u.program.id=RPROG_CLIP},
+        {.type=ROP_ATTRIB,.unit=0,.u.attrib={.ptr=0x500000,.stride=12,.type=RATTR_FLOAT,.count=3}},
+        {.type=ROP_ATTRIB,.unit=2,.u.attrib.konst={0,0,0,1}},
+        {.type=ROP_ATTRIB,.unit=1,.u.attrib.konst={0,1,0,1}},
+        {.type=ROP_DRAW,.u.draw={.count=3,.prim=RPRIM_TRIANGLES}}
+    };
+    if(blue){ops[13].u.attrib.konst[1]=0;ops[13].u.attrib.konst[2]=1;}
+    for(unsigned k=0;k<6;k++)ops[9].u.tev.stage[k].src_rgb[0]=ops[9].u.tev.stage[k].src_a[0]=k?15:0;
+    unsigned first=root?0:13,n=sizeof ops/sizeof *ops-first;uint32_t raw[30];
+    for(unsigned i=0;i<n;i++){raw[2*i]=++source_token;raw[2*i+1]=RENDER_MARK;}
+    DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={.addr=0x410000,.size=n*8}};
+    uint64_t req=dvr_cmd_source_request(s,&q);assert(req);dvr_cmd_source_raw(s,q.u.command.addr,raw,n*8);
+    for(unsigned i=0;i<n;i++){
+        const ROp *op=&ops[first+i];
+        dvr_cmd_source_raw_word(s,i*8,1,raw[2*i]);dvr_cmd_source_marker(s,i*8,raw[2*i],raw[2*i],op);
+        if(op->type==ROP_DRAW){
+            const float xyz[]={-.5f,-.5f,z,.5f,-.5f,z,0,.5f,z};
+            source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_STREAM,.source=0x500000},xyz,sizeof xyz);
+            obs(s,issued_draw_observation(req,op),q.u.command.addr);
+        }
+    }
+    dvr_cmd_source_leave(s);obs_end(s,req,q.kind);
+}
+static void retained_writer_test(void){
+    enum { LOW,HIGH,NO_RANGE,NO_COLOR,NO_DEPTH,DUP_RANGE,BAD_RANGE,WRONG_RANGE_KEY,
+        WRONG_EPOCH,WRONG_SHAPE,WRONG_WRITER,WRONG_CLEAR_KEY,NONADJACENT,DUP_CLEAR,MODES };
+    for(unsigned mode=0;mode<MODES;mode++){
+        source_token=0;
+        DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);NormalSurfaces n=normal_surfaces();
+        DvrCmdSurfaceDesc depth=observed_desc(0x900000,7,DVR_CMD_SURF_DEPTH);depth.fmt=RDEPTH_D24S8;
+        DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
+        DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);assert(c);
+        assert(dvr_cmd_source_begin(s,lineage_tick(1)));retained_registry(s,&n,depth,1,mode==HIGH);
+        retained_draw(s,1,0.f,0);
+        observed_transfer(s,n.a,n.img,240,1);observed_transfer(s,n.b,n.bottom,240,1);
+        normal_scan(s,n.d,n.img,0,1);normal_scan(s,n.e,n.bottom,1,1);
+        DvrCmdPresent p=normal_present(&n);assert(dvr_cmd_source_finish(s,&p,101,1));
+        DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));
+        DvrCmdFrame f=*l.current;DvrCmdEvent *events=NULL;unsigned char *bytes=NULL;
+        if(mode>=NO_RANGE){
+            events=malloc((f.event_count+1)*sizeof *events);bytes=malloc(f.byte_count);assert(events&&bytes);
+            memcpy(events,f.events,f.event_count*sizeof *events);memcpy(bytes,f.bytes,f.byte_count);f.events=events;f.bytes=bytes;
+            size_t at=SIZE_MAX;DvrCmdObservation q={0};
+            for(size_t i=0;i<f.event_count;i++)if(events[i].location.kind==DVR_CMD_OBSERVATION&&events[i].size==sizeof q){
+                memcpy(&q,bytes+events[i].offset,sizeof q);
+                if((mode==NO_RANGE||mode==DUP_RANGE||mode==BAD_RANGE||mode==WRONG_RANGE_KEY)?q.kind==DVR_CMD_OBS_RETAINED_RANGE:
+                   q.kind==DVR_CMD_OBS_RETAINED_CLEAR&&q.u.retained_clear.surface.key==((mode==NO_DEPTH||mode==WRONG_WRITER)?depth.key:n.a.key)){at=i;break;}
+            }
+            assert(at!=SIZE_MAX);
+            if(mode==NO_RANGE||mode==NO_COLOR||mode==NO_DEPTH){memmove(events+at,events+at+1,(f.event_count-at-1)*sizeof *events);--f.event_count;}
+            else if(mode==DUP_RANGE||mode==DUP_CLEAR){memmove(events+at+1,events+at,(f.event_count-at)*sizeof *events);++f.event_count;}
+            else if(mode==NONADJACENT){DvrCmdEvent x=events[at];events[at]=events[at+1];events[at+1]=x;}
+            else{
+                if(mode==BAD_RANGE)q.u.range.wbuffer=2;
+                else if(mode==WRONG_RANGE_KEY)events[at].location.source=1;
+                else if(mode==WRONG_EPOCH)++q.u.retained_clear.epoch;
+                else if(mode==WRONG_SHAPE)++q.u.retained_clear.surface.physical_h;
+                else if(mode==WRONG_WRITER){q.u.retained_clear.writer=DVR_CMD_CLEAR_POST_TRANSFER;q.u.retained_clear.value=0;}
+                else if(mode==WRONG_CLEAR_KEY)++events[at].location.source;
+                else assert(0);
+                memcpy(bytes+events[at].offset,&q,sizeof q);
+            }
+        }
+        DvrStreamGlOutput o={0};DvrStreamFrameResult r=dvr_stream_gl_endpoint(c,j,&f,&o,100,NULL);
+        free(events);free(bytes);dvr_cmd_release(j,&l);
+        if(mode>=NO_RANGE){assert(r!=DVR_STREAM_FRAME_OK&&!o.fence&&!o.texture[0]&&!o.texture[1]);}
+        else{
+            if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"retained writer mode %u: %s\n",mode,dvr_stream_gl_error(c));
+            assert(r==DVR_STREAM_FRAME_OK);finish();
+            check(o.texture[0],200,120,mode==HIGH?255:0,mode==HIGH?0:255,0);
+            check(o.texture[0],10,10,255,0,0);check(o.texture[1],160,120,0,0,mode==HIGH?0:255);
+            /* No new range or depth writer in the linked tick. The previous
+             * successful green triangle wrote nearer depth; a farther blue
+             * triangle must fail against the retained private depth. */
+            if(mode==LOW){
+                normal_mark_valid(&n);assert(dvr_cmd_source_begin(s,normal_tick(2)));
+                obs(s,(DvrCmdObservation){.kind=DVR_CMD_OBS_CONTINUITY,.flags=DVR_CMD_OBS_CONTINUITY_COVERED,
+                    .u.continuity={.previous=normal_tick(1),.current=normal_tick(2),.previous_seal_ns=101,.mutation_epoch=19}},0);
+                retained_registry(s,&n,depth,0,0);retained_draw(s,0,.8f,1);
+                observed_transfer(s,n.a,n.img,240,1);normal_scan(s,n.d,n.img,0,1);normal_scan(s,n.e,n.bottom,1,1);
+                assert(dvr_cmd_source_finish(s,&p,201,1)&&dvr_cmd_acquire(j,&l));
+                DvrStreamGlOutput delta={0};r=dvr_stream_gl_endpoint(c,j,l.current,&delta,100,NULL);dvr_cmd_release(j,&l);
+                if(r!=DVR_STREAM_FRAME_OK)fprintf(stderr,"retained writer delta: %s\n",dvr_stream_gl_error(c));
+                assert(r==DVR_STREAM_FRAME_OK);finish();check(delta.texture[0],200,120,0,0,0);
+                check(delta.texture[1],160,120,0,0,255);check(o.texture[0],200,120,0,255,0);
+                dvr_stream_gl_output_release(c,&delta);
+            }
+            dvr_stream_gl_output_release(c,&o);
+        }
+        dvr_stream_gl_destroy(c);assert(dvr_cmd_source_destroy(s));
+    }
+    puts("retained root range and exact color/depth clear writers: real depth-tested LCD raster, linked depth persistence and malformed seed rejection PASS");
+}
 /* Fixture authors stable object/pass identities independently of command
  * cursor and holds exact immutable mesh definitions across both ticks.
  * Actual source/GL execution supplies geometry and pixel evidence. */
@@ -1128,9 +1258,56 @@ static void bridge_no_retained_lease(DvrCmdJournal *j){
     DvrCmdLease a=DVR_CMD_LEASE_INIT,b=DVR_CMD_LEASE_INIT;
     assert(dvr_cmd_acquire(j,&a)&&dvr_cmd_acquire(j,&b));dvr_cmd_release(j,&b);dvr_cmd_release(j,&a);
 }
+static void production_inventory_test(void){
+    source_token=0;
+    DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){256,131072,512,2<<20},1024);assert(s);
+    DvrCmdJournal *j=dvr_cmd_source_journal(s);NormalSurfaces n=normal_surfaces();
+    DvrStreamInventory *a=dvr_stream_inventory_create(8),*small=dvr_stream_inventory_create(1);assert(a&&small);
+    DvrDesktopEndpointTicket t={0};assert(!dvr_stream_inventory_latest_ticket(j,&t));
+    assert(dvr_cmd_source_begin(s,lineage_tick(1)));normal_registry(s,&n,1);
+    observed_fill_value(s,n.a,0x000000ff);lineage_draw_impl(s,1,1,3);
+    observed_fill_value(s,n.b,0x0000ffff);
+    observed_transfer(s,n.a,n.img,240,1);observed_transfer(s,n.b,n.bottom,240,1);
+    normal_scan(s,n.d,n.img,0,1);normal_scan(s,n.e,n.bottom,1,1);
+    DvrCmdPresent p=normal_present(&n);assert(dvr_cmd_source_finish(s,&p,101,1));
+    assert(dvr_stream_inventory_latest_ticket(j,&t)&&t.tick.tick==1&&t.tick.scene==11&&t.tick.cut==7&&
+        !t.tick.base_tick&&t.tick.time_ns==100&&t.seal_ns==101);bridge_no_retained_lease(j);
+    DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));
+    DvrDesktopInventory inv={0};
+    assert(dvr_stream_inventory_read(a,j,l.current,&inv)&&inv.draw_count==2&&!inv.pass_count&&!inv.passes);
+    for(unsigned i=0;i<2;i++){
+        const DvrStreamSemanticDrawReceipt *r=inv.draws+i;const DvrRigidId zero={0};
+        assert(r->at.kind==DVR_CMD_RANGE&&r->at.at.kind==DVR_CMD_CURSOR_RAW&&r->at.at.offset==(9+i)*8&&
+            r->at.source==0x410000&&r->branch==DVR_SEM_UNPROVED&&r->pass_index==UINT_MAX&&!r->flags&&
+            !r->scope.world_eligible&&!r->scope.palette_layout&&!dvr_rigid_id_compare(&r->scope.id,&zero));
+    }
+    assert(!dvr_stream_inventory_read(small,j,l.current,&inv)&&!inv.draws&&!inv.draw_count);
+    DvrCmdFrame f=*l.current;f.flags=DVR_CMD_FRAME_CANDIDATE;
+    assert(!dvr_stream_inventory_read(a,j,&f,&inv)&&!inv.draws);
+    f=*l.current;DvrCmdEvent *events=malloc(f.event_count*sizeof *events);assert(events);
+    memcpy(events,f.events,f.event_count*sizeof *events);f.events=events;
+    size_t one=SIZE_MAX,two=SIZE_MAX;
+    for(size_t i=0;i<f.event_count;i++)if(events[i].location.kind==DVR_CMD_OBSERVATION){
+        DvrCmdObservation o;assert(events[i].size==sizeof o);memcpy(&o,f.bytes+events[i].offset,sizeof o);
+        if(o.kind==DVR_CMD_OBS_DRAW_ISSUED){if(one==SIZE_MAX)one=i;else two=i;}
+    }
+    assert(one!=SIZE_MAX&&two!=SIZE_MAX);events[two].location=events[one].location;
+    assert(!dvr_stream_inventory_read(a,j,&f,&inv)&&!inv.draw_count);free(events);
+    assert(dvr_stream_inventory_read(a,j,l.current,&inv)&&inv.draw_count==2);
+    DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
+    DvrStreamGl *c=dvr_stream_gl_create(proc,&opt);DvrStreamSemanticSet *set=dvr_stream_semantic_create_observed(8);assert(c&&set);
+    DvrStreamGlOutput o={0};assert(dvr_stream_gl_endpoint_collect_observed(c,j,l.current,&o,100,NULL,set,
+        inv.passes,inv.pass_count,inv.draws,inv.draw_count)==DVR_STREAM_FRAME_OK);
+    assert(!dvr_stream_semantic_ready(set,j,&t.tick,t.seal_ns));finish();check(o.texture[0],200,120,255,0,0);check(o.texture[1],160,120,0,0,255);
+    dvr_stream_gl_output_release(c,&o);dvr_stream_semantic_destroy(set);dvr_stream_gl_destroy(c);
+    dvr_cmd_release(j,&l);dvr_cmd_cut(j);
+    assert(!dvr_stream_inventory_latest_ticket(j,&t)&&!t.tick.tick);
+    dvr_stream_inventory_destroy(a);dvr_stream_inventory_destroy(small);assert(dvr_cmd_source_destroy(s));
+    puts("production in-band issued inventory: exact ordered generic draws, capacity/duplicate/candidate negatives, exact ticket, two LCD pixels and zero authority PASS");
+}
 static void bridge_sample_test(void){
     enum { GOOD,MISSING_INVENTORY,BAD_INVENTORY,EXPIRED_BEFORE,EXPIRED_AFTER,BUDGET,PENDING,EXPIRED_COMPOSE,INVALID_ALPHA,
-        PRIOR_BAD,PRIOR_UNPROVED,CURRENT_UNPROVED,MODES };
+        PRIOR_BAD,PRIOR_UNPROVED,CURRENT_UNPROVED,PRODUCTION_UNPROVED,MODES };
     unsigned normal_blits=0,good_blits=0;
     GLuint target,cfbo;gen(1,&target);bind(GL_TEXTURE_2D,target);image(GL_TEXTURE_2D,0,GL_RGBA8,800,480,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
     genfbo(1,&cfbo);bindfbo(GL_FRAMEBUFFER,cfbo);attach(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,target,0);
@@ -1144,13 +1321,17 @@ static void bridge_sample_test(void){
         DvrStreamGlOptions opt={.scale=1,.wide_rows=400,.max_resources=64,.max_surfaces=16,.max_resource_bytes=64<<20,.polyofs_scale=1,.require_observed=1};
         DvrDesktopEndpoint *b=dvr_desktop_endpoint_create_observed(j,bridge_proc,&opt,8);assert(b);
         BridgeFixtureInventory inv={.pass={.world=101,.pass=303,.camera=202,.projection_space=404,.draw_count=1,.camera_coverage=DVR_SEM_DIRECT_CAMERA_CLOSED}};
+        DvrStreamInventory *adapter=mode==PRODUCTION_UNPROVED?dvr_stream_inventory_create(8):NULL;
+        if(mode==PRODUCTION_UNPROVED)assert(adapter);
+        DvrDesktopInventoryRead read=adapter?dvr_stream_inventory_read:bridge_fixture_inventory;
+        void *read_ctx=adapter?(void*)adapter:(void*)&inv;
         BridgeFixtureClock clock={.now=100,.deadline=1000};
         DvrDesktopSampleOffer offer={.clock=bridge_fixture_clock,.clock_context=&clock,.deadline_ns=clock.deadline,
             .alpha=.5f,.max_turn_rad=1,.max_translation=2,.op_budget=100};
         DvrDesktopEndpointTicket a=bridge_ticket(1),cur=bridge_ticket(2),next=bridge_ticket(3);
         inv.offset=linked_mesh_frame(s,&n,&mesh,1,-.75f);
         inv.wrong=mode==PRIOR_BAD;inv.unproved=mode==PRIOR_UNPROVED;
-        DvrDesktopEndpointResult r=dvr_desktop_endpoint_prepare_observed(b,&a,100,bridge_fixture_inventory,&inv,NULL);
+        DvrDesktopEndpointResult r=dvr_desktop_endpoint_prepare_observed(b,&a,100,read,read_ctx,NULL);
         assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish();bridge_no_retained_lease(j);
         assert(dvr_desktop_endpoint_compose(b,&a,cfbo,&layout,&lc)==DVR_DESKTOP_READY);
         check(target,200,270,0,255,0);check(target,160,120,0,0,255);
@@ -1162,16 +1343,16 @@ static void bridge_sample_test(void){
         if(mode==BUDGET)offer.op_budget=1;
         if(mode==INVALID_ALPHA)offer.alpha=1;
         if(mode==PENDING)bridge_force_pending=1;
-        bridge_blits=0;r=dvr_desktop_endpoint_prepare_observed(b,&cur,100,bridge_fixture_inventory,&inv,&offer);
+        bridge_blits=0;r=dvr_desktop_endpoint_prepare_observed(b,&cur,100,read,read_ctx,&offer);
         if(mode==GOOD)good_blits=bridge_blits;
         if(mode==MISSING_INVENTORY){normal_blits=bridge_blits;assert(normal_blits&&good_blits>normal_blits);}
-        if(mode==PRIOR_BAD||mode==PRIOR_UNPROVED||mode==CURRENT_UNPROVED)assert(bridge_blits==normal_blits);
+        if(mode==PRIOR_BAD||mode==PRIOR_UNPROVED||mode==CURRENT_UNPROVED||mode==PRODUCTION_UNPROVED)assert(bridge_blits==normal_blits);
         if(r!=DVR_DESKTOP_READY&&r!=DVR_DESKTOP_PENDING)fprintf(stderr,"bridge sample normal mode%u: %s\n",mode,dvr_desktop_endpoint_error(b));
         assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish();bridge_no_retained_lease(j);
         if(mode==PENDING){assert(r==DVR_DESKTOP_PENDING&&dvr_desktop_sample_current(b,&cur,bridge_fixture_clock,&clock)==DVR_DESKTOP_PENDING);bridge_force_pending=0;}
         assert(dvr_desktop_endpoint_current(b,&cur)==DVR_DESKTOP_READY);
         unsigned reads=inv.reads,calls=clock.calls;
-        assert(dvr_desktop_endpoint_prepare_observed(b,&cur,100,bridge_fixture_inventory,&inv,&offer)==DVR_DESKTOP_READY);
+        assert(dvr_desktop_endpoint_prepare_observed(b,&cur,100,read,read_ctx,&offer)==DVR_DESKTOP_READY);
         assert(inv.reads==reads&&clock.calls==calls); /* no delta replay */
         if(mode==GOOD||mode==PENDING||mode==EXPIRED_COMPOSE){
             if(mode==EXPIRED_COMPOSE)clock.expire_on=clock.calls+3;
@@ -1186,12 +1367,12 @@ static void bridge_sample_test(void){
         inv.offset=linked_mesh_frame(s,&n,&mesh,3,-.5f);
         if(mode==GOOD||mode==PENDING)assert(dvr_desktop_sample_current(b,&cur,bridge_fixture_clock,&clock)==DVR_DESKTOP_STALE);
         int recovery=mode==PRIOR_BAD||mode==PRIOR_UNPROVED;
-        bridge_blits=0;r=dvr_desktop_endpoint_prepare_observed(b,&next,100,bridge_fixture_inventory,&inv,recovery?&offer:NULL);
+        bridge_blits=0;r=dvr_desktop_endpoint_prepare_observed(b,&next,100,read,read_ctx,recovery?&offer:NULL);
         assert(r==DVR_DESKTOP_READY||r==DVR_DESKTOP_PENDING);finish();bridge_no_retained_lease(j);
         if(recovery){assert(bridge_blits>normal_blits);assert(dvr_desktop_sample_current(b,&next,bridge_fixture_clock,&clock)==DVR_DESKTOP_READY);}
         assert(dvr_desktop_endpoint_compose(b,&next,cfbo,&layout,&lc)==DVR_DESKTOP_READY);
         check(target,200,300,0,255,0);check(target,200,330,0,0,0);check(target,160,120,0,0,255);
-        assert(bridge_waits);dvr_desktop_endpoint_destroy(b);
+        assert(bridge_waits);dvr_desktop_endpoint_destroy(b);dvr_stream_inventory_destroy(adapter);
         for(unsigned i=0;i<3;i++)assert(dvr_cmd_version_release(j,mesh.ref[i]));
         assert(dvr_cmd_source_destroy(s));
     }
@@ -1556,9 +1737,11 @@ int main(void){
     observed_fractional_clear_test();
     observed_draw_test();
     normal_observed_test();
+    retained_writer_test();
     normal_delta_test();
     linked_sample_test();
     linked_pass_inventory_test();
+    production_inventory_test();
     bridge_sample_test();
     selected_batch_test();
     candidate_lineage_test();
