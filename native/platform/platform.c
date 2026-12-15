@@ -2710,6 +2710,11 @@ static uint32_t route_step(int *pad_x, int *pad_y) {
         }
         if (pp) fprintf(stderr, "route: f=%ld pos %.3f %.3f %.3f\n", g_plat_frames, pp[0], pp[1], pp[2]);
         else fprintf(stderr, "route: f=%ld no player\n", g_plat_frames);
+        const char *compat_camera=getenv("ALBW_DVR_COMPAT_CAMERA_TRACE");
+        if(compat_camera&&!strcmp(compat_camera,"1")){
+            extern void albw_debug_compat_camera_log(void);
+            albw_debug_compat_camera_log();
+        }
         done = 1;
     } else if (!strcmp(op, "quit")) {
         fprintf(stderr, "route: quit at f=%ld\n", g_plat_frames);

@@ -105,6 +105,23 @@ for name, base, local, adjacent, origin, cluster in (
         c["route"]=f"at {BOOT};scene 0 {room} {point} 0;at 3540;log;at 3600;warp {xyz};at 3710;log;at 4196;log;actors;at {END};quit"
         CASES[name+"-"+mode]=c
 
+# Keep historical cases immutable. New cells require positive native follow
+# camera evidence at the settled pose and at the exact draw probe. FL23 p10
+# entered the Rupee Rush conversation; p1 is the verified alternate entry.
+# The south local pose settled at -43.4 in the old run, so request that pose
+# explicitly rather than weakening the settled-position tolerance.
+for base in ("seam16-close","crown9-south","crown9-north"):
+    for mode in ("local","resident","legacy"):
+        c=dict(CASES[base+"-"+mode],camera_proof=True)
+        if base=="seam16-close" and mode!="local":
+            c.update(point=1,entry_position=(-98,0,61.5))
+        if base=="crown9-south" and mode=="local":
+            c["position_warp"]=(-67,0,-43.4)
+        xyz=" ".join(map(str,c["position_warp"]))
+        c["route"]=(f"at {BOOT};scene 0 {c['room']} {c['point']} 0;at 3540;log;"
+                    f"at 3600;warp {xyz};at 3710;log;at 4196;log;at 4198;log;actors;at {END};quit")
+        CASES[base+"-clear-"+mode]=c
+
 # Native mono has no optical packet: these are authored column controls,
 # not tests of the optical recovery policy. Do not substitute synthetic eyes.
 for name,scene,course,room,point,model,mesh,material in (
@@ -155,6 +172,9 @@ def render_environment(case, inherited, profile, scratch):
     # by full-course mode. No stereo capture or replacement camera is used.
     if case["kind"]=="player" and case["resident"]:
         env["ALBW_DVR_VISUAL_FRAMES"]="4199:4199"
+    if case.get("camera_proof"):
+        env["ALBW_DVR_COMPAT_CAMERA_TRACE"]="1"
+        if case["resident"]:env["ALBW_DVR_VISUAL_FRAMES"]="4199:4199"
     for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
                  "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
                  "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"):
@@ -241,14 +261,16 @@ def recognize(case, log, exit_code):
                 all(math.isfinite(x) for x in positions.get(f,())),"route_scene_position")
         if not observed or observed[-1]!=s:observed.append(s)
     # The route executes before the next presentation; 'at N' logs N+1.
-    require(tuple(observed)==case["areas"] and bool(route) and route[0][0]==3541 and route[-1][0]==4197,"route_progression")
+    final_log=4199 if case.get("camera_proof") else 4197
+    require(tuple(observed)==case["areas"] and bool(route) and route[0][0]==3541 and route[-1][0]==final_log,"route_progression")
     if "position_warp" in case:
         # Exact original entry first, then settled position at both later
         # checkpoints. An unsuccessful/debug-no-player warp cannot pass.
-        require(tuple(f for f,_,_,_ in route)==(3541,3711,4197),"localized_checkpoints")
+        settled=(3711,4197,4199) if case.get("camera_proof") else (3711,4197)
+        require(tuple(f for f,_,_,_ in route)==(3541,*settled),"localized_checkpoints")
         require(position_close(positions.get(3541),case["entry_position"],.75),"authored_entry_position")
         require(all(position_close(positions.get(f),case["position_warp"],.25)
-                    for f in (3711,4197)),"localized_settled_position")
+                    for f in settled),"localized_settled_position")
     elif "entry_position" in case:
         # Settled, stationary entries: permit a small ground/contact
         # adjustment, not a different corridor or another gameplay route.
@@ -273,6 +295,17 @@ def recognize(case, log, exit_code):
     require(warps==expected_warps,"position_warp_control")
     require(not re.search(r"(?m)^(?:DVR_NATIVE_STEREO:|DVR_SWEEP_CAMERA:|DVR_TIMING:|DVR_SWEEP_TARGET:)",log),"unexpected_stereo_or_vr_camera")
     require(not any(tag in log for tag in ("DVR_ROOMVIS_ADMISSION:","DVR_ROOMVIS_SPHERE_ADMISSION:","DVR_ROOMVIS_READ_REJECT:")),"roomvis_reject")
+    cameras=rows(log,"DVR_COMPAT_CAMERA") if case.get("camera_proof") else []
+    pair_checks=rows(log,"DVR_WORLD_PAIR_CHECK") if case.get("camera_proof") and case["resident"] else []
+    if case.get("camera_proof"):
+        require(tuple(number(r,"f") for r in cameras)==(3541,3711,4197,4199),"camera_checkpoints")
+        for f in (3711,4197,4199):
+            samples=[r for r in cameras if at(r,f)]
+            require(len(samples)==1 and all(number(r,"valid")==1 and address(r,"controller")>0 and
+                    number(r,"follow")>=0 and number(r,"follow")==number(r,"active") and
+                    0<=number(r,"action")<178 and number(r,"action")!=0x91 and
+                    number(r,"on_follow")==1 and number(r,"blending")==0 and number(r,"text_recent")==0
+                    for r in samples),f"clear_follow_camera_{f}")
     residency=rows(log,"DVR_WORLD_RESIDENCY")
     require(any(number(r,"resident")>0 and number(r,"wanted")>0 and number(r,"course")==case["course"] and
                 BOOT<=number(r,"f")<=case["probes"][-1] and number(r,"scene") in case["areas"] for r in residency)
@@ -377,6 +410,12 @@ def recognize(case, log, exit_code):
                     require(bool(owners) and all(number(r,"pair_proof")==1 and number(r,"expected")==case["target_mesh_count"] and
                             number(r,"slots")==2*case["target_mesh_count"] for r in owners),
                             f"paired_coverage_{frame}")
+                if case.get("camera_proof"):
+                    checks=[r for r in pair_checks if at(r,frame) and r.get("name")==case["model"] and
+                            address(r,"model") in ids and number(r,"pass")==1]
+                    require(len(checks)==1 and all(r.get("reason")=="complete" and number(r,"descriptor")==-1 and
+                            number(r,"added")==number(r,"primary")==number(r,"secondary")==case["target_mesh_count"]
+                            for r in checks),f"pair_check_{frame}")
                 require(not any(d.get("model")==case["model"]+"_low" for d in ds),f"duplicate_low_{frame}")
             selected.extend(hits)
     if case["kind"]=="sign" and case["resident"]:
@@ -400,7 +439,7 @@ def recognize(case, log, exit_code):
                         number(r,"restored")==number(r,"expected")==expected for r in other_rows),"other_restore_unchanged")
     # Full raw receipts are separately archived. The structured result only
     # duplicates the rows relevant to this selected cell and frame set.
-    return dict(failures=sorted(set(errors)), route=route, positions=positions,
+    result=dict(failures=sorted(set(errors)), route=route, positions=positions,
                 native_edges=edges, selected_draw_or_texture=selected, residency=residency,
                 sign_receipts=[s for s in signs if case["kind"]=="sign" and house_pos(s) and number(s,"f") in case["probes"]],
                 coverage=[r for r in coverage if r.get("area")==case.get("target") and number(r,"f") in case["probes"]],
@@ -408,6 +447,10 @@ def recognize(case, log, exit_code):
                 player_receipts=dict(frames=player_frames,slots=player_slots,submits=player_submits,
                                      queues=[r for r in player_queues if r.get("name")=="Link_model"]),
                 scope="authored mono producer evidence; optical recovery and actual sign/seam/player pixels not certified")
+    if case.get("camera_proof"):
+        result["camera_receipts"]=cameras
+        result["pair_check_receipts"]=[r for r in pair_checks if r.get("name")==case.get("model") and number(r,"f") in case["probes"]]
+    return result
 
 
 def capture_archive(case, scratch, evidence, log, sweep):
@@ -508,6 +551,9 @@ def run(sweep, argv=None):
                         b"DVR_WORLD_VISUAL_PLAYER:",b"DVR_WORLD_VISUAL_QUEUE:"))
     if case["resident"]:markers.append(b"DVR_WORLD_COVERAGE:")
     if case["resident"] and "position_warp" in case:markers.append(b"pair_proof=")
+    if case.get("camera_proof"):
+        markers.append(b"DVR_COMPAT_CAMERA:")
+        if case["resident"]:markers.append(b"DVR_WORLD_PAIR_CHECK:")
     binary=(stage/"albw").read_bytes()
     if not all(m in binary for m in markers):raise SystemExit("Required compiled desktop fixture probes are absent")
     del binary

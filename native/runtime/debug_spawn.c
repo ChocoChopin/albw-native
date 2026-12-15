@@ -63,6 +63,17 @@ int albw_dvr_dialogue_camera(DvrDialogueCamera *out) {
     return dvr_camera_context(dbg_guest_ptr,player,manager,DAT_00351b9c,out);
 }
 
+/* Explicit route-log sample only. Never modify the authored camera. */
+void albw_debug_compat_camera_log(void) {
+    DvrDialogueCamera c;
+    int valid=albw_dvr_dialogue_camera(&c);
+    extern long albw_ui_corner_frame;
+    long age=g_plat_frames-albw_ui_corner_frame;
+    fprintf(stderr,"DVR_COMPAT_CAMERA: f=%ld valid=%d controller=%08x follow=%u active=%u action=%d on_follow=%d blending=%d elevation=%.8f text_recent=%d\n",
+            g_plat_frames,valid,c.controller,c.follow_id,c.active_id,c.action,c.on_follow,c.blending,
+            c.follow_elevation,age>=0&&age<=1);
+}
+
 int albw_debug_profile(const char *name) {
     for (uint32_t id = 0; id < 0x280; id++) {
         uint32_t prof = (uint32_t)func_0019B04C(id);

@@ -61,48 +61,66 @@ static inline uint32_t dvr_terrain_word(const uint8_t *p,size_t off){
 static inline uint16_t dvr_terrain_half(const uint8_t *p,size_t off){
     uint16_t v;memcpy(&v,p+off,2);return v;
 }
-static inline int dvr_terrain_paired_coverage(uint32_t model,
+/* Null means proven. Return the first exact failed condition for an opt-in
+ * trace; the ordinary admission wrapper uses the very same predicates. */
+typedef const uint8_t *(*DvrTerrainPairRead)(const void *,uint32_t,size_t);
+static inline const char *dvr_terrain_paired_failure(uint32_t model,
         uint32_t primary_vtable,uint32_t secondary_vtable,
-        const uint32_t *q,int count,DvrTerrainRead read){
+        const uint32_t *q,int count,DvrTerrainPairRead read,const void *context,int *descriptor){
+    if(descriptor)*descriptor=-1;
     if(!model||!q||count<1||count>DVR_TERRAIN_PAIR_MAX||
-       !primary_vtable||!secondary_vtable||primary_vtable==secondary_vtable)return 0;
-    const uint8_t *m=read(model,0x16c);
-    if(!m||!(dvr_terrain_word(m,0x164)&0x20000000u)||
+       !primary_vtable||!secondary_vtable||primary_vtable==secondary_vtable)return "pair_arguments";
+    const uint8_t *m=read(context,model,0x16c);
+    if(!m)return "model_read";
+    if(!(dvr_terrain_word(m,0x164)&0x20000000u)||
        dvr_terrain_word(m,0x5c)!=(unsigned)count||
-       dvr_terrain_word(m,0x68)!=(unsigned)count)return 0;
-    const uint8_t *r=read(dvr_terrain_word(m,0x50),0xc);
-    const uint8_t *h=r?read(dvr_terrain_word(r,8),0x8c):NULL;
-    if(!h||dvr_terrain_word(h,0x44)!=(unsigned)count)return 0;
+       dvr_terrain_word(m,0x68)!=(unsigned)count)return "model_pair_count";
+    const uint8_t *r=read(context,dvr_terrain_word(m,0x50),0xc);
+    const uint8_t *h=r?read(context,dvr_terrain_word(r,8),0x8c):NULL;
+    if(!h)return "resource_header_read";
+    if(dvr_terrain_word(h,0x44)!=(unsigned)count)return "resource_mesh_count";
     uint32_t base=dvr_terrain_word(h,0x40),nodes=dvr_terrain_word(h,0x88);
-    if(!base||base>UINT32_MAX-(unsigned)count*0x38||!nodes||nodes>65536)return 0;
-    const uint8_t *meshes=read(base,(size_t)count*0x38);
-    const uint8_t *mask=read(dvr_terrain_word(m,0x28),(nodes+7u)/8u);
-    const uint8_t *p=read(dvr_terrain_word(m,0x64),(size_t)count*4);
-    const uint8_t *s=read(dvr_terrain_word(m,0x70),(size_t)count*4);
-    if(!meshes||!mask||!p||!s)return 0;
+    if(!base||base>UINT32_MAX-(unsigned)count*0x38||!nodes||nodes>65536)return "resource_layout";
+    const uint8_t *meshes=read(context,base,(size_t)count*0x38);
+    const uint8_t *mask=read(context,dvr_terrain_word(m,0x28),(nodes+7u)/8u);
+    const uint8_t *p=read(context,dvr_terrain_word(m,0x64),(size_t)count*4);
+    const uint8_t *s=read(context,dvr_terrain_word(m,0x70),(size_t)count*4);
+    if(!meshes)return "mesh_array_read";
+    if(!mask)return "node_mask_read";
+    if(!p||!s)return "pair_lists_read";
     unsigned char secondary[DVR_TERRAIN_PAIR_MAX];
     int at=0;
     for(int i=0;i<count;i++){
         uint32_t a=dvr_terrain_word(p,4*i),b=dvr_terrain_word(s,4*i);
-        const uint8_t *x=read(a,0xb0),*y=read(b,0xb0);
+        const uint8_t *x=read(context,a,0xb0),*y=read(context,b,0xb0);
         uint32_t mesh=base+(unsigned)i*0x38;
         unsigned node=dvr_terrain_half(meshes,0x38*i+4);
-        if(!x||!y||a==b||dvr_terrain_word(x,0)!=primary_vtable||
-           dvr_terrain_word(y,0)!=secondary_vtable||
-           dvr_terrain_word(x,0x8c)!=model||dvr_terrain_word(y,0x8c)!=model||
-           dvr_terrain_word(x,0x90)!=mesh||dvr_terrain_word(y,0x90)!=mesh||
-           dvr_terrain_word(x,0xac)!=b||dvr_terrain_word(y,0xac)!=a||
-           node>=nodes||!(mask[node/8]&(1u<<(node%8))))return 0;
+        if(descriptor)*descriptor=i;
+        if(!x||!y||a==b)return "element_identity";
+        if(dvr_terrain_word(x,0)!=primary_vtable||dvr_terrain_word(y,0)!=secondary_vtable)return "element_vtable";
+        if(dvr_terrain_word(x,0x8c)!=model||dvr_terrain_word(y,0x8c)!=model)return "element_owner";
+        if(dvr_terrain_word(x,0x90)!=mesh||dvr_terrain_word(y,0x90)!=mesh)return "element_descriptor";
+        if(dvr_terrain_word(x,0xac)!=b||dvr_terrain_word(y,0xac)!=a)return "element_reciprocal";
+        if(node>=nodes)return "node_index";
+        if(!(mask[node/8]&(1u<<(node%8))))return "node_masked";
         int first=at<count&&q[at]==a;
         const uint8_t *selected=first?x:y;
-        if(selected[0x9c]!=1||selected[0x9d])return 0;
+        if(selected[0x9c]!=1)return "selected_ineligible";
+        if(selected[0x9d])return "selected_forced";
         secondary[i]=!first;
         if(first)at++;
     }
     for(int i=0;i<count;i++)if(secondary[i]){
-        if(at>=count||q[at++]!=dvr_terrain_word(s,4*i))return 0;
+        if(descriptor)*descriptor=i;
+        if(at>=count||q[at++]!=dvr_terrain_word(s,4*i))return "secondary_queue_order";
     }
-    return at==count;
+    if(descriptor)*descriptor=-1;
+    return at==count?NULL:"queue_count";
+}
+static inline int dvr_terrain_paired_coverage(uint32_t model,
+        uint32_t primary_vtable,uint32_t secondary_vtable,
+        const uint32_t *q,int count,DvrTerrainPairRead read,const void *context){
+    return !dvr_terrain_paired_failure(model,primary_vtable,secondary_vtable,q,count,read,context,NULL);
 }
 
 static inline int dvr_terrain_trace_valid(const uint32_t *p,int n){

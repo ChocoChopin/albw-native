@@ -28,6 +28,7 @@ def route(case):
     crossing=len(case["areas"])>1
     localized="position_warp" in case
     frames=(3541,3715,3886,4045,4197) if crossing else (3541,3711,4197) if localized else (3541,4197)
+    if case.get("camera_proof"):frames=(*frames,4199)
     areas=(32,26,32,26,26) if crossing else (r-1,)*len(frames)
     for f,s in zip(frames,areas):
         pos=" ".join(map(str,case["position_warp"] if localized and f!=3541 else case.get("entry_position",(1.5,0,2))))
@@ -35,6 +36,8 @@ def route(case):
             lines.append("route: warp to "+" ".join(f"{x:.2f}" for x in case["position_warp"]))
         lines.extend((f"route: f={f} course {c} scene {s} (file {s+1})",
                       f"route: f={f} pos {pos}"))
+        if case.get("camera_proof"):
+            lines.append(f"DVR_COMPAT_CAMERA: f={f} valid=1 controller=00000056 follow=2 active=2 action=0 on_follow=1 blending=0 elevation=0.7 text_recent=0")
     if crossing:
         for f,a,b in ((3588,32,26),(3741,26,32),(3917,32,26)):
             lines.append(f"perf: area 0:{a}->0:{b} f={f}")
@@ -75,6 +78,8 @@ def positive(name):
             if case["resident"]:
                 count=case.get("target_mesh_count",12)
                 lines.append(f"DVR_WORLD_COVERAGE: f={f} area={case['target']} owner=00000044 added={count} expected={count} passes=7f flags=0000 complete=1 slots={2*count} pair_proof=1")
+                if case.get("camera_proof"):
+                    lines.append(f"DVR_WORLD_PAIR_CHECK: f={f} name={case['model']} model=00000044 pass=1 added={count} primary={count} secondary={count} reason=complete descriptor=-1")
     if case["kind"]=="sign" and case["resident"]:
         lines.append("DVR_SIGN_RESOURCE: f=3590 model=Signboard_Upper profile=277 bytes=22564 owned=0x50 holder=0x51 bound=1")
     if case["kind"]=="foliage" and case["resident"] and not case["legacy"]:
@@ -105,7 +110,8 @@ class Receipts(unittest.TestCase):
             self.assertEqual(actual["ALBW_SPEED"],"0:3300")
             self.assertEqual(actual["ALBW_ROUTE"],case["route"])
             self.assertEqual(actual["ALBW_SHOT"],",".join(str(f+1) for f in case["probes"]))
-            self.assertEqual(actual.get("ALBW_DVR_VISUAL_FRAMES"),"4199:4199" if case["kind"]=="player" and case["resident"] else None)
+            self.assertEqual(actual.get("ALBW_DVR_VISUAL_FRAMES"),"4199:4199" if case["resident"] and (case["kind"]=="player" or case.get("camera_proof")) else None)
+            self.assertEqual(actual.get("ALBW_DVR_COMPAT_CAMERA_TRACE"),"1" if case.get("camera_proof") else None)
             for forbidden in ("ALBW_DVR_NATIVE_STEREO","ALBW_DVR_VR","ALBW_DVR_RING",
                               "ALBW_DVR_FRAME_TRACE","ALBW_DVR_SWEEP_CAMERA","ALBW_DVR_NATIVE_DUMP_AT"):
                 self.assertNotIn(forbidden,actual)
@@ -226,6 +232,29 @@ class Receipts(unittest.TestCase):
                 self.assertIn(want,compat.recognize(case,log.replace(a,b),0)["failures"])
         dup=draw(4199,"Link_model",0,4,"0x99","23.25,-3.0,110.0")
         self.assertIn("player_body_4199",compat.recognize(case,log+dup+"\n",0)["failures"])
+
+    def test_clear_follow_proof(self):
+        for base in ("seam16-close","crown9-south","crown9-north"):
+            name=base+"-clear-resident";case=compat.CASES[name];log=positive(name)
+            self.assertEqual(case["route"],compat.CASES[base+"-clear-legacy"]["route"])
+            self.assertFalse(compat.recognize(case,log,0)["failures"])
+            last=next(l for l in log.splitlines() if l.startswith("DVR_COMPAT_CAMERA: f=4199 "))
+            for a,b in (("valid=1","valid=0"),("controller=00000056","controller=00000000"),
+                        ("active=2","active=3"),("action=0","action=145"),
+                        ("on_follow=1","on_follow=0"),("blending=0","blending=1"),
+                        ("text_recent=0","text_recent=1")):
+                self.assertIn("clear_follow_camera_4199",compat.recognize(case,log.replace(last,last.replace(a,b)),0)["failures"])
+            for bad in (log.replace(last+"\n",""),log+last+"\n"):
+                self.assertIn("camera_checkpoints",compat.recognize(case,bad,0)["failures"])
+            check=next(l for l in log.splitlines() if l.startswith("DVR_WORLD_PAIR_CHECK: "))
+            for bad in (log.replace(check+"\n",""),log+check+"\n",log.replace("reason=complete descriptor=-1","reason=node_masked descriptor=5")):
+                self.assertIn("pair_check_4199",compat.recognize(case,bad,0)["failures"])
+            wrong_pose=log.replace("f=4199 pos "+" ".join(map(str,case["position_warp"])),"f=4199 pos 999 0 999")
+            self.assertIn("localized_settled_position",compat.recognize(case,wrong_pose,0)["failures"])
+        self.assertEqual(compat.CASES["seam16-close-resident"]["point"],10)
+        self.assertEqual(compat.CASES["seam16-close-clear-resident"]["point"],1)
+        self.assertEqual(compat.CASES["crown9-south-local"]["position_warp"],(-67,0,-43))
+        self.assertEqual(compat.CASES["crown9-south-clear-local"]["position_warp"],(-67,0,-43.4))
 
 
 def ppm(path,w,h):

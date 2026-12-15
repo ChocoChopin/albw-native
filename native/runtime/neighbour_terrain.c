@@ -168,6 +168,7 @@ static int nt_area_lookup(int course,const char *name,size_t len){
 typedef struct {
     int area;          /* index into field_areas[], -1 = free */
     uint32_t block;    /* arena block (game address) holding the heap */
+    uint32_t block_bytes; /* exact requested allocation extent, saved with the slot */
     uint32_t heap, res, model;
     int hidden;
     int house_story;    /* exact original asset verified before clipping */
@@ -864,6 +865,22 @@ static const uint8_t *nt_trace_guest(uint32_t va,size_t bytes){
     return NULL;
 }
 
+/* The original paired constructor allocates the elements from the current
+ * heap, and slot_load supplies that same private heap to the model factory
+ * and resource. Resident models are in PMEM_ARENA, not either of the two
+ * game-memory regions. Restrict every borrowed read to this exact live
+ * slot allocation; neither another slot nor ordinary guest memory can
+ * supply a resident descriptor or reciprocal element. No arena-wide scan. */
+static const uint8_t *nt_pair_read(const void *context,uint32_t va,size_t bytes){
+    const NtSlot *s=context;
+    if(!s)return nt_trace_guest(va,bytes);
+    if(s->area<0||s->area>=NT_SLOTS||!s->model||!s->block||!s->block_bytes||va<s->block||
+       (uint64_t)s->block+s->block_bytes>UINT64_C(0x100000000))return NULL;
+    uint32_t off=va-s->block;
+    if(off>=s->block_bytes||bytes>s->block_bytes-off)return NULL;
+    return GPTR_TO(const uint8_t,va);
+}
+
 static void nt_refresh_house_story(NtSlot *s){
     if(!s->house_story||g_full_course!=0)return;
     extern char data_0070B728[];
@@ -913,33 +930,60 @@ static void nt_visual_player_frame(void){
             node,np!=NULL,node_model,dead,registered,enabled,flags,passes);
     }
 }
-static int nt_pair_complete(uint32_t model,const void *sb,int before,int pass,const DvrTerrainSubmitDecision *decision){
-    if(g_full_course<0||!model||!sb||!decision||!decision->native_ok||decision->optical_rejected)return 0;
+static inline const char *nt_pair_failure(uint32_t model,const void *sb,int before,int pass,const DvrTerrainSubmitDecision *decision,int *descriptor){
+    if(descriptor)*descriptor=-1;
+    if(g_full_course<0||!model||!sb||!decision||!decision->native_ok||decision->optical_rejected)return "submit_decision";
     if((pass==0&&decision->resident>=0)||(pass==1&&decision->resident<=0)||
-       (pass!=0&&pass!=1))return 0;
+       (pass!=0&&pass!=1))return "submit_pass";
     char *m=GPTR_TO(char,model);
     uint32_t flags=RF(m,M_FLAGS,uint32_t);
     if(!(flags&M_FLAG_LISTDRAW)||(flags&M_FLAG_HIDDEN)||
        (flags&M_FLAG_MAPFIELD)!=M_FLAG_MAPFIELD||!(flags&0x20000000u)||
-       !RF(m,0x30,uint8_t)||!RF(m,0x168,uint8_t))return 0;
+       !RF(m,0x30,uint8_t)||!RF(m,0x168,uint8_t))return "model_flags";
     int after=RF(sb,0x1870,int32_t),cap=RF(sb,0x1874,int32_t);
-    if(before<0||after<=before||after>=cap||cap>4096)return 0;
+    if(before<0||after<=before||after>=cap||cap>4096)return "queue_bounds";
     int added=after-before;
-    if(added>DVR_TERRAIN_PAIR_MAX||added!=RF(m,0x5c,int32_t)||added!=RF(m,0x68,int32_t))return 0;
-    const char *name=nt_model_name(m);
-    if(!name||strncmp(name,"fld_",4))return 0;
-    int area=nt_area_lookup(g_full_course,name,strlen(name));
-    if(area<0||!nt_same_centre(m,field_areas+area))return 0;
-    int si=g_area_slot[area];
-    if(si>=NT_SLOTS)return 0;
-    if(pass==1){if(si<0||g_slot[si].model!=model)return 0;}
-    else if(pass!=0||(si>=0&&g_slot[si].model==model))return 0;
+    if(added>DVR_TERRAIN_PAIR_MAX||added!=RF(m,0x5c,int32_t)||added!=RF(m,0x68,int32_t))return "submit_count";
+    const NtSlot *slot=NULL;
+    int area;
+    if(pass==1){
+        /* The callback's model is live under the submission lock. Establish
+         * the exact slot before following any resident resource pointers. */
+        int si;
+        for(si=0;si<NT_SLOTS;si++)if(g_slot[si].area>=0&&g_slot[si].model==model)break;
+        if(si==NT_SLOTS)return "terrain_slot_owner";
+        slot=g_slot+si;area=slot->area;
+        if(area>=NT_SLOTS||g_area_slot[area]!=si||field_areas[area].course!=g_full_course)
+            return "terrain_slot_owner";
+        const uint8_t *owned=nt_pair_read(slot,model,0x16c);
+        if(!owned)return "model_read";
+        const uint8_t *r=nt_pair_read(slot,dvr_terrain_word(owned,0x50),0xc);
+        const uint8_t *h=r?nt_pair_read(slot,dvr_terrain_word(r,8),0x8c):NULL;
+        if(!h)return "resource_header_read";
+        const char *expected=field_areas[area].model;
+        size_t bytes=strlen(expected)+1;
+        const uint8_t *name=nt_pair_read(slot,dvr_terrain_word(h,0x84),bytes);
+        if(!name||memcmp(name,expected,bytes))return "terrain_name";
+    }else{
+        const char *name=nt_model_name(m);
+        if(!name||strncmp(name,"fld_",4))return "terrain_name";
+        area=nt_area_lookup(g_full_course,name,strlen(name));
+        if(area<0)return "terrain_origin";
+        int si=g_area_slot[area];
+        if(si>=NT_SLOTS)return "terrain_slot_range";
+        if(si>=0&&g_slot[si].model==model)return "terrain_slot_owner";
+    }
+    if(!nt_same_centre(m,field_areas+area))return "terrain_origin";
     const uint32_t *queue=GPTR_TO(uint32_t,RF(sb,0x1878,uint32_t));
-    if(!queue)return 0;
+    if(!queue)return "queue_read";
     /* These are the same relocated vtable literals read by 00330D98
      * and 002C3B70. Never compare a build-specific numeric address. */
     extern uint32_t DAT_00330f48,DAT_002c3d74;
-    return dvr_terrain_paired_coverage(model,DAT_00330f48,DAT_002c3d74,queue+before,added,nt_trace_guest);
+    return dvr_terrain_paired_failure(model,DAT_00330f48,DAT_002c3d74,queue+before,added,
+                                      nt_pair_read,slot,descriptor);
+}
+static inline int nt_pair_complete(uint32_t model,const void *sb,int before,int pass,const DvrTerrainSubmitDecision *decision){
+    return !nt_pair_failure(model,sb,before,pass,decision,NULL);
 }
 
 static int nt_consume_pair(uint32_t model,int pass,int added){
@@ -976,6 +1020,12 @@ void albw_neighbour_trace_draw_submission(uint32_t model,const void *sb,int befo
     if(!player_match&&(!name||strncmp(name,"fld_",4)))return;
     int n=RF(m,0x5c,int32_t),s=RF(m,0x68,int32_t);
     int after=RF(sb,0x1870,int32_t),cap=RF(sb,0x1874,int32_t);
+    if(name&&!strncmp(name,"fld_",4)){
+        int descriptor=-1;
+        const char *failure=nt_pair_failure(model,sb,before,pass,decision,&descriptor);
+        fprintf(stderr,"DVR_WORLD_PAIR_CHECK: f=%ld name=%s model=%08x pass=%d added=%d primary=%d secondary=%d reason=%s descriptor=%d\n",
+                g_plat_frames,name,model,pass,after-before,n,s,failure?failure:"complete",descriptor);
+    }
     const uint32_t *p=GPTR_TO(uint32_t,RF(m,0x64,uint32_t));
     const uint32_t *secondary=GPTR_TO(uint32_t,RF(m,0x70,uint32_t));
     const uint32_t *queue=GPTR_TO(uint32_t,RF(sb,0x1878,uint32_t));
@@ -1383,6 +1433,10 @@ int albw_neighbour_draw_candidate(uint32_t model,const void *packet){
 
 static void slot_free(NtSlot *s, const char *why) {
     if(s->area>=0)g_resident_complete[s->area]=0;
+    if(g_nt_pair_receipt.model==s->model)g_nt_pair_receipt.model=0;
+    /* Revoke the borrowed range before destruction; a reused arena address
+     * cannot qualify until slot_load installs a fresh owned allocation. */
+    s->block_bytes=0;
     void *heap = GPTR_TO(void, s->heap);
     void *prev = func_0010983C(heap_mgr(), heap);
     if (s->model) {
@@ -1480,6 +1534,7 @@ static int slot_load(NtSlot *s, int ai) {
     }
     s->area = ai;
     s->block = GPTR_OF(block);
+    s->block_bytes = size;
     s->heap = GPTR_OF(heap);
     s->house_story = house_story;
     void *prev = func_0010983C(heap_mgr(), heap);
