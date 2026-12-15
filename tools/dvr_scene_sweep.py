@@ -52,6 +52,10 @@ if COMMAND_COST and (COMMAND_COST not in ("off","on") or not PAD_TIMING):
 COMMAND_INSPECT = os.environ.get("DVR_SWEEP_COMMAND_INSPECT", "") == "1"
 if COMMAND_INSPECT and COMMAND_COST!="on":
     raise SystemExit("Live inspection requires its own observer-on diagnostic cell")
+COMMAND_UNPROFILED = os.environ.get("DVR_SWEEP_COMMAND_UNPROFILED", "") == "1"
+if COMMAND_UNPROFILED and (not COMMAND_COST or COMMAND_INSPECT):
+    raise SystemExit("Unprofiled timing requires a separate native command-cost control")
+COMMAND_PROFILE_EVERY = 0 if COMMAND_UNPROFILED else 120
 COMMAND_BOOTSTRAP = os.environ.get("DVR_SWEEP_COMMAND_BOOTSTRAP", "") == "1"
 if COMMAND_BOOTSTRAP and (COMMAND_COST!="on" or COMMAND_INSPECT):
     raise SystemExit("Resource bootstrap requires a separate observer-on cost cell")
@@ -401,7 +405,7 @@ def benchmark_metrics(log, scene):
         phase_medians={k:statistics.median(p[k] for p in phases) for k in ("native","terrain","batch","detached","total")} if phases else {},frame_attribution=attribution)
 
 def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, require_gap=False, closure=False,
-                         require_closure_stats=False, require_phases=False):
+                         require_closure_stats=False, require_phases=False, profile_every=120):
     """An enabled observer, not merely a diagnostic message, is required."""
     receipts=[line for line in log.splitlines() if line.startswith(("DVR_COMMAND:","DVR_COMMAND_PROFILE:",
               "DVR_COMMAND_RESOURCE:","DVR_COMMAND_BOOTSTRAP:","DVR_COMMAND_GAP:","DVR_COMMAND_ROOT:",
@@ -448,12 +452,14 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
         if receipts:failures.append("command_observer_unexpected_when_off")
     else:
         enabled=[line for line in receipts if line.startswith("DVR_COMMAND: source observer enabled ")]
-        if len(enabled)!=1 or "range=3719-4440 profile_every=120 " not in enabled[0]:
+        if len(enabled)!=1 or f"range=3719-4440 profile_every={profile_every} " not in enabled[0]:
             failures.append("command_observer_enable_unproved")
         elif ("strict native closure enabled" in enabled[0])!=closure:
             failures.append("command_closure_mode_mismatch")
         frames=[row.get("frame",-1) for row in profiles]
-        if (len(frames)<6 or not frames or frames[0]>MEASURE_START or frames[-1]<MEASURE_END-120
+        if profile_every==0:
+            if profiles or phases or phase_ends:failures.append("command_profile_unexpected")
+        elif (profile_every!=120 or len(frames)<6 or not frames or frames[0]>MEASURE_START or frames[-1]<MEASURE_END-120
                 or frames!=sorted(set(frames)) or any(not 3719<=f<=4440 for f in frames)
                 or any(not {"observer_ns","hooks","bytes","version_bytes","adopted_bytes","candidate"}<=row.keys() for row in profiles)):
             failures.append("command_observer_profile_incomplete")
@@ -499,7 +505,7 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
             if not valid:failures.append("command_closure_accounting_unproved")
         elif not closure and any(line.startswith("DVR_COMMAND_CLOSURE:") for line in receipts):
             failures.append("command_closure_accounting_unexpected")
-        if require_phases or phases or phase_ends:
+        if profile_every and (require_phases or phases or phase_ends):
             keys={"frame","tick","begin_ns","alloc_ns","sync_ns","start_log_ns","source_begin_ns",
                   "seal_work_ns","profile_log_ns","report_log_ns","closure_read_ns","closure_reads","writer_ops"}
             valid=(len(phase_ends)==1 and phase_ends[0].get("receipts")==len(phases) and
@@ -542,7 +548,7 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
             if not valid:failures.append("command_bootstrap_start_unproved")
         elif any(line.startswith("DVR_COMMAND_BOOTSTRAP:") for line in receipts):
             failures.append("command_bootstrap_unexpected")
-    return {"mode":mode,"observer_receipts":receipts,"profiles":profiles,
+    return {"mode":mode,"profile_every":profile_every,"observer_receipts":receipts,"profiles":profiles,
             "end":ends[0] if len(ends)==1 else None,"failures":failures,
             "bootstrap":bootstrap,"bootstrap_start":starts[0] if len(starts)==1 else None,
             "resource_end":resource_ends[0] if len(resource_ends)==1 else None,
@@ -563,6 +569,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         key+="-command-cost-"+COMMAND_COST
         if COMMAND_BOOTSTRAP:key+="-bootstrap"
         if COMMAND_CLOSURE:key+="-closure"
+        if COMMAND_UNPROFILED:key+="-unprofiled"
         if COMMAND_INSPECT:key+="-live-inspect"
         if (WORK/"evidence"/key).exists():raise SystemExit("Command cost evidence already exists; archive explicitly before rerun")
     if REPLAY_PAIR:key+="-replay-pair-"+build["albw"][:12]
@@ -769,7 +776,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                 # Include the prior-present frame at the start of the measured
                 # interval. Actual source entry and presentation IDs are logged.
                 env.update(ALBW_DVR_COMMAND_OBSERVE="1",ALBW_DVR_COMMAND_OBSERVE_RANGE="3719-4440",
-                           ALBW_DVR_COMMAND_OBSERVE_PROFILE="120")
+                           ALBW_DVR_COMMAND_OBSERVE_PROFILE=str(COMMAND_PROFILE_EVERY))
                 if COMMAND_INSPECT:env["ALBW_DVR_COMMAND_INSPECT"]="1"
                 if COMMAND_BOOTSTRAP:env["ALBW_DVR_COMMAND_RESOURCE_BOOTSTRAP"]="1"
                 if COMMAND_CLOSURE:env["ALBW_DVR_COMMAND_CLOSURE"]="1"
@@ -827,7 +834,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
         guest_bytes=(STAGE/"albw").read_bytes()
         cost=command_cost_receipt(log,COMMAND_COST,COMMAND_BOOTSTRAP,
                                   b"DVR_COMMAND_RESOURCE:" in guest_bytes,b"DVR_COMMAND_GAP:" in guest_bytes,COMMAND_CLOSURE,
-                                  b"DVR_COMMAND_CLOSURE:" in guest_bytes,b"DVR_COMMAND_PHASE_END:" in guest_bytes)
+                                  b"DVR_COMMAND_CLOSURE:" in guest_bytes,b"DVR_COMMAND_PHASE_END:" in guest_bytes,COMMAND_PROFILE_EVERY)
         cost.update(input_env={n:env[n] for n in ("ALBW_PRESS","ALBW_ROUTE","ALBW_DVR_NATIVE_LATENCY_TRACE")},
                     observer_env={n:env.get(n) for n in ("ALBW_DVR_COMMAND_OBSERVE","ALBW_DVR_COMMAND_OBSERVE_RANGE","ALBW_DVR_COMMAND_OBSERVE_PROFILE")})
         res["command_cost"]=cost

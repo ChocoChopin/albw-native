@@ -153,7 +153,7 @@ def compare_native_revision(previous,current):
                           "paired_delta_ms":stats([y[f]["values"][k]-x[f]["values"][k] for f in x])}
                        for k in ("frame","busy","exec","render","game","swap","pad_to_submit_ms","pad_to_swap_return_ms")}}
 
-def compare(off,on,bootstrap=False,closure=False):
+def compare(off,on,bootstrap=False,closure=False,unprofiled=False):
     a,x=read_cell(Path(off));b,y=read_cell(Path(on))
     require(a.get("command_cost",{}).get("mode")=="off" and b.get("command_cost",{}).get("mode")=="on","not explicit off/on cells")
     require(a["build"]==b["build"],"unmatched build")
@@ -170,14 +170,17 @@ def compare(off,on,bootstrap=False,closure=False):
     if bootstrap:
         require(on_cost.get("bootstrap_start") and (on_cost.get("resource_end") or {}).get("bootstrap")==1,"startup resource receipt missing")
     require(not off_cost["failures"] and not on_cost["failures"],"invalid observer receipt")
-    require(not off_cost["observer_receipts"] and on_cost["profiles"] and on_cost["end"],"observer receipt mismatch")
+    profile_every=0 if unprofiled else 120
+    require(off_cost.get("profile_every",120)==on_cost.get("profile_every",120)==profile_every,"unmatched profiler control")
+    require(not off_cost["observer_receipts"] and bool(on_cost["profiles"])==bool(profile_every) and on_cost["end"],"observer receipt mismatch")
+    if unprofiled:require(not on_cost.get("phases") and not on_cost.get("phase_end"),"unexpected sampled timing")
     require(all(v is None for v in off_cost["observer_env"].values()),"observer controls leaked into off cell")
-    require(on_cost["observer_env"]=={"ALBW_DVR_COMMAND_OBSERVE":"1","ALBW_DVR_COMMAND_OBSERVE_RANGE":"3719-4440","ALBW_DVR_COMMAND_OBSERVE_PROFILE":"120"},"unexpected observer controls")
+    require(on_cost["observer_env"]=={"ALBW_DVR_COMMAND_OBSERVE":"1","ALBW_DVR_COMMAND_OBSERVE_RANGE":"3719-4440","ALBW_DVR_COMMAND_OBSERVE_PROFILE":str(profile_every)},"unexpected observer controls")
     out={"build":a["build"],"repeat":a["benchmark"]["repeat"],"matched_frames":len(x),
          "off":str(off),"on":str(on),"scope":"native CPU and pad-read to swap lineage; not physical scanout or causal pixel response",
          "image_hashes_equal":{k:a["images"][k]["sha256"]==b["images"][k]["sha256"] for k in a["images"].keys()&b["images"].keys()},
-         "fps":{"off":a["benchmark"]["fps"],"on":b["benchmark"]["fps"]},"bootstrap":bool(bootstrap),"closure":bool(closure),
-         "observer":{"profiled_ms":stats([p["observer_ns"]/1e6 for p in on_cost["profiles"]]),
+         "fps":{"off":a["benchmark"]["fps"],"on":b["benchmark"]["fps"]},"bootstrap":bool(bootstrap),"closure":bool(closure),"profile_every":profile_every,
+         "observer":{"profiled_ms":stats([p["observer_ns"]/1e6 for p in on_cost["profiles"]]) if profile_every else None,
                      "end_counters":on_cost["end"],"profiles":on_cost["profiles"],
                      "bootstrap_start":on_cost.get("bootstrap_start"),"resource_end":on_cost.get("resource_end"),
                      "gap_end":on_cost.get("gap_end"),"root_end":on_cost.get("root_end"),
@@ -191,15 +194,15 @@ def compare(off,on,bootstrap=False,closure=False):
         out["metrics"][name]={"off":stats(p),"on":stats(q),"paired_delta_ms":stats([j-i for i,j in zip(p,q)])}
     return out
 
-def compare_bootstrap(off,plain,boot):
+def compare_bootstrap(off,plain,boot,unprofiled=False):
     """All three cells must independently match the same native control.
 
     Report the direct per-frame bootstrap-minus-plain difference as well as
     each enabled mode's cost relative to native. A zero miss count is not a
     proof of full interpreter or surface closure.
     """
-    ordinary=compare(off,plain)
-    bootstrap=compare(off,boot,True)
+    ordinary=compare(off,plain,unprofiled=unprofiled)
+    bootstrap=compare(off,boot,True,unprofiled=unprofiled)
     a,x=read_cell(Path(plain));b,y=read_cell(Path(boot))
     require(set(x)==set(y) and all(x[f]["identity"]==y[f]["identity"] for f in x),"unmatched enabled controls")
     ar=a["command_cost"].get("resource_end");br=b["command_cost"].get("resource_end")
@@ -217,10 +220,11 @@ if __name__=="__main__":
     p.add_argument("--bootstrap",action="store_true",help="explicitly compare an observer-on startup-resource cell with the off control")
     p.add_argument("--plain",type=Path,help="include the matched ordinary observer-on cell when --bootstrap is set")
     p.add_argument("--closure",action="store_true",help="compare a strict native closure producer cell; not desktop acceptance")
+    p.add_argument("--unprofiled",action="store_true",help="require explicitly matched timer-profiling-disabled controls; diagnostic summaries may still cost time")
     p.add_argument("--native-revision",action="store_true",help="compare two observer-disabled native revisions, not observer overhead")
     a=p.parse_args()
     if a.plain and not a.bootstrap:p.error("--plain requires --bootstrap")
     if a.closure and (not a.bootstrap or a.plain):p.error("--closure requires --bootstrap without --plain")
-    if a.native_revision and (a.bootstrap or a.plain or a.closure):p.error("native revision comparison is separate from observer controls")
-    result=compare_native_revision(a.off,a.on) if a.native_revision else compare_bootstrap(a.off,a.plain,a.on) if a.plain else compare(a.off,a.on,a.bootstrap,a.closure)
+    if a.native_revision and (a.bootstrap or a.plain or a.closure or a.unprofiled):p.error("native revision comparison is separate from observer controls")
+    result=compare_native_revision(a.off,a.on) if a.native_revision else compare_bootstrap(a.off,a.plain,a.on,a.unprofiled) if a.plain else compare(a.off,a.on,a.bootstrap,a.closure,a.unprofiled)
     print(json.dumps(result,indent=2))

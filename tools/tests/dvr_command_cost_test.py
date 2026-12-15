@@ -63,6 +63,41 @@ class CommandCostReceipt(unittest.TestCase):
         self.assertEqual(len(result["profiles"]),7)
         self.assertEqual(result["end"]["lost"],22)
 
+    def test_unprofiled_window_is_explicit(self):
+        log="\n".join(line for line in typed_receipt(True).splitlines() if not line.startswith("DVR_COMMAND_PROFILE:")).replace("profile_every=120","profile_every=0")
+        r=parse(log,"on",True,True,require_phases=True,profile_every=0)
+        self.assertFalse(r["failures"])
+        self.assertEqual(r["profile_every"],0)
+        self.assertEqual(r["profiles"],[])
+        self.assertEqual(r["end"]["tick"],722)
+        self.assertIn("command_observer_enable_unproved",parse(log,"on",True,True)["failures"])
+        self.assertIn("command_observer_enable_unproved",parse(log.replace("profile_every=0","profile_every=120"),"on",True,True,profile_every=0)["failures"])
+        for extra in (receipt().splitlines()[1],"DVR_COMMAND_PHASE: frame=3719 tick=1","DVR_COMMAND_PHASE_END: receipts=0"):
+            self.assertIn("command_profile_unexpected",parse(log+"\n"+extra,"on",True,True,profile_every=0)["failures"])
+        self.assertIn("command_observer_end_unproved",parse(log.replace("kind=end frame=4440 tick=722","kind=end frame=4439 tick=721"),"on",True,True,profile_every=0)["failures"])
+
+    def test_unprofiled_comparison_does_not_mix_controls(self):
+        def cell(mode,profile_every):
+            log=typed_receipt(False) if mode=="on" else "native output only"
+            if not profile_every:
+                log="\n".join(line for line in log.splitlines() if not line.startswith("DVR_COMMAND_PROFILE:")).replace("profile_every=120","profile_every=0")
+            cost=parse(log,mode,require_typed=True,profile_every=profile_every)
+            cost.update(input_env={"fixture":"same"},observer_env={"ALBW_DVR_COMMAND_OBSERVE":"1" if mode=="on" else None,
+                "ALBW_DVR_COMMAND_OBSERVE_RANGE":"3719-4440" if mode=="on" else None,
+                "ALBW_DVR_COMMAND_OBSERVE_PROFILE":str(profile_every) if mode=="on" else None})
+            result={k:"same" for k in ("build","save_fixture","actual","expected","scene","point","mode","view","render_options")}
+            result.update(command_cost=cost,images={"top":{"sha256":"a"},"bottom":{"sha256":"b"}},benchmark={"layout_sha256":"same","frames":[3720,4440],"repeat":1,"configuration_env":{},"fps":60})
+            rows={f:{"identity":(25,0,0),"values":{k:1. for k in (*analysis.FIELDS,"pad_to_submit_ms","pad_to_swap_return_ms")}} for f in (3720,3721)}
+            return result,rows
+        cells={"off":cell("off",0),"on":cell("on",0)}
+        with patch.object(analysis,"read_cell",side_effect=lambda p:cells[p.name]):
+            r=analysis.compare("off","on",unprofiled=True)
+            self.assertEqual(r["profile_every"],0)
+            self.assertIsNone(r["observer"]["profiled_ms"])
+            with self.assertRaisesRegex(ValueError,"unmatched profiler control"):analysis.compare("off","on")
+            cells["on"]=cell("on",120)
+            with self.assertRaisesRegex(ValueError,"unmatched profiler control"):analysis.compare("off","on",unprofiled=True)
+
     def test_unavailable_is_not_enabled(self):
         self.assertIn("command_observer_enable_unproved",parse(receipt().replace("observer enabled","observer unavailable"),"on")["failures"])
 
