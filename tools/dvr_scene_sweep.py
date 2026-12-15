@@ -400,10 +400,12 @@ def benchmark_metrics(log, scene):
         window_p95_median=statistics.median(w["p95"] for w in windows) if windows else None,
         phase_medians={k:statistics.median(p[k] for p in phases) for k in ("native","terrain","batch","detached","total")} if phases else {},frame_attribution=attribution)
 
-def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, require_gap=False, closure=False):
+def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, require_gap=False, closure=False,
+                         require_closure_stats=False, require_phases=False):
     """An enabled observer, not merely a diagnostic message, is required."""
     receipts=[line for line in log.splitlines() if line.startswith(("DVR_COMMAND:","DVR_COMMAND_PROFILE:",
-              "DVR_COMMAND_RESOURCE:","DVR_COMMAND_BOOTSTRAP:","DVR_COMMAND_GAP:","DVR_COMMAND_ROOT:"))]
+              "DVR_COMMAND_RESOURCE:","DVR_COMMAND_BOOTSTRAP:","DVR_COMMAND_GAP:","DVR_COMMAND_ROOT:",
+              "DVR_COMMAND_CLOSURE:","DVR_COMMAND_PHASE:","DVR_COMMAND_PHASE_END:"))]
     failures=[]
     def fields(line):
         return {key:int(value) for key,value in re.findall(r"\b(\w+)=(\d+)\b",line)}
@@ -431,6 +433,17 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
         gap_ends.append(row)
     starts=[fields(line) for line in receipts if line.startswith("DVR_COMMAND_BOOTSTRAP: window_start ")]
     init=[line for line in receipts if line.startswith("DVR_COMMAND_BOOTSTRAP: enabled ")]
+    closure_ends=[]
+    for line in receipts:
+        if not line.startswith("DVR_COMMAND_CLOSURE: kind=end "):continue
+        row=fields(line)
+        for key in ("first_blocker","blocker_union"):
+            row.pop(key,None)
+            m=re.search(r"\b"+key+r"=([0-9a-f]+)\b",line)
+            if m:row[key]=int(m[1],16)
+        closure_ends.append(row)
+    phases=[fields(line) for line in receipts if line.startswith("DVR_COMMAND_PHASE: ")]
+    phase_ends=[fields(line) for line in receipts if line.startswith("DVR_COMMAND_PHASE_END: ")]
     if mode=="off":
         if receipts:failures.append("command_observer_unexpected_when_off")
     else:
@@ -459,6 +472,44 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
                     valid=published is not None and published<=r["source_complete"]
                 if valid and not closure:valid=ends[0].get("published",0)==0
             if not valid:failures.append("command_root_end_unproved")
+        if closure and (require_closure_stats or closure_ends):
+            valid=len(closure_ends)==1 and len(ends)==1
+            if valid:
+                c=closure_ends[0];e=ends[0]
+                hist={"first_b"+str(i) for i in range(13)}
+                valid=({"frame","normal_roots","normal_deltas","rejected_roots","rejected_deltas",
+                        "longest_chain","current_chain","last_tick","last_base","last_seal_ns",
+                        "first_blocker","blocker_union","first_state","first_detail"}|hist)<=c.keys()
+                if valid:
+                    normal=c["normal_roots"]+c["normal_deltas"]
+                    rejected=c["rejected_roots"]+c["rejected_deltas"]
+                    attempts=normal+rejected
+                    valid=(c["frame"]==4440 and normal==e.get("published") and
+                           0<=c["last_tick"]<=e.get("tick",-1) and attempts<=e.get("tick",-1) and
+                           c["current_chain"]<=c["longest_chain"]<=normal and
+                           (not normal or c["normal_roots"]>0 and c["longest_chain"]>0) and
+                           c["longest_chain"]<=c["normal_deltas"]+bool(normal) and
+                           sum(c[k] for k in hist)==rejected and
+                           not (c["first_blocker"]&~c["blocker_union"]) and
+                           not (c["blocker_union"]&~((1<<13)-1)) and
+                           (not c["first_blocker"] or c["first_blocker"]&(c["first_blocker"]-1)==0) and
+                           (not attempts or c["last_tick"]>c["last_base"] and c["last_seal_ns"]>0) and
+                           (not c["current_chain"] or not c["first_blocker"]))
+                    if valid:c["unaccounted_ticks"]=e["tick"]-attempts
+            if not valid:failures.append("command_closure_accounting_unproved")
+        elif not closure and any(line.startswith("DVR_COMMAND_CLOSURE:") for line in receipts):
+            failures.append("command_closure_accounting_unexpected")
+        if require_phases or phases or phase_ends:
+            keys={"frame","tick","begin_ns","alloc_ns","sync_ns","start_log_ns","source_begin_ns",
+                  "seal_work_ns","profile_log_ns","report_log_ns","closure_read_ns","closure_reads","writer_ops"}
+            valid=(len(phase_ends)==1 and phase_ends[0].get("receipts")==len(phases) and
+                   {"bootstrap_log_ns","init_ns"}<=phase_ends[0].keys() and
+                   all(keys<=p.keys() for p in phases) and len(phases)==len(profiles))
+            if valid:
+                valid=all((p["frame"],p["tick"])==(q.get("frame"),q.get("tick")) and
+                          p["alloc_ns"]+p["sync_ns"]+p["start_log_ns"]+p["source_begin_ns"]<=p["begin_ns"]
+                          for p,q in zip(phases,profiles))
+            if not valid:failures.append("command_phase_accounting_unproved")
         if require_gap or gap_ends:
             valid=len(gap_ends)==1
             if valid:
@@ -496,7 +547,9 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
             "bootstrap":bootstrap,"bootstrap_start":starts[0] if len(starts)==1 else None,
             "resource_end":resource_ends[0] if len(resource_ends)==1 else None,
             "gap_end":gap_ends[0] if len(gap_ends)==1 else None,
-            "closure":closure,"root_end":root_ends[0] if len(root_ends)==1 else None}
+            "closure":closure,"root_end":root_ends[0] if len(root_ends)==1 else None,
+            "closure_end":closure_ends[0] if len(closure_ends)==1 else None,
+            "phases":phases,"phase_end":phase_ends[0] if len(phase_ends)==1 else None}
 
 def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story, camera=None, benchmark_repeat=0):
     key=scene["scene"]+"-p"+str(point)+"-"+mode+"-"+view+("-"+story if story else "")
@@ -773,7 +826,8 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if COMMAND_COST:
         guest_bytes=(STAGE/"albw").read_bytes()
         cost=command_cost_receipt(log,COMMAND_COST,COMMAND_BOOTSTRAP,
-                                  b"DVR_COMMAND_RESOURCE:" in guest_bytes,b"DVR_COMMAND_GAP:" in guest_bytes,COMMAND_CLOSURE)
+                                  b"DVR_COMMAND_RESOURCE:" in guest_bytes,b"DVR_COMMAND_GAP:" in guest_bytes,COMMAND_CLOSURE,
+                                  b"DVR_COMMAND_CLOSURE:" in guest_bytes,b"DVR_COMMAND_PHASE_END:" in guest_bytes)
         cost.update(input_env={n:env[n] for n in ("ALBW_PRESS","ALBW_ROUTE","ALBW_DVR_NATIVE_LATENCY_TRACE")},
                     observer_env={n:env.get(n) for n in ("ALBW_DVR_COMMAND_OBSERVE","ALBW_DVR_COMMAND_OBSERVE_RANGE","ALBW_DVR_COMMAND_OBSERVE_PROFILE")})
         res["command_cost"]=cost

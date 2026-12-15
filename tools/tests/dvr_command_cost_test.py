@@ -144,6 +144,26 @@ class CommandCostReceipt(unittest.TestCase):
             cells["boot"][1][3721]["identity"]=(26,0,0)
             with self.assertRaises(ValueError):analysis.compare_bootstrap("off","plain","boot")
 
+    def test_closure_accounting_and_phase_identity(self):
+        root="\nDVR_COMMAND_ROOT: kind=end frame=4440 source_complete=3 blocked=719 last_blockers=40 last_ops=100 last_draw_ops=8 last_issued=8 last_reset=0 last_source_complete=0; consumer_read_proof_required"
+        c="\nDVR_COMMAND_CLOSURE: kind=end frame=4440 normal_roots=1 normal_deltas=2 rejected_roots=718 rejected_deltas=1 longest_chain=3 current_chain=0 last_tick=722 last_base=0 last_seal_ns=1000 first_blocker=40 blocker_union=40 first_state=3 first_detail=8"
+        c+="".join(f" first_b{i}={719 if i==6 else 0}" for i in range(13))
+        log=typed_receipt(True).replace("candidates only","strict native closure enabled").replace("candidates=700","published=3 candidates=697")+root+c
+        for i,f in enumerate(range(3719,4441,120)):
+            log+=f"\nDVR_COMMAND_PHASE: frame={f} tick={i*120+1} begin_ns=100 alloc_ns=10 sync_ns=20 start_log_ns=30 source_begin_ns=40 seal_work_ns=50 profile_log_ns=60 report_log_ns=70 closure_read_ns=80 closure_reads=9 writer_ops=10"
+        log+="\nDVR_COMMAND_PHASE_END: receipts=7 bootstrap_log_ns=30 init_ns=40"
+        def check(s):return parse(s,"on",True,True,False,True,True,True)
+        r=check(log)
+        self.assertFalse(r["failures"])
+        self.assertEqual(r["closure_end"]["unaccounted_ticks"],0)
+        self.assertEqual(r["closure_end"]["first_b6"],719)
+        self.assertEqual(r["phases"][0]["begin_ns"],100)
+        for broken in (log.replace("normal_deltas=2","normal_deltas=3"),log.replace("first_b6=719","first_b6=718"),log.replace("longest_chain=3","longest_chain=4"),log.replace("first_blocker=40","first_blocker=80"),log.replace("last_tick=722","last_tick=723")):
+            self.assertIn("command_closure_accounting_unproved",check(broken)["failures"])
+        for broken in (log.replace("receipts=7","receipts=6"),log.replace("begin_ns=100","begin_ns=99"),log.replace("DVR_COMMAND_PHASE: frame=3719 tick=1","DVR_COMMAND_PHASE: frame=3719 tick=2")):
+            self.assertIn("command_phase_accounting_unproved",check(broken)["failures"])
+        self.assertIn("command_closure_accounting_unproved",check(log.replace(c,""))["failures"])
+
     def test_native_revision_and_causal_midpoint(self):
         def cell(build,offset):
             cost=parse("native output only","off")

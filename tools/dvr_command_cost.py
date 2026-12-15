@@ -180,7 +180,9 @@ def compare(off,on,bootstrap=False,closure=False):
          "observer":{"profiled_ms":stats([p["observer_ns"]/1e6 for p in on_cost["profiles"]]),
                      "end_counters":on_cost["end"],"profiles":on_cost["profiles"],
                      "bootstrap_start":on_cost.get("bootstrap_start"),"resource_end":on_cost.get("resource_end"),
-                     "gap_end":on_cost.get("gap_end"),"root_end":on_cost.get("root_end")},
+                     "gap_end":on_cost.get("gap_end"),"root_end":on_cost.get("root_end"),
+                     "closure_end":on_cost.get("closure_end"),"phases":on_cost.get("phases",[]),
+                     "phase_end":on_cost.get("phase_end")},
          "tails":{"off":tail_evidence(x),"on":tail_evidence(y)},
          "midpoint_causality":{"off":midpoint_causality(x),"on":midpoint_causality(y)},"metrics":{}}
     require(all(out["image_hashes_equal"].values()),"matched native LCD mismatch")
