@@ -87,6 +87,8 @@ static void ss_free(void *p) { if (pmem_free) pmem_free(p); else free(p); }
 #include "../render/dvr_command_native.h"
 #include "../render/texdecode.h"
 #include "dvr_roomvis_snapshot.h"
+#include "dvr_h3d_draw_origin.h"
+#include "dvr_h3d_layer_author.h"
 
 /* The debug switches checked per draw / per pass are read once (getenv walks the whole environment: called per
    draw it cost about 1 % of the main thread on a Pixel 6) through render_env (render.h), which keeps them on the
@@ -1767,20 +1769,123 @@ uint32_t func_003FCCF8(uint32_t *out, uint32_t *hdr, uint32_t *sec) {
 
 /* ================================================================== camera (pass) uniforms */
 
+/* 0012FC20 selects a layer role and eye in the original game, not from a
+ * draw ordinal. Preserve the original translated body and observe only its
+ * actual completed selection on the native observer's owner epoch. */
+void func_0012FC20__decomp(uint32_t rnd,int32_t role,uint32_t eye);
+static DvrH3dLayerSelection dvr_h3d_layer;
+
+/* These are the original eye-specific submission entry points, including
+ * their disabled-layer early returns, optional environment writes and
+ * special role-2 chunks. Only the actual owner may open a native scope.
+ * Preserve the translated bodies, arguments and return values verbatim. */
+uint8_t *func_001321B8__decomp(uint32_t rnd,int32_t role);
+void func_001326D8__decomp(uint32_t rnd,int32_t role);
+uint8_t *func_00132784__decomp(uint32_t rnd,int32_t role);
+static uint64_t h3d_pass_begin(uint32_t rnd,int32_t role,unsigned eye){
+    uint64_t token=dvr_native_observing()?dvr_native_pass_begin(rnd,(uint32_t)role,eye):0;
+    if(token)dvr_h3d_layer=(DvrH3dLayerSelection){0};
+    return token;
+}
+static void h3d_pass_end(uint64_t token){
+    if(token){
+        dvr_h3d_layer=(DvrH3dLayerSelection){0};
+        dvr_native_pass_end(token);
+    }
+}
+uint8_t *func_001321B8(uint32_t rnd,int32_t role){
+    uint64_t token=h3d_pass_begin(rnd,role,0);
+    uint8_t *result=func_001321B8__decomp(rnd,role);
+    h3d_pass_end(token);
+    return result;
+}
+void func_001326D8(uint32_t rnd,int32_t role){
+    uint64_t token=h3d_pass_begin(rnd,role,1);
+    func_001326D8__decomp(rnd,role);
+    h3d_pass_end(token);
+}
+uint8_t *func_00132784(uint32_t rnd,int32_t role){
+    uint64_t token=h3d_pass_begin(rnd,role,2);
+    uint8_t *result=func_00132784__decomp(rnd,role);
+    h3d_pass_end(token);
+    return result;
+}
+
+#ifdef ALBW_TEST_HOOKS
+static DvrH3dLayerEvidence dvr_h3d_test_layer;
+static int dvr_h3d_test_layer_known;
+int dvr_h3d_test_camera_selection(DvrH3dLayerEvidence *out) {
+    *out=dvr_h3d_test_layer;return dvr_h3d_test_layer_known;
+}
+#endif
+void func_0012FC20(uint32_t rnd,int32_t role,uint32_t eye) {
+    uint64_t epoch=dvr_native_observing()?dvr_native_author_epoch():0;
+    if(epoch)dvr_h3d_layer_begin(&dvr_h3d_layer,epoch);
+    func_0012FC20__decomp(rnd,role,eye);
+    DvrH3dLayerEvidence e={.renderer=rnd,.role=(uint32_t)role,.eye=eye};
+    int exact=0;
+    if(rnd&&role>=0&&role<=2&&eye<3) {
+        e.camera=G32(rnd,0x28e8);e.view_object=G32(rnd,0x29f8);
+        e.projection_object=G32(rnd,0x29fc);
+        exact=e.camera==G32(rnd,(role==2?0x28dc:0x28d0)+eye*4u)&&
+              (role==2||e.projection_object==rnd+0x2a00);
+    }
+    /* Track actual selector transitions even between observer ticks. The
+     * registry refuses unregistered or retired objects and never derives
+     * identity from a view/projection value (including desktop camera pose
+     * changes). Frame-local authoring remains independent of this proof. */
+    dvr_h3d_lifetime_select(rnd,(unsigned)role,eye,
+        exact?e.camera:0,e.view_object,e.projection_object,&e.lifetime);
+    if(!epoch||dvr_native_author_epoch()!=epoch)return;
+    dvr_h3d_layer_finish(&dvr_h3d_layer,epoch,e,exact);
+}
+
 /* the 0x48-byte renderer locations: +0x2B5A view (ViewMtx) start register, +0x2B62 proj */
-static uint32_t *camera_rec(uint32_t rnd, uint32_t *p, const float *view, const float *proj) {
+static uint32_t *camera_rec(uint32_t rnd, uint32_t *p, const float *view, const float *proj,int layer_writer) {
+    DvrH3dLayerEvidence selected={0};
+    uint64_t epoch=dvr_native_observing()?dvr_native_author_epoch():0;
+    int known=epoch&&dvr_h3d_layer_take(&dvr_h3d_layer,epoch,rnd,
+        G32(rnd,0x28e8),G32(rnd,0x29f8),G32(rnd,0x29fc),(uintptr_t)view,
+        (uintptr_t)proj,layer_writer,&selected);
+    if(known&&!dvr_h3d_lifetime_current(selected.renderer,selected.role,selected.eye,
+            selected.camera,selected.view_object,selected.projection_object,&selected.lifetime))
+        selected.lifetime=(DvrH3dLifetimeProof){0};
+    /* A selected camera is evidence for this writer group only. Never use
+     * either its address or the frame-local generation as a stable ID. */
+    unsigned preg=G8(rnd,0x2B62),vreg=G8(rnd,0x2B5A);
+    uint64_t generation=known&&p&&preg==86&&vreg==90?
+        dvr_native_camera_generation():0;
+#ifdef ALBW_TEST_HOOKS
+    dvr_h3d_test_layer_known=known;dvr_h3d_test_layer=selected;
+#endif
     float m[16];
     memcpy(m, proj, 64);
-    p = rec_floats(p, G8(rnd, 0x2B62), m, 4);
+    if(generation){
+        DvrCmdCameraWriter writer={.generation=generation,.renderer=selected.renderer,
+            .camera=selected.camera,.view_object=selected.view_object,
+            .projection_object=selected.projection_object,.role=selected.role,.eye=selected.eye,
+            .renderer_lifetime=selected.lifetime.renderer,.pass_lifetime=selected.lifetime.pass,
+            .camera_lifetime=selected.lifetime.camera,.projection_lifetime=selected.lifetime.projection,
+            .part=1,.reg=preg,.count=4};
+        ROp op=op_new(ROP_VS_FLOAT);
+        op.unit=4;op.u.vsf.reg=(uint8_t)preg;memcpy(op.u.vsf.v,m,64);
+        p=render_rec_camera(p,&op,&writer);
+        memcpy(m,view,48);
+        writer.part=2;writer.reg=vreg;writer.count=3;
+        op=op_new(ROP_VS_FLOAT);
+        op.unit=3;op.u.vsf.reg=(uint8_t)vreg;memcpy(op.u.vsf.v,m,48);
+        return render_rec_camera(p,&op,&writer);
+    }
+    p = rec_floats(p, preg, m, 4);
     memcpy(m, view, 48);
-    return rec_floats(p, G8(rnd, 0x2B5A), m, 3);
+    return rec_floats(p, vreg, m, 3);
 }
 
 /* USA 00131244  write the pass camera (renderer, u32 *p, const Mtx34 *view, const Mtx44 *proj)
  * -> p': ProjMtx (4 registers at the location byte +0x2B62) and ViewMtx (3 at +0x2B5A). Callers
  * 002FF5D0, 003C1D1C. Original: 36 words; native: 2 ops (4 words). High. */
 uint32_t *func_00131244(uint32_t rnd, uint32_t *p, const float *view, const float *proj) {
-    return camera_rec(rnd, p, view, proj);
+    return camera_rec(rnd, p, view, proj,0);
 }
 
 /* USA 00130C1C  pass environment + camera (renderer, const Mtx34 *view, const Mtx44 *proj,
@@ -1847,7 +1952,7 @@ uint32_t *func_00130C1C(uint32_t rnd, const float *view, const float *proj, uint
         ctx_call(ctx, G32(rnd, 0x2BFC), G32(rnd, 0x2C00) << 2);
         ctx_call(ctx, G32(rnd, 0x2C04), G32(rnd, 0x2C08) << 2);
         ctx_call(ctx, G32(env, 0x18), G32(env, 0x1C) << 2);
-        uint32_t *p = camera_rec(rnd, GPTR_TO(uint32_t, ctx[0]), view, proj);
+        uint32_t *p = camera_rec(rnd, GPTR_TO(uint32_t, ctx[0]), view, proj,1);
         ctx[0] = GPTR_OF(p);
         return p;
     }
@@ -1859,7 +1964,7 @@ uint32_t *func_00130C1C(uint32_t rnd, const float *view, const float *proj, uint
     ctx_call(local, G32(rnd, 0x2BFC), G32(rnd, 0x2C00) << 2);
     ctx_call(local, G32(rnd, 0x2C04), G32(rnd, 0x2C08) << 2);
     ctx_call(local, G32(env, 0x18), G32(env, 0x1C) << 2);
-    uint32_t *p = camera_rec(rnd, GPTR_TO(uint32_t, local[0]), view, proj);
+    uint32_t *p = camera_rec(rnd, GPTR_TO(uint32_t, local[0]), view, proj,1);
     local[0] = GPTR_OF(p);
     uint32_t used = (local[0] - local[1]) & ~3u;
     if (used) {
@@ -2201,6 +2306,67 @@ void func_00568798(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x) {
     dvr_mesh_list_unskinned(mesh,ctx,list,x,NULL);
 }
 
+/* Registration and source ownership are independent of camera/pass proof.
+ * The model wrapper at +0x50 owns the ResModel (+8), whose actual mesh array
+ * and element index must agree. Do not treat a recycled address as a lifetime.
+ * Called only while the optional command observer is active on its owner. */
+static int dvr_registered_mesh_author(uint32_t elem,uint32_t model,uint32_t mesh,
+        enum DvrH3dDrawOrigin origin,DvrCmdAuthoredCall *out) {
+    if(!dvr_native_observing()||!dvr_native_author_epoch()||!elem||!model||!mesh||
+       G32(elem,0x8C)!=model||G32(elem,0x90)!=mesh||!G8(model,0x30))return 0;
+    uint32_t node=G32(model,0x4C),wrapper=G32(model,0x50);
+    if(!node||G32(node,0)!=model||G8(node,4)||!wrapper)return 0;
+    uint32_t res=G32(wrapper,8),index=G32(elem,0xA0);
+    if(!res||G32(mesh,0x2C)!=res||index>=G32(res,0x44)||
+       (uint64_t)G32(res,0x40)+(uint64_t)index*0x38!=mesh)return 0;
+    uint64_t lifetime=interp_model_lifetime(node,model);
+    if(!lifetime)return 0;
+    *out=(DvrCmdAuthoredCall){.lifetime=lifetime,.owner=model,.node=node,
+        .mesh=mesh,.material=G32(elem,0x94),.kind=1,.branch=(uint32_t)origin};
+    return 1;
+}
+
+static int dvr_registered_rigid_author(uint32_t elem,uint32_t model,uint32_t mesh,
+        uint32_t loc,enum DvrH3dDrawOrigin origin,DvrCmdAuthoredCall *out) {
+    if(!loc||!dvr_registered_mesh_author(elem,model,mesh,origin,out))return 0;
+    /* Original 005681C0 calls enable, the first submesh, then disable.
+     * Arm only a single real submesh, and only when neither surrounding
+     * CALL could consume the same target/size evidence. Leave all other
+     * configurations on the unchanged original path without authority. */
+    if(G32(mesh,0x14)!=1)return 0;
+    uint32_t sm=G32(mesh,0x10);
+    if(!sm)return 0;
+    uint32_t blob=G32(sm,0x2C),words=G32(sm,0x30);
+    if(!blob||!words||words>UINT32_MAX/4u||
+       blob==G32(mesh,0x08)||blob==G32(mesh,0x18))return 0;
+    unsigned reg=G8(loc,0x1A);
+    if(reg>RENDER_VS_FLOATS-3)return 0;
+    out->submesh=1;out->submesh_key=sm;out->blob=blob;
+    out->bytes=words*4u;out->first_register=reg;
+    return 1;
+}
+
+static void dvr_record_rigid_mesh(uint32_t elem,uint32_t model,uint32_t mesh,uint32_t loc,
+        uint32_t *ctx,uint32_t y,int ordinary,enum DvrH3dDrawOrigin origin) {
+    DvrCmdAuthoredCall author;
+    int armed=0;
+    if(dvr_native_observing()&&ordinary&&!(G32(model,0x164)&0x2000000u)&&
+       dvr_registered_rigid_author(elem,model,mesh,loc,origin,&author))
+        armed=dvr_native_author_arm(&author);
+    /* The original function remains responsible for writing every CALL and
+     * return slot. Only its exact submesh CALL can consume this optional
+     * receipt; no added guest command or draw state. */
+    func_005681C0(mesh,ctx,0,y);
+    if(armed)dvr_native_author_end();
+}
+
+#ifdef ALBW_TEST_HOOKS
+void dvr_h3d_test_record_rigid(uint32_t elem,uint32_t model,uint32_t mesh,uint32_t loc,
+        uint32_t *ctx,uint32_t y,int ordinary,enum DvrH3dDrawOrigin origin) {
+    dvr_record_rigid_mesh(elem,model,mesh,loc,ctx,y,ordinary,origin);
+}
+#endif
+
 /* USA 005683D0  skinned mesh (ResMesh *mesh, CmdCtx *ctx, skeleton instance, UnivReg location):
  * CALL enable blob; per sub-mesh (0x34 bytes: u8 skinning, u16 bone count, u16 palette[20],
  * +0x2C blob): skinning bit 0 (smooth): palette[i] = world[bone] x inverse bind (model +0x70
@@ -2364,7 +2530,10 @@ static int temporal_scope(uint32_t owner,uint32_t mesh,uint32_t mat,uint32_t kin
     interp_temporal_record_begin(&t);return 1;
 }
 
-void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
+void dvr_h3d_draw_item(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y,
+                       enum DvrH3dDrawOrigin origin) {
+    /* Origin belongs to this exact invocation; no ambient mutable caller
+     * state can leak to an unrelated direct or recursive draw. */
     if(albw_neighbour_skip_low&&albw_neighbour_skip_low(G32(elem,0x8C)))return;
     { /* ALBW_TEXPARAM_TRACE: re-read the decoded sampler words once, at platform frame 900 */
         extern long g_plat_frames;
@@ -2545,24 +2714,15 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
             /* Lookup only inside the optional observer on its GL owner.
              * Neither a visible model pointer nor its resource address
              * proves registration lifetime or a stable authored pass. */
-            if(dvr_native_observing()&&dvr_native_author_epoch()&&G8(model,0x30)) {
-                uint32_t node=G32(model,0x4C);
-                if(node&&G32(node,0)==model&&!G8(node,4)) {
-                    uint64_t lifetime=interp_model_lifetime(node,model);
-                    if(lifetime) {
-                        author=(DvrCmdAuthoredCall){.lifetime=lifetime,.owner=model,.node=node,
-                            .mesh=mesh,.material=G32(elem,0x94),.kind=1};
-                        selected=&author;
-                    }
-                }
-            }
+            if(dvr_registered_mesh_author(elem,model,mesh,origin,&author))
+                selected=&author;
             dvr_mesh_skin(mesh,ctx,G32(model,0x24),loc+0x18,correction,selected);
         }
     } else {
         if(gateway)ctx_mtx34(ctx,G8(loc,0x1A),gate_world);
         uint32_t before=ctx[0];
         if (lists) dvr_mesh_list_unskinned(mesh,ctx,NULL,0,&snapshot);
-        else func_005681C0(mesh, ctx, 0, y);
+        else dvr_record_rigid_mesh(elem,model,mesh,loc,ctx,y,bn<=1&&!gateway&&!correction,origin);
         if(gateway){
             uint32_t after=ctx[0];
             ctx_mtx34(ctx,G8(loc,0x1A),gate_base);
@@ -2578,6 +2738,10 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
         ROp op=op_new(ROP_EXT);op.u.ext.kind=H3D_DVR_BATCH;
         ctx_rec(ctx,&op);
     }
+}
+
+void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
+    dvr_h3d_draw_item(elem,ctx,x,y,DVR_H3D_DRAW_UNKNOWN);
 }
 
 /* USA 00387E58  draw one model's meshes with its own world matrix (render object +0xA8 model

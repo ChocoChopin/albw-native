@@ -5,10 +5,13 @@ enum { SOURCE_DEPTH=9, TOKEN_SLOT_MASK=0xfffff, TOKEN_CACHE_SLOTS=16384 };
 typedef struct { uint64_t revision, epoch; uint32_t token; DvrCmdRef ref; DvrCmdDrawIssued draw; } SeenToken;
 typedef struct {
     DvrCmdLocation loc; const uint8_t *raw; const ROp *decoded;
+    uint64_t entry_source;
     uint32_t extent; int at_valid,issued;
     DvrCmdDrawIssued draw;
     uint64_t instance_key,instance_generation;
     uint32_t instances;
+    uint32_t op_type,op_reg,op_count,call_blob,call_bytes,author_branch;
+    unsigned camera_receipt,author_event;
 } Invocation;
 struct DvrCmdSource {
     DvrCmdJournal *journal;
@@ -26,6 +29,12 @@ struct DvrCmdSource {
     uint32_t request_kind;
     unsigned seed_registry,seed_range,request_seen,seed_surface_valid;
     DvrCmdSurfaceDesc seed_surface;
+    DvrCmdCameraWriter camera_group;
+    DvrCmdLocation camera_projection_at;
+    uint64_t camera_generation,camera_last;
+    uint32_t camera_draws;
+    unsigned camera_pending,camera_event;
+    uint32_t events;
     DvrCmdSourceStats stats;
 };
 static int ready(const DvrCmdSource *s) { return s && s->active && !s->bad; }
@@ -40,7 +49,7 @@ void dvr_cmd_source_reject(DvrCmdSource *s) {
 }
 static int append(DvrCmdSource *s,DvrCmdLocation l,const void *bytes,uint32_t size,DvrCmdRef ref) {
     if (!ready(s)) return 0;
-    if (dvr_cmd_append(s->journal,l,bytes,size,ref)) { s->seed_surface_valid=0;return 1; }
+    if (s->events<UINT32_MAX&&dvr_cmd_append(s->journal,l,bytes,size,ref)) { ++s->events;s->seed_surface_valid=0;return 1; }
     dvr_cmd_source_reject(s); return 0;
 }
 DvrCmdSource *dvr_cmd_source_create(DvrCmdLimits limits,uint32_t token_slots) {
@@ -73,7 +82,8 @@ int dvr_cmd_source_begin(DvrCmdSource *s,DvrCmdTick tick) {
     s->active=1; s->bad=0; s->depth=0; s->occurrence=0;
     s->world=s->camera=0; s->pass=0;
     s->request=s->draws=s->issued=s->instance_selections=s->instance_issues=0;s->request_kind=0;
-    s->seed_registry=s->seed_range=s->request_seen=s->seed_surface_valid=0;return 1;
+    s->seed_registry=s->seed_range=s->request_seen=s->seed_surface_valid=0;
+    s->camera_generation=s->camera_last=0;s->camera_pending=s->camera_draws=s->camera_event=s->events=0;return 1;
 }
 void dvr_cmd_source_scope(DvrCmdSource *s,uint64_t world,uint64_t camera,uint32_t pass) {
     if (!ready(s)) return;
@@ -85,6 +95,9 @@ static DvrCmdLocation root(DvrCmdSource *s,uint32_t kind,uint64_t address) {
                             .world=s->world,.camera=s->camera,.pass=s->pass};
 }
 static Invocation *top(DvrCmdSource *s) { return s->depth?&s->stack[s->depth-1]:NULL; }
+static void camera_invalidate(DvrCmdSource *s) {
+    s->camera_generation=0;s->camera_pending=0;s->camera_draws=s->camera_event=0;
+}
 uint64_t dvr_cmd_source_invocation(const DvrCmdSource *s) {
     return s&&s->active&&!s->bad&&s->depth?s->stack[s->depth-1].loc.source:0;
 }
@@ -98,14 +111,16 @@ static Invocation *enter(DvrCmdSource *s,uint32_t kind,uint64_t address,uint32_t
     if (s->depth==SOURCE_DEPTH || (p&&!p->at_valid) || (!p&&kind==DVR_CMD_BLOB)) {
         dvr_cmd_source_reject(s); return NULL;
     }
+    s->camera_pending=0;
     DvrCmdLocation l=root(s,kind,address);
     if (p) { l.parent=p->loc.occurrence; l.caller=p->loc.at; }
     l.at.kind=kind==DVR_CMD_BLOB?DVR_CMD_CURSOR_DECODED:DVR_CMD_CURSOR_RAW;
-    Invocation *i=&s->stack[s->depth++]; *i=(Invocation){.loc=l,.extent=extent}; return i;
+    Invocation *i=&s->stack[s->depth++]; *i=(Invocation){.loc=l,.entry_source=address,.extent=extent}; return i;
 }
 uint64_t dvr_cmd_source_request(DvrCmdSource *s,const DvrCmdGraphicsRequest *r) {
     if (!ready(s)) return 0;
     if (s->depth || !r) { dvr_cmd_source_reject(s); return 0; }
+    if(r->kind!=DVR_CMD_REQ_COMMAND)camera_invalidate(s);
     DvrCmdLocation l=root(s,DVR_CMD_REQUEST,0);
     if (!append(s,l,r,sizeof *r,DVR_CMD_NO_REF)) return 0;
     ++s->stats.requests;
@@ -144,9 +159,25 @@ static Invocation *at(DvrCmdSource *s,uint32_t kind,uint32_t offset) {
         dvr_cmd_source_reject(s); return NULL;
     }
     i->loc.at.offset=offset; i->at_valid=1;i->issued=0;i->draw=(DvrCmdDrawIssued){0};
+    i->op_type=i->op_reg=i->op_count=i->call_blob=i->call_bytes=i->author_branch=i->camera_receipt=i->author_event=0;
     i->instance_key=i->instance_generation=0;i->instances=0;return i;
 }
+static void note_op(DvrCmdSource *s,Invocation *i,const ROp *op) {
+    int next_view=op&&op->type==ROP_VS_FLOAT&&op->u.vsf.reg==90&&op->unit==3&&
+        i->loc.at.kind==DVR_CMD_CURSOR_RAW&&i->loc.occurrence==s->camera_projection_at.occurrence&&
+        i->loc.at.segment==s->camera_projection_at.at.segment&&
+        i->loc.at.offset==(uint64_t)s->camera_projection_at.at.offset+8;
+    if(!next_view)s->camera_pending=0;
+    if(!op)return;
+    i->op_type=op->type;
+    if(op->type==ROP_CALL){i->call_blob=op->u.call.addr;i->call_bytes=op->u.call.size;}
+    if(op->type==ROP_VS_FLOAT){
+        i->op_reg=op->u.vsf.reg;i->op_count=op->unit;
+        if(i->op_reg<93&&i->op_reg+i->op_count>86){s->camera_generation=0;s->camera_draws=s->camera_event=0;}
+    }else if(op->type==ROP_TARGET)camera_invalidate(s);
+}
 static void draw_at(DvrCmdSource *s,Invocation *i,const ROp *op) {
+    note_op(s,i,op);
     if(!op)return;
     i->draw=dvr_cmd_draw_shape(op);
     if(i->draw.count)++s->draws;
@@ -154,6 +185,7 @@ static void draw_at(DvrCmdSource *s,Invocation *i,const ROp *op) {
 void dvr_cmd_source_marker(DvrCmdSource *s,uint32_t offset,uint32_t token,uint64_t revision,const ROp *op) {
     Invocation *i=at(s,DVR_CMD_CURSOR_RAW,offset);
     if (!i) return;
+    note_op(s,i,op);
     ++s->stats.markers;
     uint32_t slot=token&TOKEN_SLOT_MASK;
     SeenToken *t=slot&&slot<=s->token_slots?&s->tokens[(slot-1)%s->cache_slots]:NULL;
@@ -189,6 +221,7 @@ void dvr_cmd_source_decoded(DvrCmdSource *s,uint32_t index) {
 void dvr_cmd_source_return(DvrCmdSource *s,uint32_t offset,uint32_t units,const void *next) {
     Invocation *i=at(s,DVR_CMD_CURSOR_RAW,offset);
     if (!i) return;
+    s->camera_pending=0;
     if (i->extent-offset>16 || i->loc.source>UINT64_MAX-offset-16) { dvr_cmd_source_reject(s); return; }
     DvrCmdLocation l=i->loc; l.kind=DVR_CMD_RETURN; l.source+=offset+8;
     if (!append(s,l,&units,sizeof units,DVR_CMD_NO_REF)) return;
@@ -258,8 +291,56 @@ static int valid_issue(const DvrCmdSource *s,const Invocation *i,const DvrCmdObs
     if(!i||!i->at_valid||i->issued||!key||key!=i->loc.source||
        o->flags!=DVR_CMD_OBS_EXECUTED||!o->request||o->request!=s->request||
        s->request_kind!=DVR_CMD_REQ_COMMAND||!dvr_cmd_draw_matches(i->draw,o->u.draw))return 0;
+    DvrCmdDrawIssued expected=o->u.draw;
+    dvr_cmd_source_draw_membership(s,o->u.draw.camera_writer,&expected);
     return i->instance_key==o->u.draw.instance_key&&i->instance_generation==o->u.draw.instance_generation&&
-        i->instances==o->u.draw.instances;
+        i->instances==o->u.draw.instances&&expected.camera_writer==o->u.draw.camera_writer&&
+        expected.author_occurrence==o->u.draw.author_occurrence&&expected.branch==o->u.draw.branch&&
+        expected.author_event==o->u.draw.author_event&&expected.camera_event==o->u.draw.camera_event&&
+        expected.author_at.kind==o->u.draw.author_at.kind&&expected.author_at.segment==o->u.draw.author_at.segment&&
+        expected.author_at.offset==o->u.draw.author_at.offset;
+}
+void dvr_cmd_source_draw_membership(const DvrCmdSource *s,uint64_t pass,DvrCmdDrawIssued *draw) {
+    if(!draw)return;
+    draw->camera_writer=draw->author_occurrence=0;draw->author_at=(DvrCmdCursor){0};draw->branch=0;
+    draw->author_event=draw->camera_event=0;
+    if(!ready(s)||!s->depth)return;
+    if(pass&&s->camera_generation==pass){draw->camera_writer=pass;draw->camera_event=s->camera_event;}
+    if(s->depth>1){
+        const Invocation *a=&s->stack[s->depth-2],*child=&s->stack[s->depth-1];
+        /* The authored submesh owns its exact decoded CALL body. A raw
+         * recursive list or an additional unannotated CALL cannot inherit
+         * the outer model/branch merely by executing inside that body. */
+        if(a->author_branch&&a->author_branch<=DVR_CMD_BRANCH_OTHER_WORLD&&
+           child->loc.at.kind==DVR_CMD_CURSOR_DECODED&&child->entry_source==a->call_blob){
+            draw->author_occurrence=a->loc.occurrence;draw->author_at=a->loc.at;draw->branch=a->author_branch;
+            draw->author_event=a->author_event;
+        }
+    }
+}
+int dvr_cmd_source_camera_valid(const DvrCmdSource *s,const DvrCmdCameraWriter *w,uint64_t address) {
+    if(!ready(s)||!dvr_cmd_camera_writer_valid(w)||!s->depth||!s->request||s->request_kind!=DVR_CMD_REQ_COMMAND)return 0;
+    const Invocation *i=&s->stack[s->depth-1];
+    if(!i->at_valid||i->loc.at.kind!=DVR_CMD_CURSOR_RAW||i->camera_receipt||i->op_type!=ROP_VS_FLOAT||
+       i->op_reg!=w->reg||i->op_count!=w->count||i->loc.source>UINT64_MAX-i->loc.at.offset||
+       address!=i->loc.source+i->loc.at.offset)return 0;
+    if(w->part==DVR_CMD_CAMERA_PROJECTION)return w->generation>s->camera_last;
+    return s->camera_pending&&dvr_cmd_camera_same_group(&s->camera_group,w)&&
+        i->loc.occurrence==s->camera_projection_at.occurrence&&i->loc.at.segment==s->camera_projection_at.at.segment&&
+        i->loc.at.offset==(uint64_t)s->camera_projection_at.at.offset+8;
+}
+int dvr_cmd_source_pass_valid(const DvrCmdSource *s,const DvrCmdPassEnd *p) {
+    return ready(s)&&p&&p->generation&&p->generation==s->camera_generation&&!s->camera_pending&&!s->depth&&!s->request&&
+        p->renderer==s->camera_group.renderer&&p->role==s->camera_group.role&&p->eye==s->camera_group.eye&&p->draws==s->camera_draws&&
+        dvr_cmd_pass_lifetime_matches(p,&s->camera_group);
+}
+static int valid_author(const DvrCmdSource *s,const Invocation *i,const DvrCmdObservation *o,uint64_t key) {
+    const DvrCmdAuthoredCall *a=&o->u.authored;
+    return i&&i->at_valid&&i->loc.at.kind==DVR_CMD_CURSOR_RAW&&!i->author_branch&&i->op_type==ROP_CALL&&
+        i->loc.source<=UINT64_MAX-i->loc.at.offset&&key==i->loc.source+i->loc.at.offset&&
+        !o->flags&&o->request==s->request&&a->blob==i->call_blob&&a->bytes==i->call_bytes&&
+        a->lifetime&&a->owner&&a->node&&a->mesh&&a->submesh&&a->blob&&a->bytes&&a->palette_count<=20&&
+        !a->pass&&!a->camera&&a->branch<=DVR_CMD_BRANCH_OTHER_WORLD;
 }
 static int same_surface(const DvrCmdSurfaceDesc *a,const DvrCmdSurfaceDesc *b) {
     return a->key==b->key&&a->generation==b->generation&&a->bytes==b->bytes&&a->w==b->w&&a->h==b->h&&
@@ -276,8 +357,12 @@ static int valid_seed(const DvrCmdSource *s,const DvrCmdObservation *o,uint64_t 
 void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key) {
     if (!ready(s)) return;
     Invocation *i=top(s);
-    if (!o||o->kind<DVR_CMD_OBS_REGISTRY_BEGIN||o->kind>DVR_CMD_OBS_RETAINED_CLEAR||(i&&!i->at_valid) ||
+    if (!o||o->kind<DVR_CMD_OBS_REGISTRY_BEGIN||o->kind>DVR_CMD_OBS_PASS_END||(i&&!i->at_valid) ||
         (o->kind==DVR_CMD_OBS_CONTINUITY&&!valid_continuity(s,o,key))||
+        (o->kind==DVR_CMD_OBS_AUTHORED_CALL&&!valid_author(s,i,o,key))||
+        (o->kind==DVR_CMD_OBS_CAMERA_WRITER&&(o->flags!=DVR_CMD_OBS_EXECUTED||o->request!=s->request||
+            !dvr_cmd_source_camera_valid(s,&o->u.camera_writer,key)))||
+        (o->kind==DVR_CMD_OBS_PASS_END&&(key||o->request||o->flags!=DVR_CMD_OBS_EXECUTED||!dvr_cmd_source_pass_valid(s,&o->u.pass_end)))||
         (o->kind==DVR_CMD_OBS_DRAW_ISSUED&&!valid_issue(s,i,o,key))||
         ((o->kind==DVR_CMD_OBS_RETAINED_RANGE||o->kind==DVR_CMD_OBS_RETAINED_CLEAR)&&!valid_seed(s,o,key))) {
         dvr_cmd_source_reject(s); return;
@@ -296,7 +381,18 @@ void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint6
             s->seed_surface=o->u.surface.dst;s->seed_surface_valid=1;
         }
         if(o->kind==DVR_CMD_OBS_MISSING)s->observed_missing=1;
-        if(o->kind==DVR_CMD_OBS_DRAW_ISSUED){i->issued=1;++s->issued;if(o->u.draw.instances)++s->instance_issues;}
+        if(o->kind==DVR_CMD_OBS_AUTHORED_CALL){i->author_branch=o->u.authored.branch?o->u.authored.branch:UINT32_MAX;i->author_event=s->events;}
+        if(o->kind==DVR_CMD_OBS_CAMERA_WRITER){
+            const DvrCmdCameraWriter *w=&o->u.camera_writer;i->camera_receipt=1;
+            if(w->part==DVR_CMD_CAMERA_PROJECTION){
+                s->camera_group=*w;s->camera_projection_at=i->loc;s->camera_last=w->generation;s->camera_pending=1;
+            }else{s->camera_generation=w->generation;s->camera_pending=0;s->camera_draws=0;s->camera_event=s->events;}
+        }
+        if(o->kind==DVR_CMD_OBS_DRAW_ISSUED){
+            i->issued=1;++s->issued;if(o->u.draw.instances)++s->instance_issues;
+            if(o->u.draw.camera_writer){if(s->camera_draws==UINT32_MAX)camera_invalidate(s);else ++s->camera_draws;}
+        }
+        if(o->kind==DVR_CMD_OBS_PASS_END||o->kind==DVR_CMD_OBS_TRANSFER||o->kind==DVR_CMD_OBS_SCANOUT)camera_invalidate(s);
         if(o->kind==DVR_CMD_OBS_REQUEST_END){s->request=0;s->request_kind=0;}
         if(o->kind==DVR_CMD_OBS_CONTINUITY) {
             s->continuity_recorded=1;s->current_mutation_epoch=o->u.continuity.mutation_epoch;
@@ -310,7 +406,7 @@ void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint6
 void dvr_cmd_source_leave(DvrCmdSource *s) {
     if (!ready(s)) return;
     if (!s->depth) { dvr_cmd_source_reject(s); return; }
-    --s->depth;
+    s->camera_pending=0;--s->depth;
 }
 void dvr_cmd_source_cut(DvrCmdSource *s) {
     if (!s) return;

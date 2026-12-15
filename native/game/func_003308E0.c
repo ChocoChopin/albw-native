@@ -17,9 +17,9 @@
  * (sdk/gr.c gr_rec_alphatest / gr_rec_blend_fade / gr_rec_depth), so the model fades as on the 3DS.
  * Everything else follows the decompiled code (ghidra_analyzed5_v4/003/func_003308E0.c). */
 #include "ghidra_types.h"
+#include "../sdk/dvr_h3d_draw_origin.h"
 
 extern int func_00100174(int *param_1);
-extern int func_00170558(int param_1, int *param_2, undefined4 param_3, int param_4);
 extern int func_001708A0(int param_1, int *param_2, int param_3);
 extern int func_005234B8(int param_1, uint param_2);
 extern uint DAT_00330b00;   /* address of the scene pointer */
@@ -56,8 +56,10 @@ undefined4 func_003308E0(int param_1, uint param_2, int *param_3, uint param_4) 
         if (clear) W32(scene + 0x1C) = 0;
     }
     uint arg = 1;
+    enum DvrH3dDrawOrigin origin = DVR_H3D_DRAW_UNKNOWN;
     func_001708A0(param_1, param_3, 1);
     if (U8(param_1 + 0xB0) == 0) {
+        if (param_2 != 0) origin = DVR_H3D_DRAW_FADE_COLOR;
         scene = W32(DAT_00330b00);
         if (U8(param_1 + 0xB1) != 0) {
             *param_3 = (int)gr_rec_alphatest((uint)*param_3, 0, 0, 0);
@@ -68,7 +70,7 @@ undefined4 func_003308E0(int param_1, uint param_2, int *param_3, uint param_4) 
                                               VectorFloatToUnsigned(F32(model + 0x154) * 255.0f, 3));
             *param_3 = (int)gr_rec_depth((uint)*param_3, 1, 0, 2 /* equal */, 15);
         }
-    }
-    func_00170558(param_1, param_3, arg, (int)param_4);
+    } else if (param_2 != 0) origin = DVR_H3D_DRAW_TRANSLUCENT;
+    dvr_h3d_draw_item((uint)param_1, (uint *)param_3, arg, param_4, origin);
     return 1;
 }

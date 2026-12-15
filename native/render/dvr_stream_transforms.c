@@ -78,9 +78,12 @@ static int light_first_row(const DvrStreamTransformEndpoint *e) {
 }
 
 static int matrix_pair(const float *p, const float *c, float turn, float translation, DvrRt64RigidPair *out) {
-    float sq = 0.f;
-    for (unsigned i = 3; i < 12; i += 4) { float d = p[i] - c[i]; sq += d * d; }
-    if (!isfinite(sq) || sq > translation * translation) return 0;
+    /* A finite float limit is valid even when its square is not a float.
+     * Desktop uses FLT_MAX; perform this distance comparison in double,
+     * including the subtraction, so neither limit nor difference overflows. */
+    double sq = 0.0, limit = (double)translation * translation;
+    for (unsigned i = 3; i < 12; i += 4) { double d = (double)p[i] - c[i]; sq += d * d; }
+    if (!isfinite(sq) || sq > limit) return 0;
     return dvr_rt64_prepare_matrix_pair(p, c, turn, out) == DVR_RIGID_OK;
 }
 
@@ -140,7 +143,7 @@ int dvr_stream_prepare_transforms(const DvrStreamTransformEndpoint *p,
         !p->geometry || p->geometry != c->geometry || !valid_h3d(p) || !valid_h3d(c) ||
         p->variant != c->variant || p->bools != c->bools || p->light_ct != c->light_ct ||
         !isfinite(turn) || turn < 0.f || turn > 3.14159265358979323846f ||
-        !isfinite(translation) || translation < 0.f || !isfinite(translation*translation)) return 0;
+        !isfinite(translation) || translation < 0.f) return 0;
     prepare_palette(p,c,turn,translation,out);
     prepare_uv(p,c,out);
     return out->palette_mask || out->uv_mask;
@@ -205,8 +208,7 @@ int dvr_stream_prepare_camera(const DvrStreamCameraEndpoint *p,
         p->world!=c->world || p->camera!=c->camera || p->pass!=c->pass ||
         p->projection_space!=c->projection_space ||
         memcmp(p->vsf+86*4,c->vsf+86*4,16*sizeof(float)) ||
-        !isfinite(translation) || translation<0.f ||
-        !isfinite(translation*translation)) return 0;
+        !isfinite(translation) || translation<0.f) return 0;
     float a[12],b[12];
     if (!rigid_inverse(p->vsf+90*4,a) || !rigid_inverse(c->vsf+90*4,b)) return 0;
     DvrStreamCameraPair pair={0};

@@ -89,6 +89,7 @@ typedef struct {
     DvrCmdResourceBinding b; uint64_t generation;
     size_t bytes,accounted; GLuint buffer; void *cpu;
     unsigned min_index,max_index;
+    unsigned selected;
     DvrCmdLocation selected_at;
 } Resource;
 typedef struct {
@@ -116,6 +117,11 @@ typedef struct {
     unsigned fl_parts[8],fl_pos,fl_spot,fl_inputs,fl_bind;
 } Closure;
 typedef struct {
+    uint64_t occurrence,child;
+    DvrCmdCursor at;
+    unsigned branch,event;
+} AuthorAncestor;
+typedef struct {
     unsigned mode,registry,expected_surfaces,expected_displays,surfaces,displays,pending_mask;
     unsigned target_ready,depth_attached,target_seen,scan_seen,scan_valid;
     uint64_t max_generation,color,depth,rtt[3],scan_key[2];
@@ -136,7 +142,12 @@ typedef struct {
     DvrCmdAuthoredCall authored;
     DvrCmdLocation authored_at;
     uint64_t authored_child;
-    unsigned authored_pending, authored_palette_modified;
+    unsigned authored_pending, authored_palette_modified,authored_event;
+    AuthorAncestor author_path[DVR_STREAM_CALL_DEPTH+1];
+    DvrCmdCameraWriter camera_group,camera_marker;
+    DvrCmdLocation camera_projection_at,camera_marker_at;
+    uint64_t camera_generation,camera_last;
+    unsigned camera_pending,camera_wait_view,camera_draws,camera_event,camera_marker_event;
     Resource *instance_at_draw; /* private dictionary entry, consumed once */
     DvrCmdObservation issued;
     DvrCmdLocation issued_at;
@@ -478,13 +489,22 @@ static int same_resource(const DvrCmdResourceBinding *a,const DvrCmdResourceBind
 static Resource *find_resource(DvrStreamGl *c,unsigned kind,uint64_t src,uint64_t layout,unsigned buffer){
     Resource *found=NULL;
     for(unsigned i=0;i<c->nr;i++){
-        Resource *r=&c->res[i];if(r->b.kind!=kind||r->b.source!=src)continue;
+        Resource *r=&c->res[i];if(!r->selected||r->b.kind!=kind||r->b.source!=src)continue;
         if(buffer_kind(kind)&&(r->b.u.buffer.layout!=layout||r->b.u.buffer.buffer!=buffer))continue;
         if(found)return NULL; /* ambiguous is not a retained proof */
         found=r;
     }return found;
 }
 static void resource_drop(DvrStreamGl *c,Resource *r){if(r->buffer)G(DeleteBuffers)(1,&r->buffer);free(r->cpu);c->resource_bytes-=r->accounted;memset(r,0,sizeof *r);}
+/* Cache residency is not a binding. Only current-frame typed resource
+ * receipts may select a cached generation. Reclaim only unselected objects
+ * when necessary; never evict an actual current-frame dependency. */
+static int resource_room(DvrStreamGl *c,size_t bytes){
+    for(unsigned i=0;bytes>c->opt.max_resource_bytes-c->resource_bytes&&i<c->nr;i++){
+        Resource *r=&c->res[i];if(r->b.kind&&!r->selected)resource_drop(c,r);
+    }
+    return bytes<=c->opt.max_resource_bytes-c->resource_bytes;
+}
 static int same_texture(const DvrCmdResourceBinding *a,const DvrCmdResourceBinding *b){
     return a->u.texture.base==b->u.texture.base&&a->u.texture.w==b->u.texture.w&&a->u.texture.h==b->u.texture.h&&
         a->u.texture.fmt==b->u.texture.fmt&&a->u.texture.cube==b->u.texture.cube&&
@@ -517,7 +537,7 @@ static int texture_event(DvrStreamGl *c,const DvrCmdResourceBinding *b,const Dvr
     if(old->generation==v->generation){if(!same_level(old,b))return fail(c,"texture binding descriptor mismatch");level_selection(old,b);return 1;}
     if(old->generation&&!same_level(old,b))return fail(c,"texture binding requires explicit unbind");
     size_t gpu=(size_t)w*h*4;
-    if(gpu>c->opt.max_resource_bytes-c->resource_bytes+old->gpu_bytes)return fail(c,"texture byte capacity");
+    if(gpu>old->gpu_bytes&&!resource_room(c,gpu-old->gpu_bytes))return fail(c,"texture byte capacity");
     const void *pixels=v->data;uint8_t *decoded=NULL;
     if(b->u.texture.encoding==DVR_CMD_TEX_TILED){decoded=malloc((size_t)w*h*4);if(!decoded)return fail(c,"texture decode allocation");
         if(tex_decode(b->u.texture.fmt,v->data,w,h,decoded)){free(decoded);return fail(c,"texture decode");}pixels=decoded;}
@@ -540,21 +560,25 @@ static int resource_event(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmd
      * never reinterpret a nonzero destination offset as buffer origin. */
     if(buffer_kind(b->kind)&&b->u.buffer.dst_offset)return fail(c,"partial buffer upload lacks complete backing store");
     Resource *r=NULL;for(unsigned i=0;i<c->nr;i++)if(same_resource(&c->res[i].b,b)){r=&c->res[i];break;}
-    if(c->normal_observed&&b->kind==DVR_CMD_RES_STREAM&&r&&same_selected_site(&r->selected_at,locn))return missing(c,"duplicate generic upload group",b->source,b->u.buffer.buffer);
+    if(c->normal_observed&&b->kind==DVR_CMD_RES_STREAM&&r&&r->selected&&same_selected_site(&r->selected_at,locn))return missing(c,"duplicate generic upload group",b->source,b->u.buffer.buffer);
     int instance=c->obs.mode&&b->kind==DVR_CMD_RES_INSTANCE;
     if(instance&&c->obs.issued_pending)return missing(c,"instance selection after issued receipt",b->source,b->u.buffer.element_count);
     if(instance&&c->obs.instance_at_draw)
         return missing(c,"duplicate selected instance resource",b->source,b->u.buffer.element_count);
-    if(r&&r->generation==v->generation){r->selected_at=*locn;if(instance)c->obs.instance_at_draw=r;return 1;}
+    if(r&&r->generation==v->generation){r->selected=1;r->selected_at=*locn;if(instance)c->obs.instance_at_draw=r;return 1;}
     if(r)resource_drop(c,r);
-    else{for(unsigned i=0;i<c->nr;i++)if(!c->res[i].b.kind){r=&c->res[i];break;}if(!r){if(c->nr==c->opt.max_resources)return fail(c,"resource capacity");r=&c->res[c->nr++];}}
+    else{
+        for(unsigned i=0;i<c->nr;i++)if(!c->res[i].b.kind){r=&c->res[i];break;}
+        if(!r&&c->nr<c->opt.max_resources)r=&c->res[c->nr++];
+        if(!r)for(unsigned i=0;i<c->nr;i++)if(!c->res[i].selected){r=&c->res[i];resource_drop(c,r);break;}
+        if(!r)return fail(c,"resource capacity");
+    }
     /* Keep one consumer-only immutable source copy per index/vertex
      * version for actual shader attribute inspection. Never per draw. */
     unsigned inspect=b->kind==DVR_CMD_RES_INDEX||b->kind==DVR_CMD_RES_VERTEX||
         (c->diagnostic&&b->kind==DVR_CMD_RES_STREAM);
-    size_t available=c->opt.max_resource_bytes-c->resource_bytes;
-    if(v->size>PTRDIFF_MAX||v->size>available/(1u+inspect))return fail(c,"resource byte capacity");
-    r->b=*b;r->generation=v->generation;r->bytes=v->size;r->accounted=v->size*(1u+inspect);r->selected_at=*locn;c->resource_bytes+=r->accounted;
+    if(v->size>PTRDIFF_MAX||v->size>c->opt.max_resource_bytes/(1u+inspect)||!resource_room(c,v->size*(1u+inspect)))return fail(c,"resource byte capacity");
+    r->b=*b;r->generation=v->generation;r->bytes=v->size;r->accounted=v->size*(1u+inspect);r->selected=1;r->selected_at=*locn;c->resource_bytes+=r->accounted;
     if(buffer_kind(b->kind)){
         G(GenBuffers)(1,&r->buffer);if(!r->buffer)return fail(c,"buffer allocation");
         G(BindBuffer)(0x8F37,r->buffer);G(BufferData)(0x8F37,(GLsizeiptr)v->size,v->data,GL_STATIC_DRAW);
@@ -578,7 +602,7 @@ static int resource_unbind(DvrStreamGl *c,const DvrCmdResourceBinding *b){
             if(!live)texture_drop(c,t);
             return 1;
         }
-    }else for(unsigned i=0;i<c->nr;i++)if(same_resource(&c->res[i].b,b)){resource_drop(c,&c->res[i]);return 1;}
+    }else for(unsigned i=0;i<c->nr;i++)if(c->res[i].selected&&same_resource(&c->res[i].b,b)){resource_drop(c,&c->res[i]);return 1;}
     return fail(c,"unbind missing exact descriptor");
 }
 static int alias(void *ctx,uintptr_t key,int *id,int *variant){
@@ -802,7 +826,7 @@ static const GLenum prim_type[]={GL_TRIANGLES,GL_TRIANGLE_STRIP,6};
 static Resource *index_resource(DvrStreamGl *c,const DvrCmdLocation *locn,uint64_t layout,uint64_t address,unsigned u16,unsigned count){
     Resource *exact=NULL,*at_draw=NULL;
     for(unsigned i=0;i<c->nr;i++){
-        Resource *r=&c->res[i];if(r->b.kind!=DVR_CMD_RES_INDEX||r->b.u.buffer.layout!=layout||r->b.u.buffer.index_u16!=u16||r->b.u.buffer.element_count!=count)continue;
+        Resource *r=&c->res[i];if(!r->selected||r->b.kind!=DVR_CMD_RES_INDEX||r->b.u.buffer.layout!=layout||r->b.u.buffer.index_u16!=u16||r->b.u.buffer.element_count!=count)continue;
         if(r->b.source==address){if(exact)return NULL;exact=r;}
         if(same_selected_site(&r->selected_at,locn)){if(at_draw)return NULL;at_draw=r;}
     }
@@ -876,7 +900,7 @@ static int h3d_geometry(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrStrea
     }return 1;
 }
 static Resource *generic_span(DvrStreamGl *c,uint64_t start,size_t bytes){
-    Resource *found=NULL;for(unsigned i=0;i<c->nr;i++){Resource *r=&c->res[i];if(r->b.kind!=DVR_CMD_RES_STREAM||start<r->b.source||start-r->b.source>r->bytes||bytes>r->bytes-(size_t)(start-r->b.source))continue;if(found)return NULL;found=r;}return found;
+    Resource *found=NULL;for(unsigned i=0;i<c->nr;i++){Resource *r=&c->res[i];if(!r->selected||r->b.kind!=DVR_CMD_RES_STREAM||start<r->b.source||start-r->b.source>r->bytes||bytes>r->bytes-(size_t)(start-r->b.source))continue;if(found)return NULL;found=r;}return found;
 }
 /* Reconstruct only the original generic upload grouping (render.c:vtx_plan),
  * never infer a draw's source from a containing address in the dictionary.
@@ -925,7 +949,7 @@ static int generic_geometry(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrS
     if(c->normal_observed){
         Resource *uploads[12]={0},*alternate[12]={0};unsigned nu=0;
         for(unsigned i=0;i<c->nr;i++){
-            Resource *r=&c->res[i];if(r->b.kind!=DVR_CMD_RES_STREAM||!same_selected_site(&r->selected_at,locn))continue;
+            Resource *r=&c->res[i];if(!r->selected||r->b.kind!=DVR_CMD_RES_STREAM||!same_selected_site(&r->selected_at,locn))continue;
             unsigned g=r->b.u.buffer.buffer;if(g>=12||uploads[g])return missing(c,"ambiguous generic upload group",r->b.source,g);
             uploads[g]=r;++nu;
         }
@@ -1172,6 +1196,41 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
             if(!same_selected_site(&c->obs.issued_at,locn)||c->obs.issued_at.source!=locn->source||
                !dvr_cmd_draw_matches(dvr_cmd_draw_shape(op),o->u.draw))
                 return missing(c,"issued draw scope mismatch",locn->source,locn->at.offset);
+            Observed *obs=&c->obs;
+            const DvrCmdDrawIssued *d=&o->u.draw;
+            if(d->camera_writer){
+                if(d->camera_writer!=obs->camera_generation||!d->camera_event||d->camera_event!=obs->camera_event||obs->camera_draws==UINT_MAX)
+                    return missing(c,"issued draw camera writer mismatch",locn->source,locn->at.offset);
+                ++obs->camera_draws;
+            }else if(d->camera_event)return missing(c,"orphan camera event",locn->source,locn->at.offset);
+            else if(obs->camera_generation){
+                /* The native pass may have ended without a complete receipt.
+                 * Zero membership remains a valid exact draw, but prevents
+                 * closing the old writer group over this unknown draw. */
+                obs->camera_generation=0;obs->camera_draws=obs->camera_event=0;
+            }
+            const DvrStreamCommandLocation *path=&c->diagnostic->cursor.command;
+            AuthorAncestor nearest={0};
+            /* Only the immediate immutable decoded CALL body inherits its
+             * original submesh evidence. Raw command lists and nested
+             * unannotated invocations remain independent unknown draws. */
+            if(path->depth&&locn->at.kind==DVR_CMD_CURSOR_DECODED){
+                unsigned n=path->depth;
+                const AuthorAncestor *a=&obs->author_path[n-1];
+                const DvrStreamCommandSite *p=&path->path[n-1],*ch=&path->path[n];
+                if(a->branch&&a->child&&p->version&&ch->version&&
+                   p->version<=obs->frame->event_count&&ch->version<=obs->frame->event_count){
+                    const DvrCmdLocation *parent=&obs->frame->events[p->version-1].location;
+                    const DvrCmdLocation *child=&obs->frame->events[ch->version-1].location;
+                    if(child->kind==DVR_CMD_BLOB&&a->occurrence==parent->occurrence&&a->child==child->occurrence&&
+                       a->at.kind==parent->at.kind&&a->at.segment==parent->at.segment&&a->at.offset==p->offset)nearest=*a;
+                }
+            }
+            if(d->author_occurrence!=nearest.occurrence||d->branch!=nearest.branch||d->author_event!=nearest.event||
+               d->author_at.kind!=nearest.at.kind||d->author_at.segment!=nearest.at.segment||
+               d->author_at.offset!=nearest.at.offset)
+                return missing(c,"issued draw authored ancestry mismatch",locn->source,locn->at.offset);
+            if(nearest.branch)++c->diagnostic->authored_memberships_checked;
             issued=1;
         }else if(c->normal_observed)return missing(c,"missing issued draw receipt",locn->source,locn->at.offset);
         if(!selected_instance(c,locn,ext,s,issued,&instance))return 0;
@@ -1277,6 +1336,40 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
 }
 
 static const DvrStreamStateOps state_ops={alias,lighting_op,draw};
+static void camera_invalidate(Observed *s){
+    s->camera_generation=0;s->camera_wait_view=0;s->camera_draws=s->camera_event=0;
+}
+static int camera_op(DvrStreamGl *c,const DvrCmdLocation *loc,const ROp *op){
+    Observed *s=&c->obs;
+    int next_view=op->type==ROP_VS_FLOAT&&op->u.vsf.reg==90&&op->unit==3&&
+        loc->at.kind==DVR_CMD_CURSOR_RAW&&loc->occurrence==s->camera_projection_at.occurrence&&
+        loc->at.segment==s->camera_projection_at.at.segment&&
+        loc->at.offset==(uint64_t)s->camera_projection_at.at.offset+8;
+    if(!next_view)s->camera_wait_view=0;
+    if(op->type==ROP_VS_FLOAT&&op->u.vsf.reg<93&&op->u.vsf.reg+op->unit>86){
+        s->camera_generation=0;s->camera_draws=s->camera_event=0;
+    }else if(op->type==ROP_TARGET)camera_invalidate(s);
+    if(!s->camera_pending){
+        /* An ordinary view writer cannot consume an unmatched projection. */
+        if(next_view)s->camera_wait_view=0;
+        return 1;
+    }
+    const DvrCmdCameraWriter *w=&s->camera_marker;
+    if(op->type!=ROP_VS_FLOAT||op->u.vsf.reg!=w->reg||op->unit!=w->count||
+       !same_selected_site(loc,&s->camera_marker_at)||
+       loc->source>UINT64_MAX-loc->at.offset||s->camera_marker_at.source!=loc->source+loc->at.offset)
+        return missing(c,"camera writer marker mismatch",s->camera_marker_at.source,loc->at.offset);
+    if(w->part==DVR_CMD_CAMERA_PROJECTION){
+        if(w->generation<=s->camera_last)return fail(c,"camera writer generation order");
+        s->camera_group=*w;s->camera_projection_at=*loc;s->camera_last=w->generation;s->camera_wait_view=1;
+    }else{
+        if(!next_view||!s->camera_wait_view||!dvr_cmd_camera_same_group(&s->camera_group,w))
+            return fail(c,"camera writer pair mismatch");
+        s->camera_generation=w->generation;s->camera_wait_view=0;s->camera_draws=0;s->camera_event=s->camera_marker_event;
+        ++c->diagnostic->camera_pairs_checked;
+    }
+    s->camera_pending=0;return 1;
+}
 static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
     DvrStreamGl *c=ctx;
     if(c->obs.mode&&c->presented)return fail(c,"command after observed present");
@@ -1288,6 +1381,12 @@ static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
         return missing(c,"issued receipt outside draw",locn->source,locn->at.offset);
     if(c->obs.instance_at_draw&&!(op->type==ROP_EXT&&op->u.ext.kind==H3D_DRAW))
         return missing(c,"selected instance outside H3D draw",locn->source,locn->at.offset);
+    unsigned depth=0;
+    if(c->obs.mode){
+        depth=c->diagnostic->cursor.command.depth;
+        if(depth>DVR_STREAM_CALL_DEPTH||!camera_op(c,locn,op))return 0;
+        c->obs.author_path[depth]=(AuthorAncestor){0};
+    }
     if(c->diagnostic)observe(c,op);
     if(c->obs.authored_pending){
         Observed *s=&c->obs;const DvrCmdAuthoredCall *a=&s->authored;
@@ -1301,10 +1400,12 @@ static int interpret(void *ctx,const DvrCmdLocation *locn,const ROp *op){
         size_t i=c->diagnostic->cursor.next_event;
         if(i<s->frame->event_count){
             const DvrCmdLocation *ch=&s->frame->events[i].location;
-            if((ch->kind==DVR_CMD_BLOB||ch->kind==DVR_CMD_RANGE)&&ch->parent==locn->occurrence&&
+            if(ch->kind==DVR_CMD_BLOB&&ch->parent==locn->occurrence&&
                ch->occurrence!=locn->occurrence&&ch->source==a->blob&&ch->caller.kind==locn->at.kind&&
-               ch->caller.segment==locn->at.segment&&ch->caller.offset==locn->at.offset)
+               ch->caller.segment==locn->at.segment&&ch->caller.offset==locn->at.offset){
                 s->authored_child=ch->occurrence;
+                s->author_path[depth]=(AuthorAncestor){locn->occurrence,ch->occurrence,locn->at,a->branch,a->branch?s->authored_event:0};
+            }
         }
     }
     if(c->obs.authored_child&&op->type==ROP_VS_FLOAT&&op->u.vsf.reg<85&&
@@ -1428,6 +1529,9 @@ static int obs_request(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdGra
     if(c->normal_observed&&s->registry!=2)return fail(c,"request before complete initial registry");
     if(s->request_id||!locn->occurrence||q->kind<DVR_CMD_REQ_COMMAND||q->kind>DVR_CMD_REQ_DISPLAY_UNREGISTER)return fail(c,"observed request order");
     s->request_id=locn->occurrence;s->request=*q;s->request_outcomes=s->fill_done=s->fill_count=s->fill_pending=0;
+    if(q->kind!=DVR_CMD_REQ_COMMAND)camera_invalidate(s);
+    s->camera_wait_view=0;
+    memset(s->author_path,0,sizeof s->author_path);
     s->request_seen=1;
     if(q->kind==DVR_CMD_REQ_FILL)++s->fill_serial;
     s->request_event=c->diagnostic->cursor.next_event;
@@ -1435,7 +1539,7 @@ static int obs_request(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdGra
 }
 static int obs_request_end(DvrStreamGl *c,const DvrCmdObservation *o){
     Observed *s=&c->obs;const DvrCmdGraphicsRequest *q=&s->request;
-    if(!s->request_id||o->u.surface.value!=q->kind||s->authored_pending||s->instance_at_draw||s->issued_pending)return fail(c,"observed request end mismatch");
+    if(!s->request_id||o->u.surface.value!=q->kind||s->authored_pending||s->instance_at_draw||s->issued_pending||s->camera_pending)return fail(c,"observed request end mismatch");
     if(q->kind==DVR_CMD_REQ_COMMAND){
         unsigned n=0;
         for(size_t i=s->request_event+1;i<c->diagnostic->cursor.next_event;i++){
@@ -1449,7 +1553,7 @@ static int obs_request_end(DvrStreamGl *c,const DvrCmdObservation *o){
         unsigned want=(q->u.fill.start[0]&&q->u.fill.size[0]?1u:0)|(q->u.fill.start[1]&&q->u.fill.size[1]?2u:0);
         if(s->fill_done!=want||s->fill_count||s->fill_pending)return missing(c,"unknown fill request outcome",q->u.fill.start[0],want^s->fill_done);
     }else if(s->request_outcomes!=1)return missing(c,"unknown graphics request outcome",s->request_id,q->kind);
-    s->request_id=0;s->authored_child=0;return 1;
+    s->request_id=0;s->authored_child=0;s->camera_wait_view=0;return 1;
 }
 static int obs_fill_index(DvrStreamGl *c,const DvrCmdObservation *o){
     Observed *s=&c->obs;const DvrCmdGraphicsRequest *q=&s->request;
@@ -1673,6 +1777,25 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
     }
     if(s->registry!=2){if(c->linked||!(o->flags&DVR_CMD_OBS_SKIPPED))return missing(c,"missing initial surface registry",locn->source,0);}
     switch(o->kind){
+    case DVR_CMD_OBS_CAMERA_WRITER:
+        if(s->registry!=2||!s->request_id||s->request.kind!=DVR_CMD_REQ_COMMAND||
+           s->camera_pending||o->flags!=DVR_CMD_OBS_EXECUTED||!locn->occurrence||!locn->source||
+           locn->at.kind!=DVR_CMD_CURSOR_RAW||!dvr_cmd_camera_writer_valid(&o->u.camera_writer))
+            return missing(c,"invalid camera writer receipt",locn->source,locn->at.offset);
+        s->camera_marker=o->u.camera_writer;s->camera_marker_at=*locn;s->camera_pending=1;
+        s->camera_marker_event=c->diagnostic->cursor.next_event+1;return 1;
+    case DVR_CMD_OBS_PASS_END:{
+        const DvrCmdPassEnd *p=&o->u.pass_end;
+        if(s->registry!=2||s->request_id||s->camera_pending||s->camera_wait_view||
+           o->flags!=DVR_CMD_OBS_EXECUTED||!locn->occurrence||locn->source||locn->parent||locn->flags||
+           locn->at.kind||locn->at.segment||locn->at.offset||locn->caller.kind||locn->caller.segment||locn->caller.offset||
+           !p->generation||p->generation!=s->camera_generation||p->renderer!=s->camera_group.renderer||
+           p->role!=s->camera_group.role||p->eye!=s->camera_group.eye||p->draws!=s->camera_draws||
+           p->renderer_lifetime!=s->camera_group.renderer_lifetime||p->pass_lifetime!=s->camera_group.pass_lifetime||
+           p->camera_lifetime!=s->camera_group.camera_lifetime||p->projection_lifetime!=s->camera_group.projection_lifetime)
+            return missing(c,"unproved complete camera pass",0,p->draws);
+        ++c->diagnostic->complete_passes_checked;c->diagnostic->complete_pass_draws+=p->draws;
+        camera_invalidate(s);return 1;}
     case DVR_CMD_OBS_DRAW_ISSUED:
         if(s->issued_pending||!s->request_id||s->request.kind!=DVR_CMD_REQ_COMMAND||
            !locn->occurrence||!locn->source||o->flags!=DVR_CMD_OBS_EXECUTED||
@@ -1690,9 +1813,11 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
         const DvrCmdAuthoredCall *a=&o->u.authored;
         if(s->authored_pending||locn->at.kind!=DVR_CMD_CURSOR_RAW||!locn->occurrence||o->flags||
            !a->lifetime||!a->owner||!a->node||!a->mesh||!a->submesh||!a->blob||!a->bytes||a->palette_count>20||
+           a->pass||a->camera||a->branch>DVR_CMD_BRANCH_OTHER_WORLD||
            (a->flags&~(DVR_CMD_AUTHOR_SKINNED|DVR_CMD_AUTHOR_CORRECTED|DVR_CMD_AUTHOR_PALETTE_CLAMPED)))
             return missing(c,"invalid authored CALL receipt",locn->source,0);
-        s->authored=*a;s->authored_at=*locn;s->authored_pending=1;s->authored_child=0;return 1;}
+        s->authored=*a;s->authored_at=*locn;s->authored_pending=1;s->authored_child=0;
+        s->authored_event=c->diagnostic->cursor.next_event+1;return 1;}
     case DVR_CMD_OBS_ALLOC:{
         Target *t=dd->kind!=DVR_CMD_SURF_DISPLAY_REG?observed_add(c,dd,0):NULL;
         if(!t)return missing(c,"invalid allocation generation",dd->key,0);
@@ -1727,6 +1852,7 @@ static int observation(DvrStreamGl *c,const DvrCmdLocation *locn,const DvrCmdObs
         if(i>=3||!t||t->display||t->key!=o->u.surface.start||locn->at.kind==DVR_CMD_CURSOR_NONE||s->rtt[i])return missing(c,"unknown observed RTT selection",sd->key,i);
         s->rtt[i]=t->native_generation;s->rtt_at[i]=*locn;if(o->flags&DVR_CMD_OBS_EXECUTED)s->rtt_executed|=1u<<i;return 1;}
     case DVR_CMD_OBS_SCANOUT:{
+        camera_invalidate(s);
         unsigned i=o->u.surface.slot;if(i>=2)return fail(c,"observed scanout slot");
         if(c->normal_observed&&((s->scan_seen&(1u<<i))||s->request_id||locn->at.kind!=DVR_CMD_CURSOR_NONE||
            locn->parent||locn->source!=o->u.surface.start||o->u.surface.count!=2||o->flags!=DVR_CMD_OBS_EXECUTED))
@@ -1748,7 +1874,7 @@ static int present(DvrStreamGl *c,const DvrCmdPresent *p){
     Target *selected[2]={0};
     if(c->obs.mode){
         Observed *s=&c->obs;
-        if(s->request_id||s->registry!=2||s->target_seen||s->rtt[0]||s->rtt[1]||s->rtt[2]||s->authored_pending)return missing(c,"incomplete observed command closure",s->request_id,0);
+        if(s->request_id||s->registry!=2||s->target_seen||s->rtt[0]||s->rtt[1]||s->rtt[2]||s->authored_pending||s->camera_pending)return missing(c,"incomplete observed command closure",s->request_id,0);
         if(s->scan_valid!=p->valid_mask)return missing(c,"unproved observed scanout mask",0,s->scan_valid^p->valid_mask);
         for(unsigned i=0;i<2;i++)if((p->valid_mask&(1u<<i))&&s->scan_key[i]!=p->display[i])return missing(c,"observed scanout selection mismatch",p->display[i],i);
         if(!c->normal_observed){c->presented=1;++c->diagnostic->presents_checked;return 1;}
@@ -1831,7 +1957,13 @@ static void begin_linked(DvrStreamGl *c){
      * Do not treat last tick's bytes or mip selection as a current binding.
      * Preserve only actual surface contents and explicit persistent state
      * writes (including their known masks); command tokens reset separately. */
-    reset_resources(c);
+    /* The exact same journal has proved continuity. Keep immutable private
+     * buffers/layouts resident, but withdraw EVERY old selection. Textures
+     * still use the existing per-tick reconstruction until their separate
+     * mip-selection lifetime is split from residency as well. */
+    for(unsigned i=0;i<c->nr;i++){c->res[i].selected=0;c->res[i].selected_at=(DvrCmdLocation){0};}
+    for(unsigned i=0;i<c->nt;i++)texture_drop(c,&c->textures[i]);
+    c->nt=0;
     memset(&c->obs,0,sizeof c->obs);
     c->obs.max_generation=c->predecessor.max_generation;
     for(unsigned i=0;i<c->ns;i++){

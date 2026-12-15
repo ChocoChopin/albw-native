@@ -8,3 +8,13 @@ func_001708A0   model element draw -> sdk/h3d_fog.c (its per-material fog words 
 func_0040A7EC   nw::snd SoundArchivePlayer::detail_SetupSoundImpl -> sdk/rumble_sfx.c (Wave 3C rumble SFX observer)
 func_0032259C   frame vtbl+0x78 swap -> sdk/render_early.c (runs the bound list and swaps this tick's slot before the vblank wait)
 func_00322460   native Calc + Draw frame -> sdk/dvr_tick.c (exact host-only logical tick lineage)
+func_0012FC20   original layer/eye camera selector -> sdk/h3d.c (one-shot writer authority)
+func_001321B8   original eye-0 layer submission -> sdk/h3d.c (owner-local pass scope)
+func_001326D8   original eye-1 layer submission -> sdk/h3d.c (owner-local pass scope)
+func_00132784   original eye-2 layer submission -> sdk/h3d.c (owner-local pass scope)
+func_00132A20   original renderer constructor -> sdk/dvr_h3d_lifecycle.c (six camera slots)
+func_00133410   original renderer virtual destructor -> sdk/dvr_h3d_lifecycle.c
+func_0026ED38   original base camera constructor -> sdk/dvr_h3d_lifecycle.c (also called by derived ctor)
+func_0026EEA8   original base camera virtual destructor -> sdk/dvr_h3d_lifecycle.c
+func_003882C0   original derived camera virtual destructor -> sdk/dvr_h3d_lifecycle.c
+func_0026EC7C   original camera reset -> sdk/dvr_h3d_lifecycle.c

@@ -2429,8 +2429,10 @@ static void test_native_h3d_issue(void){
         float offsets[2][3]={{0,0,0},{.5f,0,0}};
         uint32_t *raw=NULL,*draw=NULL;
         uint64_t last_instance=0;
+        DvrCmdAuthoredCall author={.owner=0x1000,.node=0x2000,.mesh=0x3000,.material=0x4000,
+            .kind=1,.submesh=1,.submesh_key=0x5000,.bytes=64,.branch=DVR_CMD_BRANCH_OPAQUE};
         dvr_native_test_enable_closure();
-        for(unsigned t=1;t<=4;t++){
+        for(unsigned t=1;t<=8;t++){
             CHECK(dvr_native_test_begin(limits,t));
             if(t==1){
                 h3d_init();CHECK(render_ready());h3d_fixture_init();if(!g_h3d_on)_exit(1);
@@ -2452,15 +2454,45 @@ static void test_native_h3d_issue(void){
                 render_display_register((void*)top,256,8,8,RFMT_RGBA8);
                 render_display_register((void*)bot,256,8,8,RFMT_RGBA8);
                 native_closure_fill(a,d,8);
-                op=(ROp){.type=ROP_CALL,.u.call={.addr=g_h3d_blob,.size=64}};render_rec(draw,&op);
+                op=(ROp){.type=ROP_CALL,.u.call={.addr=g_h3d_blob,.size=64}};
+                author.blob=g_h3d_blob;interp_model_register(author.node,author.owner);
+                author.lifetime=interp_model_lifetime(author.node,author.owner);CHECK(author.lifetime);
+                render_rec_authored(draw,&op,&author);
             }else{
-                ROp batch={.type=ROP_EXT,.u.ext={.kind=H3D_DVR_BATCH,.ptr=t==4?0:(uintptr_t)offsets,.a=t==4?0:2}};
+                ROp batch={.type=ROP_EXT,.u.ext={.kind=H3D_DVR_BATCH,.ptr=t>=4?0:(uintptr_t)offsets,.a=t>=4?0:2}};
                 if(t==3)offsets[1][0]=.75f;
                 render_rec(draw+4,&batch);native_closure_command(draw+4,8,1);
+            }
+            uint64_t pass=dvr_native_pass_begin(0x6000,1,2);CHECK(pass);
+            uint64_t generation=dvr_native_camera_generation();CHECK(generation==pass);
+            uint32_t *camera=draw+16;
+            DvrCmdCameraWriter writer={.generation=generation,.renderer=0x6000,.camera=0x7000,
+                .view_object=0x8000,.projection_object=0x9000,.role=1,.eye=2,
+                .part=DVR_CMD_CAMERA_PROJECTION,.reg=86,.count=4};
+            ROp proj={.type=ROP_VS_FLOAT,.unit=4,.u.vsf={.reg=86,.v={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}}};
+            ROp view={.type=ROP_VS_FLOAT,.unit=3,.u.vsf={.reg=90,.v={1,0,0,0,0,1,0,0,0,0,1,0}}};
+            CHECK(render_rec_camera(camera,&proj,&writer)==camera+2);
+            writer.part=DVR_CMD_CAMERA_VIEW;writer.reg=90;writer.count=3;
+            CHECK(render_rec_camera(camera+2,&view,&writer)==camera+4);
+            if(t==4)dvr_native_pass_end(pass); /* asynchronous execution */
+            if(t==5)render_rec(camera,&proj); /* equal pooled token, untagged rewrite */
+            if(t==6)CHECK(!dvr_native_pass_begin(0x6000,1,2)); /* nested original scope */
+            if(t==7){ /* model retired before its actual recorded CALL executes */
+                ROp op={.type=ROP_CALL,.u.call={.addr=g_h3d_blob,.size=64}};
+                render_rec_authored(draw,&op,&author);interp_model_retire(author.node);
+                interp_model_register(author.node,author.owner);
+                CHECK(interp_model_lifetime(author.node,author.owner)!=author.lifetime);
+            }
+            if(t!=8)native_closure_command(camera,16,2);
+            if(t==3){ /* unknown overlapping camera writer, same matrix bytes */
+                ROp overwrite={.type=ROP_VS_FLOAT,.unit=1,.u.vsf={.reg=88,.v={0,0,1,0}}};
+                render_rec(camera+4,&overwrite);native_closure_command(camera+4,8,1);
             }
             unsigned before=g_draws;
             native_closure_command(draw,8,1);
             CHECK(g_draws==before+((t==2||t==3)?2u:1u));
+            if(t==8)native_closure_command(camera,16,2); /* draw before group */
+            if(t!=4)dvr_native_pass_end(pass);
             native_closure_transfer(a,top,8);
             if(t==1)native_closure_transfer(a,bot,8);
             CHECK(render_scanout(0,(void*)top)&&render_scanout(1,(void*)bot));
@@ -2470,7 +2502,7 @@ static void test_native_h3d_issue(void){
             DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease l=DVR_CMD_LEASE_INIT;
             CHECK(dvr_cmd_acquire(j,&l));
             if(l.current){
-                unsigned issued=0;uint64_t gen=0;
+                unsigned issued=0,camera_receipts=0,pass_ends=0,author_receipts=0;uint64_t gen=0,author_occurrence=0;
                 CHECK(l.current->tick.tick==t&&l.current->tick.base_tick==t-1);
                 for(unsigned i=0;i<l.current->event_count;i++){
                     const DvrCmdEvent *e=l.current->events+i;
@@ -2482,6 +2514,21 @@ static void test_native_h3d_issue(void){
                         }
                     }else if(e->location.kind==DVR_CMD_OBSERVATION){
                         DvrCmdObservation o;memcpy(&o,l.current->bytes+e->offset,sizeof o);
+                        if(o.kind==DVR_CMD_OBS_CAMERA_WRITER){
+                            const DvrCmdCameraWriter *w=&o.u.camera_writer;
+                            CHECK(w->generation==pass&&w->renderer==0x6000&&w->camera==0x7000&&w->role==1&&w->eye==2&&
+                                o.flags==DVR_CMD_OBS_EXECUTED&&o.request&&e->location.at.kind==DVR_CMD_CURSOR_RAW);
+                            CHECK(w->part==camera_receipts+1&&e->location.source==(uintptr_t)(camera+camera_receipts*2));
+                            ++camera_receipts;continue;
+                        }
+                        if(o.kind==DVR_CMD_OBS_PASS_END){
+                            CHECK(!o.request&&!e->location.source&&!e->location.at.kind&&o.flags==DVR_CMD_OBS_EXECUTED&&
+                                o.u.pass_end.generation==pass&&o.u.pass_end.draws==1&&o.u.pass_end.renderer==0x6000);++pass_ends;continue;
+                        }
+                        if(o.kind==DVR_CMD_OBS_AUTHORED_CALL){
+                            CHECK(o.u.authored.branch==DVR_CMD_BRANCH_OPAQUE&&o.u.authored.lifetime==author.lifetime&&
+                                e->location.source==(uintptr_t)draw);author_occurrence=e->location.occurrence;++author_receipts;continue;
+                        }
                         if(o.kind!=DVR_CMD_OBS_DRAW_ISSUED)continue;
                         CHECK(e->location.source==g_h3d_blob&&e->location.at.kind==DVR_CMD_CURSOR_DECODED&&e->location.at.offset==1);
                         CHECK(o.request&&o.flags==DVR_CMD_OBS_EXECUTED&&o.u.draw.ext==1&&o.u.draw.indexed==1&&o.u.draw.index_u16==1&&
@@ -2489,14 +2536,18 @@ static void test_native_h3d_issue(void){
                         if(t==2||t==3){CHECK(gen&&gen!=last_instance&&o.u.draw.instances==2&&
                             o.u.draw.instance_key==(uintptr_t)offsets&&o.u.draw.instance_generation==gen);last_instance=gen;}
                         else CHECK(!gen&&!o.u.draw.instances&&!o.u.draw.instance_key&&!o.u.draw.instance_generation);
+                        CHECK(o.u.draw.camera_writer==((t==1||t==2||t==7)?pass:0));
+                        CHECK(o.u.draw.branch==(t==1?DVR_CMD_BRANCH_OPAQUE:0)&&o.u.draw.author_occurrence==(t==1?author_occurrence:0));
+                        CHECK(o.u.draw.author_at.kind==(t==1?DVR_CMD_CURSOR_RAW:DVR_CMD_CURSOR_NONE)&&!o.u.draw.author_at.offset);
                         ++issued;
                     }
                 }
-                CHECK(issued==1);dvr_cmd_release(j,&l);
+                CHECK(issued==1&&camera_receipts==((t<=3||t>=7)?2u:0u)&&pass_ends==(t==1||t==2||t==7)&&author_receipts==(t==1));
+                dvr_cmd_release(j,&l);
             }
         }
         dvr_native_test_stop();
-        if(g_failures==failures)puts("native strict H3D issued draw: unseeded ordinary, actual scalar batch, same-address new generation, explicit ordinary reset PASS");
+        if(g_failures==failures)puts("native strict H3D issued draw: unseeded ordinary, actual scalar batch, same-address new generation, explicit ordinary reset; exact camera writers/author ancestor/pass end, old marker, overlapping writer, async, rewrite, nesting, retired lifetime and pre-writer draw negatives PASS");
         fflush(stdout);fflush(stderr);_exit(g_failures!=failures);
     }
     if(pid>0){int st=0;waitpid(pid,&st,0);CHECK(WIFEXITED(st)&&WEXITSTATUS(st)==0);}

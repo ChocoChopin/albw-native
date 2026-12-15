@@ -294,7 +294,123 @@ static void retained_writer_test(void) {
     puts("source: retained root range/clear/composed writer receipts, exact registry ordering and 21 negative provenance cases PASS");
 }
 
+/* Exercise the exact current marker, paired writer and actual ancestor
+ * contract. Missing semantic evidence does not turn an exact root into a
+ * candidate; a fabricated receipt cannot enter the normal journal. */
+static void authored_membership_test(void) {
+    enum {GOOD,NO_PAIR,NO_VIEW,WRONG_OBJECT,WRONG_CURSOR,DUP_PROJ,BAD_PART,
+        BAD_ADDRESS,WRONG_COUNT,OVERLAP,UNKNOWN_BRANCH,NO_AUTHOR,WRONG_CHILD,RAW_CHILD,NESTED_CHILD,
+        FORGED_BRANCH,FORGED_ANCESTOR,FORGED_CAMERA,FORGED_AUTHOR_EVENT,FORGED_CAMERA_EVENT,BAD_END_COUNT,NO_END,
+        STABLE_PAIR,PARTIAL_LIFETIME,CHANGED_LIFETIME,BAD_END_LIFETIME,MODES};
+    for(unsigned mode=0;mode<MODES;mode++){
+        DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){64,16384,64,32768},32);assert(s);
+        DvrCmdJournal *j=dvr_cmd_source_journal(s);
+        assert(dvr_cmd_source_begin(s,tick(1,0)));
+        DvrCmdObservation registry={.kind=DVR_CMD_OBS_REGISTRY_BEGIN};dvr_cmd_source_observation(s,&registry,0);
+        DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={0x1000,32}};
+        uint64_t req=dvr_cmd_source_request(s,&q);assert(req);
+        const uint32_t raw[]={1,RENDER_MARK,2,RENDER_MARK,3,RENDER_MARK,4,RENDER_MARK};
+        ROp proj={.type=ROP_VS_FLOAT,.unit=4,.u.vsf.reg=86};
+        ROp view={.type=ROP_VS_FLOAT,.unit=3,.u.vsf.reg=90};
+        ROp other={.type=ROP_VS_BOOL};
+        if(mode==OVERLAP)other=(ROp){.type=ROP_VS_FLOAT,.unit=1,.u.vsf.reg=88};
+        ROp call={.type=ROP_CALL,.u.call={.addr=0x3000,.size=64}};
+        ROp draw={.type=ROP_DRAW,.u.draw={.count=3,.prim=RPRIM_TRIANGLES}};
+        DvrCmdCameraWriter w={.generation=11,.renderer=0x100,.camera=0x200,.view_object=0x300,
+            .projection_object=0x400,.role=1,.eye=2,.part=DVR_CMD_CAMERA_PROJECTION,.reg=86,.count=4};
+        if(mode>=STABLE_PAIR){
+            w.renderer_lifetime=101;w.pass_lifetime=102;w.camera_lifetime=103;
+            w.projection_lifetime=mode==PARTIAL_LIFETIME?0:104;
+        }
+        dvr_cmd_source_raw(s,0x1000,raw,sizeof raw);
+        dvr_cmd_source_marker(s,0,1,1,&proj);
+        DvrCmdObservation o={.kind=DVR_CMD_OBS_CAMERA_WRITER,.flags=DVR_CMD_OBS_EXECUTED,.request=req,.u.camera_writer=w};
+        if(mode==PARTIAL_LIFETIME){assert(!dvr_cmd_source_camera_valid(s,&w,0x1000));dvr_cmd_source_observation(s,&o,0x1000);goto invalid;}
+        assert(dvr_cmd_source_camera_valid(s,&w,0x1000));
+        if(mode!=NO_PAIR){dvr_cmd_source_observation(s,&o,0x1000);}
+        if(mode==DUP_PROJ){assert(!dvr_cmd_source_camera_valid(s,&w,0x1000));dvr_cmd_source_observation(s,&o,0x1000);goto invalid;}
+        w.part=DVR_CMD_CAMERA_VIEW;w.reg=90;w.count=3;
+        if(mode==WRONG_CURSOR){dvr_cmd_source_marker(s,8,2,1,&other);dvr_cmd_source_marker(s,16,3,1,&view);}
+        else dvr_cmd_source_marker(s,8,2,1,&view);
+        if(mode==WRONG_OBJECT)++w.camera;
+        if(mode==CHANGED_LIFETIME)++w.camera_lifetime;
+        if(mode==BAD_PART)w.part=3;
+        if(mode==WRONG_COUNT)w.count=4;
+        uint64_t key=mode==WRONG_CURSOR?0x1010:0x1008;
+        if(mode==BAD_ADDRESS)++key;
+        int malformed=mode==WRONG_OBJECT||mode==WRONG_CURSOR||mode==BAD_PART||mode==BAD_ADDRESS||mode==WRONG_COUNT||mode==CHANGED_LIFETIME;
+        if(malformed){assert(!dvr_cmd_source_camera_valid(s,&w,key));o.u.camera_writer=w;dvr_cmd_source_observation(s,&o,key);goto invalid;}
+        if(mode!=NO_PAIR&&mode!=NO_VIEW){assert(dvr_cmd_source_camera_valid(s,&w,key));o.u.camera_writer=w;dvr_cmd_source_observation(s,&o,key);}
+        dvr_cmd_source_marker(s,16,3,1,&other);
+        dvr_cmd_source_marker(s,24,4,1,&call);
+        DvrCmdLocation parent;assert(dvr_cmd_source_cursor(s,&parent));
+        if(mode!=NO_AUTHOR){
+            o=(DvrCmdObservation){.kind=DVR_CMD_OBS_AUTHORED_CALL,.request=req,.u.authored={.lifetime=1,.owner=2,.node=3,
+                .mesh=4,.submesh=1,.blob=0x3000,.bytes=64,.branch=mode==UNKNOWN_BRANCH?0:DVR_CMD_BRANCH_OPAQUE}};
+            dvr_cmd_source_observation(s,&o,0x1018);
+        }
+        uint64_t child=mode==WRONG_CHILD?0x4000:0x3000;
+        DvrCmdRef ref=DVR_CMD_NO_REF, nested=DVR_CMD_NO_REF;
+        const uint32_t raw_child[]={5,RENDER_MARK};
+        if(mode==RAW_CHILD){dvr_cmd_source_raw(s,child,raw_child,sizeof raw_child);dvr_cmd_source_marker(s,0,5,1,&draw);}
+        else if(mode==NESTED_CHILD){
+            ROp inner={.type=ROP_CALL,.u.call={.addr=0x4000,.size=64}};
+            ref=dvr_cmd_version_copy(j,DVR_CMD_V_BLOB,child,&inner,sizeof inner);assert(ref.generation);
+            dvr_cmd_source_blob(s,child,ref,1);dvr_cmd_source_decoded(s,0);
+            child=0x4000;nested=dvr_cmd_version_copy(j,DVR_CMD_V_BLOB,child,&draw,sizeof draw);assert(nested.generation);
+            dvr_cmd_source_blob(s,child,nested,1);dvr_cmd_source_decoded(s,0);
+        }else{
+            ref=dvr_cmd_version_copy(j,DVR_CMD_V_BLOB,child,&draw,sizeof draw);assert(ref.generation);
+            dvr_cmd_source_blob(s,child,ref,1);dvr_cmd_source_decoded(s,0);
+        }
+        DvrCmdDrawIssued issued=dvr_cmd_draw_shape(&draw);
+        dvr_cmd_source_draw_membership(s,11,&issued);
+        int camera=mode!=NO_PAIR&&mode!=NO_VIEW&&mode!=OVERLAP;
+        int author=mode!=UNKNOWN_BRANCH&&mode!=NO_AUTHOR&&mode!=WRONG_CHILD&&mode!=RAW_CHILD&&mode!=NESTED_CHILD;
+        assert(issued.camera_writer==(camera?11u:0u));
+        assert(issued.branch==(author?DVR_CMD_BRANCH_OPAQUE:0u));
+        assert(issued.author_occurrence==(author?parent.occurrence:0u));
+        assert(issued.author_at.offset==(author?24u:0u));
+        assert(!!issued.author_event==author&&!!issued.camera_event==camera);
+        if(mode==FORGED_BRANCH)issued.branch=DVR_CMD_BRANCH_TRANSLUCENT;
+        if(mode==FORGED_ANCESTOR)++issued.author_occurrence;
+        if(mode==FORGED_CAMERA)++issued.camera_writer;
+        if(mode==FORGED_AUTHOR_EVENT)++issued.author_event;
+        if(mode==FORGED_CAMERA_EVENT)++issued.camera_event;
+        o=(DvrCmdObservation){.kind=DVR_CMD_OBS_DRAW_ISSUED,.flags=DVR_CMD_OBS_EXECUTED,.request=req,.u.draw=issued};
+        dvr_cmd_source_observation(s,&o,child);
+        dvr_cmd_source_leave(s);
+        if(nested.generation){assert(dvr_cmd_version_release(j,nested));dvr_cmd_source_leave(s);}
+        if(ref.generation)assert(dvr_cmd_version_release(j,ref));
+        dvr_cmd_source_leave(s);
+        o=(DvrCmdObservation){.kind=DVR_CMD_OBS_REQUEST_END,.request=req,.u.surface.value=q.kind};dvr_cmd_source_observation(s,&o,0);
+        if(mode>=FORGED_BRANCH&&mode<=FORGED_CAMERA_EVENT)goto invalid;
+        DvrCmdPassEnd end={.generation=11,.renderer=w.renderer,.role=w.role,.eye=w.eye,.draws=mode==BAD_END_COUNT?2:1};
+        end.renderer_lifetime=w.renderer_lifetime;end.pass_lifetime=w.pass_lifetime;
+        end.camera_lifetime=w.camera_lifetime;end.projection_lifetime=w.projection_lifetime;
+        if(mode==BAD_END_LIFETIME)++end.projection_lifetime;
+        assert(dvr_cmd_source_pass_valid(s,&end)==(camera&&mode!=BAD_END_COUNT&&mode!=BAD_END_LIFETIME));
+        if(mode==BAD_END_COUNT||mode==BAD_END_LIFETIME|| (camera&&mode!=NO_END)){
+            o=(DvrCmdObservation){.kind=DVR_CMD_OBS_PASS_END,.flags=DVR_CMD_OBS_EXECUTED,.u.pass_end=end};
+            dvr_cmd_source_observation(s,&o,0);
+        }
+        if(mode==BAD_END_COUNT||mode==BAD_END_LIFETIME)goto invalid;
+        assert(dvr_cmd_source_finish(s,&present,1100,1));
+        {DvrCmdLease l=DVR_CMD_LEASE_INIT;assert(dvr_cmd_acquire(j,&l));
+            if(author){DvrCmdObservation marker;const DvrCmdEvent *e=l.current->events+issued.author_event-1;
+                memcpy(&marker,l.current->bytes+e->offset,sizeof marker);assert(marker.kind==DVR_CMD_OBS_AUTHORED_CALL&&e->location.occurrence==parent.occurrence);}
+            if(camera){DvrCmdObservation marker;const DvrCmdEvent *e=l.current->events+issued.camera_event-1;
+                memcpy(&marker,l.current->bytes+e->offset,sizeof marker);assert(marker.kind==DVR_CMD_OBS_CAMERA_WRITER&&marker.u.camera_writer.part==DVR_CMD_CAMERA_VIEW);}
+            dvr_cmd_release(j,&l);}
+        assert(dvr_cmd_source_destroy(s));continue;
+invalid:
+        assert(!dvr_cmd_source_finish(s,&present,1100,1));assert(dvr_cmd_source_destroy(s));
+    }
+    puts("source: exact camera pair, actual CALL ancestor, original pass closure, unknown-preserving root and malformed membership negatives PASS");
+}
+
 int main(void) {
+    authored_membership_test();
     retained_writer_test();
     draw_issue_test();
     DvrCmdSource *s=dvr_cmd_source_create((DvrCmdLimits){32,2048,32,16384},32);

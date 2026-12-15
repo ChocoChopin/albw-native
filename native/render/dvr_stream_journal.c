@@ -190,7 +190,11 @@ static DvrStreamMarkerResult marker(void *ctx,const DvrStreamCommandLocation *at
 static int operation(void *ctx,const DvrStreamCommandLocation *at,const ROp *op) {
     Apply *a=ctx; DvrCmdLocation loc; int stale=0;
     if (!location(a,at,&loc)||!bindings(a,&loc,0,0,&stale)) return 0;
-    if(a->diagnostic){a->diagnostic->location=loc;a->diagnostic->next_event=a->next;a->diagnostic->key=0;}
+    if(a->diagnostic){
+        a->diagnostic->location=loc;a->diagnostic->next_event=a->next;a->diagnostic->key=0;
+        a->diagnostic->command.request=at->request;a->diagnostic->command.depth=at->depth;
+        memcpy(a->diagnostic->command.path,at->path,(at->depth+1)*sizeof at->path[0]);
+    }
     return a->ops->op(a->context,&loc,op);
 }
 

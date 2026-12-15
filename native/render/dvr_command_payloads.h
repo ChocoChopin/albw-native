@@ -120,7 +120,8 @@ enum DvrCmdObservationKind {
     DVR_CMD_OBS_DISPLAY_REGISTER,DVR_CMD_OBS_DISPLAY_UNREGISTER,DVR_CMD_OBS_SCANOUT,
     DVR_CMD_OBS_RTT,DVR_CMD_OBS_MISSING,DVR_CMD_OBS_REQUEST_END,
     DVR_CMD_OBS_AUTHORED_CALL,DVR_CMD_OBS_CONTINUITY,DVR_CMD_OBS_DRAW_ISSUED,
-    DVR_CMD_OBS_RETAINED_RANGE,DVR_CMD_OBS_RETAINED_CLEAR
+    DVR_CMD_OBS_RETAINED_RANGE,DVR_CMD_OBS_RETAINED_CLEAR,
+    DVR_CMD_OBS_CAMERA_WRITER,DVR_CMD_OBS_PASS_END
 };
 enum {
     DVR_CMD_OBS_EXECUTED=1u,DVR_CMD_OBS_FULL_DST=2u,DVR_CMD_OBS_POST_CLEAR=4u,
@@ -137,8 +138,18 @@ enum { DVR_CMD_MISSING_OTHER=1,DVR_CMD_MISSING_SELECTED_RESOURCE };
 typedef struct {
     uint64_t instance_key,instance_generation;
     uint32_t count,instances,primitive,indexed,index_u16,ext;
+    /* Actual frame-local camera writer group and nearest authored CALL
+     * ancestor. Zero is unknown; none is cross-frame correspondence. */
+    uint64_t camera_writer,author_occurrence;
+    DvrCmdCursor author_at;
+    uint32_t branch;
+    /* Direct, 1-based event references written at the actual producer
+     * invocation. Zero means absent, never an inferred relationship. */
+    uint32_t author_event,camera_event;
 } DvrCmdDrawIssued;
-_Static_assert(sizeof(DvrCmdDrawIssued)==40,"draw receipt ABI");
+_Static_assert(sizeof(DvrCmdDrawIssued)==80,"draw receipt ABI");
+_Static_assert(sizeof(DvrCmdCameraWriter)==80,"camera writer ABI");
+_Static_assert(sizeof(DvrCmdPassEnd)==56,"pass end ABI");
 /* Explicit initial writers, not default state inferred from absent commands.
  * Both are root-registry-only receipts, independently validated by the
  * consumer before the first original request. */
@@ -214,6 +225,8 @@ typedef struct {
         DvrCmdDrawIssued draw;
         DvrCmdRetainedRange range;
         DvrCmdRetainedClear retained_clear;
+        DvrCmdCameraWriter camera_writer;
+        DvrCmdPassEnd pass_end;
         /* First root event of a linked diagnostic candidate (both base=0)
          * or strict observed normal delta (current.base_tick=previous.tick,
          * previous may itself be a normal delta). Never cross the modes.

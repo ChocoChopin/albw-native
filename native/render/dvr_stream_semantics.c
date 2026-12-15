@@ -150,46 +150,120 @@ static int cursor_order(const void *a,const void *b){
 struct DvrStreamInventory {
     unsigned capacity;
     DvrStreamSemanticDrawReceipt *draw;
+    DvrStreamSemanticPassReceipt *pass;
     DvrCmdLocation *key;
+    DvrStreamInventoryAudit audit;
+    int audited;
 };
 DvrStreamInventory *dvr_stream_inventory_create(unsigned capacity){
     if(!capacity||capacity>DVR_RIGID_MATCH_MAX)return NULL;
     DvrStreamInventory *a=calloc(1,sizeof *a);if(!a)return NULL;
     a->capacity=capacity;a->draw=calloc(capacity,sizeof *a->draw);a->key=calloc(capacity,sizeof *a->key);
-    if(!a->draw||!a->key){dvr_stream_inventory_destroy(a);return NULL;}
+    a->pass=calloc(capacity,sizeof *a->pass);
+    if(!a->draw||!a->key||!a->pass){dvr_stream_inventory_destroy(a);return NULL;}
     return a;
 }
 void dvr_stream_inventory_destroy(DvrStreamInventory *a){
-    if(a){free(a->key);free(a->draw);free(a);}
+    if(a){free(a->pass);free(a->key);free(a->draw);free(a);}
 }
 static int inline_event(const DvrCmdFrame *f,const DvrCmdEvent *e,void *out,size_t size){
     if(e->version.generation||e->size!=size||e->offset>f->byte_count||size>f->byte_count-e->offset)return 0;
     memcpy(out,f->bytes+e->offset,size);return 1;
 }
-/* Current authored CALL markers prove a local invocation and palette
- * writer, but not stable pass/camera lifetime or whole-world membership.
- * Therefore they cannot promote an issued draw. Keep every actual issued
- * occurrence in exact order with zero authority until that proof exists. */
+/* A producer-written direct event reference is the only join to an original
+ * author. Do not search neighboring commands or infer a matching submesh. */
+static int inventory_author(const DvrCmdFrame *f,unsigned before,uint64_t request,
+        const DvrCmdDrawIssued *d,const DvrCmdLocation *l,DvrCmdAuthoredCall *out){
+    if(!d->author_event||d->author_event>before)return 0;
+    const DvrCmdEvent *e=f->events+d->author_event-1;
+    DvrCmdObservation o;
+    if(e->location.kind!=DVR_CMD_OBSERVATION||e->location.occurrence!=d->author_occurrence||
+       !cursor_equal(e->location.at,d->author_at)||!inline_event(f,e,&o,sizeof o)||
+       o.kind!=DVR_CMD_OBS_AUTHORED_CALL||o.flags||o.request!=request||
+       o.u.authored.branch!=d->branch||l->parent!=d->author_occurrence||
+       !cursor_equal(l->caller,d->author_at)||l->at.kind!=DVR_CMD_CURSOR_DECODED||
+       l->source!=o.u.authored.blob||!o.u.authored.lifetime||!o.u.authored.owner||
+       !o.u.authored.mesh||!o.u.authored.node||!o.u.authored.submesh||!o.u.authored.kind||
+       !o.u.authored.bytes||o.u.authored.palette_count>20)return 0;
+    *out=o.u.authored;return 1;
+}
+static void inventory_abandon(DvrStreamInventory *a,unsigned first,unsigned n){
+    for(unsigned i=first;i<n;i++){
+        DvrCmdLocation at=a->draw[i].at;
+        a->draw[i]=(DvrStreamSemanticDrawReceipt){.at=at,.pass_index=UINT_MAX,.branch=DVR_SEM_UNPROVED};
+    }
+}
+/* Join already-authored identities and original closed pass membership.
+ * Identity is not eligibility: independent-use and camera-dependency
+ * authority still require their respective original writer contracts. */
 int dvr_stream_inventory_read(void *context,const DvrCmdJournal *j,const DvrCmdFrame *f,DvrDesktopInventory *out){
     DvrStreamInventory *a=context;
+    if(a){a->audited=0;a->audit=(DvrStreamInventoryAudit){0};}
     if(!out)return 0;
     *out=(DvrDesktopInventory){0};
     if(!a||!j||!f||f->flags||!f->tick.tick||f->seal_ns<f->tick.time_ns||!f->events||!f->bytes)return 0;
-    uint64_t request=0;unsigned request_kind=0,n=0;
+    uint64_t request=0,last_camera=0,active_camera=0;unsigned request_kind=0,n=0,np=0,first=0,camera_event=0;
+    DvrCmdCameraWriter group={0};DvrCmdLocation projection={0};unsigned pending=0,draws=0,authors=0;
+    DvrStreamInventoryAudit audit={0};
     for(unsigned i=0;i<f->event_count;i++){
         const DvrCmdEvent *e=f->events+i;const DvrCmdLocation *l=&e->location;
         if(l->kind==DVR_CMD_REQUEST){
             DvrCmdGraphicsRequest q;
             if(request||!l->occurrence||!inline_event(f,e,&q,sizeof q)||
                q.kind<DVR_CMD_REQ_COMMAND||q.kind>DVR_CMD_REQ_DISPLAY_UNREGISTER)return 0;
-            request=l->occurrence;request_kind=q.kind;continue;
+            request=l->occurrence;request_kind=q.kind;
+            if(q.kind!=DVR_CMD_REQ_COMMAND){if(active_camera)inventory_abandon(a,first,n);active_camera=0;pending=0;draws=authors=camera_event=0;}
+            continue;
         }
         if(l->kind!=DVR_CMD_OBSERVATION)continue;
         DvrCmdObservation o;
         if(!inline_event(f,e,&o,sizeof o)||o.request!=request)return 0;
         if(o.kind==DVR_CMD_OBS_REQUEST_END){
             if(!request||o.u.surface.value!=request_kind)return 0;
-            request=0;request_kind=0;continue;
+            request=0;request_kind=0;pending=0;continue;
+        }
+        if(o.kind==DVR_CMD_OBS_CAMERA_WRITER){
+            const DvrCmdCameraWriter *w=&o.u.camera_writer;
+            if(!request||request_kind!=DVR_CMD_REQ_COMMAND||o.flags!=DVR_CMD_OBS_EXECUTED||
+               l->at.kind!=DVR_CMD_CURSOR_RAW||!l->occurrence||!l->source||!dvr_cmd_camera_writer_valid(w))return 0;
+            if(w->part==DVR_CMD_CAMERA_PROJECTION){
+                if(w->generation<=last_camera)return 0;
+                if(active_camera)inventory_abandon(a,first,n);
+                group=*w;projection=*l;last_camera=w->generation;pending=1;active_camera=0;draws=authors=camera_event=0;
+            }else{
+                if(!pending||!dvr_cmd_camera_same_group(&group,w)||l->occurrence!=projection.occurrence||
+                   l->at.segment!=projection.at.segment||l->at.offset!=(uint64_t)projection.at.offset+8||
+                   projection.source>UINT64_MAX-8||l->source!=projection.source+8)return 0;
+                active_camera=w->generation;pending=0;first=n;camera_event=i+1;++audit.paired_cameras;
+            }
+            continue;
+        }
+        if(o.kind==DVR_CMD_OBS_PASS_END){
+            const DvrCmdPassEnd *p=&o.u.pass_end;
+            if(request||pending||o.flags!=DVR_CMD_OBS_EXECUTED||l->source||!l->occurrence||l->parent||l->flags||
+               l->at.kind||l->at.segment||l->at.offset||l->caller.kind||l->caller.segment||l->caller.offset||
+               !active_camera||p->generation!=active_camera||p->renderer!=group.renderer||
+               p->role!=group.role||p->eye!=group.eye||p->draws!=draws||
+               p->renderer_lifetime!=group.renderer_lifetime||p->pass_lifetime!=group.pass_lifetime||
+               p->camera_lifetime!=group.camera_lifetime||p->projection_lifetime!=group.projection_lifetime)return 0;
+            ++audit.closed_passes;audit.closed_draws+=draws;audit.authored_closed_draws+=authors;
+            /* All actual draws of this stable pass must have authored
+             * membership. Partial pass authority cannot hide unknown draws. */
+            int stable=draws&&draws==authors&&group.renderer_lifetime&&group.pass_lifetime&&
+                group.camera_lifetime&&group.projection_lifetime&&!group.eye&&f->tick.scene&&np<a->capacity;
+            for(unsigned k=first;k<n&&stable;k++)if(a->draw[k].branch==DVR_SEM_UNPROVED||
+                a->draw[k].at.world!=f->tick.scene)stable=0;
+            for(unsigned k=0;k<np&&stable;k++)if(a->pass[k].pass==group.pass_lifetime)stable=0;
+            if(stable){
+                a->pass[np++]=(DvrStreamSemanticPassReceipt){.world=f->tick.scene,.pass=group.pass_lifetime,
+                    .camera=group.camera_lifetime,.projection_space=group.projection_lifetime,.draw_count=draws};
+                ++audit.stable_passes;audit.stable_draws+=draws;
+            }else inventory_abandon(a,first,n);
+            active_camera=0;draws=authors=camera_event=0;continue;
+        }
+        if(o.kind==DVR_CMD_OBS_TARGET||o.kind==DVR_CMD_OBS_TRANSFER||o.kind==DVR_CMD_OBS_SCANOUT){
+            if(active_camera)inventory_abandon(a,first,n);
+            active_camera=0;pending=0;draws=authors=camera_event=0;
         }
         if(o.kind!=DVR_CMD_OBS_DRAW_ISSUED)continue;
         const DvrCmdDrawIssued *d=&o.u.draw;
@@ -203,13 +277,42 @@ int dvr_stream_inventory_read(void *context,const DvrCmdJournal *j,const DvrCmdF
         if(at.at.kind==DVR_CMD_CURSOR_RAW)at.kind=DVR_CMD_RANGE;
         else if(at.at.kind==DVR_CMD_CURSOR_DECODED&&!at.at.segment)at.kind=DVR_CMD_BLOB;
         else return 0;
+        if(d->branch>DVR_CMD_BRANCH_OTHER_WORLD||
+           (d->branch?(!d->author_occurrence||!d->author_event||d->author_at.kind!=DVR_CMD_CURSOR_RAW):
+             (d->author_occurrence||d->author_event||d->author_at.kind||d->author_at.segment||d->author_at.offset)))return 0;
+        DvrCmdAuthoredCall author={0};
+        if(d->branch&&!inventory_author(f,i,request,d,l,&author))return 0;
+        DvrStreamSemanticDrawReceipt receipt={.at=at,.pass_index=UINT_MAX,.branch=DVR_SEM_UNPROVED};
+        if(d->camera_writer){
+            if(d->camera_writer!=active_camera||!camera_event||d->camera_event!=camera_event)return 0;
+            ++draws;if(d->branch)++authors;
+            if(d->branch&&group.pass_lifetime&&!group.eye){
+                /* Original submesh index is resource-authored, not draw order;
+                 * the later executor also requires exact geometry versions. */
+                receipt.scope.id=(DvrRigidId){.lifetime=author.lifetime,.pass=group.pass_lifetime,
+                    .submesh=author.submesh,.owner=author.owner,.mesh=author.mesh,.material=author.material,.kind=author.kind};
+                receipt.pass_index=np;receipt.branch=d->branch;
+            }
+        }else{
+            if(d->camera_event)return 0;
+            if(active_camera)inventory_abandon(a,first,n);
+            active_camera=0;draws=authors=camera_event=0;
+        }
+        ++audit.branch[d->branch];if(d->branch)++audit.authored_draws;
         a->key[n]=at;
-        a->draw[n++]=(DvrStreamSemanticDrawReceipt){.at=at,.pass_index=UINT_MAX,.branch=DVR_SEM_UNPROVED};
+        a->draw[n++]=receipt;
     }
     if(request||!n)return 0;
+    if(active_camera)inventory_abandon(a,first,n);
     qsort(a->key,n,sizeof *a->key,cursor_order);
     for(unsigned i=1;i<n;i++)if(!cursor_order(a->key+i-1,a->key+i))return 0;
-    out->draws=a->draw;out->draw_count=n;return 1;
+    audit.issued=n;audit.unproved_draws=n-audit.stable_draws;a->audit=audit;a->audited=1;
+    out->draws=a->draw;out->draw_count=n;out->passes=np?a->pass:NULL;out->pass_count=np;return 1;
+}
+int dvr_stream_inventory_audit(const DvrStreamInventory *a,DvrStreamInventoryAudit *out){
+    if(!out)return 0;
+    *out=(DvrStreamInventoryAudit){0};if(!a||!a->audited)return 0;
+    *out=a->audit;return 1;
 }
 int dvr_stream_inventory_latest_ticket(DvrCmdJournal *j,DvrDesktopEndpointTicket *out){
     if(!out)return 0;
@@ -248,7 +351,10 @@ static int issued_inventory(DvrStreamSemanticSet *s,const DvrCmdFrame *f,
 static int same_issued(const DvrCmdDrawIssued *a,const DvrCmdDrawIssued *b){
     return a&&b&&a->instance_key==b->instance_key&&a->instance_generation==b->instance_generation&&
         a->count==b->count&&a->instances==b->instances&&a->primitive==b->primitive&&
-        a->indexed==b->indexed&&a->index_u16==b->index_u16&&a->ext==b->ext;
+        a->indexed==b->indexed&&a->index_u16==b->index_u16&&a->ext==b->ext&&
+        a->camera_writer==b->camera_writer&&a->author_occurrence==b->author_occurrence&&
+        a->author_event==b->author_event&&a->camera_event==b->camera_event&&
+        cursor_equal(a->author_at,b->author_at)&&a->branch==b->branch;
 }
 int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdFrame *f,
         const DvrStreamSemanticPassReceipt *p,unsigned np,const DvrStreamSemanticDrawReceipt *d,unsigned nd){

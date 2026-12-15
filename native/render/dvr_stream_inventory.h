@@ -10,6 +10,15 @@ typedef struct DvrStreamInventory DvrStreamInventory;
 DvrStreamInventory *dvr_stream_inventory_create(unsigned capacity);
 void dvr_stream_inventory_destroy(DvrStreamInventory *);
 int dvr_stream_inventory_read(void *,const DvrCmdJournal *,const DvrCmdFrame *,DvrDesktopInventory *);
+/* In-band, frame-local receipt audit, not stable correspondence. Only the
+ * independent executor can prove the markers match the actual operation
+ * walk. The audit is replaced on each read, and zeroed on failure. */
+typedef struct {
+    unsigned issued, paired_cameras, closed_passes, closed_draws;
+    unsigned authored_draws, authored_closed_draws, branch[7];
+    unsigned stable_passes,stable_draws,unproved_draws;
+} DvrStreamInventoryAudit;
+int dvr_stream_inventory_audit(const DvrStreamInventory *,DvrStreamInventoryAudit *);
 /* Try once; copy only the newest complete normal ticket, then release.
  * A subsequent bridge call rechecks that exact ticket against its own lease. */
 int dvr_stream_inventory_latest_ticket(DvrCmdJournal *,DvrDesktopEndpointTicket *);

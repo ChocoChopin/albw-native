@@ -1,5 +1,6 @@
 #include "../dvr_stream_transforms.h"
 #include <assert.h>
+#include <float.h>
 #include <stdio.h>
 
 static void matrix(float *v, unsigned slot, float angle, float x) {
@@ -28,6 +29,9 @@ static void camera_test(void) {
     DvrStreamCameraEndpoint p={.world=1,.camera=2,.pass=3,.projection_space=4,
         .complete_pass=1,.known_rows={0,0,UINT32_MAX},.vsf=a},c=p; c.vsf=b;
     DvrStreamCameraPair pair;
+    assert(dvr_stream_prepare_camera(&p,&c,1,3.14159265f,FLT_MAX,&pair));
+    assert(!dvr_stream_prepare_camera(&p,&c,1,3.14159265f,INFINITY,&pair));
+    assert(!dvr_stream_prepare_camera(&p,&c,1,3.14159265f,-1.f,&pair));
     assert(dvr_stream_prepare_camera(&p,&c,1,2.f,5.f,&pair));
     assert(!memcmp(pair.projection,projection,sizeof projection));
     assert(dvr_stream_eval_camera(&pair,.5f,view));
@@ -68,6 +72,9 @@ int main(void) {
     DvrStreamTransformEndpoint p=endpoint(previous,11),c=endpoint(current,11);
     p.bools=c.bools=1u<<9; p.uv_binding[0]=c.uv_binding[0]=123;
     DvrStreamTransformPair pair;
+    assert(dvr_stream_prepare_transforms(&p,&c,1,3.14159265f,FLT_MAX,&pair)&&pair.palette_mask==1&&pair.uv_mask==1);
+    assert(!dvr_stream_prepare_transforms(&p,&c,1,3.14159265f,INFINITY,&pair));
+    assert(!dvr_stream_prepare_transforms(&p,&c,1,3.14159265f,-1.f,&pair));
     assert(dvr_stream_prepare_transforms(&p,&c,1,2.f,4.f,&pair));
     assert(pair.palette_mask==1 && pair.uv_mask==1);
     memcpy(sample,current,sizeof sample);

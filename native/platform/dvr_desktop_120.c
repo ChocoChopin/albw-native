@@ -95,6 +95,26 @@ static void dvr120_observe_normal(DvrDesktopEndpoint *endpoint,Dvr120NormalTrace
         n->state=0;
     }
 }
+typedef struct {
+    DvrStreamInventory *inventory;
+    uint64_t frames,failed,issued,authored,closed,stable,unproved,passes,paired;
+    uint64_t branch[7];
+} Dvr120InventoryTrace;
+
+static int dvr120_inventory_read(void *opaque,const DvrCmdJournal *journal,
+    const DvrCmdFrame *frame,DvrDesktopInventory *out) {
+    Dvr120InventoryTrace *t=opaque;
+    DvrStreamInventoryAudit a;
+    ++t->frames;
+    if(!dvr_stream_inventory_read(t->inventory,journal,frame,out)||
+       !dvr_stream_inventory_audit(t->inventory,&a)){++t->failed;return 0;}
+    t->issued+=a.issued;t->authored+=a.authored_draws;t->closed+=a.closed_draws;
+    t->stable+=a.stable_draws;t->unproved+=a.unproved_draws;
+    t->passes+=a.stable_passes;t->paired+=a.paired_cameras;
+    for(unsigned i=0;i<7;++i)t->branch[i]+=a.branch[i];
+    return 1;
+}
+
 static void *dvr120_worker(void *opaque) {
     Dvr120Consumer *c=opaque;
     if(!SDL_GL_MakeCurrent(win,c->context)) {
@@ -113,6 +133,7 @@ static void *dvr120_worker(void *opaque) {
     DvrCmdJournal *journal=NULL;
     unsigned scale=0,wide_rows=0;
     Dvr120NormalTrace normal_trace={0};
+    Dvr120InventoryTrace inventory_trace={.inventory=inventory};
     fprintf(stderr,"DVR_DESKTOP120: independent consumer ready, capacity=%u\n",(unsigned)DVR_RIGID_MATCH_MAX);
     __atomic_store_n(&c->ready,1,__ATOMIC_RELEASE);
     while(!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE)) {
@@ -132,7 +153,7 @@ static void *dvr120_worker(void *opaque) {
         DvrDesktopSampleOffer sample={.clock=dvr120_clock,.deadline_ns=offer.deadline_ns,
             .alpha=.5f,.max_turn_rad=3.14159265f,.max_translation=FLT_MAX,.op_budget=4000000};
         DvrDesktopEndpointResult result=dvr_desktop_endpoint_prepare_observed(endpoint,&offer.ticket,
-            4000000,dvr_stream_inventory_read,inventory,offer.deadline_ns?&sample:NULL);
+            4000000,dvr120_inventory_read,&inventory_trace,offer.deadline_ns?&sample:NULL);
         if(dvr120_trace_ticket(offer.platform_frame+1,&offer.ticket)) {
             normal_trace.offer=offer;normal_trace.state=0;
             if(result==DVR_DESKTOP_READY)dvr120_confirm_normal(&normal_trace,plat_ticks_ns());
@@ -172,7 +193,8 @@ static void *dvr120_worker(void *opaque) {
             if(dvr120_raster_at(offer.platform_frame+1)&&dvr120_raster_at(offer.platform_frame))
                 dvr120_capture_raster(&dvr120_worker_trace,offer.platform_frame+1,&offer.ticket,
                     T120_MIDPOINT,raster.previous_tick,raster.texture,raster.width,raster.height);
-        } else if(result==DVR_DESKTOP_EXPIRED||ready_ns>=offer.deadline_ns) {
+        } else if(result==DVR_DESKTOP_EXPIRED||
+            ((result==DVR_DESKTOP_PENDING||result==DVR_DESKTOP_READY)&&ready_ns>=offer.deadline_ns)) {
             ++c->expired;dvr120_trace_sample(&offer,T120_EXPIRED,0,0);
         } else dvr120_trace_sample(&offer,dvr120_trace_result(result,0),0,0);
         dvr120_release_output(c,&out);
@@ -180,6 +202,15 @@ static void *dvr120_worker(void *opaque) {
     }
     /* Main joins only at shutdown, with no outstanding window-side claim. */
     dvr120_observe_normal(endpoint,&normal_trace,1);
+    fprintf(stderr,"DVR120_INVENTORY frames=%llu failed=%llu issued=%llu authored=%llu closed=%llu stable=%llu unproved=%llu stable_passes=%llu paired=%llu branches=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+        (unsigned long long)inventory_trace.frames,(unsigned long long)inventory_trace.failed,
+        (unsigned long long)inventory_trace.issued,(unsigned long long)inventory_trace.authored,
+        (unsigned long long)inventory_trace.closed,(unsigned long long)inventory_trace.stable,
+        (unsigned long long)inventory_trace.unproved,(unsigned long long)inventory_trace.passes,
+        (unsigned long long)inventory_trace.paired,(unsigned long long)inventory_trace.branch[0],
+        (unsigned long long)inventory_trace.branch[1],(unsigned long long)inventory_trace.branch[2],
+        (unsigned long long)inventory_trace.branch[3],(unsigned long long)inventory_trace.branch[4],
+        (unsigned long long)inventory_trace.branch[5],(unsigned long long)inventory_trace.branch[6]);
     dvr120_release_output(c,&c->sample.output);
     dvr_desktop_endpoint_destroy(endpoint);dvr_stream_inventory_destroy(inventory);
     SDL_GL_MakeCurrent(NULL,NULL);return NULL;

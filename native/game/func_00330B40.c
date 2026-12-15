@@ -18,9 +18,9 @@
  * CALL; save states that already hold the dead block are fixed too. Everything else follows the
  * decompiled code (ghidra_analyzed5_v4/003/func_00330B40.c). */
 #include "ghidra_types.h"
+#include "../sdk/dvr_h3d_draw_origin.h"
 
 extern int func_00170378(int param_1, int *param_2, int *param_3, undefined4 *param_4);
-extern int func_00170558(int param_1, int *param_2, undefined4 param_3, int param_4);
 extern int func_001708A0(int param_1, int *param_2, int param_3);
 extern int func_005234B8(int param_1, uint param_2);
 extern uint DAT_00330d58;   /* address of the scene pointer */
@@ -38,8 +38,10 @@ undefined4 func_00330B40(int param_1, uint param_2, int *param_3, uint param_4) 
         return 0;
     uint scene_slot = DAT_00330d58;
     uint arg = 1;
+    enum DvrH3dDrawOrigin origin = DVR_H3D_DRAW_UNKNOWN;
     if (W32(model + 0x154) == 0x3F800000) {   /* alpha exactly 1.0 */
         func_001708A0(param_1, param_3, 1);
+        if (param_2 != 0) origin = DVR_H3D_DRAW_OPAQUE;
     } else if (U8(param_1 + 0xB1) == 0) {
         /* ZSurface path (unchanged) */
         uint scene = W32(scene_slot);
@@ -47,7 +49,8 @@ undefined4 func_00330B40(int param_1, uint param_2, int *param_3, uint param_4) 
         func_00170378(param_1, param_3, (int *)(uintptr_t)(scene + 0x14), (undefined4 *)(uintptr_t)zs_ctx);
         uint zs = W32(W32(scene_slot) + 0x2BE4);   /* Actor_ZSurface model */
         func_001708A0(W32(zs + 0x5C) == 0 ? 0 : (int)W32(W32(zs + 100)), param_3, 0);
-        func_00170558(param_1, param_3, 0, (int)zs_ctx);
+        dvr_h3d_draw_item((uint)param_1, (uint *)param_3, 0, zs_ctx,
+                          param_2 != 0 ? DVR_H3D_DRAW_ZSURFACE : DVR_H3D_DRAW_UNKNOWN);
         zs = W32(W32(scene_slot) + 0x2BE4);
         W32(scene + 0x1C) = W32(zs + 0x5C) == 0 ? 0 : W32(W32(zs + 100));
         return 0;
@@ -61,7 +64,8 @@ undefined4 func_00330B40(int param_1, uint param_2, int *param_3, uint param_4) 
         if (old & 0x100) U16(state) |= 0x100;
         if (W32(W32(scene_slot) + 0x2BF0) != 0)
             *param_3 = (int)gr_rec_depth((uint)*param_3, 1, 1, 4 /* less */, 0);
+        if (param_2 != 0) origin = DVR_H3D_DRAW_DEPTH_ONLY;
     }
-    func_00170558(param_1, param_3, arg, (int)param_4);
+    dvr_h3d_draw_item((uint)param_1, (uint *)param_3, arg, param_4, origin);
     return 1;
 }

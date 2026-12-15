@@ -59,6 +59,7 @@ typedef struct {
     /* Authored identity evidence is diagnostic; absent pass/camera authority
      * never authorizes correspondence or fractional output. */
     unsigned authored_calls_checked, authored_draws_checked, authored_palette_checked, authored_unscoped;
+    unsigned camera_pairs_checked, complete_passes_checked, complete_pass_draws, authored_memberships_checked;
     /* Nonzero only after the initial registry was exactly reconciled with
      * a verified private predecessor. retained_tick denotes private known
      * state, never an admitted/display-ready endpoint. */

@@ -38,6 +38,11 @@ void dvr_cmd_source_resource(DvrCmdSource *s, const DvrCmdResourceBinding *b,
                              uint64_t key, DvrCmdRef version);
 void dvr_cmd_source_unbind(DvrCmdSource *s, const DvrCmdResourceBinding *b, uint64_t key);
 void dvr_cmd_source_observation(DvrCmdSource *s,const DvrCmdObservation *o,uint64_t key);
+/* Execution-local semantic evidence is optional for exact rendering. Native
+ * suppresses an incomplete writer or original pass before appending it. */
+int dvr_cmd_source_camera_valid(const DvrCmdSource *s,const DvrCmdCameraWriter *w,uint64_t address);
+int dvr_cmd_source_pass_valid(const DvrCmdSource *s,const DvrCmdPassEnd *p);
+void dvr_cmd_source_draw_membership(const DvrCmdSource *s,uint64_t pass,DvrCmdDrawIssued *draw);
 /* Exact active invocation key, never derived from a guest op pointer. */
 uint64_t dvr_cmd_source_invocation(const DvrCmdSource *s);
 int dvr_cmd_source_cursor(const DvrCmdSource *s,DvrCmdLocation *out);

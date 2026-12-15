@@ -29,6 +29,9 @@ typedef struct {
     uint32_t next_event;
     DvrStreamWalkResult walk;
     uint64_t key;
+    /* Actual retained walk path for the current operation. These are
+     * frame-local range event indices, never cross-tick identities. */
+    DvrStreamCommandLocation command;
 } DvrStreamReadCursor;
 
 DvrStreamInterpreter *dvr_stream_interpreter_create(size_t token_capacity);

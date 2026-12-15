@@ -46,6 +46,9 @@ void dvr_native_present(const DvrCmdPresent *present, uint64_t seal_ns);
 /* Mutation may occur on loader threads. Only the GL owner performs a cut;
  * other threads set an atomic discontinuity latch, never write the journal. */
 void dvr_native_discontinuity(void);
+/* Guest memory replacement retires host camera lifetimes even when the
+ * command observer is disabled. */
+void dvr_native_camera_lifetime_reset(void);
 void dvr_native_unproven(void); /* missing source dependency, keep observing */
 /* Owner-only seal-to-next-begin and active-source coverage. These flags identify actual
  * canonical mutation boundaries, not pixel/state equality or frame closure.
@@ -177,6 +180,14 @@ int dvr_native_author_arm(const DvrCmdAuthoredCall *call);
 int dvr_native_author_take(uint32_t blob,uint32_t bytes,DvrCmdAuthoredCall *call);
 void dvr_native_author_end(void);
 uint32_t *render_rec_authored(uint32_t *p,const ROp *op,const DvrCmdAuthoredCall *call);
+/* Wrap the actual original eye/role function, including synchronous graphics
+ * submissions. An asynchronous execution, nested scope or missing writer
+ * cannot complete the group. This token is not a persistent pass ID. */
+uint64_t dvr_native_pass_begin(uint32_t renderer,uint32_t role,uint32_t eye);
+void dvr_native_pass_end(uint64_t token);
+uint64_t dvr_native_camera_generation(void);
+uint32_t *render_rec_camera(uint32_t *p,const ROp *op,const DvrCmdCameraWriter *writer);
+void dvr_native_camera_execute(const DvrCmdCameraWriter *writer,uint64_t address);
 /* revision=0 is a one-off native dynamic translation. Registered blobs
  * have nonzero host-only revision assigned under their existing lock. */
 void dvr_native_blob_enter(uintptr_t address, const ROp *ops, uint32_t count, uint64_t revision);
