@@ -134,6 +134,7 @@ def native_off(result):
     c=result["command_cost"]
     require(c.get("mode")=="off" and not c.get("failures") and not c.get("observer_receipts") and
             not c.get("live_inspect") and not c.get("bootstrap") and not c.get("bootstrap_env") and
+            not c.get("closure") and not c.get("closure_env") and
             all(v is None for v in c["observer_env"].values()),"not an isolated observer-disabled native control")
 
 def compare_native_revision(previous,current):
@@ -152,16 +153,20 @@ def compare_native_revision(previous,current):
                           "paired_delta_ms":stats([y[f]["values"][k]-x[f]["values"][k] for f in x])}
                        for k in ("frame","busy","exec","render","game","swap","pad_to_submit_ms","pad_to_swap_return_ms")}}
 
-def compare(off,on,bootstrap=False):
+def compare(off,on,bootstrap=False,closure=False):
     a,x=read_cell(Path(off));b,y=read_cell(Path(on))
     require(a.get("command_cost",{}).get("mode")=="off" and b.get("command_cost",{}).get("mode")=="on","not explicit off/on cells")
     require(a["build"]==b["build"],"unmatched build")
     matched_native_identity(a,b,x,y)
     off_cost,on_cost=a["command_cost"],b["command_cost"]
+    native_off(a)
     require(not off_cost.get("live_inspect") and not on_cost.get("live_inspect"),"private inspection is not a matched cost control")
     require(not off_cost.get("bootstrap") and not off_cost.get("bootstrap_env"),"bootstrap leaked into off cell")
     require(bool(on_cost.get("bootstrap"))==bool(bootstrap),"explicit bootstrap mode mismatch")
     require(on_cost.get("bootstrap_env")==("1" if bootstrap else None),"bootstrap environment mismatch")
+    require(bool(on_cost.get("closure"))==bool(closure) and on_cost.get("closure_env")==("1" if closure else None),"explicit native closure mode mismatch")
+    if closure:
+        require(bootstrap and on_cost.get("root_end") and "published" in on_cost["end"],"native closure receipt missing")
     if bootstrap:
         require(on_cost.get("bootstrap_start") and (on_cost.get("resource_end") or {}).get("bootstrap")==1,"startup resource receipt missing")
     require(not off_cost["failures"] and not on_cost["failures"],"invalid observer receipt")
@@ -171,11 +176,11 @@ def compare(off,on,bootstrap=False):
     out={"build":a["build"],"repeat":a["benchmark"]["repeat"],"matched_frames":len(x),
          "off":str(off),"on":str(on),"scope":"native CPU and pad-read to swap lineage; not physical scanout or causal pixel response",
          "image_hashes_equal":{k:a["images"][k]["sha256"]==b["images"][k]["sha256"] for k in a["images"].keys()&b["images"].keys()},
-         "fps":{"off":a["benchmark"]["fps"],"on":b["benchmark"]["fps"]},"bootstrap":bool(bootstrap),
+         "fps":{"off":a["benchmark"]["fps"],"on":b["benchmark"]["fps"]},"bootstrap":bool(bootstrap),"closure":bool(closure),
          "observer":{"profiled_ms":stats([p["observer_ns"]/1e6 for p in on_cost["profiles"]]),
                      "end_counters":on_cost["end"],"profiles":on_cost["profiles"],
                      "bootstrap_start":on_cost.get("bootstrap_start"),"resource_end":on_cost.get("resource_end"),
-                     "gap_end":on_cost.get("gap_end")},
+                     "gap_end":on_cost.get("gap_end"),"root_end":on_cost.get("root_end")},
          "tails":{"off":tail_evidence(x),"on":tail_evidence(y)},
          "midpoint_causality":{"off":midpoint_causality(x),"on":midpoint_causality(y)},"metrics":{}}
     require(all(out["image_hashes_equal"].values()),"matched native LCD mismatch")
@@ -209,9 +214,11 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("off",type=Path);p.add_argument("on",type=Path)
     p.add_argument("--bootstrap",action="store_true",help="explicitly compare an observer-on startup-resource cell with the off control")
     p.add_argument("--plain",type=Path,help="include the matched ordinary observer-on cell when --bootstrap is set")
+    p.add_argument("--closure",action="store_true",help="compare a strict native closure producer cell; not desktop acceptance")
     p.add_argument("--native-revision",action="store_true",help="compare two observer-disabled native revisions, not observer overhead")
     a=p.parse_args()
     if a.plain and not a.bootstrap:p.error("--plain requires --bootstrap")
-    if a.native_revision and (a.bootstrap or a.plain):p.error("native revision comparison is separate from observer controls")
-    result=compare_native_revision(a.off,a.on) if a.native_revision else compare_bootstrap(a.off,a.plain,a.on) if a.plain else compare(a.off,a.on,a.bootstrap)
+    if a.closure and (not a.bootstrap or a.plain):p.error("--closure requires --bootstrap without --plain")
+    if a.native_revision and (a.bootstrap or a.plain or a.closure):p.error("native revision comparison is separate from observer controls")
+    result=compare_native_revision(a.off,a.on) if a.native_revision else compare_bootstrap(a.off,a.plain,a.on) if a.plain else compare(a.off,a.on,a.bootstrap,a.closure)
     print(json.dumps(result,indent=2))

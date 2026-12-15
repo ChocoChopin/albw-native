@@ -55,6 +55,9 @@ if COMMAND_INSPECT and COMMAND_COST!="on":
 COMMAND_BOOTSTRAP = os.environ.get("DVR_SWEEP_COMMAND_BOOTSTRAP", "") == "1"
 if COMMAND_BOOTSTRAP and (COMMAND_COST!="on" or COMMAND_INSPECT):
     raise SystemExit("Resource bootstrap requires a separate observer-on cost cell")
+COMMAND_CLOSURE = os.environ.get("DVR_SWEEP_COMMAND_CLOSURE", "") == "1"
+if COMMAND_CLOSURE and (not COMMAND_BOOTSTRAP or COMMAND_INSPECT):
+    raise SystemExit("Native closure requires its own bootstrapped producer-only cost cell")
 if BENCHMARK and BENCHMARK_MODE not in BENCHMARK_CONFIGS:
     raise SystemExit("Unknown DVR_SWEEP_BENCHMARK configuration")
 BENCHMARK_PROFILE = os.environ.get("DVR_SWEEP_PROFILE")=="1"
@@ -397,16 +400,25 @@ def benchmark_metrics(log, scene):
         window_p95_median=statistics.median(w["p95"] for w in windows) if windows else None,
         phase_medians={k:statistics.median(p[k] for p in phases) for k in ("native","terrain","batch","detached","total")} if phases else {},frame_attribution=attribution)
 
-def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, require_gap=False):
+def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, require_gap=False, closure=False):
     """An enabled observer, not merely a diagnostic message, is required."""
     receipts=[line for line in log.splitlines() if line.startswith(("DVR_COMMAND:","DVR_COMMAND_PROFILE:",
-              "DVR_COMMAND_RESOURCE:","DVR_COMMAND_BOOTSTRAP:","DVR_COMMAND_GAP:"))]
+              "DVR_COMMAND_RESOURCE:","DVR_COMMAND_BOOTSTRAP:","DVR_COMMAND_GAP:","DVR_COMMAND_ROOT:"))]
     failures=[]
     def fields(line):
         return {key:int(value) for key,value in re.findall(r"\b(\w+)=(\d+)\b",line)}
     profiles=[fields(line) for line in receipts if line.startswith("DVR_COMMAND_PROFILE:")]
     ends=[fields(line) for line in receipts if line.startswith("DVR_COMMAND: kind=end ")]
     resource_ends=[fields(line) for line in receipts if line.startswith("DVR_COMMAND_RESOURCE: kind=end ")]
+    root_ends=[]
+    for line in receipts:
+        if not line.startswith("DVR_COMMAND_ROOT: kind=end "):continue
+        row=fields(line)
+        row.pop("last_blockers",None)
+        m=re.search(r"\blast_blockers=([0-9a-f]+)\b",line)
+        if m:row["last_blockers"]=int(m[1],16)
+        row["consumer_read_proof_required"]=line.endswith("; consumer_read_proof_required")
+        root_ends.append(row)
     gap_ends=[]
     for line in receipts:
         if not line.startswith("DVR_COMMAND_GAP: kind=end "):continue
@@ -425,6 +437,8 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
         enabled=[line for line in receipts if line.startswith("DVR_COMMAND: source observer enabled ")]
         if len(enabled)!=1 or "range=3719-4440 profile_every=120 " not in enabled[0]:
             failures.append("command_observer_enable_unproved")
+        elif ("strict native closure enabled" in enabled[0])!=closure:
+            failures.append("command_closure_mode_mismatch")
         frames=[row.get("frame",-1) for row in profiles]
         if (len(frames)<6 or not frames or frames[0]>MEASURE_START or frames[-1]<MEASURE_END-120
                 or frames!=sorted(set(frames)) or any(not 3719<=f<=4440 for f in frames)
@@ -432,6 +446,19 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
             failures.append("command_observer_profile_incomplete")
         if len(ends)!=1 or ends[0].get("frame")!=4440 or not {"candidates","lost","incomplete","requests","markers","peak_bytes"}<=ends[0].keys():
             failures.append("command_observer_end_unproved")
+        if closure or root_ends:
+            valid=len(root_ends)==1 and len(ends)==1
+            if valid:
+                r=root_ends[0]
+                valid={"frame","source_complete","blocked","last_blockers","last_ops","last_draw_ops","last_issued","last_reset","last_source_complete","consumer_read_proof_required"}<=r.keys()
+                valid=valid and r["frame"]==4440 and r["consumer_read_proof_required"] and r["last_source_complete"] in (0,1) and r["last_reset"] in (0,1)
+                if valid and r["last_source_complete"]:
+                    valid=not r["last_blockers"] and r["last_draw_ops"]==r["last_issued"] and r["source_complete"]>0
+                if valid and closure:
+                    published=ends[0].get("published")
+                    valid=published is not None and published<=r["source_complete"]
+                if valid and not closure:valid=ends[0].get("published",0)==0
+            if not valid:failures.append("command_root_end_unproved")
         if require_gap or gap_ends:
             valid=len(gap_ends)==1
             if valid:
@@ -468,7 +495,8 @@ def command_cost_receipt(log, mode, bootstrap=False, require_typed=False, requir
             "end":ends[0] if len(ends)==1 else None,"failures":failures,
             "bootstrap":bootstrap,"bootstrap_start":starts[0] if len(starts)==1 else None,
             "resource_end":resource_ends[0] if len(resource_ends)==1 else None,
-            "gap_end":gap_ends[0] if len(gap_ends)==1 else None}
+            "gap_end":gap_ends[0] if len(gap_ends)==1 else None,
+            "closure":closure,"root_end":root_ends[0] if len(root_ends)==1 else None}
 
 def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, story, camera=None, benchmark_repeat=0):
     key=scene["scene"]+"-p"+str(point)+"-"+mode+"-"+view+("-"+story if story else "")
@@ -481,6 +509,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if COMMAND_COST:
         key+="-command-cost-"+COMMAND_COST
         if COMMAND_BOOTSTRAP:key+="-bootstrap"
+        if COMMAND_CLOSURE:key+="-closure"
         if COMMAND_INSPECT:key+="-live-inspect"
         if (WORK/"evidence"/key).exists():raise SystemExit("Command cost evidence already exists; archive explicitly before rerun")
     if REPLAY_PAIR:key+="-replay-pair-"+build["albw"][:12]
@@ -690,6 +719,7 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
                            ALBW_DVR_COMMAND_OBSERVE_PROFILE="120")
                 if COMMAND_INSPECT:env["ALBW_DVR_COMMAND_INSPECT"]="1"
                 if COMMAND_BOOTSTRAP:env["ALBW_DVR_COMMAND_RESOURCE_BOOTSTRAP"]="1"
+                if COMMAND_CLOSURE:env["ALBW_DVR_COMMAND_CLOSURE"]="1"
     # Regression processes must not acquire the owner's physical gamepad.
     for hint in ("SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
                  "SDL_JOYSTICK_GAMEINPUT","SDL_JOYSTICK_WGI","SDL_XINPUT_ENABLED",
@@ -743,12 +773,13 @@ def run_case(scene, point, mode, view, rom, build, save_hash, fixture_source, st
     if COMMAND_COST:
         guest_bytes=(STAGE/"albw").read_bytes()
         cost=command_cost_receipt(log,COMMAND_COST,COMMAND_BOOTSTRAP,
-                                  b"DVR_COMMAND_RESOURCE:" in guest_bytes,b"DVR_COMMAND_GAP:" in guest_bytes)
+                                  b"DVR_COMMAND_RESOURCE:" in guest_bytes,b"DVR_COMMAND_GAP:" in guest_bytes,COMMAND_CLOSURE)
         cost.update(input_env={n:env[n] for n in ("ALBW_PRESS","ALBW_ROUTE","ALBW_DVR_NATIVE_LATENCY_TRACE")},
                     observer_env={n:env.get(n) for n in ("ALBW_DVR_COMMAND_OBSERVE","ALBW_DVR_COMMAND_OBSERVE_RANGE","ALBW_DVR_COMMAND_OBSERVE_PROFILE")})
         res["command_cost"]=cost
         cost["live_inspect"]=COMMAND_INSPECT
         cost["bootstrap_env"]=env.get("ALBW_DVR_COMMAND_RESOURCE_BOOTSTRAP")
+        cost["closure_env"]=env.get("ALBW_DVR_COMMAND_CLOSURE")
         (evidence/"command-observer.txt").write_text("\n".join(cost["observer_receipts"]),encoding="utf-8")
         res["failures"].extend(cost["failures"])
         if cost["failures"]:res["status"]="fail"
@@ -1156,6 +1187,8 @@ def run_main():
             raise SystemExit("Live diagnostic requires the compiled private-context inspector")
         if COMMAND_BOOTSTRAP and any(marker not in (STAGE/"albw").read_bytes() for marker in (b"ALBW_DVR_COMMAND_RESOURCE_BOOTSTRAP",b"DVR_COMMAND_BOOTSTRAP:",b"DVR_COMMAND_RESOURCE:")):
             raise SystemExit("Bootstrap cell requires the compiled resource-only startup observer")
+        if COMMAND_CLOSURE and any(marker not in (STAGE/"albw").read_bytes() for marker in (b"ALBW_DVR_COMMAND_CLOSURE",b"DVR_COMMAND_ROOT:",b"strict native closure enabled")):
+            raise SystemExit("Closure cell requires the compiled strict native producer")
     if ZELDA_FIXTURE and (build["albw"]!=os.environ.get("DVR_SWEEP_ZELDA_GUEST") or b"DVR_ZELDA_POSE:" not in (STAGE/"albw").read_bytes()):
         raise SystemExit("Zelda fixture requires the exact pose-enabled sealed guest")
     if CROSSING_CASE:

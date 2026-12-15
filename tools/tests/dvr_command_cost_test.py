@@ -103,6 +103,23 @@ class CommandCostReceipt(unittest.TestCase):
                        valid.replace("prior_structure=1","prior_structure=0")):
             self.assertIn("command_gap_end_unproved",parse(broken,"on",True,True,True)["failures"])
 
+    def test_closure_is_explicit_and_does_not_infer_publication(self):
+        root="\nDVR_COMMAND_ROOT: kind=end frame=4440 source_complete=3 blocked=719 last_blockers=1a0 last_ops=100 last_draw_ops=8 last_issued=8 last_reset=0 last_source_complete=0; consumer_read_proof_required"
+        valid=typed_receipt(True).replace("candidates only","strict native closure enabled").replace("candidates=700","published=3 candidates=697")+root
+        result=parse(valid,"on",True,True,False,True)
+        self.assertFalse(result["failures"])
+        self.assertEqual(result["root_end"]["last_blockers"],0x1a0)
+        self.assertIn("command_closure_mode_mismatch",parse(valid,"on",True,True)["failures"])
+        self.assertIn("command_root_end_unproved",parse(valid.replace("published=3","published=4"),"on",True,True,False,True)["failures"])
+        self.assertIn("command_root_end_unproved",parse(valid.replace("last_source_complete=0","last_source_complete=1"),"on",True,True,False,True)["failures"])
+        self.assertIn("command_observer_unexpected_when_off",parse(root,"off")["failures"])
+        # A measured window with no complete native publication is useful
+        # performance/failure evidence, never a successful endpoint claim.
+        zero=valid.replace("published=3","published=0").replace("source_complete=3","source_complete=0")
+        result=parse(zero,"on",True,True,False,True)
+        self.assertFalse(result["failures"])
+        self.assertEqual(result["end"]["published"],0)
+
     def test_three_cell_comparison(self):
         def cell(mode,boot,value):
             cost=parse("native output only" if mode=="off" else typed_receipt(boot),mode,boot,True)
