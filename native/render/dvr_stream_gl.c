@@ -1292,7 +1292,7 @@ static int draw(void *ctx,const DvrCmdLocation *locn,const DvrStreamState *s,con
     if(c->diagnostic&&!dynamic_rows(c,s,op,&geo,index,attr0,u16,mn,count))return 0;
     unsigned mask=0;
     if(c->diagnostic&&ext&&s->program==RPROG_H3D_DEFAULT){
-        if(!dvr_stream_palette_mask(s,&geo,&mask))return missing(c,"unproved H3D palette register read set",s->h3d_layout,0);
+        if(!dvr_stream_selected_palette(s,&geo,issued?&c->obs.issued.u.draw:NULL,&mask))return missing(c,"unproved H3D palette register read set",s->h3d_layout,0);
         for(unsigned i=0;i<DVR_STREAM_BONES;i++)if(mask&(1u<<i))if(!known_rows(c,s,25+3*i,3))return 0;
     }
     if(c->collector){

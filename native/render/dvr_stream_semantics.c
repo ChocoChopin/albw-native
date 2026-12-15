@@ -113,6 +113,15 @@ int dvr_stream_palette_mask(const DvrStreamState *s,const DvrStreamGeometryView 
     }
     *out=mask;return mask!=0;
 }
+int dvr_stream_selected_palette(const DvrStreamState *s,const DvrStreamGeometryView *g,
+        const DvrCmdDrawIssued *issued,unsigned *out){
+    if(!issued||!issued->palette_mask)return dvr_stream_palette_mask(s,g,out);
+    unsigned mask=issued->palette_mask,skin=(unsigned)s->variant&7u;
+    int smooth=skin==H3D_SKIN_SS||skin==H3D_SKIN_S2||((skin==H3D_SKIN_ANY||skin==H3D_SKIN_U2)&&(s->bools&2));
+    if(issued->reserved||!issued->ext||s->program!=RPROG_H3D_DEFAULT||mask>>DVR_STREAM_BONES||
+       !g||!g->layout.generation||!g->index.generation||(!smooth&&!(s->bools&4)&&mask!=1))return 0;
+    *out=mask;return 1;
+}
 static DvrStreamSemanticSet *create(unsigned cap,DvrStreamScopeLookup lookup,void *context){
     if(!cap||cap>DVR_RIGID_MATCH_MAX)return NULL;
     DvrStreamSemanticSet *s=calloc(1,sizeof *s);if(!s)return NULL;
@@ -354,6 +363,7 @@ static int same_issued(const DvrCmdDrawIssued *a,const DvrCmdDrawIssued *b){
         a->indexed==b->indexed&&a->index_u16==b->index_u16&&a->ext==b->ext&&
         a->camera_writer==b->camera_writer&&a->author_occurrence==b->author_occurrence&&
         a->author_event==b->author_event&&a->camera_event==b->camera_event&&
+        a->palette_mask==b->palette_mask&&a->reserved==b->reserved&&
         cursor_equal(a->author_at,b->author_at)&&a->branch==b->branch;
 }
 int dvr_stream_semantic_begin_observed(DvrStreamSemanticSet *s,const DvrCmdJournal *j,const DvrCmdFrame *f,
@@ -460,7 +470,7 @@ void dvr_stream_semantic_draw(DvrStreamSemanticSet *set,const DvrCmdLocation *lo
     r->geometry_valid=1;
     /* Unknown palette mapping blocks skeletal interpolation, not a proven
      * direct UV animation. Rigid nonindexed slot zero needs no mapping ID. */
-    if(!dvr_stream_palette_mask(s,g,&r->ep.palette_mask))r->ep.palette_layout=0;
+    if(!dvr_stream_selected_palette(s,g,issued,&r->ep.palette_mask))r->ep.palette_layout=0;
     r->ep.eligible=1;memcpy(r->vsf,s->vsf,sizeof r->vsf);r->ep.vsf=r->vsf;
     memcpy(r->ep.known_rows,s->known_rows,sizeof r->ep.known_rows);
     if(uv)memcpy(r->uv,uv,sizeof r->uv);
@@ -538,7 +548,7 @@ int dvr_stream_semantic_replay_draw(const DvrStreamSemanticSet *s,DvrStreamSeman
         for(unsigned i=0;i<RENDER_VS_FLOATS;i++)if((state->known_rows[i/32]&(1u<<(i%32)))&&memcmp(r->vsf+4*i,state->vsf+4*i,4*sizeof(float)))return 0;
         for(unsigned i=0;i<H3D_MAX_VBUF;i++)if((g->used_vertices&(1u<<i))&&!source_equal(&r->geometry.vertex[i],&g->vertex[i]))return 0;
         for(unsigned i=0;i<DVR_STREAM_UV;i++)if(r->uv[i].levels&&(!uv||!uv_equal(&r->uv[i],uv+i)))return 0;
-        unsigned mask=0;if(!dvr_stream_palette_mask(state,g,&mask)||mask!=r->ep.palette_mask)return 0;
+        unsigned mask=0;if(!dvr_stream_selected_palette(state,g,issued,&mask)||mask!=r->ep.palette_mask)return 0;
     }
     ++at->draw;++at->record;return 1;
 }

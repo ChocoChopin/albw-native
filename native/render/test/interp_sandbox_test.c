@@ -2005,11 +2005,16 @@ static void test_native_root_coverage(void) {
 /* Actual native source execution and normal journal admission. All values
  * below enter through ordinary recorded state, gfx request, draw, transfer
  * and scanout boundaries. No test-only closure assertion is used. */
-static void native_closure_command(uint32_t *raw,uint32_t bytes,unsigned ops) {
+static void native_closure_command_pass(uint32_t *raw,uint32_t bytes,unsigned ops,uint64_t pass) {
     DvrCmdGraphicsRequest q={.kind=DVR_CMD_REQ_COMMAND,.u.command={(uintptr_t)raw,bytes}};
+    dvr_native_pass_request_begin(pass);
     uint64_t id=dvr_native_request(&q);
     CHECK(id&&render_exec_cmds(raw,bytes)==(int)ops);
     dvr_native_request_end(id);
+    dvr_native_pass_request_end(pass);
+}
+static void native_closure_command(uint32_t *raw,uint32_t bytes,unsigned ops) {
+    native_closure_command_pass(raw,bytes,ops,dvr_native_pass_record_request());
 }
 static void native_closure_fill(uintptr_t a,uintptr_t d,unsigned w) {
     unsigned bytes=w*8*4;
@@ -2432,7 +2437,7 @@ static void test_native_h3d_issue(void){
         DvrCmdAuthoredCall author={.owner=0x1000,.node=0x2000,.mesh=0x3000,.material=0x4000,
             .kind=1,.submesh=1,.submesh_key=0x5000,.bytes=64,.branch=DVR_CMD_BRANCH_OPAQUE};
         dvr_native_test_enable_closure();
-        for(unsigned t=1;t<=8;t++){
+        for(unsigned t=1;t<=9;t++){
             CHECK(dvr_native_test_begin(limits,t));
             if(t==1){
                 h3d_init();CHECK(render_ready());h3d_fixture_init();if(!g_h3d_on)_exit(1);
@@ -2483,16 +2488,23 @@ static void test_native_h3d_issue(void){
                 interp_model_register(author.node,author.owner);
                 CHECK(interp_model_lifetime(author.node,author.owner)!=author.lifetime);
             }
-            if(t!=8)native_closure_command(camera,16,2);
+            uint64_t delayed_camera=0,delayed_draw=0;
+            if(t==9){
+                delayed_camera=dvr_native_pass_record_request();delayed_draw=dvr_native_pass_record_request();
+                CHECK(delayed_camera==pass&&delayed_draw==pass);dvr_native_pass_end(pass);
+            }
+            if(t==9)native_closure_command_pass(camera,16,2,delayed_camera);
+            else if(t!=8)native_closure_command(camera,16,2);
             if(t==3){ /* unknown overlapping camera writer, same matrix bytes */
                 ROp overwrite={.type=ROP_VS_FLOAT,.unit=1,.u.vsf={.reg=88,.v={0,0,1,0}}};
                 render_rec(camera+4,&overwrite);native_closure_command(camera+4,8,1);
             }
             unsigned before=g_draws;
-            native_closure_command(draw,8,1);
+            if(t==9)native_closure_command_pass(draw,8,1,delayed_draw);
+            else native_closure_command(draw,8,1);
             CHECK(g_draws==before+((t==2||t==3)?2u:1u));
             if(t==8)native_closure_command(camera,16,2); /* draw before group */
-            if(t!=4)dvr_native_pass_end(pass);
+            if(t!=4&&t!=9)dvr_native_pass_end(pass);
             native_closure_transfer(a,top,8);
             if(t==1)native_closure_transfer(a,bot,8);
             CHECK(render_scanout(0,(void*)top)&&render_scanout(1,(void*)bot));
@@ -2533,16 +2545,17 @@ static void test_native_h3d_issue(void){
                         CHECK(e->location.source==g_h3d_blob&&e->location.at.kind==DVR_CMD_CURSOR_DECODED&&e->location.at.offset==1);
                         CHECK(o.request&&o.flags==DVR_CMD_OBS_EXECUTED&&o.u.draw.ext==1&&o.u.draw.indexed==1&&o.u.draw.index_u16==1&&
                             o.u.draw.count==6&&o.u.draw.primitive==RPRIM_TRIANGLES);
+                        CHECK(o.u.draw.palette_mask==1&&!o.u.draw.reserved);
                         if(t==2||t==3){CHECK(gen&&gen!=last_instance&&o.u.draw.instances==2&&
                             o.u.draw.instance_key==(uintptr_t)offsets&&o.u.draw.instance_generation==gen);last_instance=gen;}
                         else CHECK(!gen&&!o.u.draw.instances&&!o.u.draw.instance_key&&!o.u.draw.instance_generation);
-                        CHECK(o.u.draw.camera_writer==((t==1||t==2||t==7)?pass:0));
+                        CHECK(o.u.draw.camera_writer==((t==1||t==2||t==7||t==9)?pass:0));
                         CHECK(o.u.draw.branch==(t==1?DVR_CMD_BRANCH_OPAQUE:0)&&o.u.draw.author_occurrence==(t==1?author_occurrence:0));
                         CHECK(o.u.draw.author_at.kind==(t==1?DVR_CMD_CURSOR_RAW:DVR_CMD_CURSOR_NONE)&&!o.u.draw.author_at.offset);
                         ++issued;
                     }
                 }
-                CHECK(issued==1&&camera_receipts==((t<=3||t>=7)?2u:0u)&&pass_ends==(t==1||t==2||t==7)&&author_receipts==(t==1));
+                CHECK(issued==1&&camera_receipts==((t<=3||t>=7)?2u:0u)&&pass_ends==(t==1||t==2||t==7||t==9)&&author_receipts==(t==1));
                 dvr_cmd_release(j,&l);
             }
         }
@@ -3049,6 +3062,9 @@ static void test_native_authored_call(void) {
         CHECK(render_exec_cmds(raw,16)==1&&render_exec_cmds(copy,16)==1&&render_exec_cmds(rewrite,16)==1);
         CHECK(dvr_native_author_arm(&a));func_003CC230(mutate,&slot,a.blob,a.bytes);dvr_native_author_end();
         render_mem_written(mutate,16);CHECK(render_exec_cmds(mutate,16)==1);
+        /* An unrelated upload must not erase an independently recorded
+         * marker. A known overlapping write still invalidates it above. */
+        CHECK(render_exec_cmds(raw,16)==1);
         DvrCmdPresent p={0};dvr_native_present(&p,1100);
         DvrCmdJournal *j=dvr_native_test_journal();DvrCmdLease old=DVR_CMD_LEASE_INIT;
         CHECK(!dvr_cmd_acquire(j,&old));if(!dvr_cmd_acquire_candidate(j,&old))_exit(1);
@@ -3060,7 +3076,7 @@ static void test_native_authored_call(void) {
             CHECK(e->location.source==(uintptr_t)raw&&e->location.at.kind==DVR_CMD_CURSOR_RAW&&e->location.at.offset==0);
             CHECK(!memcmp(&o.u.authored,&a,sizeof a));++seen;
         }
-        CHECK(seen==1);CHECK(dvr_native_test_begin(limits,2));
+        CHECK(seen==2);CHECK(dvr_native_test_begin(limits,2));
         CHECK(render_exec_cmds(raw,16)==1);
         uint64_t first=a.lifetime;interp_model_retire(a.node);interp_model_register(a.node,a.owner);
         a.lifetime=interp_model_lifetime(a.node,a.owner);CHECK(a.lifetime&&a.lifetime!=first);

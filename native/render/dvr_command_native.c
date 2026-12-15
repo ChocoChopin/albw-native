@@ -130,16 +130,20 @@ static unsigned profile_every;
 static uint64_t author_epoch;
 static DvrCmdAuthoredCall author_call;
 static int author_armed;
-/* Synchronous original eye/role invocation, never a cross-tick identity.
- * Its end is publishable only after actual paired writers and every issued
- * draw have been associated with the original call on this GL owner. */
-static struct {
+/* Original recording and dispatch are separate. The gfx request sidecar
+ * carries this exact token, without changing the guest-saved request ABI. */
+typedef struct {
     uint64_t token;
     uint32_t renderer,role,eye,draws;
-    unsigned claimed,invalid,has_group;
+    unsigned claimed,invalid,has_group,sealed,pending;
     DvrCmdCameraWriter group;
-} authored_pass;
+} AuthoredPass;
+enum { AUTHORED_PASS_SLOTS=64 };
+static AuthoredPass authored_passes[AUTHORED_PASS_SLOTS];
+static unsigned authored_pass_count;
+static AuthoredPass *recording_pass,*executing_pass;
 static uint64_t authored_pass_serial;
+static struct {uint64_t passes,claimed,queued,dispatched,camera,closed,armed,taken;} author_audit;
 static uint64_t profile_ns,profile_hooks,init_ns;
 static DvrCmdStats profile_before;
 /* Exact sparse phase receipts are written only on sampled ticks and flushed
@@ -230,7 +234,7 @@ void dvr_native_root_draw_issued(const DvrCmdDrawIssued *draw) {
         dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);return;
     }
     ++root_audit.draws_issued;
-    if(authored_pass.token){if(authored_pass.draws==UINT32_MAX)authored_pass.invalid=1;else ++authored_pass.draws;}
+    if(executing_pass){if(executing_pass->draws==UINT32_MAX)executing_pass->invalid=1;else ++executing_pass->draws;}
     if(closure_enabled){
         uint64_t p=dvr_native_profile_begin();
         DvrCmdSource *s=dvr_native_source();
@@ -242,14 +246,14 @@ void dvr_native_root_draw_issued(const DvrCmdDrawIssued *draw) {
             dvr_native_root_block(DVR_NATIVE_ROOT_BAD_SCOPE);
         else if(!(root_audit.blockers&DVR_NATIVE_ROOT_OVERRIDE)){
             DvrCmdObservation o={.kind=DVR_CMD_OBS_DRAW_ISSUED,.flags=DVR_CMD_OBS_EXECUTED,.u.draw=*draw};
-            dvr_cmd_source_draw_membership(s,authored_pass.invalid?0:authored_pass.token,&o.u.draw);
+            dvr_cmd_source_draw_membership(s,executing_pass&&!executing_pass->invalid?executing_pass->token:0,&o.u.draw);
+            if(!root_audit.blockers){
+                p=dvr_native_profile_begin();
+                o.u.draw.palette_mask=render_dvr_root_draw_state(draw);
+                if(p){phase_current.read_ns+=phase_elapsed(p);++phase_current.read_calls;}
+                dvr_native_profile_end(p);
+            }
             dvr_native_observation(&o,key);
-        }
-        if(!root_audit.blockers){
-            p=dvr_native_profile_begin();
-            render_dvr_root_draw_state(draw);
-            if(p){phase_current.read_ns+=phase_elapsed(p);++phase_current.read_calls;}
-            dvr_native_profile_end(p);
         }
     }
 }
@@ -365,10 +369,10 @@ static void surface_observation_block(const DvrCmdObservation *o) {
     }
     surface_block(reason,o->kind,d->generation,d->key);
 }
-void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
+unsigned dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
     unsigned tex_enable,unsigned tex2_tc1,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools,
     const DvrCmdDrawIssued *draw,const DvrNativeAppliedDraw *applied) {
-    if(!dvr_native_closure_active()||!recorded_op)return;
+    if(!dvr_native_closure_active()||!recorded_op)return 0;
     unsigned palette=program==RPROG_H3D_DEFAULT?selected_palette((unsigned)variant,bools):0;
     DvrNativeReadFailure failure={0};
     if(coverage.range_seed){
@@ -412,6 +416,7 @@ void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
         else surface_block(DVR_NATIVE_SURFACE_DRAW_DEPTH,DVR_CMD_OBS_DRAW_ISSUED,coverage.depth,0);
     }
     if(applied)capture_surface_probe(program,variant,frag,tex_enable,fog_mode,vsf,bools,palette,draw,applied);
+    return !root_audit.blockers&&draw&&draw->ext?palette:0;
 }
 void dvr_native_recorded_op(const ROp *op) {
     if(!dvr_native_root_watching()||!dvr_native_source()){render_exec_op(op);return;}
@@ -452,7 +457,7 @@ void dvr_native_root_reset(int begin) {
 }
 static void root_begin(int watching) {
     root_audit=(DvrNativeRootAudit){0};recorded_op=NULL;recorded_issued=root_resetting=0;
-    memset(&authored_pass,0,sizeof authored_pass);
+    recording_pass=executing_pass=NULL;authored_pass_count=0;
     if(watching)__atomic_fetch_or(&dvr_native_gap_watch,DVR_NATIVE_WATCH_ROOT,__ATOMIC_RELEASE);
 }
 static int root_complete(const DvrCmdPresent *present) {
@@ -527,26 +532,41 @@ int dvr_native_author_arm(const DvrCmdAuthoredCall *call) {
     if(!dvr_native_author_epoch()||!call||author_armed||!call->blob||!call->bytes||
        !call->owner||!call->mesh||!call->node||!call->lifetime||!call->submesh||
        call->palette_count>20||call->pass||call->camera||call->branch>DVR_CMD_BRANCH_OTHER_WORLD)return 0;
-    author_call=*call; author_armed=1; return 1;
+    author_call=*call; author_armed=1; ++author_audit.armed; return 1;
 }
 int dvr_native_author_take(uint32_t blob,uint32_t bytes,DvrCmdAuthoredCall *call) {
     if(!call||!dvr_native_author_epoch()||!author_armed||author_call.blob!=blob||author_call.bytes!=bytes)return 0;
-    *call=author_call; author_armed=0; return 1;
+    *call=author_call; author_armed=0; ++author_audit.taken; return 1;
 }
 void dvr_native_author_end(void) { if(owner_thread())author_armed=0; }
 uint64_t dvr_native_pass_begin(uint32_t renderer,uint32_t role,uint32_t eye) {
     if(!dvr_native_author_epoch()||!closure_enabled)return 0;
-    if(authored_pass.token){authored_pass.invalid=1;return 0;}
-    if(!renderer||role>2||eye>2||authored_pass_serial==UINT64_MAX||recorded_op||request_ticket)return 0;
-    memset(&authored_pass,0,sizeof authored_pass);
-    authored_pass.token=++authored_pass_serial;
-    authored_pass.renderer=renderer;authored_pass.role=role;authored_pass.eye=eye;
-    return authored_pass.token;
+    if(recording_pass){recording_pass->invalid=1;return 0;}
+    if(!renderer||role>2||eye>2||authored_pass_serial==UINT64_MAX||recorded_op||request_ticket||authored_pass_count==AUTHORED_PASS_SLOTS)return 0;
+    recording_pass=&authored_passes[authored_pass_count++];
+    *recording_pass=(AuthoredPass){.token=++authored_pass_serial,.renderer=renderer,.role=role,.eye=eye};
+    ++author_audit.passes;
+    return recording_pass->token;
 }
 uint64_t dvr_native_camera_generation(void) {
-    if(!dvr_native_author_epoch()||!authored_pass.token||authored_pass.invalid)return 0;
-    if(authored_pass.claimed){authored_pass.invalid=1;return 0;}
-    authored_pass.claimed=1;return authored_pass.token;
+    if(!dvr_native_author_epoch()||!recording_pass||recording_pass->invalid)return 0;
+    if(recording_pass->claimed){recording_pass->invalid=1;return 0;}
+    recording_pass->claimed=1;++author_audit.claimed;return recording_pass->token;
+}
+uint64_t dvr_native_pass_record_request(void) {
+    if(!dvr_native_author_epoch()||!recording_pass||recording_pass->invalid)return 0;
+    if(recording_pass->pending==UINT32_MAX){recording_pass->invalid=1;return 0;}
+    ++recording_pass->pending;++author_audit.queued;return recording_pass->token;
+}
+void dvr_native_pass_request_begin(uint64_t token) {
+    if(!dvr_native_author_epoch())return;
+    if(executing_pass){executing_pass->invalid=1;executing_pass=NULL;return;}
+    if(!token||!authored_pass_count)return;
+    uint64_t base=authored_passes[0].token;
+    if(token<base||token-base>=authored_pass_count)return;
+    AuthoredPass *p=&authored_passes[token-base];
+    if(p->token!=token||!p->pending||p->invalid)return;
+    executing_pass=p;++author_audit.dispatched;
 }
 #ifdef ALBW_TEST_HOOKS
 /* The isolated native fixtures need not link the original constructor
@@ -572,34 +592,47 @@ static int camera_lifetime_current(const DvrCmdCameraWriter *w) {
     return dvr_h3d_lifetime_current(w->renderer,w->role,w->eye,w->camera,w->view_object,w->projection_object,&p);
 }
 void dvr_native_camera_execute(const DvrCmdCameraWriter *w,uint64_t address) {
-    if(!dvr_native_author_epoch()||!authored_pass.token||authored_pass.invalid||!w)return;
-    if(!authored_pass.claimed||w->generation!=authored_pass.token||w->renderer!=authored_pass.renderer||
-       w->role!=authored_pass.role||w->eye!=authored_pass.eye||!camera_lifetime_current(w)||
-       (w->part==DVR_CMD_CAMERA_PROJECTION?authored_pass.has_group:
-        (!authored_pass.has_group||!dvr_cmd_camera_same_group(&authored_pass.group,w)))){
-        authored_pass.invalid=1;return;
+    AuthoredPass *p=executing_pass;
+    if(!dvr_native_author_epoch()||!p||p->invalid||!w)return;
+    if(!p->claimed||w->generation!=p->token||w->renderer!=p->renderer||
+       w->role!=p->role||w->eye!=p->eye||!camera_lifetime_current(w)||
+       (w->part==DVR_CMD_CAMERA_PROJECTION?p->has_group:
+        (!p->has_group||!dvr_cmd_camera_same_group(&p->group,w)))){
+        p->invalid=1;return;
     }
     DvrCmdSource *s=dvr_native_source();
-    if(!dvr_cmd_source_camera_valid(s,w,address)){authored_pass.invalid=1;return;}
-    if(w->part==DVR_CMD_CAMERA_PROJECTION){authored_pass.group=*w;authored_pass.has_group=1;}
+    if(!dvr_cmd_source_camera_valid(s,w,address)){p->invalid=1;return;}
+    if(w->part==DVR_CMD_CAMERA_PROJECTION){p->group=*w;p->has_group=1;}
     DvrCmdObservation o={.kind=DVR_CMD_OBS_CAMERA_WRITER,.flags=DVR_CMD_OBS_EXECUTED,.u.camera_writer=*w};
-    dvr_native_observation(&o,address);
+    dvr_native_observation(&o,address);++author_audit.camera;
 }
-void dvr_native_pass_end(uint64_t token) {
-    if(!token||!owner_thread()||token!=authored_pass.token)return;
-    DvrCmdPassEnd p={.generation=token,.renderer=authored_pass.renderer,.role=authored_pass.role,
-        .eye=authored_pass.eye,.draws=authored_pass.draws,
-        .renderer_lifetime=authored_pass.group.renderer_lifetime,.pass_lifetime=authored_pass.group.pass_lifetime,
-        .camera_lifetime=authored_pass.group.camera_lifetime,.projection_lifetime=authored_pass.group.projection_lifetime};
-    if(dvr_native_author_epoch()&&authored_pass.claimed&&!authored_pass.invalid&&authored_pass.has_group&&
-       camera_lifetime_current(&authored_pass.group)&&registry_closed&&!recorded_op&&!request_ticket){
+static void authored_pass_finish(AuthoredPass *a) {
+    if(!a->sealed||a->pending||a->invalid)return;
+    DvrCmdPassEnd p={.generation=a->token,.renderer=a->renderer,.role=a->role,
+        .eye=a->eye,.draws=a->draws,
+        .renderer_lifetime=a->group.renderer_lifetime,.pass_lifetime=a->group.pass_lifetime,
+        .camera_lifetime=a->group.camera_lifetime,.projection_lifetime=a->group.projection_lifetime};
+    if(dvr_native_author_epoch()&&a->claimed&&a->has_group&&
+       camera_lifetime_current(&a->group)&&registry_closed&&!recorded_op&&!request_ticket){
         DvrCmdSource *s=dvr_native_source();
         if(dvr_cmd_source_pass_valid(s,&p)){
             DvrCmdObservation o={.kind=DVR_CMD_OBS_PASS_END,.flags=DVR_CMD_OBS_EXECUTED,.u.pass_end=p};
-            dvr_native_observation(&o,0);
+            dvr_native_observation(&o,0);++author_audit.closed;
         }
     }
-    memset(&authored_pass,0,sizeof authored_pass);
+    a->invalid=1; /* consumed, never close twice */
+}
+void dvr_native_pass_request_end(uint64_t token) {
+    if(!owner_thread())return;
+    AuthoredPass *p=executing_pass;executing_pass=NULL;
+    if(!p)return;
+    if(p->token!=token||!p->pending){p->invalid=1;return;}
+    --p->pending;authored_pass_finish(p);
+}
+void dvr_native_pass_end(uint64_t token) {
+    if(!token||!owner_thread()||!recording_pass||token!=recording_pass->token)return;
+    AuthoredPass *p=recording_pass;recording_pass=NULL;p->sealed=1;
+    authored_pass_finish(p);
 }
 uint64_t dvr_native_profile_clock(void) { return owner_thread()?plat_ticks_ns():0; }
 void dvr_native_profile_record(uint64_t t) {
@@ -1074,6 +1107,12 @@ static void flush_reports(int end) {
             p->at.at.segment,p->at.at.offset);
     }
     read_probe_count=0;
+    if(start_receipt&&closure_enabled)
+        fprintf(stderr,"DVR_COMMAND_AUTHOR: passes=%llu claimed=%llu queued=%llu dispatched=%llu camera=%llu closed=%llu armed=%llu taken=%llu\n",
+            (unsigned long long)author_audit.passes,(unsigned long long)author_audit.claimed,
+            (unsigned long long)author_audit.queued,(unsigned long long)author_audit.dispatched,
+            (unsigned long long)author_audit.camera,(unsigned long long)author_audit.closed,
+            (unsigned long long)author_audit.armed,(unsigned long long)author_audit.taken);
     if(start_receipt||bootstrap_receipt)
         fprintf(stderr,"DVR_COMMAND: kind=diagnostics deferred=1 dropped_reports=%llu dropped_profiles=%llu discarded_profiles=%llu flush_ns=%llu\n",
             (unsigned long long)report_dropped,(unsigned long long)phase_dropped,(unsigned long long)phase_discarded,

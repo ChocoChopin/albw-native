@@ -146,8 +146,12 @@ typedef struct {
     /* Direct, 1-based event references written at the actual producer
      * invocation. Zero means absent, never an inferred relationship. */
     uint32_t author_event,camera_event;
+    /* Original native closure already proves the precise selected palette
+     * read set. Publish it once, not a second per-draw geometry scan. Zero
+     * is absent (legacy fixtures/non-H3D), never proof of an empty palette. */
+    uint32_t palette_mask,reserved;
 } DvrCmdDrawIssued;
-_Static_assert(sizeof(DvrCmdDrawIssued)==80,"draw receipt ABI");
+_Static_assert(sizeof(DvrCmdDrawIssued)==88,"draw receipt ABI");
 _Static_assert(sizeof(DvrCmdCameraWriter)==80,"camera writer ABI");
 _Static_assert(sizeof(DvrCmdPassEnd)==56,"pass end ABI");
 /* Explicit initial writers, not default state inferred from absent commands.
@@ -199,6 +203,7 @@ static inline DvrCmdDrawIssued dvr_cmd_draw_shape(const ROp *op) {
 static inline int dvr_cmd_draw_matches(DvrCmdDrawIssued expected,DvrCmdDrawIssued actual) {
     return expected.count&&expected.count<=0x7fffffffu&&actual.count==expected.count&&actual.primitive==expected.primitive&&
         actual.indexed==expected.indexed&&actual.index_u16==expected.index_u16&&actual.ext==expected.ext&&
+        !actual.reserved&&!(actual.palette_mask>>20)&&(!actual.palette_mask||actual.ext)&&
         ((!actual.instances&&!actual.instance_key&&!actual.instance_generation)||
         (actual.ext&&actual.instances>=2&&actual.instances<=0x7fffffffu&&actual.instance_key&&actual.instance_generation));
 }

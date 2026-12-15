@@ -55,6 +55,9 @@ typedef struct {
 /* Exact shader palette read set for retained geometry. Non-matrix-aligned
  * indices are deliberately not proved by this helper. */
 int dvr_stream_palette_mask(const DvrStreamState *,const DvrStreamGeometryView *,unsigned *);
+/* Native-issued exact read set, or the independent legacy fixture path.
+ * The selected immutable geometry is already checked by the executor. */
+int dvr_stream_selected_palette(const DvrStreamState *,const DvrStreamGeometryView *,const DvrCmdDrawIssued *,unsigned *);
 /* Exactly the unnormalized attribute conversion used by the private VAO. */
 int dvr_stream_geometry_attribute(const DvrStreamGeometryView *,unsigned reg,unsigned vertex,float out[4]);
 typedef struct {

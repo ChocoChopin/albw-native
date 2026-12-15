@@ -322,10 +322,10 @@ static GLint g_dvr_cursor_loc=-1;
 static int surf_wide_shape(const Surface *s) { return s->w >= 120 && s->w * 5 == s->h * 3; }
 static int sph(const Surface *s) { return s->ph > 0 ? s->ph : s->h; }
 /* Native author receipts are private, optional and guarded by the existing
- * renderer lock. A known external write conservatively expires them all. */
+ * renderer lock. Only writes overlapping the marker expire its association. */
 typedef struct {
     uintptr_t address;
-    uint64_t epoch,mutation,revision;
+    uint64_t epoch,revision;
     uint32_t token;
     unsigned kind;
     union { DvrCmdAuthoredCall call; DvrCmdCameraWriter camera; } u;
@@ -333,9 +333,24 @@ typedef struct {
 enum { DVR_AUTHORED_CALL=1,DVR_AUTHORED_CAMERA=2 };
 enum { DVR_AUTHORED_SLOTS=8192 };
 static DvrAuthoredEntry *g_dvr_authored;
-static uint64_t g_dvr_authored_mutation;
 static DvrAuthoredEntry *dvr_authored_slot(uintptr_t a) {
     return &g_dvr_authored[((a>>2)^(a>>15))&(DVR_AUTHORED_SLOTS-1)];
+}
+static void dvr_authored_forget(uintptr_t a,uint64_t end) {
+    if(!g_dvr_authored||end<=a)return;
+    /* Short writes examine only possible overlapping marker starts. For a
+     * large overwrite, bound the work by the fixed sidecar capacity. */
+    if(end-a<=4096){
+        uintptr_t first=(a>=7?a-7:0)&~(uintptr_t)3;
+        for(uint64_t b=first;b<end&&b<=UINTPTR_MAX;b+=4){
+            DvrAuthoredEntry *e=dvr_authored_slot((uintptr_t)b);
+            if(e->address==b&&b+8>a)e->address=0;
+            if(b>UINTPTR_MAX-4u)break;
+        }
+    }else for(unsigned i=0;i<DVR_AUTHORED_SLOTS;i++){
+        DvrAuthoredEntry *e=&g_dvr_authored[i];
+        if(e->address&&(uint64_t)e->address<end&&(uint64_t)e->address+8>a)e->address=0;
+    }
 }
 /* what each program last received (upload_uniforms skips unchanged uniforms: every GL call costs
  * a TLS lookup in the driver, which glibc makes expensive on i386 - BOOT_LOG 160ad). Not in
@@ -3685,7 +3700,7 @@ void render_mem_written(const void *addr, size_t size) {
     uintptr_t a = (uintptr_t)addr;
     uint64_t e = span_end(a, size);
     lock();
-    if(g_dvr_authored&&dvr_native_observing())++g_dvr_authored_mutation;
+    if(g_dvr_authored&&dvr_native_observing())dvr_authored_forget(a,e);
     static int dbg = -1;
     if (dbg < 0) dbg = getenv("ALBW_SURF_WRITE_TRACE") != NULL;
     if (dbg && a >= 0x1F000000u && a < 0x1F600000u)
@@ -6149,7 +6164,7 @@ void render_draw(int prim, uint32_t first, uint32_t count) {
 /* Called only by the opted-in native source proof at an actual issued draw.
  * No resolved state is copied or published; these are the logical values
  * used to determine the current original shader's read requirements. */
-void render_dvr_root_draw_state(const DvrCmdDrawIssued *draw) {
+unsigned render_dvr_root_draw_state(const DvrCmdDrawIssued *draw) {
     DvrNativeAppliedDraw applied,*receipt=NULL;
     if(dvr_native_surface_probe_needed()||dvr_native_depth_overwrite_needed()){
         const FragGLShadow *s=&g_frag_gl;
@@ -6165,7 +6180,7 @@ void render_dvr_root_draw_state(const DvrCmdDrawIssued *draw) {
         memcpy(applied.vp,s->vp,sizeof applied.vp);memcpy(applied.sc,s->sc,sizeof applied.sc);
         receipt=&applied;
     }
-    dvr_native_root_draw_state(R.prog_id,R.prog_variant,&R.frag,R.tex_enable,R.tex2_tc1,R.unit,R.fog.mode,R.vsf,R.vsb,draw,receipt);
+    return dvr_native_root_draw_state(R.prog_id,R.prog_variant,&R.frag,R.tex_enable,R.tex2_tc1,R.unit,R.fog.mode,R.vsf,R.vsb,draw,receipt);
 }
 
 void render_draw_indexed(int prim, const void *indices, int index_u16, uint32_t count) {
@@ -6631,7 +6646,7 @@ static uint32_t *rec(uint32_t *p, const ROp *op, int pinned,const DvrCmdAuthored
             uint64_t revision=dvr_pool_revision(tok);
             if(g_dvr_authored&&revision){
                 DvrAuthoredEntry *e=dvr_authored_slot(a);
-                *e=(DvrAuthoredEntry){.address=a,.epoch=epoch,.mutation=g_dvr_authored_mutation,.revision=revision,.token=tok,
+                *e=(DvrAuthoredEntry){.address=a,.epoch=epoch,.revision=revision,.token=tok,
                     .kind=call_ok?DVR_AUTHORED_CALL:DVR_AUTHORED_CAMERA};
                 if(call_ok)e->u.call=*authored;else e->u.camera=*camera;
             }
@@ -7188,7 +7203,7 @@ int render_exec_cmds(const void *addr, uint32_t size) {
                 if(g_dvr_authored&&op&&(op->type==ROP_CALL||op->type==ROP_VS_FLOAT)) {
                     const DvrAuthoredEntry *entry=dvr_authored_slot(a);
                     uint64_t epoch=dvr_native_author_epoch();
-                    if(epoch&&entry->address==a&&entry->epoch==epoch&&entry->mutation==g_dvr_authored_mutation&&
+                    if(epoch&&entry->address==a&&entry->epoch==epoch&&
                        entry->token==token&&entry->revision==revision) {
                         if(entry->kind==DVR_AUTHORED_CALL&&op->type==ROP_CALL&&
                            interp_model_lifetime(entry->u.call.node,entry->u.call.owner)==entry->u.call.lifetime){

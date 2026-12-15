@@ -251,6 +251,23 @@ typedef struct {
     } u;
 } Request;
 
+/* Host-only pass provenance attached at the real request commit. G's lock
+ * serializes both this table and the request array. Collisions/missing
+ * entries lose optional correspondence, never the original request. */
+enum { DVR_PASS_REQUEST_SLOTS=8192 };
+typedef struct {const Request *key;uint64_t token,epoch;} DvrPassRequest;
+static DvrPassRequest dvr_pass_requests[DVR_PASS_REQUEST_SLOTS];
+static DvrPassRequest *dvr_pass_request_slot(const Request *r) {
+    uintptr_t a=(uintptr_t)r;
+    return &dvr_pass_requests[((a>>3)^(a>>16))&(DVR_PASS_REQUEST_SLOTS-1)];
+}
+static uint64_t dvr_pass_request_take(const Request *r) {
+    DvrPassRequest *s=dvr_pass_request_slot(r);
+    uint64_t token=s->key==r&&s->epoch==dvr_native_author_epoch()?s->token:0;
+    if(s->key==r)*s=(DvrPassRequest){0};
+    return token;
+}
+
 typedef struct CmdList {
     uint32_t id;            /* nngx object id (0 for game-owned explicit objects) */
     void *game_obj;         /* explicit object (005FF938), else NULL */
@@ -708,7 +725,10 @@ static void exec_request(CmdList *l, const Request *r) {
     albw_perf_scope_end(PS_EXEC);
 }
 static void exec_request_body(CmdList *l, const Request *r) {
-    uint64_t observed=dvr_native_observing()?observe_request(r):0;
+    int observing=dvr_native_observing();
+    uint64_t pass=observing?dvr_pass_request_take(r):0;
+    if(observing)dvr_native_pass_request_begin(pass);
+    uint64_t observed=observing?observe_request(r):0;
     switch (r->type) {
     case RQ_DMA:
         if (r->u.dma.src && r->u.dma.dst && r->u.dma.size) {
@@ -756,6 +776,7 @@ static void exec_request_body(CmdList *l, const Request *r) {
         break;
     }
     if(observed)dvr_native_request_end(observed);
+    if(observing)dvr_native_pass_request_end(pass);
 }
 
 /* ================================================================== command lists */
@@ -862,6 +883,13 @@ static Request *req_add(CmdList *l, uint8_t type) {
 }
 
 static Callback req_commit(CmdList *l) {
+    if(dvr_native_observing()){
+        Request *r=&l->req[l->req_used];
+        DvrPassRequest *s=dvr_pass_request_slot(r);
+        uint64_t epoch=dvr_native_author_epoch(),token=epoch?dvr_native_pass_record_request():0;
+        if(token)*s=(DvrPassRequest){.key=r,.token=token,.epoch=epoch};
+        else if(s->key==r)*s=(DvrPassRequest){0};
+    }
     l->req_used++;
     return kick(l);
 }

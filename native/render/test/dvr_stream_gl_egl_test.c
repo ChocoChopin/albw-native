@@ -1826,6 +1826,9 @@ static void authored_call_test(void){
                     source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_VERTEX,.source=0x500000,.u.buffer={.layout=0x610000,.element_count=3,.stride=28}},xyz,sizeof xyz);
                     source_resource(s,(DvrCmdResourceBinding){.kind=DVR_CMD_RES_INDEX,.source=0x700000,.u.buffer={.layout=0x610000,.element_count=3,.stride=1}},ix,sizeof ix);
                     DvrCmdObservation issue=issued_draw_observation(req,&child[z]);
+                    /* The native proof is exactly these two selected slots;
+                     * retain the old independent route in the other fixtures. */
+                    if(normal)issue.u.draw.palette_mask=3;
                     dvr_cmd_source_draw_membership(s,k==NO_VIEW?0:1,&issue.u.draw);
                     obs(s,issue,0x600000);
                 }

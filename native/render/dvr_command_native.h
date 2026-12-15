@@ -128,8 +128,8 @@ typedef struct {
 } DvrNativeAppliedDraw;
 int dvr_native_surface_probe_needed(void);
 int dvr_native_depth_overwrite_needed(void);
-void render_dvr_root_draw_state(const DvrCmdDrawIssued *draw);
-void dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
+unsigned render_dvr_root_draw_state(const DvrCmdDrawIssued *draw);
+unsigned dvr_native_root_draw_state(int program,int variant,const RFragState *frag,
     unsigned tex_enable,unsigned tex2_tc1,const RTexUnit *units,unsigned fog_mode,const float *vsf,unsigned bools,
     const DvrCmdDrawIssued *draw,const DvrNativeAppliedDraw *applied);
 int dvr_native_closure_active(void);
@@ -180,11 +180,13 @@ int dvr_native_author_arm(const DvrCmdAuthoredCall *call);
 int dvr_native_author_take(uint32_t blob,uint32_t bytes,DvrCmdAuthoredCall *call);
 void dvr_native_author_end(void);
 uint32_t *render_rec_authored(uint32_t *p,const ROp *op,const DvrCmdAuthoredCall *call);
-/* Wrap the actual original eye/role function, including synchronous graphics
- * submissions. An asynchronous execution, nested scope or missing writer
- * cannot complete the group. This token is not a persistent pass ID. */
+/* Wrap original eye/role recording. Only its exact queued requests carry
+ * the token into execution. Closing recording is not closing execution. */
 uint64_t dvr_native_pass_begin(uint32_t renderer,uint32_t role,uint32_t eye);
 void dvr_native_pass_end(uint64_t token);
+uint64_t dvr_native_pass_record_request(void);
+void dvr_native_pass_request_begin(uint64_t token);
+void dvr_native_pass_request_end(uint64_t token);
 uint64_t dvr_native_camera_generation(void);
 uint32_t *render_rec_camera(uint32_t *p,const ROp *op,const DvrCmdCameraWriter *writer);
 void dvr_native_camera_execute(const DvrCmdCameraWriter *writer,uint64_t address);
