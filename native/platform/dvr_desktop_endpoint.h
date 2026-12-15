@@ -71,6 +71,12 @@ DvrDesktopEndpointResult dvr_desktop_endpoint_compose(DvrDesktopEndpoint *,
  * and native submission deadline. No fractional sample is admitted here. */
 DvrDesktopEndpointResult dvr_desktop_endpoint_current(DvrDesktopEndpoint *,
     const DvrDesktopEndpointTicket *);
+/* Diagnostic only: observe the exact private normal output's fence without
+ * acquiring a publication, changing endpoint state or granting admission.
+ * On READY the borrowed immutable output lives until the next mutating
+ * endpoint call. Caller is the owning worker context; never retain it. */
+DvrDesktopEndpointResult dvr_desktop_endpoint_prepared_output(const DvrDesktopEndpoint *,
+    const DvrDesktopEndpointTicket *,const DvrStreamGlOutput **borrowed);
 /* Raster readiness only. The existing window owner must still prove the
  * actual input/display timeline; no delayed swap policy is implied. */
 DvrDesktopEndpointResult dvr_desktop_sample_current(DvrDesktopEndpoint *,

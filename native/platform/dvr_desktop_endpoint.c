@@ -128,6 +128,19 @@ static int complete_output(const DvrStreamGlOutput *o,const DvrCmdTick *t) {
     return o->fence&&o->texture[0]&&o->texture[1]&&o->width[0]&&o->width[1]&&o->height[0]&&o->height[1]&&
         o->generation&&o->tick==t->tick&&o->scene==t->scene&&o->cut==t->cut;
 }
+DvrDesktopEndpointResult dvr_desktop_endpoint_prepared_output(const DvrDesktopEndpoint *p,
+        const DvrDesktopEndpointTicket *expected,const DvrStreamGlOutput **borrowed) {
+    if(borrowed)*borrowed=NULL;
+    if(!p||!borrowed||!desktop_ticket_valid(expected))return DVR_DESKTOP_REJECTED;
+    if(p->requires_root||!desktop_ticket_equal(&p->prepared,expected)||
+       !desktop_tick_equal(&p->applied,&expected->tick)||
+       !complete_output(&p->output,&expected->tick)||p->output.previous_tick||p->output.alpha!=1.f)
+        return DVR_DESKTOP_STALE;
+    int ready=dvr_stream_gl_output_ready(p->gl,&p->output);
+    if(ready<0)return DVR_DESKTOP_REJECTED;
+    if(!ready)return DVR_DESKTOP_PENDING;
+    *borrowed=&p->output;return DVR_DESKTOP_READY;
+}
 static DvrDesktopEndpointResult desktop_prepare(DvrDesktopEndpoint *p,
         const DvrDesktopEndpointTicket *expected,size_t budget,DvrDesktopInventoryRead read,void *read_context,
         const DvrDesktopSampleOffer *offer) {

@@ -47,6 +47,7 @@ FIELDS = {
              "input_ns", "submit_ns", "return_ns", "deadline_ns", "interval", "ok"),
     "RASTER": ("frame", "tick", "seal_ns", "kind", "prev_tick", "alpha_q16",
                "lcd", "width", "height", "file"),
+    "RASTER_STATUS": ("requested", "owner_pairs", "worker_pairs", "owner_errors", "worker_errors"),
     "CAMERA": ("frame", "action", "pitch", "distance", "scale", "pan_x", "pan_y"),
     "CAMERA_APPLIED": ("frame", "pitch", "distance", "scale", "pan_x", "pan_y", "view_z"),
 }
@@ -187,6 +188,9 @@ def analyze_timing(log, perf, mode, lo=LO, hi=HI):
     require(len(r["RUN"]) == 1, "missing or duplicate DVR120_RUN")
     require(len(r["END"]) == 1 and r["END"][0] == dict(v=1, owner_overflow=0, worker_overflow=0),
             "missing terminal or overflowed desktop120 receipt buffer")
+    require(not r["RASTER"] and r["RASTER_STATUS"] == [
+        dict(requested=0, owner_pairs=0, worker_pairs=0, owner_errors=0, worker_errors=0)],
+        "raster capture attempted in timing cell or missing terminal raster status")
     run = r["RUN"][0]
     require(run["v"] == 1 and run["enabled"] == int(mode == "on") and run["joined"] == 1,
             "run configuration differs")
@@ -448,12 +452,26 @@ def ppm_rgb(path, width, height):
     return raw
 
 
-def analyze_raster(log, folder):
+def analyze_raster(log, folder, expected_frames=None):
     r, _ = records(log)
+    require(r["END"] == [dict(v=1, owner_overflow=0, worker_overflow=0)],
+            "missing terminal or overflowed raster receipt buffer")
+    require(len(r["RUN"]) == 1 and r["RUN"][0]["v"] == 1 and r["RUN"][0]["enabled"] == 1,
+            "missing enabled raster run receipt")
+    require(len(r["RASTER_STATUS"]) == 1, "missing terminal raster status")
+    status = r["RASTER_STATUS"][0]
+    require(not status["owner_errors"] and not status["worker_errors"], "raster capture error")
     rows = unique(r["RASTER"], lambda x: (x["frame"], x["kind"], x["lcd"]))
     require(rows, "no raster evidence")
     normal = unique((x for x in r["NORMAL"] if x["result"] == "executed"), lambda x: x["frame"])
     samples = unique((x for x in r["SAMPLE"] if x["result"] == "ready"), lambda x: x["frame"])
+    offers = unique(r["OFFER"], lambda x: x["frame"])
+    frames = sorted({f for f, k, lcd in rows})
+    if expected_frames is not None:
+        require(frames == sorted(set(expected_frames)), "requested raster frames missing or unexpected")
+    require(status["requested"] == status["owner_pairs"] == len(frames) and
+            status["worker_pairs"] * 2 == sum(k != "reference" for f, k, lcd in rows) and
+            len(rows) >= 4 * len(frames), "incomplete terminal raster pairs")
     images = {}
     used = set()
     for key, x in rows.items():
@@ -466,15 +484,19 @@ def analyze_raster(log, folder):
             require(HASH.fullmatch(x["sha256"]) and hash_bytes(raw) == x["sha256"], "raster RGB digest differs")
         n = normal.get(x["frame"])
         require(n and n["tick"] == x["tick"] and n["seal_ns"] == x["seal_ns"], "raster ticket differs")
+        o = offers.get(x["frame"])
+        require(o and o["accepted"] == 1 and ticket(o) == ticket(n) and
+                0 < n["time_ns"] <= n["seal_ns"] <= o["offer_ns"] <= n["ready_ns"],
+                "raster lacks exact executed offer")
         if x["kind"] == "midpoint":
             s = samples.get(x["frame"])
             require(s and s["tick"] == x["tick"] and s["seal_ns"] == x["seal_ns"] and
                     s["prev_tick"] == x["prev_tick"] and x["alpha_q16"] == s["alpha_q16"] == 32768 and
-                    s["ready_ns"] < s["deadline_ns"], "fractional raster lacks ready receipt")
+                    n["ready_ns"] <= s["ready_ns"] < s["deadline_ns"] == o["deadline_ns"],
+                    "fractional raster lacks ready receipt")
         else:
             require(x["alpha_q16"] == 65536 and x["prev_tick"] == 0, "endpoint raster alpha")
         images[key] = raw
-    frames = sorted({f for f, k, lcd in rows})
     endpoints, fractional = [], []
     for f in frames:
         for lcd in ("top", "bottom"):
@@ -800,7 +822,8 @@ def main():
         rm, rl, _ = read_cell(args.raster)
         match_cells(em, rm)
         require(rm["mode"] == "raster", "raster mode required")
-        raster = analyze_raster(rl, args.raster)
+        raster = analyze_raster(rl, args.raster,
+            [int(f) for f in (CAMERA_RASTER_AT if rm["camera"] else RASTER_AT).split(",")])
     # No automated physical acceptance. A missing separate raster or explicit
     # native latency decision cannot be interpreted as a successful demo.
     print(json.dumps(dict(control=control, enabled=enabled, comparison=comparison, raster=raster,

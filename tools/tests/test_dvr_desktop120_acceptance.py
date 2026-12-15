@@ -55,6 +55,8 @@ def evidence(mode="on", split=True):
         log.append("DVR_COMMAND_CLOSURE: kind=end frame=8 normal_roots=1 normal_deltas=6 rejected_roots=0 rejected_deltas=0 longest_chain=7")
     if enabled:
         log.append("DVR_DESKTOP120: worker_exit=0 swap_fail=0 restore_fail=0 missed_deadline=0")
+    log.append(line("RASTER_STATUS", requested=0, owner_pairs=0, worker_pairs=0,
+                    owner_errors=0, worker_errors=0))
     log.append(line("END", v=1, owner_overflow=0, worker_overflow=0))
     return "\n".join(log), "\n".join(perf)
 
@@ -247,6 +249,8 @@ class Camera(unittest.TestCase):
 class Raster(unittest.TestCase):
     def write(self, folder, endpoint_equal=True, mid_distinct=True):
         log, _ = evidence()
+        log = log.replace("DVR120_RASTER_STATUS: requested=0 owner_pairs=0 worker_pairs=0",
+                          "DVR120_RASTER_STATUS: requested=2 owner_pairs=2 worker_pairs=3")
         for f in (1, 2):
             endpoint = bytes([20*f, 3, 4, 40*f, 5, 6])
             for kind in ("reference", "normal") + (("midpoint",) if f == 2 else ()):
@@ -296,6 +300,39 @@ class Raster(unittest.TestCase):
             r = a.analyze_raster("\n".join(rows), p)
             self.assertTrue(r["raster_target_met"])
             self.assertEqual(len(r["decoded_rgb_sha256"]), 10)
+
+    def test_raster_terminal_error_missing_frame_or_overflow(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            log = self.write(p)
+            for old, new in (("owner_errors=0", "owner_errors=1"),
+                             ("worker_errors=0", "worker_errors=1"),
+                             ("worker_overflow=0", "worker_overflow=1"),
+                             ("worker_pairs=3", "worker_pairs=2")):
+                with self.subTest(old=old):
+                    with self.assertRaises(ValueError):
+                        a.analyze_raster(log.replace(old, new), p, [1,2])
+            with self.assertRaisesRegex(ValueError, "requested raster frames"):
+                a.analyze_raster(log, p, [1,2,3])
+            with self.assertRaisesRegex(ValueError, "terminal raster status"):
+                a.analyze_raster("\n".join(x for x in log.splitlines()
+                                 if not x.startswith("DVR120_RASTER_STATUS:")), p)
+
+    def test_raster_offer_and_fence_lineage(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            log = self.write(p)
+            with self.assertRaisesRegex(ValueError, "exact executed offer"):
+                a.analyze_raster(alter(log, "OFFER", 2, accepted=0), p, [1,2])
+            with self.assertRaisesRegex(ValueError, "fractional raster lacks ready"):
+                a.analyze_raster(alter(log, "SAMPLE", 2, ready_ns=1), p, [1,2])
+
+    def test_timing_requires_no_raster_attempt(self):
+        log, perf = evidence()
+        for old, new in (("requested=0", "requested=1"), ("owner_errors=0", "owner_errors=1")):
+            with self.subTest(old=old):
+                with self.assertRaisesRegex(ValueError, "raster capture attempted"):
+                    a.analyze_timing(log.replace(old, new), perf, "on", LO, HI)
 
 
 class Fixture(unittest.TestCase):
